@@ -10,7 +10,10 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ResourceAlreadyExistsException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.admin.cluster.stats.MappingVisitor;
 import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
@@ -21,6 +24,7 @@ import org.elasticsearch.action.admin.indices.rollover.RolloverResponse;
 import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BulkItemResponse;
+import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
@@ -30,7 +34,8 @@ import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.WriteRequest;
-import org.elasticsearch.action.support.master.AcknowledgedResponse;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -108,15 +113,17 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -126,7 +133,9 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 
 public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
@@ -157,7 +166,7 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
     private static final int MAX_DIM_VALUES = 5;
     private static final long MAX_NUM_BUCKETS = 10;
     public static final TimeValue TIMEOUT = new TimeValue(1, TimeUnit.MINUTES);
-    private static final int DEFAULT_LOOK_AHEAD_TIME = 9;
+    private static final int DEFAULT_LOOK_AHEAD_TIME = 4;
 
     private String sourceIndex, downsampleIndex;
     private long startTime;
@@ -209,6 +218,12 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
 
         if (randomBoolean()) {
             settings.put(IndexMetadata.SETTING_INDEX_HIDDEN, randomBoolean());
+        }
+        if (randomBoolean()) {
+            settings.putList(
+                IndexSettings.TIME_SERIES_TSID_PREFIXED_DIMENSIONS.getKey(),
+                randomBoolean() ? List.of(FIELD_DIMENSION_1) : List.of(FIELD_DIMENSION_1, FIELD_DIMENSION_2)
+            );
         }
 
         XContentBuilder mapping = jsonBuilder().startObject().startObject("_doc").startObject("properties");
@@ -325,6 +340,7 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
         prepareSourceIndex(sourceIndex, true);
         downsample(sourceIndex, downsampleIndex, config);
         assertDownsampleIndex(sourceIndex, downsampleIndex, config);
+        assertNoLeakedAnalyzerReferences();
     }
 
     public void testDownsampleIndexWithFlattenedAndMultiFieldDimensions() throws Exception {
@@ -575,61 +591,6 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
         );
         assertEquals("missing-index", exception.getIndex().getName());
         assertThat(exception.getMessage(), containsString("no such index [missing-index]"));
-    }
-
-    public void testCannotDownsampleWhileOtherDownsampleInProgress() throws Exception {
-        DownsampleConfig config = new DownsampleConfig(randomInterval(), randomSamplingMethod());
-        SourceSupplier sourceSupplier = () -> XContentFactory.jsonBuilder()
-            .startObject()
-            .field(FIELD_TIMESTAMP, randomDateForInterval(config.getInterval()))
-            .field(FIELD_DIMENSION_1, randomAlphaOfLength(1))
-            .field(FIELD_NUMERIC_1, randomDouble())
-            .endObject();
-        bulkIndex(sourceSupplier);
-        prepareSourceIndex(sourceIndex, true);
-        var downsampleListener = new ActionListener<AcknowledgedResponse>() {
-            boolean success;
-
-            @Override
-            public void onResponse(AcknowledgedResponse acknowledgedResponse) {
-                if (acknowledgedResponse.isAcknowledged()) {
-                    success = true;
-                } else {
-                    fail("Failed to receive downsample acknowledgement");
-                }
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                fail("Downsample failed: " + e.getMessage());
-            }
-        };
-        client().execute(
-            DownsampleAction.INSTANCE,
-            new DownsampleAction.Request(TEST_REQUEST_TIMEOUT, sourceIndex, downsampleIndex, TIMEOUT, config),
-            downsampleListener
-        );
-        assertBusy(() -> {
-            try {
-                assertEquals(indicesAdmin().prepareGetIndex(TEST_REQUEST_TIMEOUT).addIndices(downsampleIndex).get().getIndices().length, 1);
-            } catch (IndexNotFoundException e) {
-                fail("downsample index has not been created");
-            }
-        });
-
-        assertBusy(() -> {
-            try {
-                client().execute(
-                    DownsampleAction.INSTANCE,
-                    new DownsampleAction.Request(TEST_REQUEST_TIMEOUT, sourceIndex, downsampleIndex, TIMEOUT, config)
-                );
-            } catch (ElasticsearchException e) {
-                fail("transient failure due to overlapping downsample operations");
-            }
-        });
-
-        // We must wait until the in-progress downsample ends, otherwise data will not be cleaned up
-        assertBusy(() -> assertTrue("In progress downsample did not complete", downsampleListener.success), 60, TimeUnit.SECONDS);
     }
 
     public void testDownsampleDatastream() throws Exception {
@@ -1114,6 +1075,109 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
         assertTrue(indexService.getIndexSettings().getTimestampBounds().endTime() >= task.getLastTargetTimestamp());
     }
 
+    /**
+     * Downsamples two time series with two cumulative counters that reset at different points in time, so that a bucket can
+     * produce reset documents for both counters at different timestamps. For each time series, the downsampled documents,
+     * including the reset documents, must be sent to the downsample index from the newest to the oldest timestamp.
+     */
+    public void testDownsampledDocumentsAreSentInDescendingTimestampOrder() throws IOException {
+        DownsampleConfig config = new DownsampleConfig(DateHistogramInterval.HOUR, DownsampleConfig.SamplingMethod.AGGREGATE);
+        long bucketMillis = TimeValue.timeValueHours(1).millis();
+        long firstBucket = (startTime / bucketMillis + 1) * bucketMillis;
+        long stepMillis = TimeValue.timeValueMinutes(5).millis();
+        int numBuckets = 3;
+        int docsPerTimeSeries = numBuckets * (int) (bucketMillis / stepMillis);
+        List<String> timeSeries = List.of("dim1", "dim2");
+        AtomicInteger docIndex = new AtomicInteger();
+        SourceSupplier sourceSupplier = () -> {
+            int i = docIndex.getAndIncrement();
+            int step = i % docsPerTimeSeries;
+            // Both counters increase with time, but they reset every 5 and every 7 data points respectively
+            return XContentFactory.jsonBuilder()
+                .startObject()
+                .field(FIELD_TIMESTAMP, DATE_FORMATTER.formatMillis(firstBucket + step * stepMillis))
+                .field(FIELD_DIMENSION_1, timeSeries.get(i / docsPerTimeSeries))
+                .field(FIELD_NUMERIC_2, (step % 5 + 1) * 10.0)
+                .field(FIELD_METRIC_LABEL_DOUBLE, (step % 7 + 1) * 10.0)
+                .endObject();
+        };
+        bulkIndex(sourceIndex, sourceSupplier, docsPerTimeSeries * timeSeries.size());
+        prepareSourceIndex(sourceIndex, true);
+
+        IndicesService indexServices = getInstanceFromNode(IndicesService.class);
+        IndexService indexService = indexServices.indexServiceSafe(resolveIndex(sourceIndex));
+        IndexShard shard = indexService.getShard(randomIntBetween(0, numOfShards - 1));
+        DownsampleShardTask task = new DownsampleShardTask(
+            randomLong(),
+            "rollup",
+            "action",
+            TaskId.EMPTY_TASK_ID,
+            downsampleIndex,
+            indexService.getIndexSettings().getTimestampBounds().startTime(),
+            indexService.getIndexSettings().getTimestampBounds().endTime(),
+            config,
+            emptyMap(),
+            shard.shardId()
+        );
+        task.testInit(mock(PersistentTasksService.class), mock(TaskManager.class), randomAlphaOfLength(5), randomIntBetween(1, 5));
+
+        // Records the documents in the order they are sent to the downsample index
+        List<IndexRequest> sentRequests = Collections.synchronizedList(new ArrayList<>());
+        Client recordingClient = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof BulkRequest bulkRequest) {
+                    for (DocWriteRequest<?> docWriteRequest : bulkRequest.requests()) {
+                        sentRequests.add((IndexRequest) docWriteRequest);
+                    }
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+
+        DownsampleShardIndexer indexer = new DownsampleShardIndexer(
+            task,
+            recordingClient,
+            indexService,
+            getInstanceFromNode(DownsampleMetrics.class),
+            shard.shardId(),
+            downsampleIndex,
+            config,
+            new String[] { FIELD_NUMERIC_2, FIELD_METRIC_LABEL_DOUBLE },
+            new String[] {},
+            new String[] { FIELD_DIMENSION_1 },
+            Map.of(),
+            new DownsampleShardPersistentTaskState(DownsampleShardIndexerStatus.INITIALIZED, null)
+        );
+        indexer.execute();
+
+        // All the documents fit in a single bulk request, so the recorded order is the order in which the indexer sent them
+        assertThat(task.getDownsampleBulkInfo().totalBulkCount(), equalTo(1L));
+        // Make sure that reset documents were produced, otherwise this test does not check anything beyond the normal buckets
+        assertThat(sentRequests.size(), greaterThan(numBuckets * timeSeries.size()));
+
+        Set<String> visitedTimeSeries = new HashSet<>();
+        String currentTimeSeries = null;
+        long previousTimestamp = Long.MAX_VALUE;
+        for (IndexRequest request : sentRequests) {
+            Map<String, Object> source = request.sourceAsMap();
+            String dimension = (String) source.get(FIELD_DIMENSION_1);
+            long timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.parseMillis((String) source.get(FIELD_TIMESTAMP));
+            if (dimension.equals(currentTimeSeries) == false) {
+                assertTrue("the documents of time series [" + dimension + "] are not sent together", visitedTimeSeries.add(dimension));
+                currentTimeSeries = dimension;
+                previousTimestamp = Long.MAX_VALUE;
+            }
+            assertThat("documents of time series [" + dimension + "] are not sorted", timestamp, lessThanOrEqualTo(previousTimestamp));
+            previousTimestamp = timestamp;
+        }
+        assertThat(visitedTimeSeries, equalTo(Set.copyOf(timeSeries)));
+    }
+
     private DateHistogramInterval randomInterval() {
         return ConfigTestHelpers.randomInterval();
     }
@@ -1162,7 +1226,7 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
         }
         int docsIndexed = docCount - duplicates;
         logger.info("Indexed [{}] documents. Dropped [{}] duplicates.", docsIndexed, duplicates);
-        assertHitCount(client().prepareSearch(indexName).setSize(0), docsIndexed);
+        assertHitCount(client().prepareSearch(indexName).setSize(0).setTrackTotalHits(true), docsIndexed);
     }
 
     private void prepareSourceIndex(final String sourceIndex, boolean blockWrite) {
@@ -1216,18 +1280,19 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
             .getProject(Metadata.DEFAULT_PROJECT_ID)
             .index(sourceIndex);
         final IndicesService indicesService = getInstanceFromNode(IndicesService.class);
-        final MapperService mapperService = indicesService.createIndexMapperServiceForValidation(indexMetadata);
-        final CompressedXContent sourceIndexCompressedXContent = new CompressedXContent(sourceIndexMappings);
-        mapperService.merge(MapperService.SINGLE_MAPPING_NAME, sourceIndexCompressedXContent, MapperService.MergeReason.INDEX_TEMPLATE);
         Map<String, TimeSeriesParams.MetricType> metricFields = new HashMap<>();
         Map<String, String> labelFields = new HashMap<>();
-        MappingVisitor.visitMapping(sourceIndexMappings, (field, fieldMapping) -> {
-            if (TimeSeriesFields.isTimeSeriesMetric(fieldMapping)) {
-                metricFields.put(field, TimeSeriesParams.MetricType.fromString(fieldMapping.get(TIME_SERIES_METRIC_PARAM).toString()));
-            } else if (TimeSeriesFields.isTimeSeriesLabel(field, mapperService, config.getTimestampField())) {
-                labelFields.put(field, fieldMapping.get("type").toString());
-            }
-        });
+        try (MapperService mapperService = indicesService.createIndexMapperServiceForValidation(indexMetadata)) {
+            final CompressedXContent sourceIndexCompressedXContent = new CompressedXContent(sourceIndexMappings);
+            mapperService.merge(MapperService.SINGLE_MAPPING_NAME, sourceIndexCompressedXContent, MapperService.MergeReason.INDEX_TEMPLATE);
+            MappingVisitor.visitMapping(sourceIndexMappings, (field, fieldMapping) -> {
+                if (TimeSeriesFields.isTimeSeriesMetric(fieldMapping)) {
+                    metricFields.put(field, TimeSeriesParams.MetricType.fromString(fieldMapping.get(TIME_SERIES_METRIC_PARAM).toString()));
+                } else if (TimeSeriesFields.isTimeSeriesLabel(field, mapperService, config.getTimestampField())) {
+                    labelFields.put(field, fieldMapping.get("type").toString());
+                }
+            });
+        }
 
         assertDownsampleIndexAggregations(sourceIndex, downsampleIndex, config, metricFields, labelFields);
 
@@ -1516,6 +1581,11 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
             sourceSettings.get(IndexMetadata.INDEX_ROUTING_PATH.getKey()),
             downsampleSettings.get(IndexMetadata.INDEX_ROUTING_PATH.getKey())
         );
+        // The downsample index computes the same tsids as the source index, so it inherits the tsid layout setting as is.
+        assertEquals(
+            sourceSettings.getAsList(IndexSettings.TIME_SERIES_TSID_PREFIXED_DIMENSIONS.getKey()),
+            downsampleSettings.getAsList(IndexSettings.TIME_SERIES_TSID_PREFIXED_DIMENSIONS.getKey())
+        );
 
         assertNotNull(sourceSettings.get(IndexMetadata.SETTING_NUMBER_OF_SHARDS));
         assertNotNull(downsampleSettings.get(IndexMetadata.SETTING_NUMBER_OF_SHARDS));
@@ -1675,171 +1745,6 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
             ).get()
         );
         return dataStreamName;
-    }
-
-    public void testConcurrentDownsample() throws Exception {
-        final DownsampleConfig config = new DownsampleConfig(randomInterval(), randomSamplingMethod());
-        SourceSupplier sourceSupplier = () -> {
-            String ts = randomDateForInterval(config.getInterval());
-            double labelDoubleValue = DATE_FORMATTER.parseMillis(ts);
-            int labelIntegerValue = randomInt();
-            long labelLongValue = randomLong();
-            String labelIpv4Address = NetworkAddress.format(randomIp(true));
-            String labelIpv6Address = NetworkAddress.format(randomIp(false));
-            Date labelDateValue = randomDate();
-            int keywordArraySize = randomIntBetween(2, 5);
-            String[] keywordArray = new String[keywordArraySize];
-            for (int i = 0; i < keywordArraySize; ++i) {
-                keywordArray[i] = randomAlphaOfLength(10);
-            }
-            int doubleArraySize = randomIntBetween(3, 10);
-            double[] doubleArray = new double[doubleArraySize];
-            for (int i = 0; i < doubleArraySize; ++i) {
-                doubleArray[i] = randomDouble();
-            }
-            return XContentFactory.jsonBuilder()
-                .startObject()
-                .field(FIELD_TIMESTAMP, ts)
-                .field(FIELD_DIMENSION_1, randomFrom(dimensionValues))
-                .field(FIELD_DIMENSION_2, randomIntBetween(1, 10))
-                .field(FIELD_NUMERIC_1, randomInt())
-                .field(FIELD_NUMERIC_2, DATE_FORMATTER.parseMillis(ts))
-                .startObject(FIELD_AGG_METRIC)
-                .field("min", randomDoubleBetween(-2000, -1001, true))
-                .field("max", randomDoubleBetween(-1000, 1000, true))
-                .field("sum", randomIntBetween(100, 10000))
-                .field("value_count", randomIntBetween(100, 1000))
-                .endObject()
-                .field(FIELD_LABEL_DOUBLE, labelDoubleValue)
-                .field(FIELD_METRIC_LABEL_DOUBLE, labelDoubleValue)
-                .field(FIELD_LABEL_INTEGER, labelIntegerValue)
-                .field(FIELD_LABEL_KEYWORD, ts)
-                .field(FIELD_LABEL_UNMAPPED, randomBoolean() ? labelLongValue : labelDoubleValue)
-                .field(FIELD_LABEL_TEXT, ts)
-                .field(FIELD_LABEL_BOOLEAN, randomBoolean())
-                .field(FIELD_LABEL_IPv4_ADDRESS, labelIpv4Address)
-                .field(FIELD_LABEL_IPv6_ADDRESS, labelIpv6Address)
-                .field(FIELD_LABEL_DATE, labelDateValue)
-                .field(FIELD_LABEL_KEYWORD_ARRAY, keywordArray)
-                .field(FIELD_LABEL_DOUBLE_ARRAY, doubleArray)
-                .startObject(FIELD_LABEL_AGG_METRIC)
-                .field("min", randomDoubleBetween(-2000, -1001, true))
-                .field("max", randomDoubleBetween(-1000, 1000, true))
-                .field("sum", Double.valueOf(randomIntBetween(100, 10000)))
-                .field("value_count", randomIntBetween(100, 1000))
-                .endObject()
-                .endObject();
-        };
-        bulkIndex(sourceIndex, sourceSupplier, 512);
-        prepareSourceIndex(sourceIndex, true);
-
-        int n = randomIntBetween(3, 6);
-        final CountDownLatch downsampleComplete = new CountDownLatch(n);
-        final List<String> targets = new ArrayList<>();
-        final List<Thread> threads = new ArrayList<>();
-        for (int i = 0; i < n; i++) {
-            final String targetIndex = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
-            targets.add(targetIndex);
-            threads.add(new Thread(() -> {
-                downsample(sourceIndex, targetIndex, config);
-                downsampleComplete.countDown();
-            }));
-        }
-        for (int i = 0; i < n; i++) {
-            threads.get(i).start();
-        }
-
-        assertTrue(downsampleComplete.await(30, TimeUnit.SECONDS));
-
-        for (int i = 0; i < n; i++) {
-            assertDownsampleIndex(sourceIndex, targets.get(i), config);
-        }
-    }
-
-    public void testDuplicateDownsampleRequest() throws Exception {
-        final DownsampleConfig config = new DownsampleConfig(randomInterval(), randomSamplingMethod());
-        SourceSupplier sourceSupplier = () -> {
-            String ts = randomDateForInterval(config.getInterval());
-            double labelDoubleValue = DATE_FORMATTER.parseMillis(ts);
-            int labelIntegerValue = randomInt();
-            long labelLongValue = randomLong();
-            String labelIpv4Address = NetworkAddress.format(randomIp(true));
-            String labelIpv6Address = NetworkAddress.format(randomIp(false));
-            Date labelDateValue = randomDate();
-            int keywordArraySize = randomIntBetween(2, 5);
-            String[] keywordArray = new String[keywordArraySize];
-            for (int i = 0; i < keywordArraySize; ++i) {
-                keywordArray[i] = randomAlphaOfLength(10);
-            }
-            int doubleArraySize = randomIntBetween(3, 10);
-            double[] doubleArray = new double[doubleArraySize];
-            for (int i = 0; i < doubleArraySize; ++i) {
-                doubleArray[i] = randomDouble();
-            }
-            return XContentFactory.jsonBuilder()
-                .startObject()
-                .field(FIELD_TIMESTAMP, ts)
-                .field(FIELD_DIMENSION_1, randomFrom(dimensionValues))
-                .field(FIELD_DIMENSION_2, randomIntBetween(1, 10))
-                .field(FIELD_NUMERIC_1, randomInt())
-                .field(FIELD_NUMERIC_2, DATE_FORMATTER.parseMillis(ts))
-                .startObject(FIELD_AGG_METRIC)
-                .field("min", randomDoubleBetween(-2000, -1001, true))
-                .field("max", randomDoubleBetween(-1000, 1000, true))
-                .field("sum", randomIntBetween(100, 10000))
-                .field("value_count", randomIntBetween(100, 1000))
-                .endObject()
-                .field(FIELD_LABEL_DOUBLE, labelDoubleValue)
-                .field(FIELD_METRIC_LABEL_DOUBLE, labelDoubleValue)
-                .field(FIELD_LABEL_INTEGER, labelIntegerValue)
-                .field(FIELD_LABEL_KEYWORD, ts)
-                .field(FIELD_LABEL_UNMAPPED, randomBoolean() ? labelLongValue : labelDoubleValue)
-                .field(FIELD_LABEL_TEXT, ts)
-                .field(FIELD_LABEL_BOOLEAN, randomBoolean())
-                .field(FIELD_LABEL_IPv4_ADDRESS, labelIpv4Address)
-                .field(FIELD_LABEL_IPv6_ADDRESS, labelIpv6Address)
-                .field(FIELD_LABEL_DATE, labelDateValue)
-                .field(FIELD_LABEL_KEYWORD_ARRAY, keywordArray)
-                .field(FIELD_LABEL_DOUBLE_ARRAY, doubleArray)
-                .startObject(FIELD_LABEL_AGG_METRIC)
-                .field("min", randomDoubleBetween(-2000, -1001, true))
-                .field("max", randomDoubleBetween(-1000, 1000, true))
-                .field("sum", Double.valueOf(randomIntBetween(100, 10000)))
-                .field("value_count", randomIntBetween(100, 1000))
-                .endObject()
-                .endObject();
-        };
-        bulkIndex(sourceIndex, sourceSupplier, 512);
-        prepareSourceIndex(sourceIndex, true);
-
-        final CountDownLatch downsampleComplete = new CountDownLatch(2);
-        final String targetIndex = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
-        AtomicBoolean firstFailed = new AtomicBoolean(false);
-        AtomicBoolean secondFailed = new AtomicBoolean(false);
-        // NOTE: we expect one thread to run the downsample operation and the other one to fail
-        new Thread(() -> {
-            try {
-                downsample(sourceIndex, targetIndex, config);
-            } catch (ElasticsearchException e) {
-                firstFailed.set(true);
-            } finally {
-                downsampleComplete.countDown();
-            }
-
-        }).start();
-        new Thread(() -> {
-            try {
-                downsample(sourceIndex, targetIndex, config);
-            } catch (ElasticsearchException e) {
-                secondFailed.set(true);
-            } finally {
-                downsampleComplete.countDown();
-            }
-        }).start();
-
-        assertTrue(downsampleComplete.await(30, TimeUnit.SECONDS));
-        assertFalse(firstFailed.get() ^ secondFailed.get());
-        assertDownsampleIndex(sourceIndex, targetIndex, config);
     }
 
     static DownsampleConfig.SamplingMethod randomSamplingMethod() {

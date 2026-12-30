@@ -15,21 +15,31 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.LocalExchange;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.fetch.FetchFailures;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
+import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -78,7 +88,12 @@ import static org.elasticsearch.xpack.esql.plugin.ComputeService.LOCAL_CLUSTER;
  *     start by.
  * </pre>
  * If the query is stopped or the parent exchange is already finished ({@code LIMIT} satisfied), the visit completes the node without
- * {@code runCompute} / {@code executePlan}. Failure cancels the root task; remaining nodes observe that and fail without starting new work.
+ * {@code runCompute} / {@code executePlan}; a stopped skip marks the response partial. Failure cancels the root task; remaining nodes
+ * observe that and fail without starting new work.
+ * <p>
+ * When the root merge fetches, after the cut of a {@code FORK}, the leaves send the documents of their rows instead of some of their
+ * columns. The documents name the readers of the query's snapshot, which every leaf reads, so the fetch reads them after the leaves
+ * ended. The snapshot frees them when the query ends.
  */
 final class SubPlansExecutor {
     private final ComputeService computeService;
@@ -88,6 +103,7 @@ final class SubPlansExecutor {
     private final Configuration configuration;
     private final FoldContext foldContext;
     private final EsqlExecutionInfo execInfo;
+    private final FetchFailures fetchFailures;
     private final Map<String, EsqlExecutionInfo.Cluster.Status> initialClusterStatuses;
     private final Runnable warnIndexCoordinatorOnce;
     private final QueryPragmas queryPragmas;
@@ -106,6 +122,10 @@ final class SubPlansExecutor {
     private final PlanTimeProfile rootPlanTimeProfile;
     private final ExecutionMerge rootExecution;
 
+    /**
+     * @param resultLimit limit on the root's collected result pages, or {@code null} for no limit, see
+     *                    {@link BoundedPageCollector}
+     */
     SubPlansExecutor(
         ComputeService computeService,
         ExchangeService exchangeService,
@@ -119,6 +139,7 @@ final class SubPlansExecutor {
         Runnable warnIndexCoordinatorOnce,
         PlanTimeProfile planTimeProfile,
         SubPlan.Merge rootPlan,
+        @Nullable SubPlanResultLimit resultLimit,
         ActionListener<Result> listener
     ) {
         this.computeService = computeService;
@@ -128,14 +149,25 @@ final class SubPlansExecutor {
         this.configuration = configuration;
         this.foldContext = foldContext;
         this.execInfo = execInfo;
+        this.fetchFailures = FetchFailures.of(execInfo);
         this.initialClusterStatuses = initialClusterStatuses;
         this.warnIndexCoordinatorOnce = warnIndexCoordinatorOnce;
         this.queryPragmas = configuration.pragmas();
         this.executionPermits = new AtomicInteger(queryPragmas.branchParallelDegree());
         this.cancelOnFailure = new RunOnce(computeService.cancelQueryOnFailure(rootTask));
         this.rootPlanTimeProfile = planTimeProfile;
-        final List<Page> collectedPages = Collections.synchronizedList(new ArrayList<>());
+        final BoundedPageCollector pageCollector = new BoundedPageCollector(resultLimit);
+        final List<Page> collectedPages = pageCollector.pages();
+        final PageStreamPublisher streamPublisher = rootPlan.plan() instanceof StreamingOutputExec streaming
+            ? streaming.pageStream()
+            : null;
         final ActionListener<DriverCompletionInfo> outerListener = ActionListener.wrap(info -> {
+            fetchFailures.applyTo(execInfo);
+            // For a plan with merge branches this must run only after the root merge has combined every branch's shard accounting, not at
+            // the end of each branch (executePlan), which shares the same EsqlExecutionInfo, and would otherwise treat the first all-failed
+            // leaf as "all query targets failed". Streaming roots never fill collectedPages; skip the check if rows already went out.
+            ComputeService.failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, info);
+            ComputeService.settleRunningClustersAfterMerge(execInfo);
             execInfo.markEndQuery();
             listener.onResponse(new Result(rootPlan.plan().output(), collectedPages, null, configuration, info, execInfo, null));
         }, e -> {
@@ -145,7 +177,7 @@ final class SubPlansExecutor {
         this.rootExecution = new ExecutionMerge(
             null,
             rootPlan,
-            rootPlan.plan() instanceof StreamingOutputExec ? rootPlan.plan() : new OutputExec(rootPlan.plan(), collectedPages::add),
+            rootPlan.plan() instanceof StreamingOutputExec ? rootPlan.plan() : new OutputExec(rootPlan.plan(), pageCollector),
             "main.final",
             rootPlanTimeProfile,
             null,
@@ -185,7 +217,15 @@ final class SubPlansExecutor {
     }
 
     private boolean outputFinished(ExecutionMerge parent) {
-        return execInfo.isStopped() || (parent != null && parent.exchange.isFinished());
+        if (parent != null && parent.exchange.isFinished()) {
+            return true;
+        }
+        if (execInfo.isStopped()) {
+            // marked before the skip completes the branch: STOP may find the root exchange taking no more input by then
+            execInfo.markPartial();
+            return true;
+        }
+        return false;
     }
 
     private abstract sealed class ExecutionNode permits ExecutionLeaf, ExecutionMerge {
@@ -241,7 +281,12 @@ final class SubPlansExecutor {
             this.description = description;
             this.planTimeProfile = planTimeProfile;
             this.exchange = new LocalExchange(queryPragmas.exchangeBufferSize());
-            this.computeListener = new ComputeListener(cancelOnFailure, ActionListener.runBefore(listener, blocked::close));
+            this.computeListener = new ComputeListener(
+                cancelOnFailure,
+                ActionListener.runBefore(listener, blocked::close),
+                // what the branches that succeeded did is lost with the failure of the query unless it is reported here
+                execInfo::addFailedWork
+            );
             List<SubPlan> children = merge.children();
             final MergeExec.Kind mergeKind = merge.kind();
             final int childCount = children.size();
@@ -296,7 +341,20 @@ final class SubPlansExecutor {
         private void start() {
             started = true;
             try (computeListener) {
-                final ActionListener<DriverCompletionInfo> listener = computeListener.acquireCompute();
+                final ComputeCompletionListener completion = computeListener.acquireCompute();
+                // the watcher of this compute is closed before the result is delivered, so its CPU is not counted twice
+                final ComputeCompletionListener listener = new ComputeCompletionListener() {
+                    @Override
+                    public void onResponse(DriverCompletionInfo info) {
+                        execInfo.addFinishedComputeCpuNanos(QueryCpuCap.executionCpuNanos(info));
+                        completion.onResponse(info);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e, DriverCompletionInfo usage) {
+                        completion.onFailure(e, usage);
+                    }
+                };
                 if (rootTask.isCancelled()) {
                     listener.onFailure(rootTask.getTaskCancelledException());
                     return;
@@ -306,11 +364,29 @@ final class SubPlansExecutor {
                     listener.onResponse(DriverCompletionInfo.EMPTY);
                     return;
                 }
+                final FetchOperatorProvider fetchOperators;
+                if (plan.anyMatch(FetchExec.class::isInstance)) {
+                    assert parent == null && execInfo.querySnapshot() != null : "only the root merge fetches, from the query's snapshot";
+                    // the fetch sends its requests as children of the query's task, and counts its drivers as this merge's
+                    fetchOperators = computeService.fetchOperators(
+                        new QueryFetchScope(
+                            rootTask,
+                            childSessionId,
+                            configuration,
+                            computeListener::acquireCompute,
+                            QueryFetchContexts.QUERY_SNAPSHOT,
+                            fetchFailures
+                        )
+                    );
+                } else {
+                    fetchOperators = FetchOperatorProvider.UNSUPPORTED;
+                }
                 // runCompute doesn't throw
                 computeService.runCompute(
                     rootTask,
                     new ComputeContext(
                         childSessionId,
+                        computeService.queryId(rootTask),
                         description,
                         LOCAL_CLUSTER,
                         flags,
@@ -320,7 +396,17 @@ final class SubPlansExecutor {
                         exchange::exchangeSource,
                         parent == null ? null : () -> parent.exchange.exchangeSink(() -> {}),
                         false,
-                        false
+                        null,
+                        null,
+                        fetchOperators,
+                        // not the execution info itself: this compute must not report to it
+                        null,
+                        new QueryLoad(),
+                        // the plan of a merge reads only exchanges, so it cannot show that the query is external
+                        execInfo.externalSource() && execInfo.cpuCapNanos() > 0
+                            ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
+                            : null,
+                        null
                     ),
                     plan,
                     computeService.plannerSettings().get(),
@@ -405,7 +491,8 @@ final class SubPlansExecutor {
                     initialClusterStatuses,
                     configuration.profile() ? new PlanTimeProfile() : null,
                     warnIndexCoordinatorOnce,
-                    SiblingPlacement.forMerge(mergeKind, siblingIndex, siblingCount)
+                    SiblingPlacement.forMerge(mergeKind, siblingIndex, siblingCount),
+                    null
                 );
             } catch (Exception e) {
                 resultListener.onFailure(e);

@@ -264,8 +264,8 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
 
     public void testFindRetireableKeyIdsExcludesActive() {
         ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
-            Map.of("k1", entry(50L), "k2", entry(100L)),
-            "k2",
+            Map.of("k1", entry(50L), "k2", entry(75L), "k3", entry(100L)),
+            "k3",
             PASSWORD_ID,
             Map.of(),
             NO_OP_ENCRYPTION
@@ -273,10 +273,21 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
         assertEquals(Set.of("k1"), metadata.findRetireableKeyIds(Long.MAX_VALUE));
     }
 
+    public void testFindRetireableKeyIdsKeepsMostRecentlyDeactivatedKey() {
+        ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
+            Map.of("k1", entry(50L), "k2", entry(100L)),
+            "k2",
+            PASSWORD_ID,
+            Map.of(),
+            NO_OP_ENCRYPTION
+        );
+        assertTrue(metadata.findRetireableKeyIds(Long.MAX_VALUE).isEmpty());
+    }
+
     public void testFindRetireableKeyIdsUsesDeactivationTimeNotGenerationTime() {
         ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
-            Map.of("k1", entry(100L), "k2", entry(400L), "k3", entry(500L)),
-            "k3",
+            Map.of("k1", entry(100L), "k2", entry(400L), "k3", entry(500L), "k4", entry(600L)),
+            "k4",
             PASSWORD_ID,
             Map.of(),
             NO_OP_ENCRYPTION
@@ -340,7 +351,13 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
     }
 
     public void testGatewaySerializationFailsLoudlyWhenWrapFails() {
+        AtomicReference<Exception> reported = new AtomicReference<>();
         PekEncryption failing = new PekEncryption() {
+            @Override
+            public void onWrapForGatewayFailed(Exception e) {
+                reported.set(e);
+            }
+
             @Override
             public String activePasswordId() {
                 throw new IllegalStateException("no active password configured");
@@ -367,7 +384,8 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
         );
 
         // Wrap failure must propagate — writing empty keys would destroy a recoverable on-disk blob.
-        expectThrows(IllegalStateException.class, () -> chunkedToXContent(metadata, gatewayParams));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> chunkedToXContent(metadata, gatewayParams));
+        assertSame(e, reported.get());
     }
 
     public void testDegradedInstancePreservesWrappedBytesForRecovery() throws IOException {
@@ -400,6 +418,11 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
             @Override
             public byte[] unwrap(byte[] wrapped, String passwordId) {
                 throw new IllegalStateException("wrong password");
+            }
+
+            @Override
+            public void onWrapForGatewayFailed(Exception e) {
+                throw new AssertionError("a degraded instance re-emits its blob without wrapping", e);
             }
         };
 
@@ -539,8 +562,8 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
 
     public void testFindRetireableKeyIdsKeyDeactivatedAtRotation() {
         ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
-            Map.of("k1", entry(0L), "k2", entry(1_000_000L)),
-            "k2",
+            Map.of("k1", entry(0L), "k2", entry(1_000_000L), "k3", entry(3_000_000L)),
+            "k3",
             PASSWORD_ID,
             Map.of(),
             NO_OP_ENCRYPTION

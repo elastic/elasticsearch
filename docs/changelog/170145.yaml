@@ -1,0 +1,5 @@
+area: Inference
+issues: []
+pr: 170145
+summary: "[Inference API] Add custom url to JinaAI service"
+type: enhancement

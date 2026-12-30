@@ -13,10 +13,14 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.document.DocumentField;
+import org.elasticsearch.common.lucene.uid.Versions;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineTestCase;
@@ -27,11 +31,14 @@ import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.get.GetStats;
 import org.elasticsearch.index.get.ShardGetService;
+import org.elasticsearch.index.mapper.IgnoredFieldMapper;
 import org.elasticsearch.index.mapper.InferenceMetadataFieldsMapper;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
+import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
@@ -43,6 +50,7 @@ import java.util.function.LongSupplier;
 
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_PRIMARY_TERM;
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 
 public class ShardGetServiceTests extends IndexShardTestCase {
@@ -66,7 +74,10 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertFalse(testGet.getFields().containsKey(RoutingFieldMapper.NAME));
         assertEquals(testGet.sourceRef().utf8ToString(), "{\"foo\" : \"bar\"}");
         assertEquals(translogInMemorySegmentCountExpected, translogInMemorySegmentCount.getAsLong());
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 1); // we refreshed
         }
 
@@ -77,11 +88,17 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertTrue(testGet1.getFields().containsKey(RoutingFieldMapper.NAME));
         assertEquals("foobar", testGet1.getFields().get(RoutingFieldMapper.NAME).getValue());
         assertEquals(translogInMemorySegmentCountExpected, translogInMemorySegmentCount.getAsLong());
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 1); // we read from the translog
         }
         primary.getEngine().refresh("test");
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 2);
         }
 
@@ -354,7 +371,10 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         } else {
             asserter.assertSameIndexOperation(toIndexOp(testGet.sourceRef().utf8ToString()), toIndexOp(expectedResult));
         }
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 1); // we refreshed
         }
 
@@ -374,11 +394,17 @@ public class ShardGetServiceTests extends IndexShardTestCase {
             translogInMemorySegmentCountExpected++;
         }
         assertEquals(translogInMemorySegmentCountExpected, translogInMemorySegmentCount.getAsLong());
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 1); // we read from the translog
         }
         primary.getEngine().refresh("test");
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 2);
         }
 
@@ -406,11 +432,17 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertTrue(testGet2.getFields().containsKey("foo"));
         assertEquals(expectedFooVal, testGet2.getFields().get("foo").getValue());
         assertEquals(++translogInMemorySegmentCountExpected, translogInMemorySegmentCount.getAsLong());
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 2); // we read from the translog
         }
         primary.getEngine().refresh("test");
-        try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
             assertEquals(searcher.getIndexReader().maxDoc(), 3);
         }
 
@@ -436,6 +468,73 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertTrue(testGet2.getFields().containsKey("foo"));
         assertEquals(expectedFooVal, testGet2.getFields().get("foo").getValue());
         assertEquals(translogInMemorySegmentCountExpected, translogInMemorySegmentCount.getAsLong());
+
+        closeShards(primary);
+    }
+
+    public void testGetFromTranslogWithColumnarStoredSourceAndNestedField() throws IOException {
+        Settings settings = indexSettings(IndexVersion.current(), 1, 1).put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
+            .build();
+        IndexMetadata metadata = IndexMetadata.builder("test").putMapping("""
+            {
+              "properties": {
+                "id": { "type": "keyword" },
+                "comments": {
+                  "type": "nested",
+                  "properties": {
+                    "author": { "type": "keyword" },
+                    "votes": { "type": "long" }
+                  }
+                }
+              }
+            }""").settings(settings).primaryTerm(0, 1).build();
+        // An identity wrapper (null gets randomized) keeps the leaf a SequentialStoredFieldsLeafReader, which the nested loader requires
+        IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, reader -> reader);
+        recoverShardFromStore(primary);
+        LongSupplier translogInMemorySegmentCount = ((InternalEngine) primary.getEngine()).translogInMemorySegmentsCount::get;
+
+        // the first realtime get refreshes and starts to track translog locations
+        indexDoc(primary, "test", "0", """
+            {"id":"post-0"}""");
+        assertTrue(getForUpdate(primary, "0", UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM).isExists());
+        assertEquals(0, translogInMemorySegmentCount.getAsLong());
+
+        String[] ids = { "1", "2", "3" };
+        indexDoc(primary, "test", "1", """
+            {"id":"post-1","comments":[{"author":"alice","votes":3},{"author":"bob","votes":1}]}""");
+        indexDoc(primary, "test", "2", """
+            {"id":"post-2","comments":[{"author":"carol","votes":5}]}""");
+        indexDoc(primary, "test", "3", """
+            {"id":"post-3"}""");
+        assertTrue(primary.getEngine().refreshNeeded());
+
+        String[] fromTranslog = new String[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            GetResult get = getForUpdate(primary, ids[i], UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM);
+            assertTrue(get.isExists());
+            fromTranslog[i] = get.sourceRef().utf8ToString();
+        }
+        assertEquals(ids.length, translogInMemorySegmentCount.getAsLong());
+        try (
+            Engine.Searcher searcher = primary.getEngine()
+                .acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT)
+        ) {
+            assertEquals(1, searcher.getIndexReader().numDocs()); // we read from the translog
+        }
+        assertEquals("""
+            {"comments":[{"author":"alice","votes":3},{"author":"bob","votes":1}],"id":"post-1"}""", fromTranslog[0]);
+        assertEquals("""
+            {"comments":{"author":"carol","votes":5},"id":"post-2"}""", fromTranslog[1]);
+        assertEquals("""
+            {"id":"post-3"}""", fromTranslog[2]);
+
+        primary.getEngine().refresh("test");
+        for (int i = 0; i < ids.length; i++) {
+            GetResult get = getForUpdate(primary, ids[i], UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM);
+            assertEquals(fromTranslog[i], get.sourceRef().utf8ToString());
+        }
+        assertEquals(ids.length, translogInMemorySegmentCount.getAsLong());
 
         closeShards(primary);
     }
@@ -471,11 +570,13 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         var map = engine.getLiveVersionMap();
         assertFalse(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertFalse(LiveVersionMapTestUtils.isUnsafe(map));
+        assertFalse(LiveVersionMapTestUtils.isUnsafeForGets(map));
 
         // Make the map unsafe by indexing a doc that will be indexed in the append-only mode
         var indexResult = indexDoc(primary, null, "{\"foo\" : \"baz\"}", XContentType.JSON, "foobar");
         assertFalse(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertTrue(LiveVersionMapTestUtils.isUnsafe(map));
+        assertTrue(LiveVersionMapTestUtils.isUnsafeForGets(map));
 
         // Issue a get that would enforce safe access mode and switches the maps from unsafe to safe
         var getResult = primary.getService()
@@ -497,6 +598,7 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertThat(lastUnsafeGeneration, equalTo(engine.getLastCommittedSegmentInfos().getGeneration()));
         assertTrue(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertFalse(LiveVersionMapTestUtils.isUnsafe(map));
+        assertFalse(LiveVersionMapTestUtils.isUnsafeForGets(map));
 
         // A flush shouldn't change the recorded last unsafe generation for gets
         PlainActionFuture<Engine.FlushResult> flushFuture = new PlainActionFuture<>();
@@ -541,6 +643,7 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         // As long as in safe mode, last unsafe generation stays the same
         assertTrue(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertFalse(LiveVersionMapTestUtils.isUnsafe(map));
+        assertFalse(LiveVersionMapTestUtils.isUnsafeForGets(map));
         indexDoc(primary, "1", "{\"foo\" : \"baz\"}", XContentType.JSON, "foobar");
         // The first get in safe mode, would trigger a refresh, since we need to start tracking translog locations in the live version map
         getResult = primary.getService()
@@ -578,15 +681,18 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         // with no safe access needed, it should switch to append-only. (see https://github.com/elastic/elasticsearch/pull/27752)
         assertTrue(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertFalse(LiveVersionMapTestUtils.isUnsafe(map));
+        assertFalse(LiveVersionMapTestUtils.isUnsafeForGets(map));
         indexDoc(primary, null, "{\"foo\" : \"baz\"}", XContentType.JSON, "foobar");
         engine.refresh("test");
         assertFalse(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertFalse(LiveVersionMapTestUtils.isUnsafe(map));
+        assertFalse(LiveVersionMapTestUtils.isUnsafeForGets(map));
 
         // Redo the same: make the map unsafe and see that the recorded last unsafe generation gets updated, upon a get.
         indexDoc(primary, null, "{\"foo\" : \"baz\"}", XContentType.JSON, "foobar");
         assertFalse(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertTrue(LiveVersionMapTestUtils.isUnsafe(map));
+        assertTrue(LiveVersionMapTestUtils.isUnsafeForGets(map));
         getResult = primary.getService()
             .getFromTranslog(
                 "2",
@@ -605,8 +711,203 @@ public class ShardGetServiceTests extends IndexShardTestCase {
         assertTrue(lastUnsafeGeneration2 > lastUnsafeGeneration);
         assertTrue(LiveVersionMapTestUtils.isSafeAccessRequired(map));
         assertFalse(LiveVersionMapTestUtils.isUnsafe(map));
+        assertFalse(LiveVersionMapTestUtils.isUnsafeForGets(map));
 
         closeShards(primary);
+    }
+
+    /**
+     * A GET returns the {@code _ignored} metadata field by default when the document has ignored fields, whether the realtime get
+     * refreshes the shard, is served from the translog or reads a refreshed segment, also when other stored fields are requested.
+     * Get-for-update does not load it.
+     */
+    public void testGetReturnsIgnoredMetadataFieldByDefault() throws IOException {
+        runGetReturnsIgnoredMetadataFieldByDefault(IndexVersion.current());
+    }
+
+    /**
+     * Same as {@link #testGetReturnsIgnoredMetadataFieldByDefault()} on an index with a created version older than
+     * {@link IndexVersions#DOC_VALUES_FOR_IGNORED_META_FIELD}, which keeps {@code _ignored} as a stored field.
+     */
+    public void testGetReturnsStoredIgnoredMetadataFieldByDefault() throws IOException {
+        runGetReturnsIgnoredMetadataFieldByDefault(
+            IndexVersionUtils.randomVersionBetween(
+                IndexVersions.MINIMUM_COMPATIBLE,
+                IndexVersionUtils.getPreviousVersion(IndexVersions.DOC_VALUES_FOR_IGNORED_META_FIELD)
+            )
+        );
+    }
+
+    private void runGetReturnsIgnoredMetadataFieldByDefault(IndexVersion indexVersion) throws IOException {
+        Settings settings = indexSettings(indexVersion, 1, 1).build();
+        IndexMetadata metadata = IndexMetadata.builder("test").putMapping("""
+            {
+              "properties": {
+                "foo": { "type": "keyword", "store": true },
+                "kw": { "type": "keyword", "ignore_above": 3 },
+                "num": { "type": "long", "ignore_malformed": true }
+              }
+            }""").settings(settings).primaryTerm(0, 1).build();
+        IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
+        try {
+            recoverShardFromStore(primary);
+            final String ignoredDoc = """
+                { "foo": "bar", "kw": "too long", "num": "not a number" }""";
+
+            // the first realtime get on a fresh shard refreshes it and makes the engine track translog locations for later gets
+            indexDoc(primary, "test", "0", ignoredDoc);
+            assertTrue(primary.getEngine().refreshNeeded());
+            GetResult firstGet = get(primary, "0", null);
+            try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+                assertEquals(1, searcher.getIndexReader().maxDoc()); // read from the refreshed segment
+            }
+            assertIgnoredFields(firstGet);
+
+            indexDoc(primary, "test", "2", """
+                { "foo": "bar", "kw": "ok", "num": 1 }""");
+            GetResult notIgnored = get(primary, "2", null);
+            assertTrue(notIgnored.isExists());
+            assertFalse(notIgnored.getMetadataFields().containsKey(IgnoredFieldMapper.NAME));
+
+            indexDoc(primary, "test", "1", ignoredDoc);
+            assertTrue(primary.getEngine().refreshNeeded());
+            GetResult fromTranslog = get(primary, "1", null);
+            try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+                assertEquals(1, searcher.getIndexReader().maxDoc()); // read from the translog
+            }
+            assertIgnoredFields(fromTranslog);
+            assertIgnoredFields(get(primary, "1", new String[] { IgnoredFieldMapper.NAME }));
+
+            GetResult fromTranslogOnly = primary.getService()
+                .getFromTranslog(
+                    "1",
+                    null,
+                    null,
+                    true,
+                    Versions.MATCH_ANY,
+                    VersionType.INTERNAL,
+                    FetchSourceContext.FETCH_SOURCE,
+                    false,
+                    SplitShardCountSummary.UNSET,
+                    false
+                );
+            assertNotNull(fromTranslogOnly);
+            assertIgnoredFields(fromTranslogOnly);
+
+            GetResult forUpdate = getForUpdate(primary, "1", UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM);
+            assertFalse(forUpdate.getMetadataFields().containsKey(IgnoredFieldMapper.NAME));
+
+            primary.getEngine().refresh("test");
+            GetResult fromSegment = get(primary, "1", null);
+            assertIgnoredFields(fromSegment);
+            assertFalse(fromSegment.getDocumentFields().containsKey("foo"));
+
+            GetResult withStoredField = get(primary, "1", new String[] { "foo" });
+            assertIgnoredFields(withStoredField);
+            assertEquals("bar", withStoredField.getDocumentFields().get("foo").getValue());
+
+            GetResult withIgnoredStoredField = get(primary, "1", new String[] { IgnoredFieldMapper.NAME });
+            assertIgnoredFields(withIgnoredStoredField);
+
+            GetResult withoutSource = primary.getService()
+                .get(
+                    "1",
+                    null,
+                    null,
+                    true,
+                    Versions.MATCH_ANY,
+                    VersionType.INTERNAL,
+                    FetchSourceContext.DO_NOT_FETCH_SOURCE,
+                    false,
+                    SplitShardCountSummary.UNSET,
+                    false
+                );
+            assertNull(withoutSource.sourceRef());
+            assertIgnoredFields(withoutSource);
+        } finally {
+            closeShards(primary);
+        }
+    }
+
+    /**
+     * On a synthetic source index a realtime get served from the translog indexes the operation into an in-memory segment to
+     * build the source, so it returns the {@code _ignored} metadata field by default before the document is refreshed.
+     */
+    public void testGetFromTranslogReturnsIgnoredMetadataFieldWithSyntheticSource() throws IOException {
+        Settings settings = indexSettings(IndexVersion.current(), 1, 1).put("index.mapping.source.mode", "synthetic").build();
+        IndexMetadata metadata = IndexMetadata.builder("test").putMapping("""
+            {
+              "properties": {
+                "kw": { "type": "keyword", "ignore_above": 3 },
+                "num": { "type": "long", "ignore_malformed": true }
+              }
+            }""").settings(settings).primaryTerm(0, 1).build();
+        IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
+        try {
+            recoverShardFromStore(primary);
+            final String ignoredDoc = """
+                { "kw": "too long", "num": "not a number" }""";
+            // the first realtime get on a fresh shard refreshes it and makes the engine track translog locations for later gets
+            indexDoc(primary, "test", "0", ignoredDoc);
+            assertIgnoredFields(get(primary, "0", null));
+
+            indexDoc(primary, "test", "2", """
+                { "kw": "ok", "num": 1 }""");
+            GetResult notIgnored = get(primary, "2", null);
+            assertTrue(notIgnored.isExists());
+            assertFalse(notIgnored.getMetadataFields().containsKey(IgnoredFieldMapper.NAME));
+
+            indexDoc(primary, "test", "1", ignoredDoc);
+            assertTrue(primary.getEngine().refreshNeeded());
+            GetResult fromTranslog = get(primary, "1", null);
+            try (Engine.Searcher searcher = primary.getEngine().acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
+                assertEquals(1, searcher.getIndexReader().maxDoc()); // read from the translog
+            }
+            assertIgnoredFields(fromTranslog);
+
+            GetResult fromTranslogOnly = primary.getService()
+                .getFromTranslog(
+                    "1",
+                    null,
+                    null,
+                    true,
+                    Versions.MATCH_ANY,
+                    VersionType.INTERNAL,
+                    FetchSourceContext.FETCH_SOURCE,
+                    false,
+                    SplitShardCountSummary.UNSET,
+                    false
+                );
+            assertNotNull(fromTranslogOnly);
+            assertIgnoredFields(fromTranslogOnly);
+
+            GetResult forUpdate = getForUpdate(primary, "1", UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM);
+            assertFalse(forUpdate.getMetadataFields().containsKey(IgnoredFieldMapper.NAME));
+        } finally {
+            closeShards(primary);
+        }
+    }
+
+    private static void assertIgnoredFields(GetResult getResult) {
+        DocumentField ignored = getResult.getMetadataFields().get(IgnoredFieldMapper.NAME);
+        assertNotNull(ignored);
+        assertThat(ignored.getValues(), containsInAnyOrder("kw", "num"));
+    }
+
+    private static GetResult get(IndexShard shard, String id, String[] storedFields) throws IOException {
+        return shard.getService()
+            .get(
+                id,
+                null,
+                storedFields,
+                true,
+                Versions.MATCH_ANY,
+                VersionType.INTERNAL,
+                FetchSourceContext.FETCH_SOURCE,
+                false,
+                SplitShardCountSummary.UNSET,
+                false
+            );
     }
 
     public void testShouldExcludeInferenceFieldsFromSource() {

@@ -13,16 +13,11 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.DelegatingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
-import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
-import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.io.Closeable;
-import java.io.IOException;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -31,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Pool of live {@link StorageProvider} clients, keyed by {@code (scheme, config)}.
@@ -155,6 +151,15 @@ public class StorageProviderCache implements Closeable {
         }
     }
 
+    /** Test-only: total number of active pooled provider borrows across all entries. */
+    public int leasedCountForTests() {
+        int leased = 0;
+        for (Entry entry : entries.values()) {
+            leased += Math.max(0, entry.refCount() - 1);
+        }
+        return leased;
+    }
+
     /** Removes all map slots. In-flight leases keep their clients alive until returned. */
     public void invalidateAll() {
         List<Entry> toClose = new ArrayList<>();
@@ -194,6 +199,17 @@ public class StorageProviderCache implements Closeable {
     /** {@code true} when {@code close()} is a pool return, not a client shutdown. */
     public static boolean isPooledLease(StorageProvider provider) {
         return provider instanceof PooledStorageProvider;
+    }
+
+    /**
+     * Wraps the underlying provider of a {@link PooledStorageProvider} while keeping the pooled lease
+     * wrapper outermost so {@link #isPooledLease} and {@link #closeLease} continue to manage the borrow.
+     */
+    public static StorageProvider wrapLeased(StorageProvider provider, UnaryOperator<StorageProvider> wrapper) {
+        if (provider instanceof PooledStorageProvider pooled) {
+            return pooled.wrappingDelegate(wrapper);
+        }
+        return wrapper.apply(provider);
     }
 
     private Configured<StorageProvider> wrap(Entry entry) {
@@ -338,7 +354,7 @@ public class StorageProviderCache implements Closeable {
     /**
      * Per-borrow wrapper. {@link #close()} returns the lease; the inner client stays pooled.
      */
-    private final class PooledStorageProvider implements StorageProvider {
+    private final class PooledStorageProvider extends DelegatingStorageProvider {
         private final StorageProvider delegate;
         private final Releasable lease;
 
@@ -353,51 +369,21 @@ public class StorageProviderCache implements Closeable {
             });
         }
 
-        @Override
-        public StorageObject newObject(StoragePath path) {
-            return delegate.newObject(path);
+        private PooledStorageProvider(StorageProvider delegate, Releasable lease) {
+            this.delegate = delegate;
+            this.lease = lease;
+        }
+
+        PooledStorageProvider wrappingDelegate(UnaryOperator<StorageProvider> wrapper) {
+            return new PooledStorageProvider(wrapper.apply(delegate), lease);
         }
 
         @Override
-        public StorageObject newObject(StoragePath path, long length) {
-            return delegate.newObject(path, length);
+        protected StorageProvider delegate() {
+            return delegate;
         }
 
-        @Override
-        public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-            return delegate.newObject(path, length, lastModified);
-        }
-
-        @Override
-        public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
-            return delegate.listObjects(prefix, recursive);
-        }
-
-        @Override
-        public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
-            return delegate.listChildren(prefix, limit);
-        }
-
-        @Override
-        public boolean exists(StoragePath path) throws IOException {
-            return delegate.exists(path);
-        }
-
-        @Override
-        public List<String> supportedSchemes() {
-            return delegate.supportedSchemes();
-        }
-
-        @Override
-        public boolean supportsStableMetadata() {
-            return delegate.supportsStableMetadata();
-        }
-
-        @Override
-        public boolean listsInKeyOrder() {
-            return delegate.listsInKeyOrder();
-        }
-
+        /** Returns the pooled provider to the cache rather than closing it: other queries may still hold it. */
         @Override
         public void close() {
             lease.close();

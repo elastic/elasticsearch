@@ -1,0 +1,5 @@
+area: "Infra/Logging"
+issues: []
+pr: 168396
+summary: Map query log ECS keyword fields explicitly
+type: bug

@@ -186,7 +186,7 @@ public class ScriptSortBuilder extends SortBuilder<ScriptSortBuilder> {
             builder.field(SORTMODE_FIELD.getPreferredName(), sortMode);
         }
         if (nestedSort != null) {
-            builder.field(NESTED_FIELD.getPreferredName(), nestedSort);
+            builder.field(NESTED_FIELD.getPreferredName(), nestedSort, builderParams);
         }
         builder.endObject();
         builder.endObject();
@@ -357,7 +357,7 @@ public class ScriptSortBuilder extends SortBuilder<ScriptSortBuilder> {
                                 return leafScript.execute();
                             }
                         };
-                        return FieldData.singleton(values);
+                        return SortedNumericDoubleValues.singletonWithoutDocIdIterator(values);
                     }
 
                     @Override

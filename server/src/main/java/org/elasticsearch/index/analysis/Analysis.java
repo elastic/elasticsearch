@@ -51,6 +51,8 @@ import org.apache.lucene.analysis.util.CSVUtil;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.hash.MessageDigests;
+import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.synonyms.PagedResult;
@@ -65,6 +67,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -74,6 +77,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static java.util.Map.entry;
 
@@ -183,6 +187,50 @@ public class Analysis {
      */
     public static StableCharArraySet stableStopWords(Settings settings, CharArraySet stopWords) {
         return new StableCharArraySet(stopWords, settings.getAsBoolean("stopwords_case", false));
+    }
+
+    /** Keys an unconfigured default stop set, whatever case mode it was loaded with. */
+    private enum DefaultStopWords {
+        INSTANCE
+    }
+
+    /**
+     * Wraps a stop set parsed with {@code ignoreCase} for a {@code sharingKey()}. With no stop words configured, parsing returns
+     * {@code defaultStopWords} as is, ignoring {@code ignoreCase}, so it is keyed by a marker rather than its words and a case mode.
+     */
+    public static Object stableStopWords(CharArraySet stopWords, CharArraySet defaultStopWords, boolean ignoreCase) {
+        return stopWords == defaultStopWords ? DefaultStopWords.INSTANCE : new StableCharArraySet(stopWords, ignoreCase);
+    }
+
+    /**
+     * A SHA-256 of {@code text}, as hex, to stand in for large text in a {@code sharingKey()}. Hashes UTF-16 code units, not an
+     * encoding, so unpaired surrogates stay distinct.
+     */
+    public static String sha256Hex(CharSequence text) {
+        MessageDigest digest = MessageDigests.sha256();
+        byte[] buf = new byte[8192];
+        int n = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            buf[n++] = (byte) (c >>> 8);
+            buf[n++] = (byte) c;
+            if (n == buf.length) {
+                digest.update(buf, 0, n);
+                n = 0;
+            }
+        }
+        digest.update(buf, 0, n);
+        return MessageDigests.toHexString(digest.digest());
+    }
+
+    /**
+     * A parsed user dictionary with a SHA-256 of its rules. Dictionaries have no value equality and their rules can be large, so the
+     * hash stands in for them in sharing keys. Both are null when there are no rules.
+     */
+    public record LoadedUserDictionary<T>(T dictionary, String rulesSha256) {
+        public static <T> LoadedUserDictionary<T> none() {
+            return new LoadedUserDictionary<>(null, null);
+        }
     }
 
     private static CharArraySet resolveNamedWords(Collection<String> words, Map<String, Set<?>> namedWords, boolean ignoreCase) {
@@ -318,18 +366,13 @@ public class Analysis {
         String wordListPath = settings.get(settingPath, null);
 
         if (wordListPath == null) {
-            List<String> explicitWordList = settings.getAsList(settingList, null);
-            if (explicitWordList == null) {
-                return null;
-            } else {
-                return explicitWordList;
-            }
+            return settings.getAsList(settingList, null);
         }
 
         final Path path = env.configDir().resolve(wordListPath);
 
         try {
-            return loadWordList(path, removeComments);
+            return loadWordList(path, settingPath, removeComments);
         } catch (CharacterCodingException ex) {
             String message = Strings.format(
                 "Unsupported character encoding detected while reading %s: %s - files must be UTF-8 encoded",
@@ -408,11 +451,50 @@ public class Analysis {
         return Collections.unmodifiableList(deduplicatedList);
     }
 
-    private static List<String> loadWordList(Path path, boolean removeComments) throws IOException {
+    /**
+     * The opening boundary of a PEM block that is never an analysis resource, in any of its forms.
+     */
+    private static final Pattern DISALLOWED_PEM_BOUNDARY = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY");
+
+    /**
+     * Analysis components read files that are named in index settings and in search requests, so the name is chosen by a user who
+     * may hold very few privileges. Some files that live in the config directory next to genuine analysis resources are never
+     * analysis resources, so they are refused outright instead of being handed to a parser.
+     * <p>
+     * The whole content is checked rather than only its start, because such a file may carry arbitrary text ahead of the block
+     * that identifies it. Components that read a file from the config directory themselves, rather than through
+     * {@link #getWordList} or {@link #getReaderFromFile}, must call this on the content they read before they parse it.
+     *
+     * @param content the content of the file, or any part of it such as a single line
+     * @param setting the name of the setting the file was named in, for the error message
+     * @param path the resolved path of the file, for the error message
+     * @throws IllegalArgumentException if the content is not that of an analysis resource
+     */
+    public static void validateResourceContent(CharSequence content, String setting, Path path) {
+        if (DISALLOWED_PEM_BOUNDARY.matcher(content).find()) {
+            // The message deliberately names the file only, and says nothing about its content
+            throw new IllegalArgumentException(
+                Strings.format("Refusing to read file %s: %s because it is not a valid analysis resource", setting, path)
+            );
+        }
+    }
+
+    /**
+     * As {@link #validateResourceContent(CharSequence, String, Path)}, for a component that reads the file as raw bytes, such
+     * as an XML file that declares its own encoding. The bytes are not decoded as UTF-8, so a file in another encoding is never
+     * refused because it fails to decode.
+     */
+    public static void validateResourceContent(byte[] content, String setting, Path path) {
+        // ISO-8859-1 maps every byte to one char, so the ASCII boundary matches whatever encoding the file uses
+        validateResourceContent(new String(content, StandardCharsets.ISO_8859_1), setting, path);
+    }
+
+    private static List<String> loadWordList(Path path, String setting, boolean removeComments) throws IOException {
         final List<String> result = new ArrayList<>();
         try (BufferedReader br = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             String word;
             while ((word = br.readLine()) != null) {
+                validateResourceContent(word, setting, path);
                 if (Strings.hasText(word) == false) {
                     continue;
                 }
@@ -425,6 +507,9 @@ public class Analysis {
     }
 
     /**
+     * The file is read once and validated in full, as described by {@link #validateResourceContent(CharSequence, String, Path)},
+     * before a reader over that same content is returned.
+     *
      * @return null If no settings set for "settingsPrefix" then return <code>null</code>.
      * @throws IllegalArgumentException
      *          If the Reader can not be instantiated.
@@ -435,7 +520,11 @@ public class Analysis {
         }
         final Path path = env.configDir().resolve(filePath);
         try {
-            return Files.newBufferedReader(path, StandardCharsets.UTF_8);
+            // Decoded while it is read, so a file that is not UTF-8 is refused at its first malformed byte however large it is.
+            // Files.readString would load all of it before decoding any of it.
+            String content = Streams.copyToString(Files.newBufferedReader(path, StandardCharsets.UTF_8));
+            validateResourceContent(content, settingPrefix + "_path", path);
+            return new StringReader(content);
         } catch (CharacterCodingException ex) {
             String message = String.format(
                 Locale.ROOT,
@@ -461,12 +550,30 @@ public class Analysis {
         SynonymsManagementAPIService synonymsManagementAPIService,
         boolean ignoreMissing
     ) {
-        PlainActionFuture<PagedResult<SynonymRule>> future = new PlainActionFuture<>();
+        return getRulesFromIndex(synonymsSets, synonymsManagementAPIService, ignoreMissing).reader();
+    }
+
+    /**
+     * Synonym rules read from the {@code .synonyms} index. {@code degraded} is set when {@code ignoreMissing}
+     * skipped some of the sets or swallowed a failure to load them, so {@code reader} lacks some or all of the
+     * sets' rules.
+     */
+    public record IndexRules(Reader reader, boolean degraded) {}
+
+    public static IndexRules getRulesFromIndex(
+        Set<String> synonymsSets,
+        SynonymsManagementAPIService synonymsManagementAPIService,
+        boolean ignoreMissing
+    ) {
+        boolean degraded;
+        PlainActionFuture<SynonymsManagementAPIService.SynonymSetRules> future = new PlainActionFuture<>();
         synonymsManagementAPIService.getSynonymSetRules(synonymsSets, ignoreMissing, future);
 
         PagedResult<SynonymRule> result;
         try {
-            result = future.actionGet();
+            SynonymsManagementAPIService.SynonymSetRules setRules = future.actionGet();
+            result = setRules.rules();
+            degraded = setRules.missingSetIds().isEmpty() == false;
         } catch (Exception e) {
             if (ignoreMissing == false) {
                 throw e;
@@ -483,13 +590,14 @@ public class Analysis {
                 logger.error(message, e);
             }
             result = new PagedResult<>(0, new SynonymRule[0]);
+            degraded = true;
         }
 
         StringBuilder sb = new StringBuilder();
         for (SynonymRule rule : result.pageResults()) {
             sb.append(rule.synonyms()).append(System.lineSeparator());
         }
-        return new StringReader(sb.toString());
+        return new IndexRules(new StringReader(sb.toString()), degraded);
     }
 
     private static boolean isNotEntitled(IOException ioe) {

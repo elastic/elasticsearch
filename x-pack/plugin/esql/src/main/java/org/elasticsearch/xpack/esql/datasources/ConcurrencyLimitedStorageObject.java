@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -14,6 +15,9 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
@@ -79,7 +83,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
      * {@code esql_external_io}.
      */
     private void acquireForStream() {
-        if (StoragePermitBarge.active()) {
+        if (StoragePermitBarge.active() && StorageRetryCancellation.isSpeculativeRead() == false) {
             limiter.acquireBargeChecked();
         } else {
             limiter.acquireChecked();
@@ -113,6 +117,16 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
     }
 
     @Override
+    public String version() {
+        return delegate.version();
+    }
+
+    @Override
+    public String probedVersion() {
+        return delegate.probedVersion();
+    }
+
+    @Override
     public Instant lastModified() throws IOException {
         return delegate.lastModified();
     }
@@ -133,22 +147,8 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
     }
 
     @Override
-    public void abortStream(InputStream stream) throws IOException {
-        if (stream instanceof PermitReleasingInputStream wrapper) {
-            // Route the abort through to the wrapped inner stream so the delegate (and
-            // eventually the storage provider) can do a non-draining abort. Calling
-            // wrapper.close() instead would cascade super.close() → in.close() and trigger
-            // exactly the close-time drain we are trying to avoid on providers like S3.
-            try {
-                delegate.abortStream(wrapper.inner());
-            } finally {
-                wrapper.markReleased();
-            }
-            return;
-        }
-        // Not a stream we produced — should be unreachable since the SPI contract requires
-        // the exact instance returned from newStream(). Fall back to the SPI default.
-        stream.close();
+    public void close() throws IOException {
+        delegate.close();
     }
 
     @Override
@@ -213,53 +213,72 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         ActionListener<DirectReadBuffer> listener,
         boolean barge
     ) {
-        if (barge) {
+        if (barge && StorageRetryCancellation.isSpeculativeRead() == false) {
             return startReadBytesAsyncBarge(position, length, factory, executor, listener);
         }
         StorageIoAffinity.Scope scope = StorageIoAffinity.current();
         RowGroupIo lease = scope == null ? null : scope.lease();
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
+        StorageRequestGate.AsyncGate asyncGate = StorageRequestGate.currentAsyncGate();
         AtomicBoolean cancelled = new AtomicBoolean();
-        AtomicBoolean permitReleased = new AtomicBoolean();
+        PermitGuard guard = new PermitGuard(limiter::release);
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
+        Releasable cancelHandle = () -> {
+            cancelled.set(true);
+            if (limiter.isAsyncLockHeldByCurrentThread() == false) {
+                limiter.wakeAsyncWaiters();
+            }
+            Releasable handle = getHandle.get();
+            if (handle != null) {
+                handle.close();
+            }
+        };
+        Releasable hookReg = StorageRetryCancellation.registerCancel(cancelHandle);
+        ActionListener<DirectReadBuffer> unhookedListener = PermitGuard.runAfter(listener, hookReg::close);
         SubscribableListener<Void> ticket = limiter.acquireAsync(() -> cancelled.get() || cancel.getAsBoolean(), executor);
         ticket.addListener(new ActionListener<>() {
             @Override
             public void onResponse(Void unused) {
                 if (cancelled.get()) {
-                    releaseLimiterOnce(permitReleased);
-                    listener.onFailure(new TaskCancelledException("Cancelled while waiting for a concurrency permit"));
+                    guard.fail(unhookedListener, new TaskCancelledException("Cancelled while waiting for a concurrency permit"));
                     return;
                 }
                 try {
-                    StorageRetryCancellation.runWithCancellation(cancel, () -> {
-                        if (scope != null) {
-                            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
-                                startDelegate(position, length, factory, executor, listener, permitReleased, getHandle, cancelled);
+                    try (Releasable ignoredAsync = StorageRequestGate.activateAsync(asyncGate)) {
+                        StorageRetryCancellation.runWithCancellation(cancel, () -> {
+                            if (scope != null) {
+                                try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
+                                    startDelegate(position, length, factory, executor, unhookedListener, guard, getHandle, cancelled);
+                                }
+                            } else {
+                                startDelegate(position, length, factory, executor, unhookedListener, guard, getHandle, cancelled);
                             }
-                        } else {
-                            startDelegate(position, length, factory, executor, listener, permitReleased, getHandle, cancelled);
-                        }
-                    });
-                } catch (Exception e) {
-                    releaseLimiterOnce(permitReleased);
-                    listener.onFailure(e);
+                        });
+                    }
+                } catch (Throwable t) {
+                    if (guard.isTerminal() == false) {
+                        guard.finishSubscriberStartFailure(
+                            unhookedListener,
+                            t instanceof Exception e ? e : new ElasticsearchException("async read failed", t)
+                        );
+                    } else {
+                        guard.releaseOnce();
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
                 }
             }
 
             @Override
             public void onFailure(Exception e) {
-                listener.onFailure(e);
+                guard.failWithoutPermit(unhookedListener, e);
             }
         });
         return () -> {
-            cancelled.set(true);
-            limiter.wakeAsyncWaiters();
-            Releasable handle = getHandle.get();
-            if (handle != null) {
-                handle.close();
-            }
+            hookReg.close();
+            cancelHandle.close();
         };
     }
 
@@ -276,43 +295,45 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
             listener.onFailure(e);
             return () -> {};
         }
+        PermitGuard guard = new PermitGuard(limiter::release);
         try {
             return delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(DirectReadBuffer result) {
-                    limiter.release();
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        try {
-                            result.close();
-                        } catch (Exception closeFailure) {
-                            e.addSuppressed(closeFailure);
-                        }
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    limiter.release();
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             });
-        } catch (Exception e) {
-            limiter.release();
-            listener.onFailure(e);
+        } catch (Throwable t) {
+            guard.finishSyncStartFailure(listener, t instanceof Exception e ? e : new ElasticsearchException("async read failed", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
             return () -> {};
         }
     }
 
+    /**
+     * Starts the delegated GET on the grant releaser (SDK completion thread or
+     * {@code esql_worker}). Native-async storage (S3, HTTP, Azure with
+     * {@code blobAsyncClient}) queues SDK I/O and returns without blocking.
+     * Executor-wrapped storage (GCS; Azure/S3 without an async client;
+     * {@link StorageObject} default) submits a blocking read on {@code executor}.
+     * Prefetch passes {@code Runnable::run}, so those reads run on this thread;
+     * forking them onto {@code esql_external_io} would queue a grant with no GET in flight. That
+     * occupancy is a later fix.
+     */
     private void startDelegate(
         long position,
         long length,
         DirectBufferFactory factory,
         Executor executor,
         ActionListener<DirectReadBuffer> listener,
-        AtomicBoolean permitReleased,
+        PermitGuard guard,
         AtomicReference<Releasable> getHandle,
         AtomicBoolean cancelled
     ) {
@@ -320,38 +341,23 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
             Releasable handle = delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(DirectReadBuffer result) {
-                    releaseLimiterOnce(permitReleased);
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        try {
-                            result.close();
-                        } catch (Exception closeFailure) {
-                            e.addSuppressed(closeFailure);
-                        }
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    releaseLimiterOnce(permitReleased);
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             });
             getHandle.set(handle);
             if (cancelled.get()) {
                 handle.close();
             }
-        } catch (Exception e) {
-            releaseLimiterOnce(permitReleased);
-            listener.onFailure(e);
-        }
-    }
-
-    private void releaseLimiterOnce(AtomicBoolean permitReleased) {
-        if (permitReleased.compareAndSet(false, true)) {
-            limiter.release();
+        } catch (Throwable t) {
+            guard.finishSubscriberStartFailure(listener, t instanceof Exception e ? e : new ElasticsearchException("async read failed", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
     }
 
@@ -404,6 +410,21 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         return delegate.metrics();
     }
 
+    @Override
+    public DiskCacheStats diskCacheStats() {
+        return delegate.diskCacheStats();
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return delegate.attachDiskCacheStats(target);
+    }
+
+    @Override
+    public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+        delegate.attachMetrics(metrics, scheme);
+    }
+
     /**
      * InputStream wrapper that releases the concurrency permit when closed.
      */
@@ -418,17 +439,6 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
 
         InputStream inner() {
             return in;
-        }
-
-        /**
-         * Releases the permit without closing the wrapped stream. Used by
-         * {@link ConcurrencyLimitedStorageObject#abortStream(InputStream)} after the inner
-         * stream has been aborted directly via the delegate, so we don't double-close.
-         */
-        void markReleased() {
-            if (released.getAndSet(true) == false) {
-                limiter.release();
-            }
         }
 
         @Override

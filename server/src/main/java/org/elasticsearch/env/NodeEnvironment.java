@@ -34,22 +34,18 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.CheckedFunction;
-import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.gateway.CorruptStateException;
 import org.elasticsearch.gateway.MetadataStateFormat;
 import org.elasticsearch.gateway.PersistedClusterStateService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardPath;
 import org.elasticsearch.index.store.FsDirectoryFactory;
@@ -84,8 +80,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -185,43 +181,23 @@ public final class NodeEnvironment implements Closeable {
     public static final String INDICES_FOLDER = "indices";
     public static final String NODE_LOCK_FILENAME = "node.lock";
 
-    /**
-     * Searchable snapshot's Lucene index directory.
-     */
-    private static final String SNAPSHOT_CACHE_FOLDER = "snapshot_cache";
-
-    /**
-     * Searchable snapshot's shared cache file
-     */
-    static final String SEARCHABLE_SHARED_CACHE_FILE = "shared_snapshot_cache";
-
     public static final class NodeLock implements Releasable {
 
         private final Lock[] locks;
         private final DataPath[] dataPaths;
 
+        /**
+         * Tries to acquire a node lock on each accepted data path, throwing {@code IOException} if it cannot acquire a lock.
+         * @param pathFunction function to check the data path before attempting to acquire its lock
+         */
         public NodeLock(final Logger logger, final Environment environment, final CheckedFunction<Path, Boolean, IOException> pathFunction)
             throws IOException {
-            this(logger, environment, pathFunction, Function.identity());
-        }
-
-        /**
-         * Tries to acquire a node lock for a node id, throws {@code IOException} if it is unable to acquire it
-         * @param pathFunction function to check node path before attempt of acquiring a node lock
-         */
-        public NodeLock(
-            final Logger logger,
-            final Environment environment,
-            final CheckedFunction<Path, Boolean, IOException> pathFunction,
-            final Function<Path, Path> subPathMapping
-        ) throws IOException {
             dataPaths = new DataPath[environment.dataDirs().length];
             locks = new Lock[dataPaths.length];
             try {
                 final Path[] dataPaths = environment.dataDirs();
                 for (int dirIndex = 0; dirIndex < dataPaths.length; dirIndex++) {
-                    Path dataDir = dataPaths[dirIndex];
-                    Path dir = subPathMapping.apply(dataDir);
+                    Path dir = dataPaths[dirIndex];
                     if (pathFunction.apply(dir) == false) {
                         continue;
                     }
@@ -270,6 +246,12 @@ public final class NodeEnvironment implements Closeable {
             sharedDataPath = environment.sharedDataDir();
 
             for (Path path : environment.dataDirs()) {
+                final Path legacyNodesPath = path.resolve("nodes");
+                if (Files.isDirectory(legacyNodesPath)) {
+                    throw new IllegalStateException(
+                        "found a legacy [nodes] directory at [" + legacyNodesPath + "]. Upgrade through Elasticsearch 8.x first."
+                    );
+                }
                 if (Files.exists(path)) {
                     // Call to toRealPath required to resolve symlinks.
                     // We let it fall through to create directories to ensure the symlink
@@ -305,10 +287,6 @@ public final class NodeEnvironment implements Closeable {
 
             ensureAtomicMoveSupported(dataPaths);
 
-            if (upgradeLegacyNodeFolders(logger, settings, environment, nodeLock)) {
-                assertCanWrite();
-            }
-
             // versions 7.x and earlier put their data under ${path.data}/nodes/; leave a file at that location to prevent downgrades
             for (Path dataPath : environment.dataDirs()) {
                 final Path legacyNodesPath = dataPath.resolve("nodes");
@@ -337,208 +315,6 @@ public final class NodeEnvironment implements Closeable {
             if (success == false) {
                 close();
             }
-        }
-    }
-
-    /**
-     * Upgrades all data paths that have been written to by an older ES version to the 8.0+ compatible folder layout,
-     * removing the "nodes/${lockId}" folder prefix
-     */
-    private static boolean upgradeLegacyNodeFolders(Logger logger, Settings settings, Environment environment, NodeLock nodeLock)
-        throws IOException {
-        boolean upgradeNeeded = false;
-
-        // check if we can do an auto-upgrade
-        for (Path path : environment.dataDirs()) {
-            final Path nodesFolderPath = path.resolve("nodes");
-            if (Files.isDirectory(nodesFolderPath)) {
-                final List<Integer> nodeLockIds = new ArrayList<>();
-
-                try (DirectoryStream<Path> stream = Files.newDirectoryStream(nodesFolderPath)) {
-                    for (Path nodeLockIdPath : stream) {
-                        String fileName = nodeLockIdPath.getFileName().toString();
-                        if (Files.isDirectory(nodeLockIdPath) && fileName.chars().allMatch(Character::isDigit)) {
-                            int nodeLockId = Integer.parseInt(fileName);
-                            nodeLockIds.add(nodeLockId);
-                        } else if (FileSystemUtils.isDesktopServicesStore(nodeLockIdPath) == false) {
-                            throw new IllegalStateException(
-                                "unexpected file/folder encountered during data folder upgrade: " + nodeLockIdPath
-                            );
-                        }
-                    }
-                }
-
-                if (nodeLockIds.isEmpty() == false) {
-                    upgradeNeeded = true;
-
-                    if (nodeLockIds.equals(Arrays.asList(0)) == false) {
-                        throw new IllegalStateException(
-                            "data path "
-                                + nodesFolderPath
-                                + " cannot be upgraded automatically because it "
-                                + "contains data from nodes with ordinals "
-                                + nodeLockIds
-                                + ", due to previous use of the now obsolete "
-                                + "[node.max_local_storage_nodes] setting. Please check the breaking changes docs for the current version "
-                                + "of Elasticsearch to find an upgrade path"
-                        );
-                    }
-                }
-            }
-        }
-
-        if (upgradeNeeded == false) {
-            logger.trace("data folder upgrade not required");
-            return false;
-        }
-
-        logger.info("upgrading legacy data folders: {}", Arrays.toString(environment.dataDirs()));
-
-        // acquire locks on legacy path for duration of upgrade (to ensure there is no older ES version running on this path)
-        final NodeLock legacyNodeLock;
-        try {
-            legacyNodeLock = new NodeLock(logger, environment, dir -> true, path -> path.resolve("nodes").resolve("0"));
-        } catch (IOException e) {
-            final String message = String.format(
-                Locale.ROOT,
-                "failed to obtain legacy node locks, tried %s;"
-                    + " maybe these locations are not writable or multiple nodes were started on the same data path?",
-                Arrays.toString(environment.dataDirs())
-            );
-            throw new IllegalStateException(message, e);
-        }
-
-        // move contents from legacy path to new path
-        assert nodeLock.getDataPaths().length == legacyNodeLock.getDataPaths().length;
-        try {
-            // first check if we are upgrading from an index compatible version
-            checkForIndexCompatibility(logger, legacyNodeLock.getDataPaths());
-
-            final List<CheckedRunnable<IOException>> upgradeActions = new ArrayList<>();
-            for (int i = 0; i < legacyNodeLock.getDataPaths().length; i++) {
-                final DataPath legacyDataPath = legacyNodeLock.getDataPaths()[i];
-                final DataPath dataPath = nodeLock.getDataPaths()[i];
-
-                // determine folders to move and check that there are no extra files/folders
-                final Set<String> folderNames = new HashSet<>();
-                final Set<String> expectedFolderNames = new HashSet<>(
-                    Arrays.asList(
-
-                        // node state directory, containing MetadataStateFormat-based node metadata as well as cluster state
-                        MetadataStateFormat.STATE_DIR_NAME,
-
-                        // indices
-                        INDICES_FOLDER,
-
-                        // searchable snapshot cache Lucene index
-                        SNAPSHOT_CACHE_FOLDER
-                    )
-                );
-
-                final Set<String> ignoredFileNames = new HashSet<>(
-                    Arrays.asList(
-                        NODE_LOCK_FILENAME,
-                        TEMP_FILE_NAME,
-                        TEMP_FILE_NAME + ".tmp",
-                        TEMP_FILE_NAME + ".final",
-                        SEARCHABLE_SHARED_CACHE_FILE
-                    )
-                );
-
-                try (DirectoryStream<Path> stream = Files.newDirectoryStream(legacyDataPath.path)) {
-                    for (Path subFolderPath : stream) {
-                        final String fileName = subFolderPath.getFileName().toString();
-                        if (FileSystemUtils.isDesktopServicesStore(subFolderPath)) {
-                            // ignore
-                        } else if (FileSystemUtils.isAccessibleDirectory(subFolderPath, logger)) {
-                            if (expectedFolderNames.contains(fileName) == false) {
-                                throw new IllegalStateException(
-                                    "unexpected folder encountered during data folder upgrade: " + subFolderPath
-                                );
-                            }
-                            final Path targetSubFolderPath = dataPath.path.resolve(fileName);
-                            if (Files.exists(targetSubFolderPath)) {
-                                throw new IllegalStateException(
-                                    "target folder already exists during data folder upgrade: " + targetSubFolderPath
-                                );
-                            }
-                            folderNames.add(fileName);
-                        } else if (ignoredFileNames.contains(fileName) == false) {
-                            throw new IllegalStateException(
-                                "unexpected file/folder encountered during data folder upgrade: " + subFolderPath
-                            );
-                        }
-                    }
-                }
-
-                assert Sets.difference(folderNames, expectedFolderNames).isEmpty()
-                    : "expected indices and/or state dir folder but was " + folderNames;
-
-                upgradeActions.add(() -> {
-                    for (String folderName : folderNames) {
-                        final Path sourceSubFolderPath = legacyDataPath.path.resolve(folderName);
-                        final Path targetSubFolderPath = dataPath.path.resolve(folderName);
-                        Files.move(sourceSubFolderPath, targetSubFolderPath, StandardCopyOption.ATOMIC_MOVE);
-                        logger.info("data folder upgrade: moved from [{}] to [{}]", sourceSubFolderPath, targetSubFolderPath);
-                    }
-                    IOUtils.fsync(dataPath.path, true);
-                });
-            }
-            // now do the actual upgrade
-            for (CheckedRunnable<IOException> upgradeAction : upgradeActions) {
-                upgradeAction.run();
-            }
-
-        } finally {
-            legacyNodeLock.close();
-        }
-
-        // upgrade successfully completed, remove legacy nodes folders
-        IOUtils.rm(Stream.of(environment.dataDirs()).map(path -> path.resolve("nodes")).toArray(Path[]::new));
-
-        return true;
-    }
-
-    /**
-     * Checks to see if we can upgrade to this version based on the existing index state. Upgrading
-     * from older versions can cause irreversible changes if allowed.
-     */
-    static void checkForIndexCompatibility(Logger logger, DataPath... dataPaths) throws IOException {
-        final Path[] paths = Arrays.stream(dataPaths).map(np -> np.path).toArray(Path[]::new);
-        NodeMetadata metadata = PersistedClusterStateService.nodeMetadata(paths);
-
-        // We are upgrading the cluster, but we didn't find any previous metadata. Corrupted state or incompatible version.
-        if (metadata == null) {
-            throw new CorruptStateException(
-                "Format version is not supported. Upgrading to ["
-                    + Build.current().version()
-                    + "] is only supported from version ["
-                    + Build.current().minWireCompatVersion()
-                    + "]."
-            );
-        }
-
-        metadata.verifyUpgradeToCurrentVersion();
-
-        logger.info("oldest index version recorded in NodeMetadata {}", metadata.oldestIndexVersion());
-
-        if (metadata.oldestIndexVersion().before(IndexVersions.MINIMUM_COMPATIBLE)) {
-            BuildVersion bestDowngradeVersion = getBestDowngradeVersion(metadata.previousNodeVersion());
-            throw new IllegalStateException(
-                "Cannot start this node because it holds metadata for indices with version ["
-                    + metadata.oldestIndexVersion().toReleaseVersion()
-                    + "] with which this node of version ["
-                    + Build.current().version()
-                    + "] is incompatible. Revert this node to version ["
-                    + bestDowngradeVersion
-                    + "] and delete any indices with versions earlier than ["
-                    + IndexVersions.MINIMUM_COMPATIBLE.toReleaseVersion()
-                    + "] before upgrading to version ["
-                    + Build.current().version()
-                    + "]. If all such indices have already been deleted, revert this node to version ["
-                    + bestDowngradeVersion
-                    + "] and wait for it to join the cluster to clean up any older indices from its metadata."
-            );
         }
     }
 
@@ -909,8 +685,11 @@ public final class NodeEnvironment implements Closeable {
             }
 
             @Override
-            public void setDetails(String details) {
-                shardLock.setDetails(details);
+            public void setDetails(Supplier<String> details) {
+                // once this instance is closed the shared lock may be held by another instance, whose details must not be overwritten
+                if (isClosed() == false) {
+                    shardLock.setDetails(details);
+                }
             }
         };
     }
@@ -970,12 +749,12 @@ public final class NodeEnvironment implements Closeable {
         private final Semaphore mutex = new Semaphore(1);
         private int waitCount = 1; // guarded by shardLocks
         private final ShardId shardId;
-        private volatile Tuple<Long, String> lockDetails;
+        private volatile Tuple<Long, Supplier<String>> lockDetails;
 
         InternalShardLock(final ShardId shardId, final String details) {
             this.shardId = shardId;
             mutex.acquireUninterruptibly();
-            lockDetails = Tuple.tuple(System.nanoTime(), details);
+            lockDetails = Tuple.tuple(System.nanoTime(), () -> details);
         }
 
         private void release() {
@@ -1006,9 +785,9 @@ public final class NodeEnvironment implements Closeable {
         void acquire(long timeoutInMillis, final String details) throws ShardLockObtainFailedException {
             try {
                 if (mutex.tryAcquire(timeoutInMillis, TimeUnit.MILLISECONDS)) {
-                    setDetails(details);
+                    setDetails(() -> details);
                 } else {
-                    final Tuple<Long, String> lockDetails = this.lockDetails; // single volatile read
+                    final Tuple<Long, Supplier<String>> lockDetails = this.lockDetails; // single volatile read
                     final var stateAge = TimeValue.timeValueNanos(System.nanoTime() - lockDetails.v1());
                     final var message = format(
                         """
@@ -1016,7 +795,7 @@ public final class NodeEnvironment implements Closeable {
                             this shard lock is still held by a different instance of the shard and has been in state [%s] for [%s/%dms]""",
                         details,
                         timeoutInMillis,
-                        lockDetails.v2(),
+                        lockDetails.v2().get(),
                         stateAge,
                         stateAge.millis()
                     );
@@ -1029,7 +808,7 @@ public final class NodeEnvironment implements Closeable {
             }
         }
 
-        public void setDetails(String details) {
+        public void setDetails(Supplier<String> details) {
             lockDetails = Tuple.tuple(System.nanoTime(), details);
         }
     }
@@ -1501,27 +1280,6 @@ public final class NodeEnvironment implements Closeable {
                 throw new IOException("failed to test writes in data directory [" + path + "] write permission is required", ex);
             }
         }
-    }
-
-    /**
-     * Get a useful version string to direct a user's downgrade operation
-     * <p>
-     * Assuming that the index was compatible with {@code previousNodeVersion},
-     * the user should downgrade to that {@code previousNodeVersion},
-     * unless it's prior to the minimum compatible version,
-     * in which case the user should downgrade to that instead.
-     * (If the index version is so old that the minimum compatible version is incompatible with the index,
-     * then the cluster was already borked before the node upgrade began,
-     * and we can't probably help them without more info than we have here.)
-     *
-     * @return Version to downgrade to
-     */
-    // visible for testing
-    static BuildVersion getBestDowngradeVersion(BuildVersion previousNodeVersion) {
-        if (previousNodeVersion.onOrAfterMinimumCompatible()) {
-            return previousNodeVersion;
-        }
-        return BuildVersion.current().minimumCompatibilityVersion();
     }
 
 }

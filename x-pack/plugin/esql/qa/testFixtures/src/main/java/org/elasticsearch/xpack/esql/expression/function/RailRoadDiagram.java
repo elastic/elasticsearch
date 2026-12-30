@@ -28,6 +28,7 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Generates <a href="https://en.wikipedia.org/wiki/Syntax_diagram">railroad diagrams</a> for docs.
@@ -50,12 +51,132 @@ public class RailRoadDiagram {
     }
 
     /**
+     * Generate the text form of a function's signature, like {@code FOO(a[, b])}.
+     * Square brackets mark optional arguments and {@code ...} marks arguments
+     * that can repeat. The docs show this next to the railroad diagram so that
+     * the signature can be copied, and so that it is readable by anything that
+     * can't see the image.
+     * <p>
+     *     The diagram draws all trailing optional arguments as one group, which
+     *     reads as "all or none". The text is more precise: it nests the brackets
+     *     wherever the function can be called with fewer arguments. So
+     *     {@code BUCKET}, which supports two, four or five arguments, renders as
+     *     {@code BUCKET(field, buckets[, from, to[, options]])}.
+     * </p>
+     * @param argCounts the numbers of arguments that the function supports being called with
+     */
+    static String functionSignatureText(FunctionDefinition definition, Set<Integer> argCounts) {
+        String name = definition.name().toUpperCase(Locale.ROOT);
+        if (definition.name().equals("case")) {
+            // The generic rendering can't show that the condition and the value repeat as a pair
+            return name + "(condition1, trueValue1[, condition2, trueValue2, ...][, elseValue])";
+        }
+        if (definition.name().equals("json_string")) {
+            return name + "(key1, value1[, key2, value2, ...])";
+        }
+        Expression[] expressions = svgSequence(definition).getExpressions();
+        StringBuilder text = new StringBuilder();
+        int argsBefore = 0;
+        for (int i = 0; i < expressions.length; i++) {
+            // The last expression is the closing parenthesis, so the one before it holds any trailing optional arguments
+            boolean trailing = i == expressions.length - 2;
+            if (trailing && expressions[i] instanceof Repetition repetition && isOptionalGroup(repetition)) {
+                text.append(optionalGroupText(repetition.getExpression(), argsBefore, argCounts));
+            } else {
+                text.append(toText(expressions[i]));
+            }
+            argsBefore += countArgs(expressions[i]);
+        }
+        return text.toString();
+    }
+
+    private static boolean isOptionalGroup(Repetition repetition) {
+        return repetition.getMinRepetitionCount() == 0 && Integer.valueOf(1).equals(repetition.getMaxRepetitionCount());
+    }
+
+    /**
+     * Render a group of trailing optional arguments, opening a nested bracket after
+     * each argument that the function supports stopping at.
+     */
+    private static String optionalGroupText(Expression group, int argsBefore, Set<Integer> argCounts) {
+        Expression[] items = group instanceof Sequence sequence && group instanceof RepeatingArg == false
+            ? sequence.getExpressions()
+            : new Expression[] { group };
+        int groupArgs = countArgs(group);
+        StringBuilder text = new StringBuilder("[");
+        int depth = 1;
+        int seen = 0;
+        for (Expression item : items) {
+            text.append(toText(item));
+            if (item instanceof Arg) {
+                seen++;
+                if (seen < groupArgs && argCounts.contains(argsBefore + seen)) {
+                    text.append("[");
+                    depth++;
+                }
+            }
+        }
+        return text.append("]".repeat(depth)).toString();
+    }
+
+    private static int countArgs(Expression expression) {
+        if (expression instanceof Arg || expression instanceof RepeatingArg) {
+            return 1;
+        }
+        if (expression instanceof Sequence sequence) {
+            int count = 0;
+            for (Expression e : sequence.getExpressions()) {
+                count += countArgs(e);
+            }
+            return count;
+        }
+        if (expression instanceof Repetition repetition) {
+            return countArgs(repetition.getExpression());
+        }
+        return 0;
+    }
+
+    /**
+     * Render the internal representation of a signature as text. This walks the
+     * same representation that we render to SVG so the two can't disagree.
+     */
+    private static String toText(Expression expression) {
+        if (expression instanceof RepeatingArg repeating) {
+            return repeating.text + ", ...";
+        }
+        if (expression instanceof Sequence sequence) {
+            StringBuilder text = new StringBuilder();
+            for (Expression e : sequence.getExpressions()) {
+                text.append(toText(e));
+            }
+            return text.toString();
+        }
+        if (expression instanceof Repetition repetition) {
+            String text = toText(repetition.getExpression());
+            if (repetition.getMaxRepetitionCount() == null) {
+                text += ", ...";
+            }
+            return repetition.getMinRepetitionCount() == 0 ? "[" + text + "]" : text;
+        }
+        if (expression instanceof Syntax syntax) {
+            return syntax.text.equals(",") ? ", " : syntax.text;
+        }
+        if (expression instanceof Name name) {
+            return name.text;
+        }
+        if (expression instanceof Arg arg) {
+            return arg.text;
+        }
+        throw new IllegalArgumentException("can't render [" + expression + "] as text");
+    }
+
+    /**
      * Create the internal representation of a function signature.
      * Useful for unit testing the SVG output without having to parse SVG.
      */
     static Sequence svgSequence(FunctionDefinition definition) {
         List<Expression> expressions = new ArrayList<>();
-        expressions.add(new SpecialSequence(definition.name().toUpperCase(Locale.ROOT)));
+        expressions.add(new Name(definition.name().toUpperCase(Locale.ROOT)));
         expressions.add(new Syntax("("));
 
         if (definition.name().equals("case")) {
@@ -78,7 +199,13 @@ public class RailRoadDiagram {
                     if (argName.endsWith("...")) {
                         argName = argName.substring(0, argName.length() - 3);
                     }
-                    argExpressions.add(new Repetition(new Sequence(new Syntax(","), new Literal(argName)), arg.optional ? 0 : 1, null));
+                    if (i == 0) {
+                        // There is nothing before the first argument to separate it from, so the separator only goes between repeats
+                        Expression repeating = new RepeatingArg(argName);
+                        argExpressions.add(arg.optional ? new Repetition(repeating, 0, 1) : repeating);
+                    } else {
+                        argExpressions.add(new Repetition(new Sequence(new Syntax(","), new Arg(argName)), arg.optional ? 0 : 1, null));
+                    }
                 } else {
                     List<Expression> currentExpressions;
                     if (arg.optional) {
@@ -93,7 +220,7 @@ public class RailRoadDiagram {
                     if (i > 0 && (arg.optional || args.get(i - 1).optional == false)) {
                         currentExpressions.add(new Syntax(","));
                     }
-                    currentExpressions.add(new Literal(argName));
+                    currentExpressions.add(new Arg(argName));
                 }
             }
             checkRepetition(argExpressions, repetitionExpressions);
@@ -165,6 +292,44 @@ public class RailRoadDiagram {
 
         toSvg.setRuleFont(FONT.getOrCompute());
         return toSvg.convert(rrDiagram);
+    }
+
+    /**
+     * The name of a function. It keeps its text so we can render the signature as text.
+     */
+    private static class Name extends SpecialSequence {
+        private final String text;
+
+        private Name(String text) {
+            super(text);
+            this.text = text;
+        }
+    }
+
+    /**
+     * The name of an argument. It keeps its text so we can render the signature as text.
+     */
+    private static class Arg extends Literal {
+        private final String text;
+
+        private Arg(String text) {
+            super(text);
+            this.text = text;
+        }
+    }
+
+    /**
+     * An argument that repeats and has no argument before it, like {@code dimension} in
+     * {@code WITHOUT(dimension, dimension)}. It draws the argument once, followed by
+     * any number of separator and argument pairs.
+     */
+    private static class RepeatingArg extends Sequence {
+        private final String text;
+
+        private RepeatingArg(String text) {
+            super(new Arg(text), new Repetition(new Sequence(new Syntax(","), new Arg(text)), 0, null));
+            this.text = text;
+        }
     }
 
     /**

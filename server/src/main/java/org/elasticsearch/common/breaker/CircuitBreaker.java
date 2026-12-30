@@ -98,6 +98,25 @@ public interface CircuitBreaker {
     }
 
     /**
+     * Moves {@code bytes} from the category of {@code fromLabel} to the category of {@code toLabel}. The used bytes
+     * stay the same.
+     */
+    default void moveHeld(long bytes, String fromLabel, String toLabel) {
+        addWithoutBreaking(-bytes, fromLabel);
+        addWithoutBreaking(bytes, toLabel);
+    }
+
+    /**
+     * Hands {@code bytes} held here under {@code fromLabel} to {@code to}, which holds them under {@code toLabel} from then on.
+     * The default releases them here and then adds them to {@code to}, so another charge can take their place in between. A
+     * breaker that counts its bytes on {@code to} as well overrides this to leave the usage of {@code to} as it is.
+     */
+    default void handOver(long bytes, String fromLabel, CircuitBreaker to, String toLabel) {
+        addWithoutBreaking(-bytes, fromLabel);
+        to.addWithoutBreaking(bytes, toLabel);
+    }
+
+    /**
      * @return the currently used bytes the breaker is tracking
      */
     long getUsed();

@@ -11,6 +11,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.datasource.PutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -173,6 +174,17 @@ public class S3ConfigurationTests extends ESTestCase {
 
     public void testFromMapWithEmptyMapReturnsNull() {
         assertNull(S3Configuration.fromMap(new HashMap<>()));
+    }
+
+    public void testFromMapWithPreexistingSecretsAndNoSettingsRejectsUnresolvedAuth() {
+        ValidationException forNull = expectThrows(ValidationException.class, () -> S3Configuration.fromMap(null, Set.of()));
+        assertThat(forNull.getMessage(), containsString(S3Configuration.UNRESOLVED_AUTH_MESSAGE));
+        ValidationException forEmpty = expectThrows(ValidationException.class, () -> S3Configuration.fromMap(Map.of(), Set.of()));
+        assertThat(forEmpty.getMessage(), containsString(S3Configuration.UNRESOLVED_AUTH_MESSAGE));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardCredentialsBuildsConfig() {
+        assertNotNull(S3Configuration.fromMap(Map.of(), Set.of("access_key", "secret_key")));
     }
 
     public void testFromMapRejectsUnknownKeys() {
@@ -803,5 +815,27 @@ public class S3ConfigurationTests extends ESTestCase {
     public void testStorageIdentityNullEndpointDoesNotThrow() {
         S3Configuration config = S3Configuration.fromFields("ak", "sk", null, "us-east-1");
         assertNotNull(S3CredentialIdentity.of(config));
+    }
+
+    public void testDataSourceAuditSettings() {
+        var configuration = S3Configuration.fromMap(Map.of("auth", "anonymous"));
+        var secretFields = S3Configuration.secretFieldNames();
+
+        for (var field : configuration.fieldNames()) {
+            var request = new PutDataSourceAction.Request(
+                TEST_REQUEST_TIMEOUT,
+                TEST_REQUEST_TIMEOUT,
+                "datasource",
+                "s3",
+                null,
+                Map.of(field, "test-value")
+            );
+
+            assertEquals(
+                "Unexpected audit value for setting [" + field + "]",
+                secretFields.contains(field) ? "::es_redacted::" : "test-value",
+                request.auditFields().get("settings." + field)
+            );
+        }
     }
 }

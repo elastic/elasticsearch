@@ -31,6 +31,8 @@ final class DictionaryFileList implements FileList {
     private final long[] sizes; // per-file size
     private final long[] mtimesMillis; // per-file mtime
     @Nullable
+    private final ListingVersions versions; // per-file object version, null when no file has one
+    @Nullable
     private final String sharedExtension; // common extension (e.g. ".parquet")
     @Nullable
     private final String originalPattern;
@@ -45,6 +47,7 @@ final class DictionaryFileList implements FileList {
     @Nullable
     private final FileSetFingerprint fileSetFingerprint;
     private final List<String> listingWarnings;
+    private final long estimatedBytes;
 
     DictionaryFileList(
         String basePath,
@@ -53,6 +56,7 @@ final class DictionaryFileList implements FileList {
         int[] pathStarts,
         long[] sizes,
         long[] mtimesMillis,
+        @Nullable ListingVersions versions,
         @Nullable String sharedExtension,
         @Nullable String originalPattern,
         @Nullable PartitionMetadata partitionMetadata,
@@ -68,12 +72,14 @@ final class DictionaryFileList implements FileList {
         this.pathStarts = pathStarts;
         this.sizes = sizes;
         this.mtimesMillis = mtimesMillis;
+        this.versions = versions;
         this.sharedExtension = sharedExtension;
         this.originalPattern = originalPattern;
         this.partitionMetadata = partitionMetadata;
         this.fileCount = fileCount;
         this.fileSetFingerprint = fileSetFingerprint;
         this.listingWarnings = listingWarnings == null || listingWarnings.isEmpty() ? List.of() : List.copyOf(listingWarnings);
+        this.estimatedBytes = computeEstimatedBytes();
     }
 
     @Override
@@ -116,6 +122,12 @@ final class DictionaryFileList implements FileList {
 
     @Override
     @Nullable
+    public String version(int i) {
+        return versions == null ? null : versions.version(i);
+    }
+
+    @Override
+    @Nullable
     public String originalPattern() {
         return originalPattern;
     }
@@ -136,8 +148,18 @@ final class DictionaryFileList implements FileList {
         return fileCount == 0;
     }
 
+    /**
+     * Computed once at construction. The shared {@code Cache} runs its weigher twice on every hit that is not
+     * already at the LRU head - {@code Cache.promote} sends an existing entry through {@code relinkAtHead}, whose
+     * {@code unlink} subtracts {@code weigher.applyAsLong} and whose {@code linkAtHead} adds it back - and this
+     * weight is not a constant: it walks the dictionary. A listing is immutable, so one computation is exact.
+     */
     @Override
     public long estimatedBytes() {
+        return estimatedBytes;
+    }
+
+    private long computeEstimatedBytes() {
         // object header + reference fields
         long bytes = 64;
         // basePath String: object header (40B) + char data
@@ -145,6 +167,9 @@ final class DictionaryFileList implements FileList {
         for (String token : tokens) {
             // per-String: ~40B object overhead + char data
             bytes += 40 + token.length() * (long) Character.BYTES;
+        }
+        if (versions != null) {
+            bytes += versions.ramBytesUsed();
         }
         bytes += pathTokens.length * (long) Short.BYTES;
         bytes += (long) pathStarts.length * Integer.BYTES;
@@ -159,5 +184,47 @@ final class DictionaryFileList implements FileList {
     @Override
     public List<String> listingWarnings() {
         return listingWarnings;
+    }
+
+    String basePath() {
+        return basePath;
+    }
+
+    int tokenCount() {
+        return tokens.length;
+    }
+
+    String tokenAt(int i) {
+        return tokens[i];
+    }
+
+    int pathTokenCount() {
+        return pathTokens.length;
+    }
+
+    short pathTokenAt(int i) {
+        return pathTokens[i];
+    }
+
+    int pathStartAt(int i) {
+        return pathStarts[i];
+    }
+
+    long sizeAt(int i) {
+        return sizes[i];
+    }
+
+    long mtimeAt(int i) {
+        return mtimesMillis[i];
+    }
+
+    @Nullable
+    ListingVersions versions() {
+        return versions;
+    }
+
+    @Nullable
+    String sharedExtension() {
+        return sharedExtension;
     }
 }

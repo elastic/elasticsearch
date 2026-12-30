@@ -19,6 +19,7 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -116,6 +117,9 @@ public class CsvFormatReaderByteHintTests extends ESTestCase {
         byte[] bytes = csv.getBytes(StandardCharsets.UTF_8);
         return new StorageObject() {
             @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
             }
@@ -127,7 +131,14 @@ public class CsvFormatReaderByteHintTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
             }
 
             @Override

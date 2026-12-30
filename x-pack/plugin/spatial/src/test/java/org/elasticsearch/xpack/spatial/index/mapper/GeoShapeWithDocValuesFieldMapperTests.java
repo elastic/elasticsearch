@@ -12,15 +12,22 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
-import org.elasticsearch.common.Strings;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.geo.GeoJson;
 import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.geo.SpatialStrategy;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Circle;
+import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.Line;
+import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.geometry.Polygon;
+import org.elasticsearch.geometry.utils.StandardValidator;
+import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
@@ -28,6 +35,8 @@ import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
+import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
@@ -40,20 +49,26 @@ import org.elasticsearch.index.query.GeoShapeQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.GeoShapeFieldType;
+import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
+import org.elasticsearch.lucene.spatial.CentroidCalculator;
+import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.Extent;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
+import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
+import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.script.ScriptFactory;
 import org.elasticsearch.test.index.IndexVersionUtils;
-import org.elasticsearch.xcontent.ToXContent.MapParams;
-import org.elasticsearch.xcontent.ToXContent.Params;
 import org.elasticsearch.xpack.spatial.index.mapper.GeometricShapeSyntheticSourceSupport.FieldType;
 
 import java.io.IOException;
-import java.util.Collections;
+import java.text.ParseException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.DEPRECATED_PARAMETERS;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -269,6 +284,248 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     }
 
     /**
+     * Indices created before {@link IndexVersions#GEOMETRY_DOC_VALUES_V2} keep writing the legacy doc-values format,
+     * so that their on-disk format matches what the index version declares.
+     */
+    public void testDocValuesFormatFollowsIndexVersion() throws IOException {
+        assertDocValuesFormat(
+            IndexVersionUtils.randomPreviousCompatibleWriteVersion(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+            GeometryDocValueFormat.LEGACY
+        );
+        assertDocValuesFormat(IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2), GeometryDocValueFormat.V2);
+    }
+
+    private void assertDocValuesFormat(IndexVersion version, GeometryDocValueFormat expectedFormat) throws IOException {
+        DocumentMapper mapper = createDocumentMapper(version, fieldMapping(b -> b.field("type", getFieldName())));
+        var fieldType = (AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType<?>) mapper.mappers().getFieldType(FIELD_NAME);
+        assertThat("index version " + version, fieldType.docValueFormat(), equalTo(expectedFormat));
+
+        Polygon polygon = new Polygon(new LinearRing(new double[] { 0, 10, 10, 0, 0 }, new double[] { 0, 0, 10, 10, 0 }));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))")));
+        List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+        List<IndexableField> triangles = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField == false).toList();
+        assertThat(docValues, hasSize(1));
+        CentroidCalculator centroid = new CentroidCalculator();
+        centroid.add(polygon);
+        BytesRef expected = switch (expectedFormat) {
+            case LEGACY -> GeometryDocValueWriter.writeLegacy(triangles, CoordinateEncoder.GEO, centroid);
+            case V2 -> GeometryDocValueWriter.write(triangles, CoordinateEncoder.GEO, centroid, List.of(polygon));
+        };
+        assertThat("index version " + version, docValues.getFirst().binaryValue(), equalTo(expected));
+    }
+
+    /**
+     * Doc values store the geometry as normalized with the orientation of the mapping, which is what fetching from source
+     * returns. Geometries crossing the dateline are stored split at it, whether their longitudes are out of range or not,
+     * so the reconstructed geometry is what was indexed, whatever its winding. Polygons shifted by more than one turn are
+     * indexed as the band their normalization gives, which normalizing again would turn into a strip across the dateline,
+     * so the band itself must be stored.
+     */
+    public void testDocValuesStoreNormalizedGeometry() throws IOException, ParseException {
+        for (Orientation orientation : Orientation.values()) {
+            DocumentMapper mapper = createDocumentMapper(
+                IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+                fieldMapping(b -> b.field("type", getFieldName()).field("orientation", orientation))
+            );
+            GeoShapeIndexer indexer = new GeoShapeIndexer(orientation, FIELD_NAME);
+            for (String wkt : List.of(
+                "POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))",
+                "POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))",
+                "POLYGON ((170 0, -170 0, -170 10, 170 10, 170 0))",
+                "POLYGON ((-170 0, 170 0, 170 10, -170 10, -170 0))",
+                "POLYGON ((170 -10, 200 -10, 200 10, 170 10, 170 -10), (175 -5, 185 -5, 185 5, 175 5, 175 -5))",
+                "MULTIPOLYGON (((170 0, 170 10, 190 10, 190 0, 170 0)), ((0 0, 1 0, 1 1, 0 1, 0 0)))",
+                "LINESTRING (170 0, 190 0)",
+                "GEOMETRYCOLLECTION (POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0)), POINT (0 0))",
+                "GEOMETRYCOLLECTION (POINT (181 0))",
+                "POLYGON ((530 0, 530 10, 550 10, 550 0, 530 0))",
+                "POLYGON ((-530 0, -530 10, -550 10, -550 0, -530 0))",
+                "POLYGON ((370 0, 370 10, 380 10, 380 0, 370 0))",
+                "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))"
+            )) {
+                String message = wkt + " with orientation " + orientation;
+                ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, wkt)));
+                List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+                List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+                assertThat(docValues, hasSize(1));
+                Geometry reconstructed = reconstruct(docValues.getFirst().binaryValue());
+
+                Geometry normalized = indexer.normalize(WellKnownText.fromWKT(StandardValidator.instance(true), false, wkt));
+                CentroidCalculator centroid = new CentroidCalculator();
+                centroid.add(normalized);
+                BytesRef expected = GeometryDocValueWriter.write(
+                    indexer.getIndexableFields(normalized),
+                    CoordinateEncoder.GEO,
+                    centroid,
+                    List.of(normalized)
+                );
+                assertThat(message, reconstructed, equalTo(reconstruct(expected)));
+                assertSameCoordinates(message, normalized, reconstructed);
+            }
+        }
+    }
+
+    /**
+     * An empty point must not add a point at (0, 0) to the indexed triangles or to the doc-value extent, whether it is
+     * the whole value or part of a collection, and whether or not the collection needs normalizing.
+     */
+    public void testEmptyPointIsNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY")));
+        assertThat(doc.rootDoc().getFields(FIELD_NAME), hasSize(0));
+
+        for (String line : List.of("LINESTRING (10 10, 20 20)", "LINESTRING (170 10, 190 20)")) {
+            String collection = "GEOMETRYCOLLECTION (POINT EMPTY, " + line + ")";
+            List<IndexableField> lineFields = mapper.parse(source(b -> b.field(FIELD_NAME, line))).rootDoc().getFields(FIELD_NAME);
+            List<IndexableField> fields = mapper.parse(source(b -> b.field(FIELD_NAME, collection))).rootDoc().getFields(FIELD_NAME);
+            assertThat(collection, fields, hasSize(lineFields.size()));
+            assertThat(collection, docValueExtent(fields), equalTo(docValueExtent(lineFields)));
+        }
+    }
+
+    /**
+     * An empty geometry of any type is a null value: it indexes nothing, and without doc values it is not recorded in
+     * {@code _field_names} either.
+     */
+    public void testEmptyGeometryValuesAreNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        DocumentMapper noDocValuesMapper = createDocumentMapper(
+            fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false))
+        );
+        for (String wkt : List.of(
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "BBOX EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        )) {
+            assertThat(wkt, mapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc().getFields(FIELD_NAME), hasSize(0));
+            assertNoFieldNamesField(noDocValuesMapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc());
+        }
+    }
+
+    /**
+     * The doc-value centroid of a collection must ignore an empty point, as the indexed triangles do. Otherwise a
+     * collection of an empty point and one real point has the extent of that point but a centroid halfway to (0, 0).
+     */
+    public void testEmptyPointIsNotInCentroid() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        List<IndexableField> pointFields = mapper.parse(source(b -> b.field(FIELD_NAME, "POINT (10 10)"))).rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> fields = mapper.parse(source(b -> b.field(FIELD_NAME, "GEOMETRYCOLLECTION (POINT EMPTY, POINT (10 10))")))
+            .rootDoc()
+            .getFields(FIELD_NAME);
+        GeometryDocValueReader pointReader = docValueReader(pointFields);
+        GeometryDocValueReader reader = docValueReader(fields);
+        assertThat(reader.getExtent(), equalTo(pointReader.getExtent()));
+        assertThat(reader.getCentroidX(), equalTo(pointReader.getCentroidX()));
+        assertThat(reader.getCentroidY(), equalTo(pointReader.getCentroidY()));
+    }
+
+    /**
+     * Doc values keep an empty value of a multi-valued field, of any type, for reconstruction, so loading from doc values gives the same
+     * values as loading from source.
+     */
+    public void testEmptyGeometriesAreReconstructed() throws IOException, ParseException {
+        DocumentMapper mapper = createDocumentMapper(
+            IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+            fieldMapping(b -> b.field("type", getFieldName()))
+        );
+        for (String emptyWkt : List.of(
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "BBOX EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        )) {
+            Geometry empty = WellKnownText.fromWKT(StandardValidator.instance(true), false, emptyWkt);
+            for (List<String> values : List.of(
+                List.of(emptyWkt, "LINESTRING (10 10, 20 20)"),
+                List.of("LINESTRING (10 10, 20 20)", emptyWkt),
+                List.of(emptyWkt, "LINESTRING (170 10, 190 20)")
+            )) {
+                List<IndexableField> fields = mapper.parse(source(b -> b.array(FIELD_NAME, values.toArray(String[]::new))))
+                    .rootDoc()
+                    .getFields(FIELD_NAME);
+                List<Geometry> geometries = docValueReader(fields).getGeometries(CoordinateEncoder.GEO);
+                assertThat(values.toString(), geometries, hasSize(2));
+                int emptyIndex = values.indexOf(emptyWkt);
+                assertThat(values.toString(), geometries.get(emptyIndex).type(), equalTo(empty.type()));
+                assertThat(values.toString(), geometries.get(emptyIndex).isEmpty(), equalTo(true));
+                assertThat(values.toString(), geometries.get(1 - emptyIndex).isEmpty(), equalTo(false));
+            }
+        }
+    }
+
+    /**
+     * Without doc values, existence is recorded in {@code _field_names}, which a value with nothing to index must not add to.
+     */
+    public void testEmptyPointWithoutDocValuesIsNotInFieldNames() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false)));
+        assertNoFieldNamesField(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY"))).rootDoc());
+        assertNotNull(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT (10 10)"))).rootDoc().getField(FieldNamesFieldMapper.NAME));
+    }
+
+    private Extent docValueExtent(List<IndexableField> fields) throws IOException {
+        return docValueReader(fields).getExtent();
+    }
+
+    private static GeometryDocValueReader docValueReader(List<IndexableField> fields) throws IOException {
+        List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+        assertThat(docValues, hasSize(1));
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(docValues.getFirst().binaryValue());
+        return reader;
+    }
+
+    /** Asserts that two geometries have the same structure, and the same coordinates up to quantization. */
+    private static void assertSameCoordinates(String message, Geometry expected, Geometry actual) {
+        assertThat(message, actual.type(), equalTo(expected.type()));
+        switch (expected) {
+            case GeometryCollection<?> expectedCollection -> {
+                GeometryCollection<?> actualCollection = (GeometryCollection<?>) actual;
+                assertThat(message, actualCollection.size(), equalTo(expectedCollection.size()));
+                for (int i = 0; i < expectedCollection.size(); i++) {
+                    assertSameCoordinates(message, expectedCollection.get(i), actualCollection.get(i));
+                }
+            }
+            case Polygon expectedPolygon -> {
+                Polygon actualPolygon = (Polygon) actual;
+                assertThat(message, actualPolygon.getNumberOfHoles(), equalTo(expectedPolygon.getNumberOfHoles()));
+                assertSameCoordinates(message, expectedPolygon.getPolygon(), actualPolygon.getPolygon());
+                for (int i = 0; i < expectedPolygon.getNumberOfHoles(); i++) {
+                    assertSameCoordinates(message, expectedPolygon.getHole(i), actualPolygon.getHole(i));
+                }
+            }
+            case Line expectedLine -> {
+                Line actualLine = (Line) actual;
+                assertThat(message, actualLine.length(), equalTo(expectedLine.length()));
+                for (int i = 0; i < expectedLine.length(); i++) {
+                    assertThat(message, actualLine.getX(i), closeTo(expectedLine.getX(i), 1e-6));
+                    assertThat(message, actualLine.getY(i), closeTo(expectedLine.getY(i), 1e-6));
+                }
+            }
+            case Point expectedPoint -> {
+                assertThat(message, ((Point) actual).getX(), closeTo(expectedPoint.getX(), 1e-6));
+                assertThat(message, ((Point) actual).getY(), closeTo(expectedPoint.getY(), 1e-6));
+            }
+            default -> throw new AssertionError("unexpected geometry " + expected.type());
+        }
+    }
+
+    private static Geometry reconstruct(BytesRef docValue) throws IOException {
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(docValue);
+        return reader.getGeometry(CoordinateEncoder.GEO);
+    }
+
+    /**
      * Test that store parameter correctly parses
      */
     public void testStore() throws IOException {
@@ -452,8 +709,8 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     }
 
     public void testSerializeDefaults() throws Exception {
-        DocumentMapper defaultMapper = createDocumentMapper(fieldMapping(this::minimalMapping));
-        String serialized = toXContentString((GeoShapeWithDocValuesFieldMapper) defaultMapper.mappers().getMapper(FIELD_NAME));
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + Orientation.RIGHT + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":true"));
         assertTrue(serialized, serialized.contains("\"store\":false"));
@@ -465,14 +722,14 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         boolean store = randomBoolean();
         boolean index = randomBoolean();
         Orientation orientation = randomBoolean() ? Orientation.LEFT : Orientation.RIGHT;
-        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
             b.field("type", getFieldName());
             b.field("doc_values", docValues);
             b.field("store", store);
             b.field("index", index);
             b.field("orientation", orientation);
         }));
-        String serialized = toXContentString((GeoShapeWithDocValuesFieldMapper) mapper.mappers().getMapper(FIELD_NAME));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + orientation + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":" + docValues));
         assertTrue(serialized, serialized.contains("\"store\":" + store));
@@ -481,11 +738,11 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
 
     public void testSerializeDocValues() throws IOException {
         boolean docValues = randomBoolean();
-        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
             b.field("type", getFieldName());
             b.field("doc_values", docValues);
         }));
-        String serialized = toXContentString((GeoShapeWithDocValuesFieldMapper) mapper.mappers().getMapper(FIELD_NAME));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + Orientation.RIGHT + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":" + docValues));
         assertTrue(serialized, serialized.contains("\"store\":false"));
@@ -544,17 +801,8 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         assertThat(ex.getCause().getMessage(), containsString("Polygon self-intersection at lat=0.5 lon=0.5"));
     }
 
-    public String toXContentString(AbstractShapeGeometryFieldMapper<?> mapper, boolean includeDefaults) {
-        if (includeDefaults) {
-            Params params = new MapParams(Collections.singletonMap("include_defaults", "true"));
-            return Strings.toString(mapper, params);
-        } else {
-            return Strings.toString(mapper);
-        }
-    }
-
-    public String toXContentString(AbstractShapeGeometryFieldMapper<?> mapper) {
-        return toXContentString(mapper, true);
+    public String toXContentString(MapperService mapperService) throws IOException {
+        return fieldMappingToString(mapperService, FIELD_NAME, INCLUDE_DEFAULTS);
     }
 
     @Override
@@ -597,5 +845,11 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     @Override
     protected List<SortShortcutSupport> getSortShortcutSupport() {
         return List.of();
+    }
+
+    @Override
+    protected boolean supportsDynamicallyAddedMultiFields() {
+        // multi-fields have no effect on a geo_shape field, and adding one is only warned about
+        return false;
     }
 }

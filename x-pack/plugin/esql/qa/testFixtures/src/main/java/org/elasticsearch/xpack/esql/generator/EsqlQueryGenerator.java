@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.generator;
 
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.ChangePointGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.DedupGenerator;
@@ -16,6 +17,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.DropAllGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.DropGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.EnrichGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.EvalGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.ForkGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.GrokGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.HighlightGenerator;
@@ -31,6 +33,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.RenameGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SampleGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SortGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.TimeSeriesStatsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.UriPartsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.UserAgentGenerator;
@@ -40,6 +43,7 @@ import org.elasticsearch.xpack.esql.generator.command.source.PromQLGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.RowGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.TimeSeriesGenerator;
 import org.elasticsearch.xpack.esql.parser.ParserUtils;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -118,6 +122,7 @@ public class EsqlQueryGenerator {
         DropAllGenerator.INSTANCE,
         EnrichGenerator.INSTANCE,
         EvalGenerator.INSTANCE,
+        FillNullGenerator.INSTANCE,
         ForkGenerator.INSTANCE,
         GrokGenerator.INSTANCE,
         HighlightGenerator.INSTANCE,
@@ -131,6 +136,7 @@ public class EsqlQueryGenerator {
         SampleGenerator.INSTANCE,
         SortGenerator.INSTANCE,
         StatsGenerator.INSTANCE,
+        SubqueryJoinGenerator.INSTANCE,
         UriPartsGenerator.INSTANCE,
         UserAgentGenerator.INSTANCE,
         IpLocationGenerator.INSTANCE,
@@ -662,6 +668,16 @@ public class EsqlQueryGenerator {
         if (randomBoolean() && allowConstants) {
             return constantExpression();
         }
+        // The placeholder that a query returns when it selects no field is not a column that an expression can name
+        List<Column> columns = previousOutput.stream().filter(c -> NO_FIELDS_COLUMN.equals(c.name()) == false).toList();
+        return expressionOf(columns, allowConstants, previousCommands);
+    }
+
+    private static String expressionOf(
+        List<Column> previousOutput,
+        boolean allowConstants,
+        List<CommandGenerator.CommandDescription> previousCommands
+    ) {
         // Try to generate a function expression with high probability
         if (randomIntBetween(0, 10) < 7) {
             String funcExpr = functionExpression(previousOutput, previousCommands);
@@ -840,15 +856,21 @@ public class EsqlQueryGenerator {
         return randomAlphaOfLength(randomIntBetween(8, 12));
     }
 
+    private static final String NO_FIELDS_COLUMN = "<no-fields>";
+
     public static boolean fieldCanBeUsed(Column field) {
         return (
         // https://github.com/elastic/elasticsearch/issues/121741
         field.name().equals("<all-fields-projected>")
             // this is a known pathological case, no need to test it for now
-            || field.name().equals("<no-fields>")
+            || field.name().equals(NO_FIELDS_COLUMN)
             // no dense vectors for now, they are not supported in most commands
             || field.type().contains("vector")
             || field.originalTypes().stream().anyMatch(x -> x.contains("vector"))) == false;
+    }
+
+    public static boolean isUnmappedFieldsColumn(Column column) {
+        return column.name().equals(UnmappedFieldsAttribute.ATTRIBUTE_NAME) && column.type().equals(DataType.SOURCE.outputType());
     }
 
     public static String quote(String rawName) {

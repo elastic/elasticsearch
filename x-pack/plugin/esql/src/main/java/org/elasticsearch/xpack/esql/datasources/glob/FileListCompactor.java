@@ -60,12 +60,17 @@ final class FileListCompactor {
         }
         String normalizedBase = normalizeBase(basePath);
         PartitionMetadata pm = raw.partitionMetadata();
-        FileList groupedCandidate = pm != null && pm.isEmpty() == false ? tryDirectoryGrouped(normalizedBase, raw) : null;
+        ListingVersions versions = ListingVersions.from(raw.files());
+        if (versions != null && versions.matches(raw.files()) == false) {
+            logger.debug("discarding compact version column for pattern [{}]: mismatch against raw versions", raw.originalPattern());
+            return raw;
+        }
+        FileList groupedCandidate = pm != null && pm.isEmpty() == false ? tryDirectoryGrouped(normalizedBase, raw, versions) : null;
         // A grouped candidate already shared one row per directory. The dictionary list must carry those
         // rows too, so a dictionary win still reports rowCount as the directory count. Overflow (null
         // candidate) keeps the unshared metadata.
         PartitionMetadata dictionaryMetadata = groupedCandidate == null ? pm : groupedCandidate.partitionMetadata();
-        FileList dictCandidate = tryDictionary(normalizedBase, raw, dictionaryMetadata);
+        FileList dictCandidate = tryDictionary(normalizedBase, raw, dictionaryMetadata, versions);
         // Collect the listed keys once so both candidates verify against one array instead of walking the raw
         // entries again per candidate. These are stored strings; the reconstruction cost sits on the candidate
         // side. Skipped when neither encoding was built, since then there is nothing to verify.
@@ -113,7 +118,9 @@ final class FileListCompactor {
      * anticipates — e.g. a base path that is not a prefix of the listed keys, as a comma-separated resource
      * produces on the first_file_wins rail. Path is compared as a string; a candidate whose reconstructed
      * key does not even parse is treated as a mismatch rather than allowed to throw. Size and mtime are
-     * checked too because an encoding may collapse them per group (see {@link DirectoryGroupedFileList}).
+     * checked too because an encoding may collapse them per group (see {@link DirectoryGroupedFileList}), and so is
+     * the version, which must come back per file: it addresses the footer cache, so a version handed to the wrong
+     * file would read that file under another file's footer.
      * {@code listedPaths} carries the raw listing's keys, collected once so verifying several candidates walks
      * the raw entries once.
      */
@@ -165,7 +172,7 @@ final class FileListCompactor {
      * since none of them is re-derived. Returns {@code null} when the directory count overflows the group
      * index.
      */
-    private static FileList tryDirectoryGrouped(String normalizedBase, GenericFileList raw) {
+    private static FileList tryDirectoryGrouped(String normalizedBase, GenericFileList raw, @Nullable ListingVersions versions) {
         List<StorageEntry> files = raw.files();
         int count = files.size();
 
@@ -245,6 +252,7 @@ final class FileListCompactor {
             uniformMtimes ? null : mtimes,
             uniformMtimes ? gMtimes : null,
             leafNames,
+            versions,
             sharedExt,
             raw.originalPattern(),
             pm,
@@ -258,7 +266,12 @@ final class FileListCompactor {
     // Dictionary-encoded encoding
     // ------------------------------------------------------------------
 
-    private static FileList tryDictionary(String normalizedBase, GenericFileList raw, @Nullable PartitionMetadata partitionMetadata) {
+    private static FileList tryDictionary(
+        String normalizedBase,
+        GenericFileList raw,
+        @Nullable PartitionMetadata partitionMetadata,
+        @Nullable ListingVersions versions
+    ) {
         List<StorageEntry> files = raw.files();
         int count = files.size();
         long[] sizes = new long[count];
@@ -364,6 +377,7 @@ final class FileListCompactor {
             starts,
             sizes,
             mtimes,
+            versions,
             sharedExt,
             raw.originalPattern(),
             partitionMetadata,

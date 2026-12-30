@@ -9,6 +9,7 @@
 package org.elasticsearch.action.index;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchGenerationException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.DocWriteRequest;
@@ -41,6 +42,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -327,6 +329,28 @@ public class IndexRequestTests extends ESTestCase {
                 + "]}",
             request.toString()
         );
+    }
+
+    /**
+     * A map nested far deeper than the XContent write limit must fail with a bounded message rather than recursing through the whole
+     * map to render it, which would throw a {@link StackOverflowError} and halt the node.
+     */
+    public void testSourceFromDeeplyNestedMapFailsWithoutRenderingSource() {
+        Map<String, Object> source = new HashMap<>();
+        Map<String, Object> current = source;
+        for (int i = 0; i < 100_000; i++) {
+            Map<String, Object> next = new HashMap<>();
+            current.put("a", next);
+            current = next;
+        }
+        XContentType contentType = randomFrom(XContentType.values());
+        IndexRequest request = new IndexRequest("index");
+        ElasticsearchGenerationException e = expectThrows(
+            ElasticsearchGenerationException.class,
+            () -> request.source(source, contentType, false)
+        );
+        assertThat(e.getMessage(), equalTo("Failed to generate the source document"));
+        assertThat(e.getCause().getMessage(), containsString("nesting depth"));
     }
 
     public void testRejectsEmptyStringPipeline() {

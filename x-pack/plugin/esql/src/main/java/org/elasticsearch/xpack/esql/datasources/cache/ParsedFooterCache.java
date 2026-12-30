@@ -20,15 +20,22 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.io.IOException;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.ToLongFunction;
 
@@ -36,10 +43,10 @@ import java.util.function.ToLongFunction;
  * Node-wide cache for parsed file metadata (e.g., Parquet {@code ParquetMetadata}, ORC
  * {@code OrcTail}). Sits at the same architectural layer as {@link FooterByteCache} but stores
  * the result of the format-specific footer parse rather than its raw bytes, so the (typically
- * Thrift/protobuf) deserialization runs at most once per {@code (storageIdentity, path, fileLength)} key across:
+ * Thrift/protobuf) deserialization runs at most once per {@code (storageIdentity, path, fileLength, version)} key across:
  * <ul>
  *   <li>concurrent splits of the same file taken by N producer threads;</li>
- *   <li>back-to-back queries against the same file within the access TTL.</li>
+ *   <li>back-to-back queries against the same file within the TTL.</li>
  * </ul>
  *
  * <h2>Why parsed metadata and not just raw bytes</h2>
@@ -51,7 +58,7 @@ import java.util.function.ToLongFunction;
  * are not full-footer parses, and because format readers fall back to byte reads on a cold cache.
  *
  * <h2>Sharing keys with {@link FooterByteCache}</h2>
- * The cache is keyed by {@link FooterByteCache.Key} ({@code (storageIdentity, path, fileLength)}) so that the same
+ * The cache is keyed by {@link FooterByteCache.Key} ({@code (storageIdentity, path, fileLength, version)}) so that the same
  * key construction logic used to hit the byte cache also hits this cache; both caches stay aligned
  * without an extra key type. Per-format instances (one for Parquet, one for ORC, etc.) keep the
  * value type concrete and the cache's ownership unambiguous.
@@ -62,10 +69,13 @@ import java.util.function.ToLongFunction;
  *       {@code FormatReaderRegistry} builds from node {@code Settings}) and shared by every
  *       derived reader via the reader copy constructors, exactly like the paired
  *       {@link FooterByteCache} (see its class Javadoc for why not per-query).</li>
- *   <li>Access-based TTL: constructed with the same value as the paired {@link FooterByteCache}
- *       so the two caches age out together; covers a single query's fan-out (where concurrent
- *       splits keep the entry alive) and bounds cross-query staleness: the key carries no
- *       modification time, so a same-length overwrite may be served until the TTL lapses.</li>
+ *   <li>Two-clock expiry: same policy as the paired {@link FooterByteCache}. An access clock releases
+ *       an entry a TTL after the last read of it (working set stays hot); a write cap
+ *       ({@link FooterByteCache#WRITE_CAP_MULTIPLIER} × TTL) force-expires every entry at most
+ *       {@code WRITE_CAP_MULTIPLIER × TTL} after it was written, bounding memory. The key carries the object's
+ *       version, so a rewritten object never reads another version's entry. Unlike the byte cache, a store here
+ *       does NOT imply a storage read — an entry can be evicted while its bytes survive and a reparse refills it
+ *       from those bytes, which can hold a version's parsed footer longer than the raw-bytes cap alone would.</li>
  *   <li>Byte-weighted LRU eviction: parsed metadata structures do not expose an exact byte
  *       size, so each format supplies a structural estimator (row groups × columns for Parquet,
  *       the analogous stripe shape for ORC) against a heap-relative budget
@@ -108,6 +118,8 @@ public final class ParsedFooterCache<T> {
     private record Weighted<T>(T value, long weight) {}
 
     private final Cache<FooterByteCache.Key, Weighted<T>> cache;
+    private final TimeValue expireAfterAccess;
+    private final TimeValue expireAfterWrite;
     private final ConcurrentMap<FooterByteCache.Key, CompletableFuture<Weighted<T>>> inFlightLoads = new ConcurrentHashMap<>();
     /**
      * Pending async loads. An entry exists only while that key's GET/parse is in flight; success and
@@ -118,6 +130,11 @@ public final class ParsedFooterCache<T> {
     private final ToLongFunction<T> weigher;
     private final long maxWeightBytes;
     private final boolean coalesceAsyncLoads;
+    private final boolean trackInsertions;
+    @Nullable
+    private volatile Consumer<FooterByteCache.Key> onAsyncWaiterSubscribedForTests;
+    @Nullable
+    private volatile Consumer<FooterByteCache.Key> onSyncWaiterSubscribedForTests;
 
     /**
      * Creates a cache sized from node settings
@@ -136,7 +153,22 @@ public final class ParsedFooterCache<T> {
             ExternalSourceCacheSettings.FOOTER_PARSED_CACHE_SIZE.get(settings).getBytes(),
             ExternalSourceCacheSettings.FOOTER_CACHE_TTL.get(settings),
             weigher,
-            ExternalSourceCacheSettings.FOOTER_COALESCE.get(settings)
+            ExternalSourceCacheSettings.FOOTER_COALESCE.get(settings),
+            true
+        );
+    }
+
+    /**
+     * Creates a cache sized from node settings whose insertions are excluded from {@link CacheInsertionObserver}
+     * (used for secondary caches derived from primary parsed footers, such as Parquet {@code splitRanges}).
+     */
+    public static <T> ParsedFooterCache<T> fromSettingsWithoutInsertionTracking(Settings settings, ToLongFunction<T> weigher) {
+        return new ParsedFooterCache<>(
+            ExternalSourceCacheSettings.FOOTER_PARSED_CACHE_SIZE.get(settings).getBytes(),
+            ExternalSourceCacheSettings.FOOTER_CACHE_TTL.get(settings),
+            weigher,
+            ExternalSourceCacheSettings.FOOTER_COALESCE.get(settings),
+            false
         );
     }
 
@@ -147,7 +179,7 @@ public final class ParsedFooterCache<T> {
      * @throws IllegalArgumentException if {@code maxWeightBytes <= 0}
      */
     public ParsedFooterCache(long maxWeightBytes, TimeValue expireAfterAccess, ToLongFunction<T> weigher) {
-        this(maxWeightBytes, expireAfterAccess, weigher, true);
+        this(maxWeightBytes, expireAfterAccess, weigher, true, true);
     }
 
     /**
@@ -158,17 +190,56 @@ public final class ParsedFooterCache<T> {
      * @throws IllegalArgumentException if {@code maxWeightBytes <= 0}
      */
     public ParsedFooterCache(long maxWeightBytes, TimeValue expireAfterAccess, ToLongFunction<T> weigher, boolean coalesceAsyncLoads) {
+        this(maxWeightBytes, expireAfterAccess, weigher, coalesceAsyncLoads, true);
+    }
+
+    private ParsedFooterCache(
+        long maxWeightBytes,
+        TimeValue expireAfterAccess,
+        ToLongFunction<T> weigher,
+        boolean coalesceAsyncLoads,
+        boolean trackInsertions
+    ) {
         if (maxWeightBytes <= 0) {
             throw new IllegalArgumentException("maxWeightBytes must be positive, got [" + maxWeightBytes + "]");
         }
         this.weigher = weigher;
         this.maxWeightBytes = maxWeightBytes;
         this.coalesceAsyncLoads = coalesceAsyncLoads;
+        this.trackInsertions = trackInsertions;
+        this.expireAfterAccess = expireAfterAccess;
+        long accessNanos = expireAfterAccess.nanos();
+        long capNanos = accessNanos <= Long.MAX_VALUE / FooterByteCache.WRITE_CAP_MULTIPLIER
+            ? accessNanos * FooterByteCache.WRITE_CAP_MULTIPLIER
+            : Long.MAX_VALUE;
+        this.expireAfterWrite = TimeValue.timeValueNanos(capNanos);
         this.cache = CacheBuilder.<FooterByteCache.Key, Weighted<T>>builder()
             .setMaximumWeight(maxWeightBytes)
             .setExpireAfterAccess(expireAfterAccess)
+            .setExpireAfterWrite(expireAfterWrite)
             .weigher((key, value) -> value.weight())
             .build();
+    }
+
+    /** The expire-after-access TTL this cache was built with. */
+    public TimeValue expireAfterAccess() {
+        return expireAfterAccess;
+    }
+
+    /** The write cap this cache was built with: six times the access TTL. */
+    public TimeValue expireAfterWrite() {
+        return expireAfterWrite;
+    }
+
+    /** Maximum byte budget this cache was built with. */
+    public long maxWeightBytes() {
+        return maxWeightBytes;
+    }
+
+    /** Current retained byte weight of entries in this cache. */
+    public long weightBytes() {
+        cache.pruneExpired();
+        return cache.weight();
     }
 
     /**
@@ -185,44 +256,92 @@ public final class ParsedFooterCache<T> {
      * @throws ExecutionException if the loader throws an exception or returns null
      */
     public T getOrLoad(FooterByteCache.Key key, CacheLoader<FooterByteCache.Key, T> loader) throws ExecutionException {
-        Weighted<T> cached = cache.get(key);
-        if (cached != null) {
-            return cached.value();
+        Weighted<T> cachedInitial = cache.get(key);
+        if (cachedInitial != null) {
+            return cachedInitial.value();
         }
-
-        CompletableFuture<Weighted<T>> newLoad = new CompletableFuture<>();
-        CompletableFuture<Weighted<T>> inFlight = inFlightLoads.putIfAbsent(key, newLoad);
-        if (inFlight != null) {
-            return awaitLoad(inFlight).value();
+        if (StorageRetryCancellation.isSpeculativeRead()) {
+            try {
+                T loaded = Objects.requireNonNull(loader.load(key), "loader returned a null value");
+                if (StorageRetryCancellation.isCancelled() == false) {
+                    put(key, loaded);
+                }
+                return loaded;
+            } catch (Exception e) {
+                throw new ExecutionException(e);
+            }
         }
-
-        try {
-            cached = cache.get(key);
+        boolean retried = false;
+        while (true) {
+            Weighted<T> cached = cache.get(key);
             if (cached != null) {
-                newLoad.complete(cached);
                 return cached.value();
             }
 
-            T loaded = loader.load(key);
-            if (loaded == null) {
-                throw new NullPointerException("loader returned a null value");
+            CompletableFuture<Weighted<T>> newLoad = new CompletableFuture<>();
+            CompletableFuture<Weighted<T>> inFlight = inFlightLoads.putIfAbsent(key, newLoad);
+            if (inFlight != null) {
+                Consumer<FooterByteCache.Key> hook = onSyncWaiterSubscribedForTests;
+                if (hook != null) {
+                    hook.accept(key);
+                }
+                try {
+                    return awaitLoad(inFlight).value();
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (retried == false && StorageRetryCancellation.isCancelled() == false && isRecoverableLeaderFailure(cause)) {
+                        retried = true;
+                        continue;
+                    }
+                    throw e;
+                }
             }
-            Weighted<T> weighted = wrap(loaded);
-            if (weighted.weight() <= maxWeightBytes) {
-                Weighted<T> admitted = weighted;
-                weighted = cache.computeIfAbsent(key, ignored -> admitted);
+
+            try {
+                cached = cache.get(key);
+                if (cached != null) {
+                    newLoad.complete(cached);
+                    return cached.value();
+                }
+
+                T loaded = loader.load(key);
+                if (loaded == null) {
+                    throw new NullPointerException("loader returned a null value");
+                }
+                Weighted<T> weighted = wrap(loaded);
+                if (weighted.weight() <= maxWeightBytes) {
+                    boolean[] inserted = new boolean[1];
+                    Weighted<T> admitted = weighted;
+                    weighted = cache.computeIfAbsent(key, ignored -> {
+                        inserted[0] = true;
+                        return admitted;
+                    });
+                    if (inserted[0] && trackInsertions) {
+                        CacheInsertionObserver.recordParsedFooterInserted();
+                    }
+                }
+                inFlightLoads.remove(key, newLoad);
+                newLoad.complete(weighted);
+                return weighted.value();
+            } catch (Exception e) {
+                inFlightLoads.remove(key, newLoad);
+                newLoad.completeExceptionally(e);
+                throw new ExecutionException(e);
+            } catch (Error e) {
+                inFlightLoads.remove(key, newLoad);
+                newLoad.completeExceptionally(e);
+                throw e;
+            } finally {
+                inFlightLoads.remove(key, newLoad);
             }
-            newLoad.complete(weighted);
-            return weighted.value();
-        } catch (Exception e) {
-            newLoad.completeExceptionally(e);
-            throw new ExecutionException(e);
-        } catch (Error e) {
-            newLoad.completeExceptionally(e);
-            throw e;
-        } finally {
-            inFlightLoads.remove(key, newLoad);
         }
+    }
+
+    private static boolean isRecoverableLeaderFailure(@Nullable Throwable cause) {
+        if (cause == null || ExceptionsHelper.maybeError(cause).isPresent()) {
+            return false;
+        }
+        return cause instanceof TaskCancelledException;
     }
 
     private static <T> Weighted<T> awaitLoad(CompletableFuture<Weighted<T>> inFlight) throws ExecutionException {
@@ -299,7 +418,8 @@ public final class ParsedFooterCache<T> {
         ActionListener<T> listener,
         boolean retried
     ) {
-        if (coalesceAsyncLoads == false) {
+        // An opportunistic load can give up on admission; ordinary readers must not inherit that failure.
+        if (coalesceAsyncLoads == false || StorageRetryCancellation.isSpeculativeRead()) {
             loadWithoutCoalesce(key, loader, listener);
             return;
         }
@@ -392,6 +512,7 @@ public final class ParsedFooterCache<T> {
             listener.onResponse(cached.value());
             return;
         }
+        BooleanSupplier cancelled = StorageRetryCancellation.isSpeculativeRead() ? StorageRetryCancellation.current() : () -> false;
         ActionListener<T> loadListener = ActionListener.assertOnce(new ActionListener<>() {
             @Override
             public void onResponse(T value) {
@@ -399,7 +520,9 @@ public final class ParsedFooterCache<T> {
                     listener.onFailure(new NullPointerException("loader returned a null value"));
                     return;
                 }
-                put(key, value);
+                if (cancelled.getAsBoolean() == false) {
+                    put(key, value);
+                }
                 listener.onResponse(value);
             }
 
@@ -439,22 +562,48 @@ public final class ParsedFooterCache<T> {
         ActionListener<T> listener,
         boolean retried
     ) {
-        ActionListener<T> waiter = new ActionListener<>() {
+        ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+        ActionListener<T> retryOrNotify = BudgetedStorageProvider.inheritGate(new ActionListener<>() {
             @Override
             public void onResponse(T value) {
-                listener.onResponse(value);
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
+                    listener.onResponse(value);
+                }
             }
 
             @Override
             public void onFailure(Exception e) {
-                if (retried || StorageRetryCancellation.isCancelled() || shouldNotRetry(e)) {
-                    listener.onFailure(e);
-                    return;
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
+                    if (retried || StorageRetryCancellation.isCancelled() || shouldNotRetry(e)) {
+                        listener.onFailure(e);
+                        return;
+                    }
+                    getOrLoadAsync(key, waiterExecutor, loader, listener, true);
                 }
-                getOrLoadAsync(key, waiterExecutor, loader, listener, true);
             }
-        };
-        flight.addListener(waiter, waiterExecutor, null);
+        });
+        flight.addListener(retryOrNotify, waiterExecutor, null);
+        Consumer<FooterByteCache.Key> hook = onAsyncWaiterSubscribedForTests;
+        if (hook != null) {
+            hook.accept(key);
+        }
+    }
+
+    /** Test-only: registers a callback fired right after a waiter subscribes to an async footer flight. */
+    public void setOnAsyncWaiterSubscribedForTests(@Nullable Consumer<FooterByteCache.Key> hook) {
+        this.onAsyncWaiterSubscribedForTests = hook;
+    }
+
+    /** Test-only: registers a callback fired right before a waiter blocks on a sync footer flight. */
+    public void setOnSyncWaiterSubscribedForTests(@Nullable Consumer<FooterByteCache.Key> hook) {
+        this.onSyncWaiterSubscribedForTests = hook;
     }
 
     private static boolean shouldNotRetry(Exception e) {
@@ -503,7 +652,10 @@ public final class ParsedFooterCache<T> {
         if (weighted.weight() > maxWeightBytes) {
             return;
         }
-        cache.put(key, weighted);
+        Cache.PutResult result = cache.putWithResult(key, weighted);
+        if (result.wasAbsent() && result.retained() && trackInsertions) {
+            CacheInsertionObserver.recordParsedFooterInserted();
+        }
     }
 
     private Weighted<T> wrap(T value) {

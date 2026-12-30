@@ -25,6 +25,8 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.query.TermQueryBuilder;
+import org.elasticsearch.script.Script;
+import org.elasticsearch.script.ScriptType;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -47,10 +49,13 @@ import java.util.Map;
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.core.TimeValue.timeValueSeconds;
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
+import static org.elasticsearch.index.reindex.AbstractBulkIndexByPaginatedSearchRequest.MAX_DESCRIPTION_PARAMS_LENGTH;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Tests some of the validation of {@linkplain ReindexRequest}. See reindex's rest tests for much more.
@@ -648,6 +653,28 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         assertThat(description, containsString("bar"));
     }
 
+    /** Verifies that large script params are cut in the task description and that the rest of the description is kept. */
+    public void testDescriptionTruncatesLargeScriptParams() {
+        ReindexRequest request = new ReindexRequest();
+        request.setDestIndex("dest");
+        request.getSearchRequest().indices("src");
+        request.setScript(
+            new Script(
+                ScriptType.INLINE,
+                Script.DEFAULT_SCRIPT_LANG,
+                "ctx._source.message = params.message",
+                Map.of("message", "x".repeat(MAX_DESCRIPTION_PARAMS_LENGTH * 10))
+            )
+        );
+
+        String description = request.getDescription();
+
+        assertThat(description, startsWith("reindex from [src] updated with Script{type=inline, lang='painless'"));
+        assertThat(description, endsWith("...} to [dest]"));
+        int paramsStart = description.indexOf("params=") + "params=".length();
+        assertThat(description.length() - paramsStart, equalTo(MAX_DESCRIPTION_PARAMS_LENGTH + "...} to [dest]".length()));
+    }
+
     /** Verifies that a non-zero {@code from} parameter is rejected when using PIT. */
     public void testFromNonZeroRejectedWhenUsingPit() {
         ReindexRequest request = new ReindexRequest();
@@ -733,8 +760,7 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         }
     }
 
-    public void testDestSliceParsesWhenFeatureFlagEnabled() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testDestSliceParses() throws IOException {
         // A destination [_slice] is a plain slice value that every reindexed document is routed to.
         ReindexRequest request = parseRequestWithDestRoutingField(SliceIndexing.FIELD_NAME, "s1");
         assertEquals("s1", request.getDestination().routing());
@@ -743,50 +769,33 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
     }
 
     public void testDestSliceCommandValueRejectedAtParse() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         // Routing-command style values are no longer accepted for a destination [_slice]; only plain slice values are.
         Exception e = expectThrows(Exception.class, () -> parseRequestWithDestRoutingField(SliceIndexing.FIELD_NAME, "=s1"));
         assertThat(e.getMessage(), containsString("[reindex] failed to parse field [dest]"));
     }
 
     public void testDestSliceAllRejectedAtParse() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        Exception e = expectThrows(
-            Exception.class,
-            () -> parseRequestWithDestRoutingField(SliceIndexing.FIELD_NAME, SliceIndexing.SLICE_ALL)
-        );
+        Exception e = expectThrows(Exception.class, () -> parseRequestWithDestRoutingField(SliceIndexing.FIELD_NAME, "_all"));
         assertThat(e.getMessage(), containsString("[reindex] failed to parse field [dest]"));
     }
 
-    public void testSourceSliceParsesWhenFeatureFlagEnabled() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testSourceSliceParses() throws IOException {
         ReindexRequest request = parseRequestWithSourceSlice("tenant-a");
         assertEquals("tenant-a", request.getSearchRequest().searchSlice());
         assertTrue(request.getSearchRequest().isRoutingFromSlice());
         assertEquals("tenant-a", request.getSearchRequest().routing());
     }
 
-    public void testSourceSliceAllParsesWhenFeatureFlagEnabled() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        ReindexRequest request = parseRequestWithSourceSlice(SliceIndexing.SLICE_ALL);
-        assertEquals(SliceIndexing.SLICE_ALL, request.getSearchRequest().searchSlice());
-        assertTrue(request.getSearchRequest().isRoutingFromSlice());
-        // [_all] leaves routing unrestricted so every slice is read.
-        assertNull(request.getSearchRequest().routing());
-    }
-
-    public void testSourceSliceRejectedWhenFeatureFlagDisabled() throws IOException {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        Exception e = expectThrows(Exception.class, () -> parseRequestWithSourceSlice("tenant-a"));
+    public void testSourceSliceInvalidValueRejectedAtParse() {
+        Exception e = expectThrows(Exception.class, () -> parseRequestWithSourceSlice("_bad"));
         Throwable root = e;
         while (root.getCause() != null) {
             root = root.getCause();
         }
-        assertThat(root.getMessage(), equalTo("request does not support [" + SliceIndexing.FIELD_NAME + "]"));
+        assertThat(root.getMessage(), containsString("invalid [_slice] value [_bad]"));
     }
 
     public void testSourceSliceRejectedWhenClusterFeatureUnsupported() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         BytesReference request;
         try (XContentBuilder b = JsonXContent.contentBuilder()) {
             b.startObject();
@@ -850,7 +859,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
     }
 
     public void testSourceSliceRejectedWhenNotAString() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         // A source [_slice] must be a plain string; a non-string value (here a number) is rejected rather than silently ignored.
         BytesReference request;
         try (XContentBuilder b = JsonXContent.contentBuilder()) {
@@ -882,7 +890,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
     }
 
     public void testDestSliceAndRoutingAreMutuallyExclusive() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         BytesReference request;
         try (XContentBuilder b = JsonXContent.contentBuilder()) {
             b.startObject();
@@ -910,7 +917,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
     }
 
     public void testDestSliceRejectedWhenClusterFeatureUnsupported() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         BytesReference request;
         try (XContentBuilder b = JsonXContent.contentBuilder()) {
             b.startObject();
@@ -937,7 +943,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
     }
 
     public void testDestSliceProvenancePreservedOnTransportSerialization() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = parseRequestWithDestRoutingField(SliceIndexing.FIELD_NAME, "s1");
 
         BytesStreamOutput out = new BytesStreamOutput();
@@ -949,38 +954,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
 
         assertEquals("s1", deserialized.getDestination().routing());
         assertTrue(deserialized.getDestination().isRoutingFromSlice());
-    }
-
-    public void testDestSliceRejectedWhenFeatureFlagDisabled() throws IOException {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        BytesReference request;
-        try (XContentBuilder b = JsonXContent.contentBuilder()) {
-            b.startObject();
-            {
-                b.startObject("source");
-                {
-                    b.field("index", "source");
-                }
-                b.endObject();
-                b.startObject("dest");
-                {
-                    b.field("index", "dest");
-                    b.field(SliceIndexing.FIELD_NAME, "s1");
-                }
-                b.endObject();
-            }
-            b.endObject();
-            request = BytesReference.bytes(b);
-        }
-        try (XContentParser p = createParser(JsonXContent.jsonXContent, request)) {
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> ReindexRequest.fromXContent(p, Predicates.never())
-            );
-            assertThat(e.getMessage(), containsString("failed to parse field"));
-            assertThat(e.getCause().getMessage(), containsString("failed to parse field"));
-            assertThat(e.getCause().getCause().getMessage(), equalTo("request does not support [" + SliceIndexing.FIELD_NAME + "]"));
-        }
     }
 
     private ReindexRequest parseRequestWithSourceIndices(Object sourceIndices) throws IOException {

@@ -16,8 +16,10 @@ import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Avg;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
@@ -198,6 +200,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvSort
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvSum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvUnion;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvZip;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.score.Decay;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.SpatialContains;
@@ -265,6 +268,7 @@ import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.function.vector.L1Norm;
 import org.elasticsearch.xpack.esql.expression.function.vector.L2Norm;
 import org.elasticsearch.xpack.esql.expression.function.vector.Magnitude;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.lang.reflect.Constructor;
@@ -280,6 +284,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
 import static org.elasticsearch.xpack.esql.core.type.DataType.CARTESIAN_POINT;
@@ -353,6 +358,10 @@ public class EsqlFunctionRegistry {
     private EsqlFunctionRegistry(boolean snapshot) {
         register(functions());
         buildDataTypesForStringLiteralConversion(functions());
+        if (EsqlPlugin.NESTED_FEATURE_FLAG.isEnabled()) {
+            register(nestedFunctions());
+            buildDataTypesForStringLiteralConversion(nestedFunctions());
+        }
         nameSurrogates();
         if (snapshot) {
             if (Build.current().isSnapshot() == false) {
@@ -648,6 +657,7 @@ public class EsqlFunctionRegistry {
                 TopSnippets.DEFINITION },
             // time-series functions
             new FunctionDefinition[] {
+                Changes.DEFINITION,
                 Rate.DEFINITION,
                 Irate.DEFINITION,
                 Idelta.DEFINITION,
@@ -675,6 +685,13 @@ public class EsqlFunctionRegistry {
                 L1Norm.DEFINITION,
                 L2Norm.DEFINITION,
                 Hamming.DEFINITION } };
+    }
+
+    /**
+     * Functions registered only when {@link EsqlPlugin#NESTED_FEATURE_FLAG} is on.
+     */
+    private static FunctionDefinition[][] nestedFunctions() {
+        return new FunctionDefinition[][] { new FunctionDefinition[] { NestedAny.DEFINITION } };
     }
 
     private static FunctionDefinition[][] snapshotFunctions() {
@@ -711,6 +728,17 @@ public class EsqlFunctionRegistry {
 
     public static boolean isSnapshotOnly(Class<? extends Function> functionClass) {
         return SNAPSHOT_FUNCTION_CLASSES.contains(functionClass);
+    }
+
+    private static final Set<String> AGGREGATE_FUNCTION_NAMES = Arrays.stream(functions())
+        .flatMap(Arrays::stream)
+        .filter(def -> AggregateFunction.class.isAssignableFrom(def.clazz()))
+        .flatMap(def -> Stream.concat(Stream.of(def.name()), def.aliases().stream()))
+        .map(EsqlFunctionRegistry::normalizeName)
+        .collect(Collectors.toUnmodifiableSet());
+
+    public static boolean isAggregateFunction(String functionName) {
+        return AGGREGATE_FUNCTION_NAMES.contains(normalizeName(functionName));
     }
 
     public static String normalizeName(String name) {

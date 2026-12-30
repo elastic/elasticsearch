@@ -92,6 +92,7 @@ public class ElasticInferenceServiceAuthorizationResponseEntityTests extends EST
     public static final String RERANK_V1_ENDPOINT_ID = ".jina-reranker-v2";
     public static final String RERANK_V1_MODEL_NAME = "jina-reranker-v2";
     public static final String EIS_RERANK_PATH = "rerank";
+    public static final String EIS_DECIDE_PATH = "decide";
 
     // document extraction
     public static final String EIS_DOCUMENT_EXTRACTION_PATH = "document_extraction";
@@ -1114,6 +1115,21 @@ public class ElasticInferenceServiceAuthorizationResponseEntityTests extends EST
                 List.of(),
                 false
             );
+            case DECISION -> new ElasticInferenceServiceAuthorizationResponseEntity.AuthorizedEndpoint(
+                id,
+                name,
+                createTaskTypeObject(EIS_DECIDE_PATH, TaskType.DECISION.toString()),
+                status,
+                null,
+                RELEASE_DATE_STRING,
+                null,
+                null,
+                new Display("Decision Connector", "Decision Creator"),
+                null,
+                fingerprintSupplier.get(),
+                List.of(),
+                false
+            );
             default -> throw new IllegalArgumentException("Unsupported task type: " + taskType);
         };
     }
@@ -1416,6 +1432,109 @@ public class ElasticInferenceServiceAuthorizationResponseEntityTests extends EST
         assertThat(capabilities.reasoning().defaultEffortLevel(), is(ReasoningEffort.MEDIUM));
         assertThat(capabilities.contextWindow().maxInputTokens(), is(1050000));
         assertThat(capabilities.contextWindow().maxOutputTokens(), is(128000));
+    }
+
+    public void testParse_ParsesRerankCapability() throws IOException {
+        var json = Strings.format("""
+            {
+              "inference_endpoints": [
+                {
+                  "id": "listwise-model",
+                  "model_name": "listwise-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "rerank" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "rerank": { "scoring": "listwise" }
+                  }
+                },
+                {
+                  "id": "pointwise-model",
+                  "model_name": "pointwise-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "rerank" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "rerank": { "scoring": "pointwise" }
+                  }
+                },
+                {
+                  "id": "future-model",
+                  "model_name": "future-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "rerank" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "rerank": { "scoring": "tournament" }
+                  }
+                }
+              ]
+            }
+            """, EIS_RERANK_PATH, EIS_RERANK_PATH, EIS_RERANK_PATH);
+
+        var response = parse(json);
+        assertThat(response.authorizedEndpoints().size(), is(3));
+
+        assertThat(
+            response.authorizedEndpoints().get(0).capabilities().rerank(),
+            is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.LISTWISE))
+        );
+        assertThat(
+            response.authorizedEndpoints().get(1).capabilities().rerank(),
+            is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.POINTWISE))
+        );
+        // A scoring this node does not know about is kept as unknown rather than dropped
+        assertThat(
+            response.authorizedEndpoints().get(2).capabilities().rerank(),
+            is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.UNKNOWN))
+        );
+    }
+
+    public void testParse_ParsesTemplatesCapability() throws IOException {
+        var json = Strings.format("""
+            {
+              "inference_endpoints": [
+                {
+                  "id": "template-required-model",
+                  "model_name": "template-required-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "chat_completion" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "templates": { "policy": "required" }
+                  }
+                },
+                {
+                  "id": "future-model",
+                  "model_name": "future-model",
+                  "task_types": { "eis": "%s", "elasticsearch": "chat_completion" },
+                  "status": "ga",
+                  "release_date": "2025-01-01",
+                  "regions": [],
+                  "capabilities": {
+                    "templates": { "policy": "optional" }
+                  }
+                }
+              ]
+            }
+            """, EIS_CHAT_PATH, EIS_CHAT_PATH);
+
+        var response = parse(json);
+        assertThat(response.authorizedEndpoints().size(), is(2));
+
+        var templateRequiredCapabilities = response.authorizedEndpoints().get(0).capabilities();
+        assertThat(
+            templateRequiredCapabilities.templates(),
+            is(new EndpointMetadata.TemplatesCapability(EndpointMetadata.TemplatePolicy.REQUIRED))
+        );
+        assertThat(templateRequiredCapabilities.reasoning(), nullValue());
+
+        // A policy this node does not know about is dropped rather than failing the response
+        assertThat(response.authorizedEndpoints().get(1).capabilities(), is(EndpointMetadata.Capabilities.EMPTY_INSTANCE));
     }
 
     public void testParse_CapabilitiesWithUnknownEffortLevel_FiltersUnknownValues() throws IOException {

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.script.field;
 
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.fielddata.ScriptDocValues;
 
 import java.io.IOException;
@@ -17,7 +18,7 @@ import java.io.IOException;
  * This interface is used to mark classes that generate
  * both {@link Field} and {@link ScriptDocValues} for use in a script.
  */
-public interface DocValuesScriptFieldFactory extends ScriptFieldFactory {
+public interface DocValuesScriptFieldFactory extends ScriptFieldFactory, BytesChargeable {
 
     /** Set the current document ID. */
     void setNextDocId(int docId) throws IOException;
@@ -28,4 +29,15 @@ public interface DocValuesScriptFieldFactory extends ScriptFieldFactory {
      * through the {@code doc} variable.
      */
     ScriptDocValues<?> toScriptDocValues();
+
+    /**
+     * The heap, in bytes, that this factory's underlying doc-values reader needs, for example a
+     * binary-block decompression buffer. The script lookup reserves it on the request circuit breaker
+     * while the reader is live. The default is {@code 0}; factories backed by a buffering binary
+     * doc-values reader override it.
+     */
+    @Override
+    default long bytesToCharge() {
+        return 0L;
+    }
 }

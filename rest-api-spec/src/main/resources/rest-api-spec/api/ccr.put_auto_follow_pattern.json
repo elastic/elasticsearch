@@ -1,7 +1,7 @@
 {
   "ccr.put_auto_follow_pattern": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-put-auto-follow-pattern",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-put-auto-follow-pattern",
       "description": "Create or update auto-follow patterns"
     },
     "stability": "stable",

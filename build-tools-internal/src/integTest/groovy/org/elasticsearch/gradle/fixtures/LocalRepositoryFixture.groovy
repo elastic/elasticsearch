@@ -10,9 +10,14 @@
 package org.elasticsearch.gradle.fixtures
 
 import net.bytebuddy.ByteBuddy
+import net.bytebuddy.description.annotation.AnnotationDescription
 import net.bytebuddy.dynamic.DynamicType
 import org.junit.rules.ExternalResource
 import org.junit.rules.TemporaryFolder
+
+import java.lang.annotation.Inherited
+import java.lang.annotation.Retention
+import java.lang.annotation.RetentionPolicy
 
 class LocalRepositoryFixture extends ExternalResource {
 
@@ -35,11 +40,7 @@ class LocalRepositoryFixture extends ExternalResource {
     }
 
     void generateJar(String group, String module, String version, String... clazzNames) {
-        def baseGroupFolderPath = group.replace('.', '/')
-        def targetFolder = new File(repoDir, "${baseGroupFolderPath}/$module/$version")
-        targetFolder.mkdirs()
-
-        def jarFile = new File(targetFolder, "${module}-${version}.jar")
+        def jarFile = jarFile(group, module, version)
         if (clazzNames.size() == 0) {
             jarFile.write("blubb")
         } else {
@@ -55,6 +56,31 @@ class LocalRepositoryFixture extends ExternalResource {
             }
         }
 
+    }
+
+    /**
+     * Adds runtime annotations, which are inherited, to a jar that was generated with {@link #generateJar}. They are named like the
+     * binary name of a nested annotation, such as {@code org.acme.Outer$Annotation}, which is also what the test classes refer to them by,
+     * as the generated outer class is empty.
+     */
+    void generateInheritedAnnotations(String group, String module, String version, String... annotationNames) {
+        def jarFile = jarFile(group, module, version)
+        annotationNames.each { annotationName ->
+            new ByteBuddy().makeAnnotation()
+                .name(annotationName)
+                .annotateType(
+                    AnnotationDescription.Builder.ofType(Retention).define("value", RetentionPolicy.RUNTIME).build(),
+                    AnnotationDescription.Builder.ofType(Inherited).build()
+                )
+                .make()
+                .inject(jarFile)
+        }
+    }
+
+    private File jarFile(String group, String module, String version) {
+        def targetFolder = new File(repoDir, "${group.replace('.', '/')}/$module/$version")
+        targetFolder.mkdirs()
+        new File(targetFolder, "${module}-${version}.jar")
     }
 
     void configureBuild(File buildFile) {

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170550
+summary: Fix CSV cap drain re-reading a consumed quote or escape
+type: bug

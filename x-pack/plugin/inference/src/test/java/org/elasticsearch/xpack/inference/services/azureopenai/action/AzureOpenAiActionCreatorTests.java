@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.azureopenai.action;
 
-import org.apache.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
@@ -22,7 +22,6 @@ import org.elasticsearch.test.http.MockRequest;
 import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.inference.results.CompletionResults;
 import org.elasticsearch.xpack.inference.InputTypeTests;
 import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
@@ -640,10 +639,11 @@ public class AzureOpenAiActionCreatorTests extends ESTestCase {
     private void validateCompletionRequestMapWithUser(Map<String, Object> requestMap, List<String> input, @Nullable String user) {
         assertThat("input for completions can only be of size 1", input.size(), equalTo(1));
 
-        var expectedSize = user == null ? 2 : 3;
+        var expectedSize = user == null ? 1 : 2;
 
         assertThat(requestMap.size(), is(expectedSize));
         assertThat(getContentOfMessageInRequestMap(requestMap), is(input.get(0)));
+        assertFalse(requestMap.containsKey("n"));
 
         if (user != null) {
             assertThat(requestMap.get("user"), is(user));
@@ -657,7 +657,7 @@ public class AzureOpenAiActionCreatorTests extends ESTestCase {
 
     private void validateRequestWithApiKey(MockRequest request, String apiKey) {
         assertNull(request.getUri().getQuery());
-        assertThat(request.getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+        assertThat(request.getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
         assertThat(request.getHeader(AzureOpenAiUtils.API_KEY_HEADER), equalTo(apiKey));
     }
 }

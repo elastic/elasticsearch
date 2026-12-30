@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.logical;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.capabilities.Unresolvable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
@@ -127,7 +128,8 @@ public class UnresolvedMetadata extends UnaryPlan implements Unresolvable {
     @Override
     public void nodeString(StringBuilder sb, NodeStringFormat format, NodeStringMapper mapper) {
         sb.append(nodeName()).append("[");
-        sb.append(metadataFields.stream().map(NamedExpression::name).collect(Collectors.joining(",")));
+        // The parser hands the names over unresolved, and an unresolved name() throws.
+        sb.append(metadataFields.stream().map(MetadataAttribute::metadataName).collect(Collectors.joining(",")));
         sb.append("]");
     }
 }

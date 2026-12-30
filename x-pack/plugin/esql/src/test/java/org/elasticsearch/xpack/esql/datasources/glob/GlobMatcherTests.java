@@ -8,6 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources.glob;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+
+import java.util.List;
 
 public class GlobMatcherTests extends ESTestCase {
 
@@ -212,6 +215,97 @@ public class GlobMatcherTests extends ESTestCase {
         for (int i = 0; i < 3; i++) {
             assertTrue(m.matches("a/b/c/z.csv"));
             assertFalse(m.matches("a/b/c/y.csv"));
+        }
+    }
+
+    /**
+     * A directory is worth descending into when the pattern matches it at its own depth, and is not when it does
+     * not. This is what keeps the prefix fan-out's cost a property of the glob: a sibling partition folder the
+     * pattern excludes holds nothing addressable at any depth, so it earns no request.
+     */
+    public void testCouldContainMatchAtTheDirectorysOwnDepth() {
+        GlobMatcher m = new GlobMatcher("date=2024-01-0*/*.csv");
+        assertTrue(m.couldContainMatch("date=2024-01-05"));
+        assertFalse("a sibling the first segment excludes is unreachable however deep it goes", m.couldContainMatch("date=2023-07-01"));
+        // The pattern is exhausted but the directory goes deeper, so no key under it is addressable.
+        assertFalse(m.couldContainMatch("date=2024-01-05/hour=03"));
+        // The root itself always could: it is the prefix every match sits under.
+        assertTrue(m.couldContainMatch(""));
+    }
+
+    /** A globstar makes every remaining depth possible, so nothing below one may be skipped. */
+    public void testCouldContainMatchIsTrueUnderAGlobstar() {
+        GlobMatcher m = new GlobMatcher("**/*.parquet");
+        assertTrue(m.couldContainMatch("anything"));
+        assertTrue(m.couldContainMatch("a/b/c/d"));
+    }
+
+    /**
+     * The predicate permits looking, it does not promise a match: a folder whose name matches the first segment
+     * holds nothing the pattern matches unless a file inside it matches the last. Pruning on anything stronger
+     * would drop files rather than requests.
+     */
+    public void testCouldContainMatchIsNotAPromiseOfAMatch() {
+        GlobMatcher m = new GlobMatcher("date=2024-01-0*/*.csv");
+        assertTrue(m.couldContainMatch("date=2024-01-09"));
+        assertFalse(m.matches("date=2024-01-09/part.parquet"));
+    }
+
+    public void testEnumeratesMultiplePrefixes() {
+        assertFalse(new GlobMatcher("**/*.csv").enumeratesMultiplePrefixes());
+        assertFalse(new GlobMatcher("year=*/*.csv").enumeratesMultiplePrefixes());
+        assertFalse(new GlobMatcher("*.csv").enumeratesMultiplePrefixes());
+        assertFalse(new GlobMatcher("{a}/" + "**/*.csv").enumeratesMultiplePrefixes());
+        assertTrue(new GlobMatcher("{a,b}/" + "**/*.csv").enumeratesMultiplePrefixes());
+        assertTrue(new GlobMatcher("{a,b}/*.csv").enumeratesMultiplePrefixes());
+        assertTrue(new GlobMatcher("{a,b}.csv").enumeratesMultiplePrefixes());
+    }
+
+    public void testLiteralPrefixAtDepth() {
+        GlobMatcher oneStar = new GlobMatcher("*/01[0-1]*.csv");
+        assertEquals("", oneStar.literalPrefixAtDepth(0));
+        assertEquals("01", oneStar.literalPrefixAtDepth(1));
+        assertEquals("", oneStar.literalPrefixAtDepth(2));
+        assertEquals("", oneStar.literalPrefixAtDepth(-1));
+
+        GlobMatcher twoStars = new GlobMatcher("*/sub_*/01*.csv");
+        assertEquals("", twoStars.literalPrefixAtDepth(0));
+        assertEquals("sub_", twoStars.literalPrefixAtDepth(1));
+        assertEquals("01", twoStars.literalPrefixAtDepth(2));
+
+        String preGlobstar = "*/sub_*/**" + "/x.csv";
+        GlobMatcher preGlobstarMatcher = new GlobMatcher(preGlobstar);
+        assertEquals("sub_", preGlobstarMatcher.literalPrefixAtDepth(1));
+        assertEquals("", preGlobstarMatcher.literalPrefixAtDepth(2));
+        assertEquals("", preGlobstarMatcher.literalPrefixAtDepth(3));
+
+        String leadingGlobstar = "**" + "/01*.csv";
+        assertEquals("", new GlobMatcher(leadingGlobstar).literalPrefixAtDepth(0));
+        assertEquals("", new GlobMatcher(leadingGlobstar).literalPrefixAtDepth(1));
+
+        String midGlobstar = "*/**" + "/01*.csv";
+        assertEquals("", new GlobMatcher(midGlobstar).literalPrefixAtDepth(1));
+        assertEquals("", new GlobMatcher(midGlobstar).literalPrefixAtDepth(2));
+
+        assertEquals("a", new GlobMatcher("*/a{b,c}.csv").literalPrefixAtDepth(1));
+        assertEquals("", new GlobMatcher("*/{a,b}.csv").literalPrefixAtDepth(1));
+        assertEquals("exact.csv", new GlobMatcher("*/exact.csv").literalPrefixAtDepth(1));
+        assertEquals("a\\b", new GlobMatcher("*/a\\b*.csv").literalPrefixAtDepth(1));
+
+        GlobMatcher emptySegMatcher = new GlobMatcher("*/*/zone_*/prefix_2026_*.csv");
+        String zoneAPrefix = emptySegMatcher.literalPrefixForDirectory("region//zone_a");
+        assertEquals("prefix_2026_", zoneAPrefix);
+        assertSame(zoneAPrefix, emptySegMatcher.literalPrefixForDirectory("region//zone_b"));
+        assertEquals("zone_", emptySegMatcher.literalPrefixForDirectory("region/"));
+        assertEquals("", emptySegMatcher.literalPrefixForDirectory(""));
+        assertEquals("", emptySegMatcher.literalPrefixAtDepth(0));
+    }
+
+    public void testLiteralPrefixAtDepthMatchesStoragePathLiteralNamePrefix() {
+        for (String glob : List.of("01*.csv", "a\\b*.csv", "{a,b}.csv", "pre_?x.csv", "a[0-9]*.csv")) {
+            StoragePath path = StoragePath.of("s3://bucket/data/part=1/" + glob);
+            GlobMatcher matcher = new GlobMatcher("*/" + glob);
+            assertEquals(glob, path.literalNamePrefix(), matcher.literalPrefixAtDepth(1));
         }
     }
 }

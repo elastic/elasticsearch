@@ -59,6 +59,7 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettingProvider;
 import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperService;
@@ -199,6 +200,16 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         int x = target / source;
         assert source < target : source + " >= " + target;
         return source * x == target;
+    }
+
+    public void testResizeCannotChangeSortExpression() {
+        ClusterState state = createClusterState("source", 2, 0, Settings.builder().put("index.blocks.write", true).build());
+        Settings targetSettings = Settings.builder().put("index.number_of_shards", 1).put("index.sort", "field1 DESC").build();
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> validateShrinkIndex(state, "source", "target", targetSettings)
+        );
+        assertEquals("can't change setting [index.sort] during resize", e.getMessage());
     }
 
     public void testValidateShrinkIndex() {
@@ -897,6 +908,134 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         assertThat(aggregatedIndexSettings.get("request_setting"), equalTo("value2"));
     }
 
+    public void testAggregateSettingsKeepsSortExpression() {
+        IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> builder.settings(Settings.builder().put("a", "b")));
+        ProjectMetadata projectMetadata = ProjectMetadata.builder(projectId).templates(Map.of("template_1", templateMetadata)).build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(projectMetadata).build();
+        request.settings(Settings.builder().put("index.sort", "field1 DESC, field2").build());
+
+        Settings aggregatedIndexSettings = aggregateIndexSettings(
+            clusterState,
+            request,
+            templateMetadata.settings(),
+            null,
+            null,
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            Collections.emptySet()
+        );
+
+        assertThat(aggregatedIndexSettings.get("index.sort"), equalTo("field1 DESC, field2"));
+        assertThat(IndexSortConfig.INDEX_SORT_FIELD_SETTING.exists(aggregatedIndexSettings), equalTo(false));
+    }
+
+    private Settings aggregateIgnoreDynamicBeyondLimit(Settings templateSettings, Settings requestSettings) {
+        IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> builder.settings(templateSettings));
+        ProjectMetadata projectMetadata = ProjectMetadata.builder(projectId).templates(Map.of("template_1", templateMetadata)).build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(projectMetadata).build();
+        request.settings(requestSettings);
+        return aggregateIndexSettings(
+            clusterState,
+            request,
+            templateMetadata.settings(),
+            null,
+            null,
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            Collections.emptySet()
+        );
+    }
+
+    public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromTemplateSilently() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.builder().put(key, true).put(IndexSettings.MODE.getKey(), randomFrom("columnar", "logsdb_columnar")).build(),
+            Settings.EMPTY
+        );
+        assertFalse(aggregated.hasValue(key));
+        assertFalse(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.get(aggregated));
+    }
+
+    public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromRequestWithWarning() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.EMPTY,
+            Settings.builder().put(key, true).put(IndexSettings.MODE.getKey(), randomFrom("columnar", "logsdb_columnar")).build()
+        );
+        assertFalse(aggregated.hasValue(key));
+        assertWarnings(
+            "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because fields beyond "
+                + "the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
+        );
+    }
+
+    public void testAggregateSettingsKeepsIgnoreDynamicBeyondLimitFalseInColumnarMode() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.EMPTY,
+            Settings.builder().put(key, false).put(IndexSettings.MODE.getKey(), "columnar").build()
+        );
+        assertThat(aggregated.get(key), equalTo("false"));
+    }
+
+    public void testAggregateSettingsKeepsIgnoreDynamicBeyondLimitOutsideStrictColumnarModes() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.builder().put(key, true).build(),
+            Settings.builder().put(IndexSettings.MODE.getKey(), "logsdb").build()
+        );
+        assertThat(aggregated.get(key), equalTo("true"));
+    }
+
+    public void testAggregateSettingsKeepsIgnoreDynamicBeyondLimitOnOldColumnarIndices() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.builder().put(key, true).build(),
+            Settings.builder()
+                .put(IndexSettings.MODE.getKey(), "columnar")
+                .put(IndexMetadata.SETTING_INDEX_VERSION_CREATED.getKey(), oldVersion)
+                .build()
+        );
+        assertThat(aggregated.get(key), equalTo("true"));
+    }
+
+    public void testResizeKeepsIgnoreDynamicBeyondLimitOfOldColumnarSourceIndex() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        request.resizeType(ResizeType.CLONE);
+        request.copySettings(true);
+        request.recoverFrom(new Index("sourceIndex", UUID.randomUUID().toString()));
+        ClusterState clusterState = createClusterState(
+            "sourceIndex",
+            1,
+            0,
+            Settings.builder()
+                .put("index.blocks.write", true)
+                .put(IndexSettings.MODE.getKey(), "columnar")
+                .put(IndexMetadata.SETTING_VERSION_CREATED, oldVersion)
+                .put(key, true)
+                .build()
+        );
+
+        Settings aggregated = aggregateIndexSettings(
+            clusterState,
+            request,
+            Settings.EMPTY,
+            List.of(),
+            clusterState.metadata().getProject(projectId).index("sourceIndex"),
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            Collections.emptySet()
+        );
+
+        assertThat(IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(aggregated), equalTo(oldVersion));
+        assertThat(aggregated.get(key), equalTo("true"));
+    }
+
     public void testAggregateSettingsProviderOverrulesSettingsFromRequest() {
         IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> {
             builder.settings(Settings.builder().put("template_setting", "value1"));
@@ -929,6 +1068,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                     Settings.Builder additionalSettings
                 ) {
                     additionalSettings.put("request_setting", "overrule_value").put("other_setting", "other_value");
+                }
+
+                @Override
+                public Set<String> affectedSettings() {
+                    return Set.of("request_setting", "other_setting");
                 }
 
                 @Override
@@ -985,6 +1129,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                 }
 
                 @Override
+                public Set<String> affectedSettings() {
+                    return Set.of(ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.getKey());
+                }
+
+                @Override
                 public boolean overrulesTemplateAndRequestSettings() {
                     return true;
                 }
@@ -1030,6 +1179,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                 }
 
                 @Override
+                public Set<String> affectedSettings() {
+                    return Set.of("request_setting", "other_setting");
+                }
+
+                @Override
                 public boolean overrulesTemplateAndRequestSettings() {
                     return true;
                 }
@@ -1072,6 +1226,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                     Settings.Builder additionalSettings
                 ) {
                     additionalSettings.put("template_setting", "overrule_value").put("other_setting", "other_value");
+                }
+
+                @Override
+                public Set<String> affectedSettings() {
+                    return Set.of("template_setting", "other_setting");
                 }
 
                 @Override
@@ -1121,6 +1280,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                 }
 
                 @Override
+                public Set<String> affectedSettings() {
+                    return Set.of("template_setting", "other_setting");
+                }
+
+                @Override
                 public boolean overrulesTemplateAndRequestSettings() {
                     return true;
                 }
@@ -1130,6 +1294,64 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         assertThat(aggregatedIndexSettings.get("template_setting"), equalTo("overrule_value"));
         assertThat(aggregatedIndexSettings.get("request_setting"), equalTo("value2"));
         assertThat(aggregatedIndexSettings.get("other_setting"), equalTo("other_value"));
+    }
+
+    /**
+     * A {@code null} in the request cancels the value of a non-overruling provider and also takes precedence over a value from the
+     * template, so the setting is resolved to its default value.
+     */
+    public void testAggregateSettingsRequestNullCancelsProviderAndTemplateValue() {
+        IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> {
+            builder.settings(Settings.builder().put("nullified_setting", "template_value").put("other_template_setting", "value"));
+        });
+        ProjectMetadata projectMetadata = ProjectMetadata.builder(projectId).templates(Map.of("template_1", templateMetadata)).build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(projectMetadata).build();
+        request.settings(Settings.builder().putNull("nullified_setting").build());
+
+        Settings aggregatedIndexSettings = aggregateIndexSettings(
+            clusterState,
+            request,
+            templateMetadata.settings(),
+            null,
+            null,
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            IndexSettingProviders.of(
+                Set.of("nullified_setting", "other_provided_setting"),
+                additionalSettings -> additionalSettings.put("nullified_setting", "provided_value").put("other_provided_setting", "value")
+            ).getIndexSettingProviders()
+        );
+
+        assertThat(aggregatedIndexSettings.get("nullified_setting"), nullValue());
+        assertThat(aggregatedIndexSettings.get("other_template_setting"), equalTo("value"));
+        assertThat(aggregatedIndexSettings.get("other_provided_setting"), equalTo("value"));
+    }
+
+    public void testAggregateSettingsTemplateNullCancelsProviderValue() {
+        IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> {
+            builder.settings(Settings.builder().putNull("nullified_setting"));
+        });
+        ProjectMetadata projectMetadata = ProjectMetadata.builder(projectId).templates(Map.of("template_1", templateMetadata)).build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(projectMetadata).build();
+
+        Settings aggregatedIndexSettings = aggregateIndexSettings(
+            clusterState,
+            request,
+            templateMetadata.settings(),
+            null,
+            null,
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            IndexSettingProviders.of(
+                Set.of("nullified_setting", "other_provided_setting"),
+                additionalSettings -> additionalSettings.put("nullified_setting", "provided_value").put("other_provided_setting", "value")
+            ).getIndexSettingProviders()
+        );
+
+        assertThat(aggregatedIndexSettings.get("nullified_setting"), nullValue());
+        assertThat(aggregatedIndexSettings.get("other_provided_setting"), equalTo("value"));
     }
 
     public void testInvalidAliasName() {
@@ -2248,6 +2470,7 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                 EmptySystemIndices.INSTANCE,
                 true,
                 IndexSettingProviders.of(
+                    Set.of(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.getKey()),
                     (additionalSettings) -> additionalSettings.put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.getKey(), "private_setting")
                 )
             );
@@ -2321,6 +2544,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                     ) {
                         captured[0] = registryInstalledTemplate;
                     }
+
+                    @Override
+                    public Set<String> affectedSettings() {
+                        return Set.of();
+                    }
                 }))
             );
 
@@ -2378,6 +2606,11 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
                         Settings.Builder additionalSettings
                     ) {
                         captured[0] = registryInstalledTemplate;
+                    }
+
+                    @Override
+                    public Set<String> affectedSettings() {
+                        return Set.of();
                     }
                 }))
             );

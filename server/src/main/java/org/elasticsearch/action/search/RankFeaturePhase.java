@@ -95,6 +95,7 @@ public class RankFeaturePhase extends SearchPhase {
     }
 
     void innerRun(RankFeaturePhaseRankCoordinatorContext rankFeaturePhaseRankCoordinatorContext) throws Exception {
+        context.getTask().attributeCoordinatorLoad();
         // if the RankBuilder specifies a QueryPhaseCoordinatorContext, it will be called as part of the reduce call
         // to operate on the first `rank_window_size * num_shards` results and merge them appropriately.
         SearchPhaseController.ReducedQueryPhase reducedQueryPhase = queryPhaseResults.reduce();
@@ -151,9 +152,11 @@ public class RankFeaturePhase extends SearchPhase {
             @Override
             public void onFailure(Exception e) {
                 try {
-                    logger.debug(() -> "[" + contextId + "] Failed to execute rank phase", e);
-                    progressListener.notifyRankFeatureFailure(shardIndex, shardTarget, e);
-                    rankRequestCounter.onFailure(shardIndex, shardTarget, e);
+                    if (context.failedOnCoordinatorTrip() == false) {
+                        logger.debug(() -> "[" + contextId + "] Failed to execute rank phase", e);
+                        progressListener.notifyRankFeatureFailure(shardIndex, shardTarget, e);
+                        rankRequestCounter.onFailure(shardIndex, shardTarget, e);
+                    }
                 } finally {
                     releaseIrrelevantSearchContext(queryResult, context);
                 }
@@ -180,6 +183,7 @@ public class RankFeaturePhase extends SearchPhase {
                     entry
                 ),
                 context.getTask(),
+                context.newShardResponseReservation(NAME, ShardResponseReservation.BREAKER_LABEL),
                 listener,
                 context::trackPhaseResultBytesRead,
                 context::trackPhaseRequestBytesWritten
@@ -195,6 +199,7 @@ public class RankFeaturePhase extends SearchPhase {
             new ActionListener<>() {
                 @Override
                 public void onResponse(RankFeatureDoc[] docsWithUpdatedScores) {
+                    context.getTask().attributeCoordinatorLoad();
                     RankDoc[] topResults = rankFeaturePhaseRankCoordinatorContext.rankAndPaginate(docsWithUpdatedScores, true);
                     SearchPhaseController.ReducedQueryPhase reducedRankFeaturePhase = newReducedQueryPhaseResults(
                         reducedQueryPhase,
@@ -206,9 +211,9 @@ public class RankFeaturePhase extends SearchPhase {
                 @Override
                 public void onFailure(Exception e) {
                     if (rankFeaturePhaseRankCoordinatorContext.failuresAllowed()) {
-                        // TODO: handle the exception somewhere
-                        // don't want to log the entire stack trace, it's not helpful here
+                        // the failure is reported to the client in the search response, so the log only needs the summary
                         logger.warn("Exception computing updated ranks, continuing with existing ranks: {}", e.toString());
+                        context.addPhaseFailure(NAME, e);
                         // use the existing score docs as-is
                         // downstream things expect every doc to have a score, so we need to infer a score here
                         // if the doc doesn't otherwise have one. We can use the rank to infer a possible score instead (1/rank).

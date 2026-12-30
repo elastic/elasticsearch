@@ -104,12 +104,12 @@ public class GeoShapeScriptFieldTypeTests extends AbstractNonTextScriptFieldType
         try (Directory directory = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
             addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"LINESTRING(0.0 0.0, 1.0 1.0)\" }"))));
             addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"LINESTRING(45.0 45.0, 3.0 3.0)\" }"))));
-            List<Object> results = new ArrayList<>();
+            List<Object> results = Collections.synchronizedList(new ArrayList<>());
             try (DirectoryReader reader = iw.getReader()) {
                 IndexSearcher searcher = newSearcher(reader);
                 GeoShapeScriptFieldType ft = build("fromWKT", Map.of(), OnScriptError.FAIL);
                 GeoShapeScriptFieldData ifd = ft.fielddataBuilder(mockFielddataContext()).build(null, null);
-                searcher.search(Queries.ALL_DOCS_INSTANCE, new Collector() {
+                searcher.search(Queries.ALL_DOCS_INSTANCE, collectorManager(() -> new Collector() {
                     @Override
                     public ScoreMode scoreMode() {
                         return ScoreMode.COMPLETE_NO_SCORES;
@@ -130,8 +130,51 @@ public class GeoShapeScriptFieldTypeTests extends AbstractNonTextScriptFieldType
                             }
                         };
                     }
-                });
+                }));
                 assertEquals(2, results.size());
+            }
+        }
+    }
+
+    /**
+     * A runtime value that is an empty geometry has no triangles to encode, so like an empty indexed value it has no value.
+     */
+    public void testDocValuesOfEmptyGeometry() throws IOException {
+        try (Directory directory = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"LINESTRING(0.0 0.0, 1.0 1.0)\" }"))));
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY)\" }"))));
+            addDocument(
+                iw,
+                List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY, MULTIPOINT EMPTY)\" }")))
+            );
+            List<Object> results = Collections.synchronizedList(new ArrayList<>());
+            try (DirectoryReader reader = iw.getReader()) {
+                IndexSearcher searcher = newSearcher(reader);
+                GeoShapeScriptFieldType ft = build("fromWKT", Map.of(), OnScriptError.FAIL);
+                GeoShapeScriptFieldData ifd = ft.fielddataBuilder(mockFielddataContext()).build(null, null);
+                searcher.search(Queries.ALL_DOCS_INSTANCE, collectorManager(() -> new Collector() {
+                    @Override
+                    public ScoreMode scoreMode() {
+                        return ScoreMode.COMPLETE_NO_SCORES;
+                    }
+
+                    @Override
+                    public LeafCollector getLeafCollector(LeafReaderContext context) {
+                        GeoShapeValues dv = ifd.load(context).getShapeValues();
+                        return new LeafCollector() {
+                            @Override
+                            public void setScorer(Scorable scorer) {}
+
+                            @Override
+                            public void collect(int doc) throws IOException {
+                                if (dv.advanceExact(doc)) {
+                                    results.add(dv.value());
+                                }
+                            }
+                        };
+                    }
+                }));
+                assertEquals(1, results.size());
             }
         }
     }
@@ -233,6 +276,24 @@ public class GeoShapeScriptFieldTypeTests extends AbstractNonTextScriptFieldType
             try (DirectoryReader reader = iw.getReader()) {
                 IndexSearcher searcher = newSearcher(reader);
                 assertThat(searcher.count(simpleMappedFieldType().existsQuery(mockContext())), equalTo(2));
+            }
+        }
+    }
+
+    /**
+     * A runtime value that is an empty geometry has no value, so like an empty indexed value it does not exist.
+     */
+    public void testExistsQueryOfEmptyGeometry() throws IOException {
+        try (Directory directory = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"LINESTRING(0.0 0.0, 1.0 1.0)\" }"))));
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY)\" }"))));
+            addDocument(
+                iw,
+                List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY, MULTIPOINT EMPTY)\" }")))
+            );
+            try (DirectoryReader reader = iw.getReader()) {
+                IndexSearcher searcher = newSearcher(reader);
+                assertThat(searcher.count(simpleMappedFieldType().existsQuery(mockContext())), equalTo(1));
             }
         }
     }

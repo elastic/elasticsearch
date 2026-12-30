@@ -90,6 +90,7 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         final String targetField = randomDeniedField();
         final boolean grantOnly = randomBoolean();
 
+        logger.info("--> FLS target field [{}] policy [{}]", targetField, grantOnly ? "grant-only" : "except");
         final String encoded = createFieldLevelSecurityApiKey(targetField, grantOnly);
 
         final SearchSourceBuilder search = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).size(numberOfDocuments);
@@ -107,7 +108,8 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
     /**
      * Picks a concrete field to deny. Prefers the mapping template's leaf paths (precise, dotted), skipping types whose {@code _source}
      * form the standard index cannot filter identically to logsdb (see {@link #DENY_INCOMPATIBLE_FIELD_TYPES}), but the challenge
-     * framework sometimes uses a fully dynamic mapping with no predefined fields, so it falls back to a top-level field from a document.
+     * framework sometimes uses a fully dynamic mapping with no predefined fields, so it falls back to a top-level field from a document,
+     * applying the same type exclusion.
      * <p>
      * It denies only explicitly-mapped fields. A dynamically-mapped text field has a keyword multi-field that FLS restricts when only the
      * parent is granted, so the granted field reconstructs to null on logsdb and diverges from the standard index. This is a known gap.
@@ -120,6 +122,7 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         for (final Map.Entry<String, String> field : dataGenerationHelper.getTemplateFieldTypes().entrySet()) {
             if ("@timestamp".equals(field.getKey()) == false
                 && DENY_INCOMPATIBLE_FIELD_TYPES.contains(field.getValue()) == false
+                && isLiteralFieldName(field.getKey())
                 && explicitFields.containsKey(field.getKey())) {
                 templateFields.add(field.getKey());
             }
@@ -136,13 +139,27 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         final List<String> fields = new ArrayList<>();
         for (final Map<String, Object> source : getSources(response)) {
             for (final String key : source.keySet()) {
-                if ("@timestamp".equals(key) == false && fields.contains(key) == false && explicitFields.containsKey(key)) {
+                final Map<String, Object> mapping = explicitFields.get(key);
+                if ("@timestamp".equals(key) == false
+                    && fields.contains(key) == false
+                    && isLiteralFieldName(key)
+                    && mapping != null
+                    && DENY_INCOMPATIBLE_FIELD_TYPES.contains(mapping.get("type")) == false) {
                     fields.add(key);
                 }
             }
         }
-        assertFalse("expected at least one explicitly-mapped non-timestamp field in the indexed documents", fields.isEmpty());
+        assertFalse("expected at least one explicitly-mapped, compatible non-timestamp field in the indexed documents", fields.isEmpty());
         return randomFrom(fields);
+    }
+
+    /**
+     * Mirrors {@code Automatons.isLiteralPattern} in x-pack core: FLS reads {@code *}, {@code ?}, backslash and a leading
+     * {@code /} as pattern syntax. It is copied because x-pack core is not on this source set's classpath; keep it in sync
+     * with that method.
+     */
+    private static boolean isLiteralFieldName(final String field) {
+        return field.startsWith("/") == false && field.indexOf('*') == -1 && field.indexOf('?') == -1 && field.indexOf('\\') == -1;
     }
 
     private String createFieldLevelSecurityApiKey(final String targetField, final boolean grantOnly) throws IOException {

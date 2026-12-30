@@ -22,6 +22,7 @@ import org.hamcrest.Matchers;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.SocketException;
@@ -118,9 +119,41 @@ public class StorageObjectAbortChainTests extends ESTestCase {
             assertArrayEquals(original, stream.readAllBytes());
         }
 
-        assertEquals("abortStream must be invoked exactly once", 1, tracking.abortCalls.get());
-        assertTrue("a fully decoded body must reach end-of-body before the abort", tracking.endOfBodyReadBeforeAbort.get());
+        assertEquals("a fully decoded body must not drop the connection", 0, tracking.abortCalls.get());
+        assertTrue("a fully decoded body must reach end-of-body before close", tracking.endOfBodyReadBeforeAbort.get());
         assertEquals(compressed.length, tracking.bytesConsumed.get());
+    }
+
+    /**
+     * Multi-member gzip through the production read chain over a raw body that reports {@code available() == 0} and
+     * whose reads stop at every member boundary, like a network body with an empty socket buffer. The JDK gzip
+     * decoder stopped after the first member here (elastic/esql-planning#2121).
+     */
+    public void testMultiMemberGzipThroughDecoratorChainOverStreamReportingNothingAvailable() throws IOException {
+        int members = between(2, 20);
+        ByteArrayOutputStream original = new ByteArrayOutputStream();
+        ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+        int[] boundaries = new int[members];
+        for (int i = 0; i < members; i++) {
+            StringBuilder csv = new StringBuilder();
+            for (int row = between(1, 5_000); row > 0; row--) {
+                csv.append("id_").append(i).append(",name_").append(row).append("\n");
+            }
+            byte[] member = csv.toString().getBytes(StandardCharsets.UTF_8);
+            original.writeBytes(member);
+            compressed.writeBytes(gzip(member));
+            boundaries[i] = compressed.size();
+        }
+
+        NoAvailableAtBoundariesStorageObject raw = new NoAvailableAtBoundariesStorageObject(compressed.toByteArray(), boundaries);
+        StorageObject chain = readChain(new RetryableStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter()), retryPolicy()));
+
+        try (InputStream stream = chain.newStream()) {
+            assertArrayEquals(original.toByteArray(), stream.readAllBytes());
+        }
+
+        assertEquals("abortStream must be invoked exactly once", 1, raw.abortCalls.get());
+        assertTrue("a fully decoded body must reach end-of-body before the abort", raw.endOfBodyBeforeAbort.get());
     }
 
     /**
@@ -141,16 +174,21 @@ public class StorageObjectAbortChainTests extends ESTestCase {
 
         InputStream stream = chain.newStream();
         assertArrayEquals(original, stream.readAllBytes());
-        // On JDK 23 to 26 GZIPInputStream probes for a next member while decoding, so that probe (not the release)
-        // hits the reset and the retry layer resumes during the read itself. Only what close() adds is the release's.
+        // The gzip decoder reads its input to -1 itself, so it hits the reset and the retry layer resumes during the
+        // read. Resume abortStream-discards the reset GET; only what close() adds is the release's.
+        // abortCalls counts abortStream only, not close(), so drain-close of the failed GET stays 0.
+        assertTrue("gzip decoder must hit the end-of-body reset during read", raw.endOfBodyFaulted.get());
+        assertEquals("resume during read must open a second GET", 2, raw.opens.get());
+        assertEquals("resume must abortStream-discard the failed GET, not drain-close it", 1, raw.abortCalls.get());
         int opensBeforeClose = raw.opens.get();
         long retriesBeforeClose = retryable.metrics().retryCount();
+        int abortsBeforeClose = raw.abortCalls.get();
         stream.close();
 
         assertTrue("the end-of-body read must have hit the reset", raw.endOfBodyFaulted.get());
         assertEquals("a fault on the end-of-body read must not re-open the object", opensBeforeClose, raw.opens.get());
         assertEquals("a fault on the end-of-body read must not count a retry", retriesBeforeClose, retryable.metrics().retryCount());
-        assertEquals("abortStream must be invoked exactly once", 1, raw.abortCalls.get());
+        assertEquals("teardown must abort the current GET exactly once", abortsBeforeClose + 1, raw.abortCalls.get());
     }
 
     /**
@@ -237,14 +275,15 @@ public class StorageObjectAbortChainTests extends ESTestCase {
     /**
      * Regression guard for {@link ParallelParsingCoordinator#computeSegments}: in-file parallel parsing probes
      * record boundaries through the same decorator chain used for uncompressed object-store reads. This fixture's
-     * rows are short, so a probe leaves nearly all of its window untransferred, which is more than
-     * {@link RecordBoundaryProbe#MAX_DRAIN_BYTES}: every probe aborts rather than draining, and the abort must
-     * reach the raw object through the chain.
+     * rows are wider than {@code MAX_DRAIN_BYTES} (128 KiB), so geometric probe growth widens past the drain
+     * threshold and leaves more than {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} untransferred: the final probe
+     * aborts rather than draining, and the abort must reach the raw object through the chain.
      */
     public void testComputeSegmentsAbortPropagatesThroughDecoratorChainWithoutDrain() throws IOException {
         StringBuilder csv = new StringBuilder("id,name\n");
-        for (int i = 0; i < 200_000; i++) {
-            csv.append(i).append(",value_").append(i).append('\n');
+        String wideValue = "v".repeat(280 * 1024);
+        for (int i = 0; i < 20; i++) {
+            csv.append(i).append(',').append(wideValue).append('\n');
         }
         byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
         long fileLength = payload.length;
@@ -269,7 +308,8 @@ public class StorageObjectAbortChainTests extends ESTestCase {
             Matchers.greaterThan(RecordBoundaryProbe.MAX_DRAIN_BYTES)
         );
         assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
-        assertTrue("each probe must abort the raw stream", tracking.abortCalls.get() >= segments.size() - 1);
+        // The initial MAX_DRAIN_BYTES (128K) probe window drains cleanly; wider windows (>128K) must abort through the chain.
+        assertTrue("expected abort propagation through the decorator chain on wide-row probes", tracking.abortCalls.get() >= 1);
         assertThat(
             "segment probes must not drain range streams; consumed "
                 + tracking.bytesConsumed.get()
@@ -337,7 +377,7 @@ public class StorageObjectAbortChainTests extends ESTestCase {
         public InputStream newStream() {
             opens.incrementAndGet();
             ByteArrayInputStream body = new ByteArrayInputStream(bytes);
-            return new InputStream() {
+            return countingCloseStream(new InputStream() {
                 @Override
                 public int read() throws IOException {
                     byte[] one = new byte[1];
@@ -354,7 +394,7 @@ public class StorageObjectAbortChainTests extends ESTestCase {
                     }
                     return n;
                 }
-            };
+            });
         }
 
         @Override
@@ -364,13 +404,20 @@ public class StorageObjectAbortChainTests extends ESTestCase {
                 return newStream();
             }
             opens.incrementAndGet();
-            return InputStream.nullInputStream();
+            return countingCloseStream(InputStream.nullInputStream());
         }
 
-        @Override
-        public void abortStream(InputStream stream) throws IOException {
-            abortCalls.incrementAndGet();
-            stream.close();
+        private InputStream countingCloseStream(InputStream inner) {
+            AtomicBoolean closed = new AtomicBoolean();
+            return new FilterInputStream(inner) {
+                @Override
+                public void close() throws IOException {
+                    if (closed.compareAndSet(false, true)) {
+                        abortCalls.incrementAndGet();
+                    }
+                    super.close();
+                }
+            };
         }
 
         @Override
@@ -401,6 +448,94 @@ public class StorageObjectAbortChainTests extends ESTestCase {
         @Override
         public StorageObjectMetrics metrics() {
             return new StorageObjectMetrics(opens.get(), 0, 0, 0);
+        }
+    }
+
+    /** Serves {@code bytes} with {@code available() == 0} and bulk reads that never cross an entry of {@code boundaries}. */
+    private static final class NoAvailableAtBoundariesStorageObject extends AbstractTestStorageObject {
+        private final byte[] bytes;
+        private final int[] boundaries;
+        final AtomicInteger abortCalls = new AtomicInteger();
+        final AtomicBoolean endOfBodyReturned = new AtomicBoolean();
+        final AtomicBoolean endOfBodyBeforeAbort = new AtomicBoolean();
+
+        NoAvailableAtBoundariesStorageObject(byte[] bytes, int[] boundaries) {
+            this.bytes = bytes;
+            this.boundaries = boundaries;
+        }
+
+        @Override
+        public InputStream newStream() {
+            return new InputStream() {
+                private int pos = 0;
+
+                @Override
+                public int read() {
+                    byte[] one = new byte[1];
+                    int n = read(one, 0, 1);
+                    return n == -1 ? -1 : (one[0] & 0xFF);
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    if (pos >= bytes.length) {
+                        endOfBodyReturned.set(true);
+                        return -1;
+                    }
+                    int limit = bytes.length;
+                    for (int boundary : boundaries) {
+                        if (boundary > pos) {
+                            limit = boundary;
+                            break;
+                        }
+                    }
+                    int n = Math.min(len, limit - pos);
+                    System.arraycopy(bytes, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+
+                @Override
+                public int available() {
+                    return 0;
+                }
+
+                @Override
+                public void close() {
+                    endOfBodyBeforeAbort.set(endOfBodyReturned.get());
+                    abortCalls.incrementAndGet();
+                }
+            };
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long length() {
+            return bytes.length;
+        }
+
+        @Override
+        public Instant lastModified() {
+            return null;
+        }
+
+        @Override
+        public boolean exists() {
+            return true;
+        }
+
+        @Override
+        public StoragePath path() {
+            return StoragePath.of("s3://bucket/multi-member.csv.gz");
+        }
+
+        @Override
+        public int readBytes(long position, ByteBuffer target) {
+            throw new UnsupportedOperationException();
         }
     }
 

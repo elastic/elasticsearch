@@ -10,11 +10,14 @@
 package org.elasticsearch.entitlement.bootstrap;
 
 import org.apache.lucene.tests.mockfile.FilterFileSystem;
-import org.elasticsearch.core.PathUtils;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.entitlement.runtime.policy.PathLookup;
 
+import java.io.File;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -29,14 +32,20 @@ import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.TE
 
 class TestPathLookup implements PathLookup {
     private final Map<BaseDir, Collection<Path>> baseDirPaths;
+    private long generation;
 
     TestPathLookup(Path tempDir) {
         baseDirPaths = new ConcurrentHashMap<>();
         baseDirPaths.put(TEMP, List.of(tempDir));
         String nativeLibPath = System.getProperty("es.nativelibs.path");
         if (nativeLibPath != null) {
-            baseDirPaths.put(LIB, List.of(PathUtils.get(nativeLibPath)));
+            baseDirPaths.put(LIB, getPathList(nativeLibPath));
         }
+    }
+
+    @SuppressForbidden(reason = "pathSeparator")
+    private static List<Path> getPathList(String paths) {
+        return Arrays.stream(paths.split(File.pathSeparator)).filter(path -> path.isEmpty() == false).map(Paths::get).toList();
     }
 
     @Override
@@ -65,8 +74,14 @@ class TestPathLookup implements PathLookup {
         return fileSystem.getClass() == DEFAULT_FILESYSTEM_CLASS;
     }
 
-    void reset() {
+    synchronized void reset() {
         baseDirPaths.keySet().retainAll(List.of(TEMP, LIB));
+        generation++;
+    }
+
+    long generation() {
+        assert Thread.holdsLock(this);
+        return generation;
     }
 
     void add(BaseDir baseDir, Path... paths) {

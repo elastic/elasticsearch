@@ -10,13 +10,10 @@ package org.elasticsearch.xpack.stateless.reshard;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.NoShardAvailableActionException;
-import org.elasticsearch.action.admin.indices.refresh.TransportShardRefreshAction;
-import org.elasticsearch.action.support.replication.BasicReplicationRequest;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskListener;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.SimpleBatchedExecutor;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -27,12 +24,12 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.AllocationId;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy;
-import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.MasterServiceTaskQueue;
@@ -72,7 +69,6 @@ public class ReshardIndexService {
     private static final Logger logger = LogManager.getLogger(ReshardIndexService.class);
 
     private final IndicesService indicesService;
-    private final NodeClient client;
     private final ReshardMetrics reshardMetrics;
     private final SplitCompletionTracker splitCompletionTracker;
 
@@ -83,14 +79,12 @@ public class ReshardIndexService {
 
     public ReshardIndexService(
         final IndicesService indicesService,
-        final NodeClient client,
         final ReshardMetrics reshardMetrics,
         final ClusterService clusterService,
         final ShardRoutingRoleStrategy shardRoutingRoleStrategy,
         final RerouteService rerouteService
     ) {
         this.indicesService = indicesService;
-        this.client = client;
         this.reshardMetrics = reshardMetrics;
         this.splitCompletionTracker = new SplitCompletionTracker();
 
@@ -120,6 +114,29 @@ public class ReshardIndexService {
 
     public ReshardMetrics getReshardMetrics() {
         return reshardMetrics;
+    }
+
+    /**
+     * As {@link #validateIndex(IndexAbstraction, IndexMetadata)}, and also rejects an index that is being restored over. A restore can
+     * take a long time, during which some of the index's shards are in use while others are not, and it replaces the index's metadata,
+     * including any resharding metadata. Resharding it meanwhile is not worth supporting.
+     */
+    public static ValidationError validateIndex(
+        ProjectId projectId,
+        ClusterState clusterState,
+        IndexAbstraction indexAbstraction,
+        IndexMetadata indexMetadata
+    ) {
+        var validationError = validateIndex(indexAbstraction, indexMetadata);
+        if (validationError != null) {
+            return validationError;
+        }
+        for (RestoreInProgress.Entry entry : RestoreInProgress.get(clusterState)) {
+            if (entry.snapshot().getProjectId().equals(projectId) && entry.indices().contains(indexMetadata.getIndex().getName())) {
+                return ValidationError.RESTORE_IN_PROGRESS;
+            }
+        }
+        return null;
     }
 
     public static ValidationError validateIndex(IndexAbstraction indexAbstraction, IndexMetadata indexMetadata) {
@@ -156,7 +173,8 @@ public class ReshardIndexService {
         ALREADY_RESHARDING,
         CLOSED,
         INVALID_INDEX_VERSION,
-        INVALID_INDEX_MODE;
+        INVALID_INDEX_MODE,
+        RESTORE_IN_PROGRESS;
 
         public RuntimeException intoException(Index index, IndexMetadata indexMetadata) {
             return switch (this) {
@@ -170,6 +188,7 @@ public class ReshardIndexService {
                 );
                 case ALREADY_RESHARDING -> new IllegalStateException("an existing resharding operation on " + index + " is unfinished");
                 case CLOSED -> new IndexClosedException(index);
+                case RESTORE_IN_PROGRESS -> new IllegalStateException("cannot reshard index " + index + " while it is being restored");
                 case INVALID_INDEX_MODE -> new IllegalArgumentException(
                     "resharding " + indexMetadata.getIndexMode() + " indices not supported"
                 );
@@ -332,11 +351,20 @@ public class ReshardIndexService {
     }
 
     public void deleteUnownedDocuments(ShardId shardId, ActionListener<Void> listener) {
-        logger.debug("deleting unowned documents from shard {}", shardId);
         // may throw if the index is deleted
         var indexService = indicesService.indexServiceSafe(shardId.getIndex());
         // may throw if the shard id is invalid
-        var indexShard = indexService.getShard(shardId.id());
+        deleteUnownedDocuments(indexService.getShard(shardId.id()), listener);
+    }
+
+    /**
+     * Deletes the documents that {@code indexShard} no longer owns after a split, from that very shard instance. Unlike the overload
+     * that takes a shard id, this never resolves to a different instance of the shard. A caller whose shard has been closed, for
+     * example because a restore replaced the index, fails instead of working on the shard that replaced it.
+     */
+    public void deleteUnownedDocuments(IndexShard indexShard, ActionListener<Void> listener) {
+        final var shardId = indexShard.shardId();
+        logger.debug("deleting unowned documents from shard {}", shardId);
         // should validate that shard state is one prior to DONE
         var unownedQuery = new ShardSplittingQuery(
             indexShard.indexSettings().getIndexMetadata(),
@@ -353,38 +381,29 @@ public class ReshardIndexService {
                     // will not need to retry this and can move a splitting shard to DONE.
                     // It would also be fine to just wait for the next flush after delete completes, but assuming we don't split often
                     // the cost of this flush should amortize well.
-                    engine.flush(/* force */ true, /* waitIfOngoing */ true, runListener.delegateFailureAndWrap((refreshListener, r) -> {
-                        // Perform a refresh on this shard before returning, so that the shard does not get marked as DONE until the
-                        // search shard has seen the result of the delete operation. The search shard stops filtering search requests
-                        // when it sees the shard is DONE, and this will cause it to return unowned documents if it doesn't see
-                        // the delete operation first.
-                        // If the refresh fails, this operation will fail and higher level retry will restart at the delete step.
-                        logger.debug("flushed unowned document delete for shard {}, waiting for refresh", shardId);
-                        final var splitShardCountSummary = SplitShardCountSummary.forIndexing(
-                            indexShard.indexSettings().getIndexMetadata(),
-                            shardId.getId()
+                    engine.flush(/* force */ true, /* waitIfOngoing */ true, runListener.delegateFailureAndWrap((notifiedListener, r) -> {
+                        // Notify the search shards of the commit with the delete and wait for a response before returning so the shard does
+                        // not get marked as DONE until the search shard has seen the result of the delete operation. The search shard stops
+                        // filtering search requests when it sees the shard is DONE, and this will cause it to return unowned documents if
+                        // it doesn't see the delete operation first. If the notification fails, this operation will fail and higher level
+                        // retry will restart at the delete step.
+                        final long flushedGeneration = r.generation();
+                        logger.debug(
+                            "flushed unowned document delete for shard {} at generation [{}], notifying search shards",
+                            shardId,
+                            flushedGeneration
                         );
-                        final var refreshRequest = new BasicReplicationRequest(shardId, splitShardCountSummary);
-                        client.execute(
-                            TransportShardRefreshAction.TYPE,
-                            refreshRequest,
-                            refreshListener.delegateFailure((inner, response) -> {
-                                if (response.getShardInfo().getSuccessful() < response.getShardInfo().getTotal()) {
-                                    logger.debug("refresh after delete unowned failed for shard {}", shardId);
-                                    if (response.getShardInfo().getFailures().length > 0) {
-                                        inner.onFailure(response.getShardInfo().getFailures()[0]);
-                                    } else {
-                                        // Most likely the shard is unavailable and it would be ok to succeed here and rely on
-                                        // the target shard picking up delete as part of recovery. But there isn't much down side to
-                                        // being conservative in this case, since it just leaves filters in place a little longer.
-                                        // We do have to synthesize a failure since the original is deliberately suppressed when
-                                        // the shard is unavailable.
-                                        inner.onFailure(new NoShardAvailableActionException(shardId));
-                                    }
-                                } else {
-                                    logger.debug("refresh after delete unowned succeeded for shard {}", shardId);
-                                    inner.onResponse(null);
-                                }
+                        // The upload path sends its own notification for this commit but doesn't expose the response, so send
+                        // another one to wait on.
+                        indexEngine.notifySearchShardsOfUploadedCommit(
+                            flushedGeneration,
+                            notifiedListener.delegateFailure((inner, notified) -> {
+                                logger.debug(
+                                    "search shards saw the unowned document delete at generation [{}] for shard {}",
+                                    flushedGeneration,
+                                    shardId
+                                );
+                                inner.onResponse(null);
                             })
                         );
                     }));
@@ -541,7 +560,9 @@ public class ReshardIndexService {
                     recoverySource,
                     new UnassignedInfo(UnassignedInfo.Reason.RESHARD_ADDED, null),
                     routingTableBuilder.getShardRoutingRoleStrategy().newEmptyRole(j),
-                    ShardRouting.RecoveryPriority.UNASSIGNED_EXPECTED
+                    // Replicas can only start once the target primary has taken over its share of the writes, and the split
+                    // only waits a bounded time for them before routing searches to the target, so they must not be deferred
+                    primary ? RecoveryPriority.UNASSIGNED_RESHARD_SPLIT_TARGET : RecoveryPriority.UNASSIGNED_EXPECTED
                 );
                 indexShardRoutingBuilder.addShard(shardRouting);
             }
@@ -596,7 +617,7 @@ public class ReshardIndexService {
                 }
             }
 
-            var validationError = validateIndex(indexAbstraction, sourceMetadata);
+            var validationError = validateIndex(projectId, clusterState, indexAbstraction, sourceMetadata);
             if (validationError != null) {
                 throw validationError.intoException(index, sourceMetadata);
             }
@@ -671,6 +692,22 @@ public class ReshardIndexService {
             final ShardId shardId = splitStateRequest.getShardId();
 
             return modifyReshardingMetadata(clusterState, shardId.getIndex(), indexMetadata -> {
+                // Do not commit HANDOFF if the initializing target primary failed. The source keeps the documents and
+                // the reassigned target restarts the split from CLONE.
+                final ShardRouting targetPrimary = clusterState.projectState(clusterState.metadata().projectFor(shardId.getIndex()).id())
+                    .routingTable()
+                    .shardRoutingTable(shardId)
+                    .primaryShard();
+                if (targetPrimary.unassigned()) {
+                    String message = format(
+                        "%s cannot transition target state [%s] because the target primary is unassigned",
+                        shardId,
+                        splitStateRequest.getNewTargetShardState()
+                    );
+                    logger.debug(message);
+                    throw new IllegalStateException(message);
+                }
+
                 IndexReshardingMetadata reshardingMetadata = indexMetadata.getReshardingMetadata();
 
                 long currentTargetPrimaryTerm = indexMetadata.primaryTerm(shardId.id());

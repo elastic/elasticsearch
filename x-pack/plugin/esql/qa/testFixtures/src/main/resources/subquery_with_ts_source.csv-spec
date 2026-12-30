@@ -1,5 +1,5 @@
 //
-// CSV spec for subqueries whose source command is TS (time-series).
+// CSV spec for TS (time-series) sources in the main query or a subquery.
 // Patterns mirror those in subquery.csv-spec, but each subquery is sourced
 // from one of the k8s* time-series indices used by the k8s-timeseries-* csv-specs.
 //
@@ -581,14 +581,14 @@ required_capability: metadata_tsid_field
 
 FROM sample_data,
      (TS k8s METADATA _tsid
-      | STATS cnt = count_distinct(_tsid))
-| WHERE cnt IS NOT NULL OR client_ip == "172.21.0.5"
-| SORT cnt, @timestamp
-| KEEP @timestamp, client_ip, cnt
+      | STATS bytes = max(last_over_time(network.bytes_in)))
+| WHERE bytes IS NOT NULL OR client_ip == "172.21.0.5"
+| SORT bytes, @timestamp
+| KEEP @timestamp, client_ip, bytes
 ;
 
-@timestamp:datetime      | client_ip:ip | cnt:long
-null                     | null         | 9
+@timestamp:datetime      | client_ip:ip | bytes:long
+null                     | null         | 972
 2023-10-23T13:33:34.937Z | 172.21.0.5   | null
 ;
 
@@ -864,6 +864,7 @@ FROM sample_data,
 | SORT _index, cluster, @timestamp
 | KEEP _index, @timestamp, client_ip, cluster, max_bytes
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword | @timestamp:datetime      | client_ip:ip | cluster:keyword | max_bytes:long
 k8s            | null                     | null         | prod            | 10277
@@ -889,6 +890,7 @@ FROM sample_data,
 | SORT _index, cluster, @timestamp
 | KEEP _index, @timestamp, client_ip, cluster, max_bytes
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword | @timestamp:datetime      | client_ip:ip | cluster:keyword | max_bytes:long
 k8s            | null                     | null         | prod            | 10277
@@ -915,6 +917,7 @@ FROM
 | SORT _index, cluster, pod
 | KEEP _index, cluster, max_bytes, pod, max_eth0_tx
 ;
+warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 _index:keyword  | cluster:keyword | max_bytes:long | pod:keyword | max_eth0_tx:double
 k8s             | prod            | 10277          | null        | null
@@ -1182,15 +1185,16 @@ null                     | null         | prod            | three       | 8.375
 ;
 
 // Mirrors without_avg - exercises BY WITHOUT(...) grouping inside a TS
-// subquery. The implicit _timeseries column emitted by WITHOUT is a virtual
-// output column and is not addressable in subsequent EVAL/KEEP/outer query
-// stages, so the union surfaces only avg_cost from the subquery.
+// subquery. The grouping surfaces through the union under its final output
+// name, _timeseries - the same name a lone TS query shows - and the
+// sample_data branch null-fills it.
 subqueryInFromWithTsSubqueryWithoutGrouping
 skip_flattened_rewrite: subquery_bleed
 required_capability: subquery_in_from_command
 required_capability: subquery_with_ts
 required_capability: ts_command_v0
 required_capability: esql_without_grouping
+required_capability: ts_without_grouping_named_at_resolution
 
 FROM sample_data,
      (TS k8s
@@ -1201,11 +1205,90 @@ FROM sample_data,
 | DROP event_duration, message
 ;
 
-@timestamp:datetime      | client_ip:ip | avg_cost:double | WITHOUT(pod, region):keyword
+@timestamp:datetime      | client_ip:ip | avg_cost:double | _timeseries:keyword
 null                     | null         | 5.291667        | "{""cluster"":""staging""}"
 null                     | null         | 6.208333        | "{""cluster"":""prod""}"
 null                     | null         | 8.833333        | "{""cluster"":""qa""}"
 2023-10-23T13:33:34.937Z | 172.21.0.5   | null            | null
+;
+
+// As above, but the outer query addresses the _timeseries column by name
+// in KEEP, confirming the WITHOUT grouping is usable after the union.
+subqueryInFromWithTsSubqueryWithoutGroupingKeep
+skip_flattened_rewrite: subquery_bleed
+required_capability: subquery_in_from_command
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+required_capability: esql_without_grouping
+required_capability: ts_without_grouping_named_at_resolution
+
+FROM sample_data,
+     (TS k8s
+      | STATS avg_cost = ROUND(avg(network.cost), 6) BY WITHOUT(pod, region)
+      | SORT avg_cost)
+| WHERE avg_cost IS NOT NULL OR client_ip == "172.21.0.5"
+| SORT avg_cost, @timestamp
+| KEEP @timestamp, client_ip, avg_cost, _timeseries
+;
+
+@timestamp:datetime      | client_ip:ip | avg_cost:double | _timeseries:keyword
+null                     | null         | 5.291667        | "{""cluster"":""staging""}"
+null                     | null         | 6.208333        | "{""cluster"":""prod""}"
+null                     | null         | 8.833333        | "{""cluster"":""qa""}"
+2023-10-23T13:33:34.937Z | 172.21.0.5   | null            | null
+;
+
+// A user alias on the WITHOUT grouping is the name the union aligns under and
+// surfaces, and the outer query can address it.
+subqueryInFromWithTsSubqueryWithoutGroupingAlias
+skip_flattened_rewrite: subquery_bleed
+required_capability: subquery_in_from_command
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+required_capability: esql_without_grouping
+required_capability: ts_without_grouping_named_at_resolution
+
+FROM sample_data,
+     (TS k8s
+      | STATS avg_cost = ROUND(avg(network.cost), 6) BY dims = WITHOUT(pod, region)
+      | SORT avg_cost)
+| WHERE avg_cost IS NOT NULL OR client_ip == "172.21.0.5"
+| SORT avg_cost, @timestamp
+| KEEP @timestamp, client_ip, avg_cost, dims
+;
+
+@timestamp:datetime      | client_ip:ip | avg_cost:double | dims:keyword
+null                     | null         | 5.291667        | "{""cluster"":""staging""}"
+null                     | null         | 6.208333        | "{""cluster"":""prod""}"
+null                     | null         | 8.833333        | "{""cluster"":""qa""}"
+2023-10-23T13:33:34.937Z | 172.21.0.5   | null            | null
+;
+
+// WITHOUT of an unmapped field under nullify mode inside a union branch: the
+// grouping resolves late, and must still surface as _timeseries.
+subqueryInFromWithTsSubqueryWithoutUnmappedDimensionNullify
+skip_flattened_rewrite: subquery_bleed
+required_capability: subquery_in_from_command
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+required_capability: esql_without_grouping
+required_capability: optional_fields_nullify_tech_preview
+required_capability: ts_without_grouping_named_at_resolution
+
+SET unmapped_fields="nullify"\;
+FROM sample_data,
+     (TS k8s
+      | STATS max_cost = max(network.cost) BY WITHOUT(missing_dimension))
+| WHERE max_cost IS NOT NULL
+| KEEP max_cost, _timeseries
+| SORT max_cost
+| LIMIT 3
+;
+
+max_cost:double | _timeseries:keyword
+0.0             | "{""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}"
+1.75            | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+4.625           | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
 ;
 
 // Mirrors irate_of_long_grouping - exercises IRATE inside a TS subquery.
@@ -1497,4 +1580,66 @@ FROM (ROW max_bytes=100),
 
 c:long
 11
+;
+
+leftOuterJoinTsSubquery
+required_capability: join_on_subquery
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+
+ROW env = ["prod", "qa", "dev"]
+| MV_EXPAND env
+| LEFT OUTER JOIN (
+    TS k8s
+    | STATS max_rate = ROUND(MAX(RATE(network.total_bytes_in)), 4) BY env = cluster
+  ) ON env
+| SORT env
+;
+
+env:keyword | max_rate:double
+dev         | null
+prod        | 8.7167
+qa          | 13.1737
+;
+
+innerJoinTsSubquery
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+required_capability: subquery_with_ts
+required_capability: ts_command_v0
+
+ROW env = ["prod", "qa", "dev"]
+| MV_EXPAND env
+| INNER JOIN (
+    TS k8s
+    | STATS max_rate = ROUND(MAX(RATE(network.total_bytes_in)), 4) BY env = cluster
+  ) ON env
+| SORT env
+;
+
+env:keyword | max_rate:double
+prod        | 8.7167
+qa          | 13.1737
+;
+
+leftOuterJoinAfterTsAggregation
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: join_on_subquery
+required_capability: ts_command_v0
+// TS and FROM require distinct index patterns even when reading the same samples.
+
+TS k8s
+| STATS max_rate = ROUND(MAX(RATE(network.total_bytes_in)), 4) BY cluster
+| LEFT OUTER JOIN (
+    FROM k8s_stored_source
+    | STATS samples = COUNT(*) BY cluster
+  ) ON cluster
+| KEEP cluster, max_rate, samples
+| SORT cluster
+;
+
+cluster:keyword | max_rate:double | samples:long
+prod            | 8.7167          | 61
+qa              | 13.1737         | 82
+staging         | 7.3776          | 57
 ;

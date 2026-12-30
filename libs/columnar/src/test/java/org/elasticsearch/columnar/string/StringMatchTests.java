@@ -69,25 +69,18 @@ public class StringMatchTests extends ColumnarStringTestCase {
         }
         final int expectedEmpty = empties;
         final int expectedOfThree = ofThree;
-        withColumn(
-            docValues,
-            randomValidBlockSize(),
-            randomChunkCodec(),
-            randomTargetChunkBytes(),
-            DictionaryPolicy.NONE,
-            (metadata, reader) -> {
-                assertFalse("a plain column, not a dictionary", reader.hasDictionary());
-                assertFalse("unsorted, so nothing bisects the term", reader.valuesSorted());
+        withColumn(singleValued(docValues), plainWithoutChunkBounds(), (metadata, reader) -> {
+            assertFalse("a plain column, not a dictionary", reader.hasDictionary());
+            assertFalse("unsorted, so nothing bisects the term", reader.valuesSorted());
 
-                final TwoPhaseIterator empty = TwoPhaseIterator.unwrap(reader.matchTerm(new BytesRef("")));
-                assertNotNull("the empty term is answered in two phases", empty);
-                assertEquals("the approximation offers only the empty values", expectedEmpty, count(empty.approximation()));
+            final TwoPhaseIterator empty = TwoPhaseIterator.unwrap(reader.matchTerm(new BytesRef("")));
+            assertNotNull("the empty term is answered in two phases", empty);
+            assertEquals("the approximation offers only the empty values", expectedEmpty, count(empty.approximation()));
 
-                final TwoPhaseIterator three = TwoPhaseIterator.unwrap(reader.matchTerm(new BytesRef("abc")));
-                assertNotNull("any term is answered in two phases", three);
-                assertEquals("the approximation offers only values of the term's length", expectedOfThree, count(three.approximation()));
-            }
-        );
+            final TwoPhaseIterator three = TwoPhaseIterator.unwrap(reader.matchTerm(new BytesRef("abc")));
+            assertNotNull("any term is answered in two phases", three);
+            assertEquals("the approximation offers only values of the term's length", expectedOfThree, count(three.approximation()));
+        });
     }
 
     /**
@@ -157,13 +150,70 @@ public class StringMatchTests extends ColumnarStringTestCase {
                     while (end < docValues.length && docValues[end].length == 0) {
                         end++;
                     }
-                    assertEquals("run from " + doc + " with a dictionary: " + reader.hasDictionary(), end, empty.docIDRunEnd());
+                    int covered = doc;
+                    while (covered < end) {
+                        final int runEnd = empty.docIDRunEnd();
+                        assertTrue(
+                            "run from "
+                                + covered
+                                + " ends at "
+                                + runEnd
+                                + ", within "
+                                + end
+                                + ", with a dictionary: "
+                                + reader.hasDictionary(),
+                            runEnd > covered && runEnd <= end
+                        );
+                        covered = runEnd;
+                        if (covered < end) {
+                            assertEquals(covered, approximation.advance(covered));
+                            assertTrue(empty.matches());
+                        }
+                    }
                     runs++;
                     doc = end < docValues.length ? approximation.advance(end) : DocIdSetIterator.NO_MORE_DOCS;
                 }
                 assertTrue("expected several runs, saw " + runs, runs > 2);
             });
         }
+    }
+
+    public void testRunEndsAroundDoublingBoundaries() throws IOException {
+        // NOTE: the run end is bracketed by doubling, so the lengths either side of a power of two are where
+        // an off-by-one hides, and the last run reaches the column's end with no value above it to stop on.
+        final int[] lengths = { 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1, 64, 65 };
+        final List<BytesRef> values = new ArrayList<>();
+        for (int i = 0; i < lengths.length; i++) {
+            for (int repeat = 0; repeat < lengths[i]; repeat++) {
+                values.add(orderedTerm(i));
+            }
+        }
+        final BytesRef[] docValues = values.toArray(new BytesRef[0]);
+        for (DictionaryPolicy policy : List.of(DictionaryPolicy.NONE, ROOMY)) {
+            withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
+                final String how = "policy=" + policy;
+                for (int i = 0; i < lengths.length; i++) {
+                    assertEquals(how + " run of " + lengths[i], lengths[i], count(reader.matchTerm(orderedTerm(i))));
+                }
+                assertEquals(how + " past the last run", 0, count(reader.matchTerm(orderedTerm(lengths.length))));
+                assertEquals(how + " below the first run", 0, count(reader.matchTerm(new BytesRef("s"))));
+            });
+        }
+    }
+
+    private static StringColumnOptions plainWithoutChunkBounds() {
+        return randomizedOptions(
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            DictionaryPolicy.NONE,
+            StringColumnOptions.DEFAULT_COMPRESSED_ORDINAL_BLOCK_SIZE,
+            StringColumnOptions.DEFAULT_SLOT_COUNTS_BLOCK_SIZE
+        ).withChunkRanges(false);
+    }
+
+    private static BytesRef orderedTerm(int position) {
+        return new BytesRef(position < 10 ? "t0" + position : "t" + position);
     }
 
     /**
@@ -192,41 +242,30 @@ public class StringMatchTests extends ColumnarStringTestCase {
         final List<String> probes = new ArrayList<>(List.of(vocabulary));
         probes.add(oneLength ? "qqqq" : "abx");
         probes.add("b");
-        withColumn(
-            docSlots,
-            randomValidBlockSize(),
-            randomChunkCodec(),
-            randomTargetChunkBytes(),
-            DictionaryPolicy.NONE,
-            (metadata, reader) -> {
-                assertFalse(reader.hasDictionary());
-                assertEquals(
-                    "a column of one length stores no lengths",
-                    oneLength,
-                    ((StringColumnMetadata.Plain) metadata).values().constant()
-                );
-                for (String probe : probes) {
-                    final BytesRef term = new BytesRef(probe);
-                    assertEquals("term [" + probe + "]", expected(docSlots, v -> v.equals(probe)), matched(reader.matchTerm(term)));
-                    assertEquals("prefix [" + probe + "]", expected(docSlots, v -> v.startsWith(probe)), matched(reader.matchPrefix(term)));
+        withColumn(docSlots, plainWithoutChunkBounds(), (metadata, reader) -> {
+            assertFalse(reader.hasDictionary());
+            assertEquals(
+                "a column of one length stores no lengths",
+                oneLength,
+                ((StringColumnMetadata.Plain) metadata).values().constant()
+            );
+            for (String probe : probes) {
+                final BytesRef term = new BytesRef(probe);
+                assertEquals("term [" + probe + "]", expected(docSlots, v -> v.equals(probe)), matched(reader.matchTerm(term)));
+                assertEquals("prefix [" + probe + "]", expected(docSlots, v -> v.startsWith(probe)), matched(reader.matchPrefix(term)));
+                assertEquals("contains [" + probe + "]", expected(docSlots, v -> v.contains(probe)), matched(reader.matchContains(term)));
+                assertWindowedAgrees("term [" + probe + "]", docSlots.length, () -> reader.matchTerm(term));
+                assertWindowedAgrees("prefix [" + probe + "]", docSlots.length, () -> reader.matchPrefix(term));
+                final TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(reader.matchTerm(term));
+                if (twoPhase != null) {
                     assertEquals(
-                        "contains [" + probe + "]",
-                        expected(docSlots, v -> v.contains(probe)),
-                        matched(reader.matchContains(term))
+                        "the approximation of [" + probe + "] offers only documents holding a value of its length",
+                        expected(docSlots, v -> v.length() == probe.length()),
+                        matched(twoPhase.approximation())
                     );
-                    assertWindowedAgrees("term [" + probe + "]", docSlots.length, () -> reader.matchTerm(term));
-                    assertWindowedAgrees("prefix [" + probe + "]", docSlots.length, () -> reader.matchPrefix(term));
-                    final TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(reader.matchTerm(term));
-                    if (twoPhase != null) {
-                        assertEquals(
-                            "the approximation of [" + probe + "] offers only documents holding a value of its length",
-                            expected(docSlots, v -> v.length() == probe.length()),
-                            matched(twoPhase.approximation())
-                        );
-                    }
                 }
             }
-        );
+        });
     }
 
     /**

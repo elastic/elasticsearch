@@ -10,8 +10,10 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.FileSetFingerprint;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Indexed view over a resolved set of files from an external data source.
@@ -138,7 +140,29 @@ public interface FileList {
 
     long size(int i);
 
+    /**
+     * Total size of the listed files, leaving out those whose size the listing did not report. Unlike
+     * {@link #estimatedBytes()}, which is the heap this list occupies, this is the data it points at.
+     */
+    default long totalSizeInBytes() {
+        long total = 0;
+        for (int i = 0, count = fileCount(); i < count; i++) {
+            total += Math.max(0, size(i));
+        }
+        return total;
+    }
+
     long lastModifiedMillis(int i);
+
+    /**
+     * Object version of file {@code i} as the listing reported it (ETag, generation or modification time), or
+     * {@code null} when the listing did not report one. Carried to the storage object so its footer is cached under
+     * that version; see {@link StorageObject#version()}.
+     */
+    @Nullable
+    default String version(int i) {
+        return null;
+    }
 
     @Nullable
     String originalPattern();
@@ -165,12 +189,15 @@ public interface FileList {
      * listing — partition values, per-file read schemas — moves with the file set when it does
      * ({@code SplitDiscoveryContext#withScanFileSet}).
      * <p>
-     * One invariant is absolute, and nothing downstream catches its breach: a truncated list is never written to the
-     * shared listing cache, where a later query would find it and read a fraction of the dataset while believing
-     * it read all of it. That is {@code ExternalSourceResolver#listingExtentsFor}'s to keep — the cache itself
-     * does not check, the expander honours whatever extents it is handed, and omitting the fingerprint and
-     * refusing to compact do not prevent caching. A new call site asking for a bound must establish it for
-     * itself. A correctness invariant, not an optimisation.
+     * One invariant is absolute, and nothing downstream catches its breach: a truncated list must never be served
+     * to a query that asked to list further, which would read a fraction of the dataset while believing it read all
+     * of it. The shared listing cache keeps it by address rather than by abstention — the extent asked for is part
+     * of the cache key ({@code GlobExpander#listingCacheDiscriminator}), so a prefix and the whole pattern are two
+     * entries and a query can only be served the answer to its own question. What is left for the cache to refuse
+     * is a listing that truncated with no bound asked for. No path produces one: that needs Integer.MAX_VALUE keys,
+     * and the object-count cap throws instead. A guard for a future caller. A new call site asking for a bound
+     * inherits the key discipline but must still decide for itself whether a prefix answers its question.
+     * A correctness invariant, not an optimisation.
      */
     default boolean isTruncated() {
         return false;
@@ -245,5 +272,45 @@ public interface FileList {
             bytes += HeapEstimates.stringBytes(warnings.get(i));
         }
         return bytes;
+    }
+
+    /**
+     * Query-local provenance certifying the canonical {@code ListingExtents.UNBOUNDED} cache key and the
+     * pre-probe invalidation generation under which this listing was computed.
+     */
+    record CanonicalListingProvenance(ListingCacheKey canonicalKey, long generation) {
+        public CanonicalListingProvenance {
+            Objects.requireNonNull(canonicalKey, "canonicalKey");
+            if (generation < 0L) {
+                throw new IllegalArgumentException("generation must be >= 0, got " + generation);
+            }
+        }
+    }
+
+    /**
+     * Returns query-local {@link CanonicalListingProvenance} when a bounded async Phase-1 load certified
+     * this listing against the canonical {@code ListingExtents.UNBOUNDED} key and pre-probe generation,
+     * or {@code null} otherwise. Newly constructed, filtered, or pruned lists inherit {@code null} so
+     * subsets never claim parent provenance. SPI implementations must not override this method; only
+     * {@link #withCanonicalListingProvenance} may attach provenance.
+     */
+    @Nullable
+    default CanonicalListingProvenance canonicalListingProvenance() {
+        return null;
+    }
+
+    /**
+     * Attaches query-local {@link CanonicalListingProvenance} to {@code listing}. Returns {@code listing}
+     * unchanged when it is unresolved or empty (preserving {@link #UNRESOLVED} and {@link #EMPTY}
+     * sentinel identity), and unwraps an existing provenance wrapper before rewrapping.
+     */
+    static FileList withCanonicalListingProvenance(FileList listing, CanonicalListingProvenance provenance) {
+        Objects.requireNonNull(listing, "listing");
+        Objects.requireNonNull(provenance, "provenance");
+        if (listing.isResolved() == false || listing.isEmpty()) {
+            return listing;
+        }
+        FileList base = listing instanceof CanonicalProvenanceFileList wrapped ? wrapped.delegate() : listing;
+        return new CanonicalProvenanceFileList(base, provenance);
     }
 }

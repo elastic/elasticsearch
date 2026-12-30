@@ -37,7 +37,6 @@ public class RestClusterSearchShardsActionTests extends RestActionTestCase {
     }
 
     public void testParseSearchShardsRequestWithSliceParam() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         verifyingClient.setExecuteVerifier((actionType, request) -> {
             ClusterSearchShardsRequest clusterRequest = (ClusterSearchShardsRequest) request;
             assertEquals("s1,s2", clusterRequest.routing());
@@ -48,46 +47,18 @@ public class RestClusterSearchShardsActionTests extends RestActionTestCase {
 
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
             .withPath("/_search_shards")
-            .withParams(Map.of(SliceIndexing.PARAM_NAME, "s1,s2"))
-            .build();
-        action.handleRequest(request, new FakeRestChannel(request, randomBoolean()), verifyingClient);
-    }
-
-    public void testParseSearchShardsRequestWithSliceAllParam() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        verifyingClient.setExecuteVerifier((actionType, request) -> {
-            ClusterSearchShardsRequest clusterRequest = (ClusterSearchShardsRequest) request;
-            assertNull(clusterRequest.routing());
-            assertTrue(clusterRequest.isRoutingFromSlice());
-            assertEquals(SliceIndexing.SLICE_ALL, clusterRequest.searchSlice());
-            return emptyResponse();
-        });
-
-        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
-            .withPath("/_search_shards")
-            .withParams(Map.of(SliceIndexing.PARAM_NAME, SliceIndexing.SLICE_ALL))
+            .withParams(Map.of(SliceIndexing.FIELD_NAME, "s1,s2"))
             .build();
         action.handleRequest(request, new FakeRestChannel(request, randomBoolean()), verifyingClient);
     }
 
     public void testParseSearchShardsRequestRejectsRoutingAndSliceTogether() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
             .withPath("/_search_shards")
-            .withParams(Map.of(SliceIndexing.PARAM_NAME, "s1", "routing", "r1"))
+            .withParams(Map.of(SliceIndexing.FIELD_NAME, "s1", "routing", "r1"))
             .build();
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> action.prepareRequest(request, verifyingClient));
-        assertEquals("[routing] is not allowed together with [slice]", e.getMessage());
-    }
-
-    public void testParseSearchShardsRequestRejectsSliceWhenFeatureDisabled() {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
-            .withPath("/_search_shards")
-            .withParams(Map.of(SliceIndexing.PARAM_NAME, "s1"))
-            .build();
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> action.prepareRequest(request, verifyingClient));
-        assertEquals("request does not support [slice]", e.getMessage());
+        assertEquals("[routing] is not allowed together with [_slice]", e.getMessage());
     }
 
     private static ClusterSearchShardsResponse emptyResponse() {

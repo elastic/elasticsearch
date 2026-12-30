@@ -17,7 +17,6 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.CsvSpecReader.CsvTestCase;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -58,8 +57,11 @@ import static org.hamcrest.Matchers.empty;
  *       either fail to be created in columnar mode or produce legitimately different results by
  *       design (e.g. {@code index:false} becomes a no-op, geo_point precision differs). Each
  *       entry carries a comment naming the reason.</li>
- *   <li>Datasets with {@code index.mode: time_series} are excluded: the dimension, routing, and
- *       counter field requirements of TSDB cannot simply be re-moded to columnar.</li>
+ *   <li>Tests with a {@code TS} or {@code PROMQL} source (directly or through a view) are excluded:
+ *       those commands only accept {@code time_series} indices. Other tests over time-series
+ *       datasets run against a columnar copy without {@code routing_path} and
+ *       {@code index.time_series.*}. Counter, gauge and dimension metadata only exists in TSDB
+ *       indices, so tests relying on it carry {@code skip_columnar}.</li>
  *   <li>Individual tests may carry a {@code skip_columnar: <reason>} preamble directive (parsed
  *       by {@link CsvSpecReader}) to silence a known per-test limitation without excluding the
  *       whole dataset.</li>
@@ -67,16 +69,6 @@ import static org.hamcrest.Matchers.empty;
  *
  * <p>Every exclusion decision is reported in the post-run {@link #logColumnarSummary()} line, so
  * lost coverage is never silent.
- *
- * <p>One family of {@code skip_columnar:} directives is permanent by design and should not be
- * revisited: tests that combine {@code SET unmapped_fields="load"} with a {@code dynamic: false}
- * dataset. Strict columnar disables generic {@code _ignored_source}
- * ({@code DocumentParserContext#canAddIgnoredField} ends with {@code isStrictColumnar() == false}),
- * so a field the mapping does not declare is discarded while the document is parsed rather than
- * captured. Nothing at query time can recover it &mdash; not synthetic source, and not
- * {@code _source.mode: columnar_stored}, whose blob is itself rebuilt from doc values. This is
- * documented user-facing behaviour, see {@code docs/reference/elasticsearch/columnar/index.md}
- * ("{@code dynamic: false} and {@code enabled: false} are lossy").
  *
  * <h2>Mapping sanitisation</h2>
  *
@@ -113,9 +105,9 @@ public class CsvColumnarIT extends CsvIT {
      * artifacts of the ref_/cand_ side-by-side wildcard approach and do NOT apply here. They were
      * also listed here on the assumption that columnar's text→keyword and short→long conversions
      * would mismatch the csv-spec column-type headers. Running them proved otherwise: no test
-     * fails on column types. The only failures were the {@code unmapped_fields="load"} family
-     * described below, which now carry per-test {@code skip_columnar:} directives instead, so
-     * these datasets are no longer excluded.
+     * fails on column types. The only failures were the {@code unmapped_fields="load"} family, which
+     * relies on {@code dynamic: false}. Strict columnar indices now ignore it, so the datasets that set it
+     * ({@code all_types_no_short} among them) are excluded at dataset level again, see the entries below.
      *
      * <p>A second round removed {@code airports}, {@code airports_web}, {@code airports_not_indexed},
      * {@code employees_incompatible} and {@code conv_from_keyword}. Their stated reasons were real but
@@ -148,32 +140,30 @@ public class CsvColumnarIT extends CsvIT {
         "partial_mapping_no_source_sample_data",
         "partial_mapping_mv_no_source_sample_data",
         "partial_mapping_excluded_source_sample_data",
-        // LOAD_ALL / LOAD from source loads unmapped fields directly from the stored _source.
-        // In columnar mode _source is synthetic, so fields absent from the mapping are gone. Nearly
-        // every test reaching these two datasets exercises exactly that, so a per-test directive
-        // would mean ~230 of them; the dataset-level exclusion stays.
+        // Everything from here to the normalizer entries below is dynamic:false, which strict columnar indices ignore
+        // (IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE): the fields these datasets leave unmapped get mapped, so in columnar they become
+        // copies of their mapped counterparts and would only duplicate coverage.
         "partial_mapping_sample_data",
         "partial_mapping_mv_sample_data",
-        // Has no explicit mapping at all, so every field is unmapped and the same reasoning applies.
         "no_mapping_sample_data",
-        // Same reason, for the LOAD_ALL fixtures: all of these are dynamic:false and deliberately leave
-        // everything but the mapped keys in _source / _ignored_source, which strict columnar drops at
-        // ingest. synthetic_source_partial_mapping reuses mapping-partial_mapping_sample_data.json.
-        // Measured: un-excluding all seven adds 37 tests, of which 36 fail and 1 is already skipped,
-        // so not one test is recovered. The failures are the reason itself — the unmapped column is
-        // absent from the result rather than merely wrong. Unlike the airports entries above, the
-        // blast radius here is exactly the genuine-failure set, so dataset level is the right
-        // granularity. No need to re-measure.
         "unmapped_multi_stored_foo",
         "unmapped_multi_stored_bar",
         "unmapped_multi_synthetic",
         "unmapped_multi_stored_mixed",
         "unmapped_array_data",
         "unmapped_object_data",
+        "mv_expand_mapped",
+        "mv_expand_unmapped",
+        "change_point_mapped",
+        "change_point_unmapped",
+        "flattened_paths_mapped",
+        "flattened_paths_unmapped",
+        "flattened_paths_keyword",
+        "nested_paths_mapped",
+        "nested_paths_unmapped",
+        "unmapped_compound_outputs",
+        "unmapped_compound_inputs",
         "synthetic_source_partial_mapping",
-        // unmapped_source_* family: dynamic:false with only id mapped; everything else lives in
-        // _source / _ignored_source, which strict columnar drops at ingest. unmapped_source_disabled
-        // additionally sets _source: {enabled: false}, which columnar index modes do not permit at all.
         "unmapped_source_stored",
         "unmapped_source_synthetic",
         "unmapped_source_synth_keep_arrays",
@@ -181,13 +171,22 @@ public class CsvColumnarIT extends CsvIT {
         "unmapped_source_excludes",
         "unmapped_source_includes",
         "unmapped_source_subobjects_false",
-        // The partial_mapping fixture again under index.mode=logsdb. Re-moding it to columnar would both defeat the point of the dataset
-        // (it exists to exercise logsdb) and hit the same dynamic:false loss as partial_mapping_sample_data above.
         "logsdb_partial_mapping",
-        // all_types_unmapped* drop every typed column from mapping-all-types.json so each type lands in _source only - dynamic:false
-        // again, so strict columnar discards them at ingest
         "all_types_unmapped",
         "all_types_unmapped_synthetic",
+        "employees_no_names",
+        "employees_no_gender",
+        "all_types_no_short",
+        "no_mapping_date_extract_fields",
+        "unmapped_source_mapped",
+        "cross_mapping_a",
+        "cross_mapping_b",
+        "no_message_sample_data",
+        "addresses_no_continent",
+        "text_state_unmapped",
+        "text_state_nonexistent",
+        "dense_vector_unmapped",
+        "colors_unmapped",
         // Keyword fields with a normalizer (e.g. test_lowercase) store only the normalised form
         // in doc values, losing the original value. Columnar mode therefore cannot reconstruct
         // the original _source for these fields and rejects index creation with
@@ -211,7 +210,7 @@ public class CsvColumnarIT extends CsvIT {
      * Filters the csv-spec corpus to the tests this columnar variant can actually exercise.
      *
      * <p>Drops tests whose resolved dataset set intersects {@link #COLUMNAR_INCOMPATIBLE_DATASETS}
-     * or contains a {@code time_series} dataset. Both are diagnosed at generation time (rather than
+     * or that read a {@code time_series} dataset through {@code TS} or {@code PROMQL}. Both are diagnosed at generation time (rather than
      * at run time) because {@link CsvIT} loads datasets lazily via {@code assertAcked}: an
      * incompatible dataset would produce a hard test error on whichever test first touches it, not
      * a skip.
@@ -282,23 +281,49 @@ public class CsvColumnarIT extends CsvIT {
      * dataset(s) it reads from, so {@link #shouldExclude} can detect incompatible or time-series
      * datasets that are only reachable via a view.
      */
+    /**
+     * Matches one leading {@code SET <name> = <value>;} statement, where the value is either a
+     * double-quoted string (escapes allowed) or a run of non-semicolon characters. Trailing
+     * whitespace — including the {@code \r\n} that {@link CsvSpecReader} emits after each SET
+     * line — is consumed so repeated application peels off stacked SET statements.
+     *
+     * <p>Declared before {@link #VIEW_BACKING_DATASETS}, whose static initializer calls
+     * {@link #stripLeadingSetStatements}.
+     */
+    private static final java.util.regex.Pattern LEADING_SET_STATEMENT = java.util.regex.Pattern.compile(
+        "^\\s*(?i:SET)\\s+[A-Za-z_][A-Za-z0-9_.]*\\s*=\\s*(\"(?:[^\"\\\\]|\\\\.)*\"|[^;]*);\\s*"
+    );
+
     private static final Map<String, Set<CsvTestsDataLoader.TestDataset>> VIEW_BACKING_DATASETS = VIEW_CONFIGS.entrySet()
         .stream()
         .collect(
             java.util.stream.Collectors.toUnmodifiableMap(
                 Map.Entry::getKey,
-                e -> EsqlQueryDatasetResolver.resolveDatasets(
-                    EsqlQueryDatasetResolver.extractIndexPatterns(e.getValue().loadQuery()),
-                    CSV_DATASET
-                )
+                // View bodies are read like test queries, so a PROMQL body (index=...) resolves too.
+                e -> EsqlQueryDatasetResolver.resolveDatasets(sourcePatterns(e.getValue().loadQuery()), CSV_DATASET)
             )
         );
 
     /**
-     * Names of ES views that wrap time-series ({@code TS}) subqueries and are therefore
-     * incompatible with columnar mode for the same reason as their backing {@code k8s} dataset:
-     * columnar mode rejects {@code index.routing_path} settings, which are required by the
-     * underlying time-series indices.
+     * Matches a {@code TS} or {@code PROMQL} source command at the start of the input or after a
+     * {@code |}, {@code (} or {@code ;}. Those commands only accept {@code time_series} indices, so
+     * a query using one cannot run against a columnar copy of the dataset.
+     *
+     * <p>Declared before {@link #TS_BACKED_VIEWS}, whose static initializer calls {@link #usesTsSource}.
+     */
+    private static final Pattern TS_SOURCE = Pattern.compile(
+        "(?:^|[|(;])\\s*(?:TS|PROMQL)\\b",
+        Pattern.CASE_INSENSITIVE | Pattern.MULTILINE
+    );
+
+    private static boolean usesTsSource(String query) {
+        return TS_SOURCE.matcher(stripLeadingSetStatements(query)).find();
+    }
+
+    /**
+     * Names of ES views whose body reads through a {@code TS} or {@code PROMQL} source command. Those
+     * commands only accept {@code time_series} indices, so the views cannot run against columnar
+     * copies of the datasets behind them.
      *
      * <p>Used by {@link #touchesTsBackedView} to catch wildcard patterns like
      * {@code view_k8s_max_*} that would not resolve via {@link #VIEW_BACKING_DATASETS} (the
@@ -306,7 +331,7 @@ public class CsvColumnarIT extends CsvIT {
      */
     private static final Set<String> TS_BACKED_VIEWS = VIEW_CONFIGS.entrySet()
         .stream()
-        .filter(e -> e.getValue().requiredCapabilities().contains(EsqlCapabilities.Cap.SUBQUERY_WITH_TS))
+        .filter(e -> usesTsSource(e.getValue().loadQuery()))
         .map(Map.Entry::getKey)
         .collect(java.util.stream.Collectors.toUnmodifiableSet());
 
@@ -335,6 +360,33 @@ public class CsvColumnarIT extends CsvIT {
     }
 
     /**
+     * The normalised index patterns that {@code query} reads directly, not through a view: the first three extraction paths of
+     * {@link #resolveAllDatasets}. Also used for view bodies by {@link #VIEW_BACKING_DATASETS}, so it must only use static
+     * fields declared before that one.
+     */
+    private static Set<String> sourcePatterns(String query) {
+        String stripped = stripLeadingSetStatements(query);
+        // Collect raw patterns from FROM/TS and PROMQL, then normalise each one.
+        Set<String> rawPatterns = new LinkedHashSet<>(EsqlQueryDatasetResolver.extractIndexPatterns(stripped));
+        Matcher m = PROMQL_INDEX.matcher(stripped);
+        while (m.find()) {
+            rawPatterns.add(m.group(1).trim());
+        }
+        // Double-quoted index names (e.g. TS "k8s" | ...) are masked to spaces before the shared
+        // SOURCE_COMMAND regex runs, so extractIndexPatterns captures only a 1-char fragment that
+        // normalizeIndexPattern cannot de-quote. Match directly on the unmasked stripped text.
+        Matcher dq = DOUBLE_QUOTED_SOURCE.matcher(stripped);
+        while (dq.find()) {
+            rawPatterns.add(dq.group(1).trim());
+        }
+        Set<String> patterns = new LinkedHashSet<>();
+        for (String raw : rawPatterns) {
+            patterns.add(normalizeIndexPattern(raw));
+        }
+        return patterns;
+    }
+
+    /**
      * Resolves all {@link CsvTestsDataLoader.TestDataset} entries that the given query touches,
      * combining five extraction paths that {@link EsqlQueryDatasetResolver#extractIndexPatterns}
      * alone would miss:
@@ -356,24 +408,7 @@ public class CsvColumnarIT extends CsvIT {
      * the method never throws.
      */
     private static Set<CsvTestsDataLoader.TestDataset> resolveAllDatasets(String query) {
-        String stripped = stripLeadingSetStatements(query);
-        // Collect raw patterns from FROM/TS and PROMQL, then normalise each one.
-        Set<String> rawPatterns = new LinkedHashSet<>(EsqlQueryDatasetResolver.extractIndexPatterns(stripped));
-        Matcher m = PROMQL_INDEX.matcher(stripped);
-        while (m.find()) {
-            rawPatterns.add(m.group(1).trim());
-        }
-        // Double-quoted index names (e.g. TS "k8s" | ...) are masked to spaces before the shared
-        // SOURCE_COMMAND regex runs, so extractIndexPatterns captures only a 1-char fragment that
-        // normalizeIndexPattern cannot de-quote. Match directly on the unmasked stripped text.
-        Matcher dq = DOUBLE_QUOTED_SOURCE.matcher(stripped);
-        while (dq.find()) {
-            rawPatterns.add(dq.group(1).trim());
-        }
-        Set<String> patterns = new LinkedHashSet<>();
-        for (String raw : rawPatterns) {
-            patterns.add(normalizeIndexPattern(raw));
-        }
+        Set<String> patterns = sourcePatterns(query);
         Set<CsvTestsDataLoader.TestDataset> datasets = new LinkedHashSet<>(EsqlQueryDatasetResolver.resolveDatasets(patterns, CSV_DATASET));
         for (String pattern : patterns) {
             // Exact-key view lookup (e.g. FROM country_airports).
@@ -425,39 +460,36 @@ public class CsvColumnarIT extends CsvIT {
     }
 
     /**
-     * Returns {@code query} with any leading {@code SET <name>=<value>;\r\n} lines removed.
+     * Returns {@code query} with any leading {@code SET <name>=<value>;} statements removed.
      *
      * <p>{@link EsqlQueryDatasetResolver#extractIndexPatterns} uses a regex that anchors on
      * start-of-input, {@code |}, or {@code (} (deliberately, to avoid widening
-     * {@code CsvFlattenedKeywordIT}'s keyword-path scoping). When a csv-spec query opens with one or
-     * more {@code SET} lines — which {@link CsvSpecReader} appends to the query as {@code SET
-     * name=value;\r\n} — the subsequent {@code FROM} sits after a newline and the regex returns no
-     * patterns, causing {@link #shouldExclude} to miss time-series or incompatible-dataset sources.
-     * Stripping the {@code SET} lines here restores the extraction without touching the shared
-     * resolver.
-     *
-     * <p>Only strips lines whose first non-whitespace token is {@code SET} (case-insensitive) followed
-     * by a non-whitespace identifier, an equals sign, and a value ending in {@code ;} — the exact
-     * form {@code CsvSpecReader} emits. Lines that do not match are left intact; the first non-{@code
-     * SET} line and all subsequent lines are returned unchanged.
+     * {@code CsvFlattenedKeywordIT}'s keyword-path scoping). When a query opens with one or more
+     * {@code SET} statements, the subsequent {@code FROM} sits after the {@code ;} — on the next
+     * line for csv-spec test queries ({@link CsvSpecReader} emits {@code SET name=value;\r\n}) or
+     * on the same line for view bodies ({@code SET name="v"; FROM x | ...}) — and the regex
+     * returns no patterns, causing {@link #shouldExclude} to miss time-series or
+     * incompatible-dataset sources. Stripping the {@code SET} statements here restores the
+     * extraction without touching the shared resolver.
      */
     private static String stripLeadingSetStatements(String query) {
-        // CsvSpecReader joins lines with "\r\n"; split on any line ending and reconstruct.
-        String[] lines = query.split("\r\n|\r|\n", -1);
-        int first = 0;
-        while (first < lines.length && lines[first].stripLeading().toUpperCase(Locale.ROOT).startsWith("SET ")) {
-            first++;
+        String result = query;
+        java.util.regex.Matcher m = LEADING_SET_STATEMENT.matcher(result);
+        while (m.find()) {
+            result = result.substring(m.end());
+            m = LEADING_SET_STATEMENT.matcher(result);
         }
-        if (first == 0) {
-            return query;
-        }
-        return String.join("\r\n", java.util.Arrays.copyOfRange(lines, first, lines.length));
+        return result;
     }
 
     private static boolean shouldExclude(CsvTestCase testCase) throws IOException {
         // Tests with a per-test skip directive are kept so the reason shows up in JUnit XML.
         if (testCase.skipColumnar != null) {
             return false;
+        }
+        // The dataset resolution below doesn't see an index name in a parameter's value.
+        if (testCase.hasPromqlIndexParam()) {
+            return true;
         }
         // Wildcard view patterns (e.g. view_k8s_max_*) are not resolvable via the exact-key
         // VIEW_BACKING_DATASETS lookup in resolveAllDatasets; check them first against the known
@@ -478,7 +510,7 @@ public class CsvColumnarIT extends CsvIT {
                 EXCLUDED_INCOMPATIBLE_COUNT.incrementAndGet();
                 return true;
             }
-            if (isTimeSeries(dataset)) {
+            if (isTimeSeries(dataset) && usesTsSource(testCase.query)) {
                 EXCLUDED_TIME_SERIES_COUNT.incrementAndGet();
                 return true;
             }
@@ -504,7 +536,7 @@ public class CsvColumnarIT extends CsvIT {
 
     /**
      * Datasets that reached {@link ColumnarStrategy#transformSettings} but could not safely be
-     * columnar-ized — because they are time-series or in {@link #COLUMNAR_INCOMPATIBLE_DATASETS} —
+     * columnar-ized — because they are in {@link #COLUMNAR_INCOMPATIBLE_DATASETS} —
      * and were therefore loaded in their original mode. These represent coverage gaps where
      * {@link #shouldExclude} failed to exclude the test at generation time.
      *
@@ -541,7 +573,7 @@ public class CsvColumnarIT extends CsvIT {
     private static final String STANDARD_INDEX_MODE = "standard";
 
     /**
-     * Installs the columnar index-load strategy.
+     * Installs the columnar differential test strategy.
      *
      * <p>Runs after {@link CsvIT#setupCluster()} (JUnit guarantees the superclass
      * {@code @BeforeClass} runs first) and replaces the identity strategy with one that creates
@@ -554,7 +586,7 @@ public class CsvColumnarIT extends CsvIT {
      */
     @BeforeClass
     public static void installColumnarStrategy() {
-        indexLoadStrategy = new ColumnarStrategy(modeSettings());
+        differentialTestStrategy = new ColumnarStrategy(modeSettings());
     }
 
     @AfterClass
@@ -597,23 +629,22 @@ public class CsvColumnarIT extends CsvIT {
     // -----------------------------------------------------------------------------------------
 
     /**
-     * {@link CsvIT.IndexLoadStrategy} that creates each dataset in columnar index mode.
+     * {@link CsvIT.DifferentialTestStrategy} that creates each dataset in columnar index mode.
      *
      * <p>The strategy:
      * <ul>
      *   <li>Stamps {@link #modeSettings()} on top of the dataset's own index settings — except for
-     *       lookup-mode datasets (must stay in {@code lookup} for LOOKUP JOIN), time-series datasets
-     *       (ES|QL's {@code TS} source command hard-filters on {@code _index_mode == time_series} at
-     *       field-caps resolution, so a columnar-ized {@code k8s} would fail every {@code TS k8s}
-     *       test with "is not a time series index"), and datasets in
-     *       {@link #COLUMNAR_INCOMPATIBLE_DATASETS} (they produce wrong results by design, unrelated
-     *       to {@code routing_path}).</li>
+     *       lookup-mode datasets (must stay in {@code lookup} for LOOKUP JOIN) and datasets in
+     *       {@link #COLUMNAR_INCOMPATIBLE_DATASETS} (they produce wrong results by design). Time-series
+     *       datasets are columnar-ized after dropping {@code routing_path} and
+     *       {@code index.time_series.*}; tests using {@code TS} or {@code PROMQL} need
+     *       {@code _index_mode == time_series} and are excluded by {@link #shouldExclude}.</li>
      *   <li>Removes mapping-level runtime fields (strict columnar requires all fields to be
      *       reconstructable from doc values, and runtime fields are not).</li>
      *   <li>Honours the {@code skip_columnar:} preamble directive to silence individual tests.</li>
      * </ul>
      */
-    static final class ColumnarStrategy implements IndexLoadStrategy {
+    static final class ColumnarStrategy implements DifferentialTestStrategy {
 
         private final Settings extraSettings;
 
@@ -635,19 +666,13 @@ public class CsvColumnarIT extends CsvIT {
                     return settings;
                 }
                 if (isTimeSeries(dataset)) {
-                    // IndexMode.COLUMNAR rejects index.routing_path — that is the only setting-level
-                    // blocker. But removing routing_path deliberately is not done: ES|QL's TS source
-                    // command hard-filters field-caps resolution on _index_mode == time_series
-                    // (EsqlSession.createQueryFilter). A columnar-ized k8s would fail every
-                    // "TS k8s" test ("is not a time series index; use FROM instead") and silently
-                    // return empty for wildcard forms. Keeping the original settings is the only safe
-                    // choice. Both categories below are excluded at generation time by shouldExclude,
-                    // but a query not matched by the index-pattern extractor may slip through; the guard
-                    // keeps any such miss from poisoning the cluster and FORCED_STANDARD_DATASETS makes
-                    // the coverage loss visible.
-                    FORCED_STANDARD_DATASETS.add(dataset.indexName());
-                    logger.warn("columnar: [{}] is time-series; keeping original mode", dataset.indexName());
-                    return settings;
+                    // Columnar rejects index.routing_path, and index.time_series.* only applies to TSDB. Tests
+                    // with a TS or PROMQL source never get here: they need _index_mode == time_series and are
+                    // excluded by shouldExclude.
+                    return Settings.builder()
+                        .put(settings.filter(k -> k.equals("index.routing_path") == false && k.startsWith("index.time_series.") == false))
+                        .put(extraSettings)
+                        .build();
                 }
                 if (COLUMNAR_INCOMPATIBLE_DATASETS.contains(dataset.indexName())) {
                     // These datasets produce wrong results by design (geo_point precision,
@@ -693,11 +718,7 @@ public class CsvColumnarIT extends CsvIT {
          * rather than being masked.
          */
         @Override
-        public CsvTestUtils.ExpectedResults transformExpectedResults(
-            String testId,
-            CsvTestCase testCase,
-            CsvTestUtils.ExpectedResults expected
-        ) {
+        public CsvTestUtils.TestResults transformExpectedResults(String testId, CsvTestCase testCase, CsvTestUtils.TestResults expected) {
             int modeIdx = expected.columnNames().indexOf(INDEX_MODE_COLUMN);
             if (modeIdx < 0) {
                 return expected;
@@ -722,7 +743,7 @@ public class CsvColumnarIT extends CsvIT {
             if (anyChanged == false) {
                 return expected;
             }
-            return new CsvTestUtils.ExpectedResults(expected.columnNames(), expected.columnTypes(), newValues);
+            return new CsvTestUtils.TestResults(expected.columnNames(), expected.columnTypes(), newValues);
         }
 
         /**
@@ -740,10 +761,9 @@ public class CsvColumnarIT extends CsvIT {
         }
 
         /**
-         * Multi-value fields in columnar mode are returned in source insertion order rather than
-         * the doc-values order (sorted) that standard mode produces. Since ESQL does not guarantee
-         * multi-value ordering, we compare MV result lists as unordered sets so that the columnar
-         * variant validates value presence without being sensitive to this storage-layer difference.
+         * Columnar returns multi-value fields in source insertion order, standard mode in sorted doc-values order, and
+         * ES|QL does not guarantee MV order. So MV cells are compared as multisets.
+         * Measured with ordered comparison: 166 of 7,783 tests failed, all pure in-cell permutations, so no value bug is hidden.
          */
         @Override
         public boolean ignoreValueOrder() {
@@ -753,7 +773,7 @@ public class CsvColumnarIT extends CsvIT {
         /**
          * Sanitizes a mapping JSON string for columnar index mode.
          *
-         * <p>Performs four adjustments in a single parse-serialize pass:
+         * <p>Performs five adjustments in a single parse-serialize pass:
          * <ol>
          *   <li>Removes the top-level {@code "runtime"} section.
          *       {@code IndexMode.COLUMNAR.validateMapping} calls
@@ -784,6 +804,12 @@ public class CsvColumnarIT extends CsvIT {
          *       collapse to a constant. That produces different relevance scores for the same
          *       query, invalidating the csv-spec oracle. Restoring the standard-mode default
          *       makes BM25 scores bit-identical so all score-asserting specs remain valid.</li>
+         *   <li>Injects {@code "index_options": "positions"} into every {@code text} field that omits
+         *       {@code "index_options"}.
+         *       Strictly columnar mode defaults text {@code index_options} to {@code docs} (no
+         *       positions), which breaks positional queries (e.g. {@code MATCH_PHRASE},
+         *       {@code QSTR}/{@code KQL} phrases). Restoring the standard-mode {@code positions}
+         *       default keeps those queries valid so the csv-spec oracle remains valid.</li>
          * </ol>
          */
         private static String sanitizeMapping(String mapping) throws IOException {
@@ -792,6 +818,7 @@ public class CsvColumnarIT extends CsvIT {
             stripStoreTrue(map);
             fixDenseVectorIndexDefault(map);
             fixTextNormsDefault(map);
+            fixTextIndexOptionsDefault(map);
             try (XContentBuilder builder = JsonXContent.contentBuilder()) {
                 builder.map(map);
                 return Strings.toString(builder);
@@ -855,6 +882,26 @@ public class CsvColumnarIT extends CsvIT {
             walkFieldDefs(mappingObject, fieldDef -> {
                 if ("text".equals(fieldDef.get("type")) && fieldDef.containsKey("norms") == false) {
                     fieldDef.put("norms", true);
+                }
+            });
+        }
+
+        /**
+         * Recursively walks the mapping and injects {@code "index_options": "positions"} into every
+         * {@code text} field that does not already declare {@code "index_options"}.
+         *
+         * <p>Strictly columnar mode defaults text {@code index_options} to {@code docs} (no positions),
+         * because positions are not needed to reconstruct values from doc values. That breaks positional
+         * queries (e.g. {@code MATCH_PHRASE}, {@code QSTR}/{@code KQL} phrases), which fail on a field
+         * indexed without position data and therefore diverge from the csv-spec oracle. Restoring the
+         * standard-mode {@code positions} default keeps those queries valid. Multi-fields (reachable via
+         * {@code "fields"}) are covered through {@link #walkFieldDefs}. {@code match_only_text} is a
+         * different type and mapper and is intentionally left untouched.
+         */
+        private static void fixTextIndexOptionsDefault(Map<String, Object> mappingObject) {
+            walkFieldDefs(mappingObject, fieldDef -> {
+                if ("text".equals(fieldDef.get("type")) && fieldDef.containsKey("index_options") == false) {
+                    fieldDef.put("index_options", "positions");
                 }
             });
         }

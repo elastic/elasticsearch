@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -66,7 +67,7 @@ public class FilterRewriterTests extends ESTestCase {
 
     private static ExternalRelation relation(String name, Attribute... attrs) {
         List<Attribute> output = List.of(attrs);
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", "file:///" + name + ".csv");
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", "file:///" + name + ".csv");
         return new ExternalRelation(Source.EMPTY, "file:///" + name + ".csv", metadata, output, FileList.UNRESOLVED, Map.of(), name);
     }
 

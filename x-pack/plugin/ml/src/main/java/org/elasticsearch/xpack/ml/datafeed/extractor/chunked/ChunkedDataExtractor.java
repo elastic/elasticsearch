@@ -49,8 +49,8 @@ public class ChunkedDataExtractor implements DataExtractor {
     private long currentStart;
     private long currentEnd;
     private long chunkSpan;
-    private boolean isCancelled;
-    private DataExtractor currentExtractor;
+    private volatile boolean isCancelled;
+    private volatile DataExtractor currentExtractor;
     private List<LinkedClusterState> lastLinkedClusterStates = List.of();
 
     ChunkedDataExtractor(DataExtractorFactory dataExtractorFactory, ChunkedDataExtractorContext context) {
@@ -97,14 +97,12 @@ public class ChunkedDataExtractor implements DataExtractor {
         try {
             dataSummary = summaryExtractor.getSummary();
         } catch (ResourceNotFoundException e) {
-            List<LinkedClusterState> failedStates = summaryExtractor.getLinkedClusterStates();
-            if (failedStates.isEmpty() == false) {
-                lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, failedStates);
-            }
+            recordFailedExtractorStates(summaryExtractor);
             throw e;
         }
         if (dataSummary.hasData()) {
-            currentStart = context.timeAligner().alignToFloor(dataSummary.earliestTime());
+            long earliestTime = context.timeAligner().alignToFloor(dataSummary.earliestTime());
+            currentStart = earliestTime;
             currentEnd = currentStart;
 
             if (context.chunkSpan() != null) {
@@ -136,6 +134,15 @@ public class ChunkedDataExtractor implements DataExtractor {
         }
     }
 
+    /** Remembers the cluster states of an extractor whose query failed, so DatafeedJob can report them. */
+    private void recordFailedExtractorStates(DataExtractor failed) {
+        List<LinkedClusterState> failedStates = failed.getLinkedClusterStates();
+        if (failedStates.isEmpty()) {
+            return;
+        }
+        lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, failedStates);
+    }
+
     private Result getNextStream() throws IOException {
         SearchInterval lastSearchInterval = new SearchInterval(context.start(), context.end());
         while (hasNext()) {
@@ -153,9 +160,8 @@ public class ChunkedDataExtractor implements DataExtractor {
             } catch (IOException | RuntimeException e) {
                 // Capture states from the inner extractor before rethrowing so that
                 // getLinkedClusterStates() gives accurate data to DatafeedJob's catch block.
-                List<LinkedClusterState> innerStates = currentExtractor.getLinkedClusterStates();
-                if (innerStates.isEmpty() == false) {
-                    lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, innerStates);
+                if (currentExtractor != null) {
+                    recordFailedExtractorStates(currentExtractor);
                 }
                 throw e;
             }
@@ -192,7 +198,16 @@ public class ChunkedDataExtractor implements DataExtractor {
                 setUpChunkedSearch();
             }
         }
-        return new Result(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
+        return new DataResult(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
+    }
+
+    /** Installs a new delegate extractor for the current chunk window. */
+    private void installExtractor(DataExtractor newExtractor) {
+        currentExtractor = newExtractor;
+        // cancel() sets the flag before cancelling the delegate; re-check after install so a cancel during replacement still reaches it.
+        if (isCancelled) {
+            newExtractor.cancel();
+        }
     }
 
     private void advanceTime() {
@@ -202,7 +217,7 @@ public class ChunkedDataExtractor implements DataExtractor {
         }
         currentStart = currentEnd;
         currentEnd = Math.min(currentStart + chunkSpan, context.end());
-        currentExtractor = dataExtractorFactory.newExtractor(currentStart, currentEnd);
+        installExtractor(dataExtractorFactory.newExtractor(currentStart, currentEnd));
         LOGGER.debug("[{}] advances time to [{}, {})", context.jobId(), currentStart, currentEnd);
     }
 
@@ -213,10 +228,11 @@ public class ChunkedDataExtractor implements DataExtractor {
 
     @Override
     public void cancel() {
-        if (currentExtractor != null) {
-            currentExtractor.cancel();
-        }
         isCancelled = true;
+        DataExtractor delegate = currentExtractor;
+        if (delegate != null) {
+            delegate.cancel();
+        }
     }
 
     @Override

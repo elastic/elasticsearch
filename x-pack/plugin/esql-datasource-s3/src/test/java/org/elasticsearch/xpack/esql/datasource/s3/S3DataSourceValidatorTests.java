@@ -165,6 +165,16 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
         assertFalse(result.get("region").secret());
     }
 
+    @Override
+    protected String emptySettingsRejectionMessage() {
+        return S3Configuration.UNRESOLVED_AUTH_MESSAGE;
+    }
+
+    public void testValidateDatasourceEmptyAcceptedWhenSecretsCarriedForward() {
+        var result = validator.validateDatasource(Map.of(), Set.of("access_key", "secret_key"));
+        assertTrue(result.isEmpty());
+    }
+
     public void testValidateDatasourceRejectsUnknown() {
         expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of("bucket", "x")));
     }
@@ -184,6 +194,13 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
     public void testValidateDatasourceAuthCaseInsensitive() {
         var result = validator.validateDatasource(Map.of("auth", "ANONYMOUS"));
         assertEquals("anonymous", result.get("auth").nonSecretValue());  // case-insensitive fields normalized to lowercase
+        assertFalse(result.get("auth").secret());
+    }
+
+    public void testValidateDatasourceAnonymousNeedsNoCredentials() {
+        var result = validator.validateDatasource(Map.of("auth", "anonymous"));
+        assertEquals(Set.of("auth"), result.keySet());
+        assertEquals("anonymous", result.get("auth").nonSecretValue());
         assertFalse(result.get("auth").secret());
     }
 
@@ -532,7 +549,7 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
         // from 1001 up -- including the default -- unregisterable. See FileDataSourceValidatorSampleSizeBoundTests.
         assertEquals(1001, validator.validateDataset(Map.of(), "s3://b/p", Map.of("schema_sample_size", 1001)).get("schema_sample_size"));
         // The bound must admit CSV's default (40000, raised from 20000 when its two sampling windows were
-        // merged into one -- elastic/esql-planning#2134); NDJSON's own default (20000) sits well under it
+        // merged into one); NDJSON's own default (20000) sits well under it
         // either way. See FileDataSourceValidatorSampleSizeBoundTests.
         assertEquals(
             40_000,
@@ -715,15 +732,30 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
             "{year}/{month}",
             validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "{year}/{month}")).get("partition_path")
         );
+        assertEquals(
+            "dt={year}-{month}-{day}",
+            validator.validateDataset(
+                Map.of(),
+                "s3://b/p",
+                Map.of("partition_detection", "template", "partition_path", "dt={year}-{month}-{day}")
+            ).get("partition_path")
+        );
     }
 
     public void testValidateDatasetRejectsPlaceholderlessPartitionPath() {
         ValidationException e = expectThrows(
             ValidationException.class,
-            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year={year}"))
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year/month"))
         );
         assertThat(e.getMessage(), containsString("partition_path"));
-        assertThat(e.getMessage(), containsString("{name}"));
+        assertThat(e.getMessage(), containsString("names no columns"));
+
+        ValidationException autoComposite = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_path", "year={year}"))
+        );
+        assertThat(autoComposite.getMessage(), containsString("partition_path"));
+        assertThat(autoComposite.getMessage(), containsString("template"));
     }
 
     public void testValidateDatasetRejectsGlobShapedPartitionPath() {
@@ -766,6 +798,33 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
                 Map.of("partition_detection", "template", "partition_path", "{year}/{month}", "partition_spec", "year(ts)")
             ).get("partition_spec")
         );
+        assertEquals(
+            "year(ts), month(ts), day(ts), hour(ts), lag(ts, 15m)",
+            validator.validateDataset(
+                Map.of(),
+                "s3://b/p",
+                Map.of("partition_detection", "hive", "partition_spec", "year(ts), month(ts), day(ts), hour(ts), lag(ts, 15m)")
+            ).get("partition_spec")
+        );
+    }
+
+    public void testValidateDatasetPartitionSpecRejectsLagWithoutBind() {
+        ValidationException e = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "s3://b/p", Map.of("partition_detection", "hive", "partition_spec", "lag(nope, 15m)"))
+        );
+        assertThat(e.getMessage(), containsString("partition_spec"));
+        assertThat(e.getMessage(), containsString("nope"));
+        e = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(
+                Map.of(),
+                "s3://b/p",
+                Map.of("partition_detection", "hive", "partition_spec", "year(ts), key=lag(ts, 15m)")
+            )
+        );
+        assertThat(e.getMessage(), containsString("partition_spec"));
+        assertThat(e.getMessage(), containsString("lag"));
     }
 
     public void testValidateDatasetPartitionSpecRejectsUnknownTransform() {
@@ -1069,7 +1128,7 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
                 containsString(
                     "known settings: [error_mode, file_exclusions, file_order, file_sort_by, format, hive_partitioning, "
                         + "max_error_ratio, max_errors, max_split_probes, partition_detection, partition_path, partition_sample_size, "
-                        + "partition_spec, schema_resolution, split_probe_window, target_split_size]"
+                        + "partition_spec, partition_types, schema_resolution, split_probe_window, target_split_size]"
                 )
             )
         );
@@ -1303,20 +1362,13 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
      */
     private static final FileDataSourceValidator.FormatConfigKeyResolver CSV_RESOLVER_WITH_VALIDATOR =
         FileDataSourceValidator.FormatConfigKeyResolver.of(Map.of("csv", CSV_CONFIG_KEYS), Map.of(".csv", "csv"), Map.of("csv", config -> {
-            // Mirror parseChar: reject multi-char values not in the four known escapes.
+            // Mirror parseChar: reject multi-char values not in the two known escapes.
             Object delimiter = config.get("delimiter");
             if (delimiter != null) {
                 String s = delimiter.toString();
-                if (s.isEmpty() == false
-                    && s.length() > 1
-                    && "\\t".equals(s) == false
-                    && "\\n".equals(s) == false
-                    && "\\r".equals(s) == false
-                    && "\\\\".equals(s) == false) {
+                if (s.isEmpty() == false && s.length() > 1 && "\\t".equals(s) == false && "\\\\".equals(s) == false) {
                     throw new IllegalArgumentException(
-                        "Invalid character value for [delimiter] ["
-                            + delimiter
-                            + "]: expected a single character or one of \\t, \\n, \\r, \\\\"
+                        "Invalid character value for [delimiter] [" + delimiter + "]: expected a single character or one of \\t, \\\\"
                     );
                 }
             }

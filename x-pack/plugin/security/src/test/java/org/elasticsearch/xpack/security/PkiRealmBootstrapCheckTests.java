@@ -87,7 +87,7 @@ public class PkiRealmBootstrapCheckTests extends AbstractBootstrapCheckTestCase 
 
     private BootstrapCheck.BootstrapCheckResult runCheck(Settings settings) throws Exception {
         final SSLService sslService = new SSLService(TestEnvironment.newEnvironment(settings));
-        return new PkiRealmBootstrapCheck(sslService).check(createTestContext(settings, null));
+        return new PkiRealmBootstrapCheck(sslService).check(createTestContext(settings));
     }
 
     public void testBootstrapCheckWithDisabledRealm() throws Exception {
@@ -140,6 +140,6 @@ public class PkiRealmBootstrapCheckTests extends AbstractBootstrapCheckTestCase 
         Environment env = TestEnvironment.newEnvironment(settings);
         final PkiRealmBootstrapCheck check = new PkiRealmBootstrapCheck(new SSLService(env));
         secureSettings.close();
-        assertThat(check.check(createTestContext(settings, null)).isFailure(), Matchers.equalTo(expectFail));
+        assertThat(check.check(createTestContext(settings)).isFailure(), Matchers.equalTo(expectFail));
     }
 }

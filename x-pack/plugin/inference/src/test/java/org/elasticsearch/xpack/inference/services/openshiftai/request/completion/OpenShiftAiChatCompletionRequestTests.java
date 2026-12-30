@@ -7,8 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.openshiftai.request.completion;
 
-import org.apache.http.HttpHeaders;
-import org.apache.http.client.methods.HttpPost;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.inference.external.http.sender.UnifiedChatInput;
@@ -21,7 +20,6 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
 import static org.hamcrest.Matchers.aMapWithSize;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -29,7 +27,6 @@ import static org.hamcrest.Matchers.sameInstance;
 public class OpenShiftAiChatCompletionRequestTests extends ESTestCase {
 
     // Completion field names
-    private static final String N_FIELD_NAME = "n";
     private static final String STREAM_FIELD_NAME = "stream";
     private static final String MESSAGES_FIELD_NAME = "messages";
     private static final String ROLE_FIELD_NAME = "role";
@@ -47,16 +44,14 @@ public class OpenShiftAiChatCompletionRequestTests extends ESTestCase {
         var request = createRequest(MODEL_VALUE, URL_VALUE, API_KEY_VALUE, input, true);
         var httpRequest = RequestTests.getHttpRequestSync(request);
 
-        assertThat(httpRequest.httpRequestBase(), instanceOf(HttpPost.class));
-        var httpPost = (HttpPost) httpRequest.httpRequestBase();
+        var httpPost = httpRequest.httpRequest();
 
-        var requestMap = entityAsMap(httpPost.getEntity().getContent());
+        var requestMap = entityAsMap(httpPost.getBodyText());
         assertThat(request.getURI().toString(), is(URL_VALUE));
         assertThat(requestMap.get(STREAM_FIELD_NAME), is(true));
         assertThat(requestMap.get(MODEL_FIELD_NAME), is(MODEL_VALUE));
-        assertThat(requestMap.get(N_FIELD_NAME), is(1));
         assertThat(requestMap.get(MESSAGES_FIELD_NAME), is(List.of(Map.of(ROLE_FIELD_NAME, ROLE_VALUE, CONTENT_FIELD_NAME, input))));
-        assertThat(requestMap, aMapWithSize(4));
+        assertThat(requestMap, aMapWithSize(3));
         assertThat(httpPost.getFirstHeader(HttpHeaders.AUTHORIZATION).getValue(), is(Strings.format("Bearer %s", API_KEY_VALUE)));
     }
 

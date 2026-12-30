@@ -13,6 +13,12 @@
   add as many newlines here as necessary to improve legibility.
 */ %>
 
+<% /*
+  Unlike the Wolfi image, this image does not copy rarely changing paths (such as the JDK) in layers of their own.
+  Its Dockerfile is submitted to Docker Hub, whose Official Images build system does not normalize timestamps and
+  so would not reuse such layers between builds.
+*/ %>
+
 
 ################################################################################
 # Build stage 1 `builder`:
@@ -21,7 +27,7 @@
 
 FROM ${base_image} AS builder
 
-RUN microdnf install -y findutils tar gzip
+RUN microdnf install -y findutils tar gzip util-linux-core
 
 # `tini` is a tiny but valid init for containers. This is used to cleanly
 # control how ES and any child processes are shut down.
@@ -41,9 +47,29 @@ RUN set -eux; \\
     mv /tmp/tini /bin/tini; \\
     chmod 0555 /bin/tini
 
-WORKDIR /usr/share/elasticsearch
-RUN arch="\$(rpm --query --queryformat='%{ARCH}' rpm)" && curl -f --retry 10 -S -L --output /tmp/elasticsearch.tar.gz https://artifacts-no-kpi.elastic.co/downloads/elasticsearch/elasticsearch-${version}-linux-\$arch.tar.gz
-RUN tar -zxf /tmp/elasticsearch.tar.gz --strip-components=1 && \\
+WORKDIR /usr/share/elasticsearch<% if (local_distribution) { %>
+COPY elasticsearch-${version} .
+RUN \\<% } else { %>
+<% /*
+  The published build contexts download the published distribution, which must be verified (the Docker Official
+  Images policy requires it for the Docker Hub image). DistributionChecksumFilter replaces the `@es_sha512_<arch>@`
+  tokens with the checksums of the tarballs built together with this Dockerfile. The tarballs are not reproducible,
+  so the checksums only match the tarballs published by the same build.
+
+  Images built locally copy in the distribution instead (`local_distribution`), so that building an image does not
+  require the tarballs of all architectures.
+*/ %>
+# Download the Elasticsearch distribution and verify it against its SHA-512 checksum.
+RUN set -eux; \\
+    arch="\$(rpm --query --queryformat='%{ARCH}' rpm)"; \\
+    case "\$arch" in \\
+        aarch64) es_sha512='@es_sha512_aarch64@' ;; \\
+        x86_64)  es_sha512='@es_sha512_x86_64@' ;; \\
+        *) echo >&2 "Unsupported architecture \$arch"; exit 1 ;; \\
+    esac; \\
+    curl -f --retry 10 -S -L --output /tmp/elasticsearch.tar.gz https://artifacts-no-kpi.elastic.co/downloads/elasticsearch/elasticsearch-${version}-linux-\$arch.tar.gz; \\
+    echo "\$es_sha512  /tmp/elasticsearch.tar.gz" | sha512sum -c -
+RUN tar -zxf /tmp/elasticsearch.tar.gz --strip-components=1 && \\<% } %>
 # Configure the distribution for Docker
     sed -i -e 's/ES_DISTRIBUTION_TYPE=tar/ES_DISTRIBUTION_TYPE=docker/' bin/elasticsearch-env && \\
 # Create required directory
@@ -65,7 +91,11 @@ RUN tar -zxf /tmp/elasticsearch.tar.gz --strip-components=1 && \\
 # You can't install plugins that include configuration when running as `elasticsearch` and the `config`
 # dir is owned by `root`, because the installed tries to manipulate the permissions on the plugin's
 # config directory.
-    chown 1000:1000 bin config config/jvm.options.d data logs plugins
+    chown 1000:1000 bin config config/jvm.options.d data logs plugins && \\
+# Many modules and plugins bundle identical copies of the same jars. Replace the duplicates with hard links so
+# that each one is stored only once in the image layer. `hardlink` only links files that also have the same mode
+# and owner, so no jar's permissions change.
+    hardlink --ignore-time --include '\\.jar\$' lib modules plugins
 
 # The distribution includes a `config` directory, no need to create it
 COPY --chmod=664 config/elasticsearch.yml config/log4j2.properties config/
@@ -80,6 +110,9 @@ COPY --chmod=664 config/elasticsearch.yml config/log4j2.properties config/
 
 FROM ${base_image}
 
+# Packages are not upgraded on top of the base image: fixes such as an updated set of trusted CA certificates come
+# from Red Hat rebuilding the base image. An upgrade step would make the image build differently from one day to
+# the next, which the Docker Official Images do not accept.
 RUN microdnf install --setopt=tsflags=nodocs -y \\
     nc shadow-utils tar zip unzip findutils procps-ng && \\
     microdnf clean all

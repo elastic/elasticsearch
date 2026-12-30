@@ -34,11 +34,14 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardPath;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
+import org.elasticsearch.index.store.ImmutableDirectoryException;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.repositories.IndexId;
@@ -310,7 +313,7 @@ public class SearchableSnapshotDirectory extends BaseDirectory {
 
     @Override
     public IndexOutput createOutput(String name, IOContext context) {
-        throw unsupportedException("createOutput(" + name + ", " + context + ')');
+        throw new ImmutableDirectoryException(name);
     }
 
     @Override
@@ -667,7 +670,7 @@ public class SearchableSnapshotDirectory extends BaseDirectory {
         return blobStoreCacheService.get(repository, snapshotId, indexId, shardId, name, range);
     }
 
-    public void putCachedBlob(String name, ByteRange range, BytesReference content, ActionListener<Void> listener) {
+    public void putCachedBlob(String name, ByteRange range, BytesReference content, Releasable onComplete) {
         blobStoreCacheService.putAsync(
             repository,
             snapshotId,
@@ -677,7 +680,7 @@ public class SearchableSnapshotDirectory extends BaseDirectory {
             range,
             content,
             threadPool.absoluteTimeInMillis(),
-            listener
+            Releasables.assertOnce(onComplete)
         );
     }
 

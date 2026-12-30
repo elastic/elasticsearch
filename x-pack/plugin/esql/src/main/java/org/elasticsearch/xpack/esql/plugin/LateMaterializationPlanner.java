@@ -8,35 +8,37 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
-import org.elasticsearch.xpack.esql.expression.function.scalar.RemoteFetchHandleFunction;
+import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.ReplaceFieldWithConstantOrNull;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSourceAttributes;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
-import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
-import org.elasticsearch.xpack.esql.plan.physical.RemoteFetchBoundaryExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
-import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
@@ -82,6 +84,10 @@ import java.util.function.Function;
 *  └── EsQuery [index with some TopN pushdown]
 *  </pre>
 *  Note the above does not project the {@code x} field anymore (this was an enhancement made by #137920)
+*
+* <p>
+* The {@link Eval}s that {@code HoistOnDataNodes} placed below a {@link TopN} or a {@link Limit} run on the node reduce driver,
+* above its cut, so a node evaluates them for the rows it keeps and not for those of each data driver.
 */
 class LateMaterializationPlanner {
     public static Optional<ReductionPlan> planReduceDriverTopN(
@@ -96,9 +102,13 @@ class LateMaterializationPlanner {
         AttributeSet orderRefsSet = AttributeSet.of(topN.order().stream().flatMap(o -> o.references().stream()).toList());
         // Get the output from the physical plan below the TopN, and filter it to only the attributes needed for the final output (either
         // because they are in the top-level Project's output, or because they are needed for ordering)
+        AttributeSet evalRefs = ctx.hoistedEvalReferences();
         List<Attribute> expectedDataOutput = new ArrayList<>();
         for (Attribute a : ctx.physicalPlanOutput) {
-            if (ctx.topLevelProject.outputSet().contains(a) || orderRefsSet.contains(a) || EsQueryExec.isDocAttribute(a)) {
+            if (ctx.topLevelProject.outputSet().contains(a)
+                || orderRefsSet.contains(a)
+                || evalRefs.contains(a)
+                || EsQueryExec.isDocAttribute(a)) {
                 expectedDataOutput.add(a);
             }
         }
@@ -114,62 +124,33 @@ class LateMaterializationPlanner {
     }
 
     /**
-     * Consumes the coordinator-planned remote-fetch boundary and builds the data and node-reduce plans around its schema contract.
+     * Analogous to {@link #planReduceDriverTopN}, but for a {@link Limit}. It only applies when {@code HoistOnDataNodes} moved
+     * {@link Eval}s below the {@link Limit}.
      */
-    public static Optional<ReductionPlan> planRemoteFetchTopN(
+    public static Optional<ReductionPlan> planReduceDriverLimit(
         Function<SearchStats, LocalPhysicalOptimizerContext> contextFactory,
-        ExchangeSinkExec originalPlan,
-        String localNodeId,
-        String retainedSessionId
+        ExchangeSinkExec originalPlan
     ) {
-        if (originalPlan.child() instanceof RemoteFetchBoundaryExec == false) {
+        if (hasHoistedEvals(originalPlan) == false) {
             return Optional.empty();
         }
-        RemoteFetchBoundaryExec boundary = (RemoteFetchBoundaryExec) originalPlan.child();
-        if (boundary.child() instanceof FragmentExec == false) {
-            throw invalidRemoteFetchBoundary("expected direct Fragment child", boundary);
-        }
-        FragmentExec fragmentExec = (FragmentExec) boundary.child();
-        if (fragmentExec.fragment() instanceof Project == false) {
-            throw invalidRemoteFetchBoundary("expected Fragment(Project) shape", boundary);
-        }
-        Project project = (Project) fragmentExec.fragment();
-        if (project.child() instanceof TopN == false) {
-            throw invalidRemoteFetchBoundary("expected Fragment(Project -> TopN) shape", boundary);
-        }
-        TopN topN = (TopN) project.child();
-        if (topN.child().anyMatch(PipelineBreaker.class::isInstance)) {
-            throw invalidRemoteFetchBoundary("nested pipeline breaker below TopN", boundary);
-        }
-        if (originalPlan.output().equals(boundary.handoffOutput()) == false) {
-            throw invalidRemoteFetchBoundary(
-                "handoff output " + boundary.handoffOutput() + " does not match exchange output " + originalPlan.output(),
-                boundary
-            );
+        SetupContext ctx = buildSetupContext(contextFactory, originalPlan);
+        if (ctx == null || !(ctx.pipelineBreaker instanceof Limit limit)) {
+            return Optional.empty();
         }
 
-        ExchangeSinkExec updatedDataPlan = originalPlan.replaceChildAndUpdateOutput(fragmentExec);
-        LocalPhysicalOptimizerContext context = contextFactory.apply(SEARCH_STATS_LATE_MATERIALIZATION_REPLACEMENT);
-        PhysicalPlan reductionPlan = PlannerUtils.toPhysicalPlanForReductionSchema(fragmentExec.fragment(), context)
-            .transformDown(
-                TopNExec.class,
-                exec -> exec.replaceChild(new ExchangeSourceExec(topN.source(), boundary.dataOutput(), false)).withSortedInput()
-            );
-        Alias handleAlias = new Alias(
-            Source.EMPTY,
-            boundary.handleAttribute().name(),
-            new RemoteFetchHandleFunction(Source.EMPTY, boundary.documentAttribute(), localNodeId, retainedSessionId),
-            boundary.handleAttribute().id(),
-            true
-        );
-        PhysicalPlan withHandle = new EvalExec(Source.EMPTY, reductionPlan, List.of(handleAlias));
-        PhysicalPlan projected = new ProjectExec(Source.EMPTY, withHandle, boundary.handoffOutput());
-        PhysicalPlan sizedReductionPlan = EstimatesRowSize.estimateRowSize(fragmentExec.estimatedRowSize(), projected);
-        return Optional.of(new ReductionPlan(originalPlan.replaceChild(sizedReductionPlan), updatedDataPlan));
-    }
+        AttributeSet evalRefs = ctx.hoistedEvalReferences();
+        List<Attribute> expectedDataOutput = new ArrayList<>();
+        for (Attribute a : ctx.physicalPlanOutput) {
+            if (ctx.topLevelProject.outputSet().contains(a) || evalRefs.contains(a) || EsQueryExec.isDocAttribute(a)) {
+                expectedDataOutput.add(a);
+            }
+        }
 
-    private static IllegalStateException invalidRemoteFetchBoundary(String reason, RemoteFetchBoundaryExec boundary) {
-        return new IllegalStateException("invalid remote-fetch boundary: " + reason + " [" + boundary.nodeName() + "]");
+        return Optional.of(assembleReductionPlan(ctx, originalPlan, expectedDataOutput, plan -> plan.transformDown(LimitExec.class, l -> {
+            PhysicalPlan exchangeExec = new ExchangeSourceExec(limit.source(), expectedDataOutput, false);
+            return l.replaceChild(exchangeExec);
+        })));
     }
 
     /**
@@ -253,7 +234,7 @@ class LateMaterializationPlanner {
     }
 
     /**
-     * Extracts the common setup shared by all three {@code planReduceDriver*} methods: fragment and project extraction,
+     * Extracts the common setup shared by the {@code planReduceDriver*} methods: fragment and project extraction,
      * {@code _doc} attribute discovery, {@link EsRelation} patching, and the defensive doc-survives check.
      * Returns {@code null} if any prerequisite is missing (callers must also check the {@code pipelineBreaker} type).
      */
@@ -268,10 +249,16 @@ class LateMaterializationPlanner {
             return null;
         }
 
-        LogicalPlan pipelineBreaker = topLevelProject.child();
+        // The EVALs the hoist left below the cut run in the reduce driver, above its cut, which reads the fields they need
+        List<Eval> hoistedEvals = new ArrayList<>();
+        LogicalPlan pipelineBreaker = hoistedEvalsBelow(topLevelProject.child(), hoistedEvals);
+        // A joined column is not in the source the reduce driver reads by _doc, so its EVALs stay in the data drivers
+        if (hoistedEvals.isEmpty() == false && pipelineBreaker.anyMatch(plan -> plan instanceof Join)) {
+            return null;
+        }
         LocalPhysicalOptimizerContext context = contextFactory.apply(SEARCH_STATS_LATE_MATERIALIZATION_REPLACEMENT);
 
-        List<Attribute> physicalPlanOutput = PlannerUtils.toPhysicalPlanForReductionSchema(pipelineBreaker, context).output();
+        List<Attribute> physicalPlanOutput = toNonOptimizedPhysicalDataPlan(pipelineBreaker, context).output();
         Attribute doc = physicalPlanOutput.stream().filter(EsQueryExec::isDocAttribute).findFirst().orElse(null);
         if (doc == null) {
             return null;
@@ -281,6 +268,10 @@ class LateMaterializationPlanner {
             if (r.indexMode() == IndexMode.LOOKUP) {
                 return r;
             }
+            if (r.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
+                // ReplaceSourceAttributes made this _doc the doc of the source, and a source outputs only one
+                return r;
+            }
             return r.withAttributes(CollectionUtils.prependToCopy(doc, r.output()));
         });
         // Defensive check: if any intermediate project removed the doc field, abort this optimization.
@@ -288,7 +279,51 @@ class LateMaterializationPlanner {
             return null;
         }
 
-        return new SetupContext(fragmentExec, topLevelProject, pipelineBreaker, context, physicalPlanOutput, withAddedDocToRelation);
+        return new SetupContext(
+            fragmentExec,
+            topLevelProject,
+            pipelineBreaker,
+            context,
+            physicalPlanOutput,
+            withAddedDocToRelation,
+            hoistedEvals
+        );
+    }
+
+    /**
+     * Takes the {@link Eval}s that {@code HoistOnDataNodes} placed between a {@link TopN} or a {@link Limit} and its copy into
+     * {@code evals}, and returns the cut without them and without the copy, which a cut of the same order and limit makes redundant.
+     * Returns {@code plan} when it has no such shape.
+     */
+    private static LogicalPlan hoistedEvalsBelow(LogicalPlan plan, List<Eval> evals) {
+        if (plan instanceof TopN == false && plan instanceof Limit == false) {
+            return plan;
+        }
+        List<Eval> found = new ArrayList<>();
+        LogicalPlan below = plan.children().getFirst();
+        while (below instanceof Eval eval) {
+            found.add(eval);
+            below = eval.child();
+        }
+        if (found.isEmpty() || sameCut(plan, below) == false) {
+            return plan;
+        }
+        evals.addAll(found);
+        return plan.replaceChildrenSameSize(below.children());
+    }
+
+    private static boolean hasHoistedEvals(ExchangeSinkExec originalPlan) {
+        return originalPlan.child() instanceof FragmentExec fragment
+            && fragment.fragment() instanceof Project project
+            && hoistedEvalsBelow(project.child(), new ArrayList<>()) != project.child();
+    }
+
+    private static boolean sameCut(LogicalPlan cut, LogicalPlan copy) {
+        return switch (cut) {
+            case TopN topN -> copy instanceof TopN other && other.order().equals(topN.order()) && other.limit().equals(topN.limit());
+            case Limit limit -> copy instanceof Limit other && other.limit().equals(limit.limit());
+            default -> false;
+        };
     }
 
     /**
@@ -305,9 +340,7 @@ class LateMaterializationPlanner {
         FragmentExec updatedFragmentExec = ctx.fragmentExec.withFragment(updatedFragment);
         ExchangeSinkExec updatedDataPlan = originalPlan.replaceChildAndUpdateOutput(updatedFragmentExec);
 
-        PhysicalPlan reductionPlan = reductionPlanTransformer.apply(
-            PlannerUtils.toPhysicalPlanForReductionSchema(ctx.fragmentExec.fragment(), ctx.context)
-        );
+        PhysicalPlan reductionPlan = reductionPlanTransformer.apply(toNonOptimizedPhysicalDataPlan(ctx.reduceFragment(), ctx.context));
         PhysicalPlan sizedReductionPlan = EstimatesRowSize.estimateRowSize(updatedFragmentExec.estimatedRowSize(), reductionPlan);
         return new ReductionPlan(originalPlan.replaceChild(sizedReductionPlan), updatedDataPlan);
     }
@@ -318,8 +351,43 @@ class LateMaterializationPlanner {
         LogicalPlan pipelineBreaker,
         LocalPhysicalOptimizerContext context,
         List<Attribute> physicalPlanOutput,
-        LogicalPlan withAddedDocToRelation
-    ) {}
+        LogicalPlan withAddedDocToRelation,
+        List<Eval> hoistedEvals
+    ) {
+        /** The fragment the reduce driver runs: the hoisted {@link Eval}s sit above the cut. */
+        LogicalPlan reduceFragment() {
+            LogicalPlan plan = pipelineBreaker;
+            for (int i = hoistedEvals.size() - 1; i >= 0; i--) {
+                plan = hoistedEvals.get(i).replaceChild(plan);
+            }
+            return topLevelProject.replaceChild(plan);
+        }
+
+        AttributeSet hoistedEvalReferences() {
+            AttributeSet.Builder refs = AttributeSet.builder();
+            hoistedEvals.forEach(eval -> refs.addAll(eval.references()));
+            return refs.build();
+        }
+    }
+
+    /**
+     * A stripped-down version of {@link org.elasticsearch.xpack.esql.planner.PlannerUtils#localPlan}, doing just the bare minimum to
+     * translate the logical plan to a physical one. This is needed here since we need to solidify the expected output between the data
+     * drivers and node-reduce one.
+     */
+    private static PhysicalPlan toNonOptimizedPhysicalDataPlan(LogicalPlan plan, LocalPhysicalOptimizerContext context) {
+        var logicalContext = new LocalLogicalOptimizerContext(
+            context.configuration(),
+            context.foldCtx(),
+            context.searchStats(),
+            context.flags()
+        );
+        // Replace NULL-typed fields (from UNMAPPED_FIELDS="NULLIFY") with constant nulls in the *data* node using
+        // ReplaceFieldWithConstantOrNull, so that InsertFieldExtraction in the *node-reduce* driver won't try to load them from the index.
+        // TODO: Do this in InsertFieldExtraction (See #146068) in the node-reduce driver instead.
+        LogicalPlan optimized = new ReplaceFieldWithConstantOrNull().apply(plan, logicalContext);
+        return new InsertFieldExtraction().apply(new ReplaceSourceAttributes().apply(LocalMapper.INSTANCE.map(optimized)), context);
+    }
 
     private LateMaterializationPlanner() { /* static class */ }
 

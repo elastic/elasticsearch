@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.datasources.DatasetRegistry;
 import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.DataSourcesS3HttpFixture;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase;
 import org.junit.AfterClass;
@@ -28,6 +29,7 @@ import org.junit.rules.TestRule;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -93,7 +95,12 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
     static DataSourcesS3HttpFixture fixtureA = new DataSourcesS3HttpFixture();
     static DataSourcesS3HttpFixture fixtureB = new DataSourcesS3HttpFixture();
 
-    private static final ElasticsearchCluster cluster = ExternalDistributedClusters.testCluster(() -> fixtureA.getAddress());
+    // DEBUG on the cache service so that, should the cold-scan assertion fail again, the node logs captured with the test
+    // output show whether "refusing to enrich" fired.
+    private static final ElasticsearchCluster cluster = ExternalDistributedClusters.testCluster(
+        () -> fixtureA.getAddress(),
+        spec -> spec.setting("logger." + ExternalSourceCacheService.class.getName(), "DEBUG")
+    );
 
     @ClassRule
     public static TestRule ruleChain = RuleChain.outerRule((base, description) -> new org.junit.runners.model.Statement() {
@@ -107,13 +114,18 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
 
     @Override
     protected String getTestRestCluster() {
-        return cluster.getHttpAddresses();
+        // The warm-stats cache is coordinator-local, so a client given every address decides warmth by which
+        // node served which earlier query. Pinned as ExternalCsvMultiNodePushdownIT does.
+        return cluster.getHttpAddress(0);
     }
 
     @BeforeClass
     public static void uploadFiles() {
-        addBlobToFixture(fixtureA.getHandler(), FILE_KEY, ndjson(ROWS_A));
-        addBlobToFixture(fixtureB.getHandler(), FILE_KEY, ndjson(ROWS_B));
+        // One mtime for A and B: the cold-scan assertion needs a harvest to match both entries, and separate timestamps
+        // could straddle a second boundary, which is the granularity the HEAD this test resolves through reports.
+        Instant uploaded = Instant.now();
+        addBlobToFixture(fixtureA.getHandler(), FILE_KEY, ndjson(ROWS_A), uploaded);
+        addBlobToFixture(fixtureB.getHandler(), FILE_KEY, ndjson(ROWS_B), uploaded);
         addBlobToFixture(fixtureA.getHandler(), FILE_KEY_2, ndjson(ROWS_FILE_2));
         addBlobToFixture(fixtureA.getHandler(), FILE_KEY_3, ndjson(ROWS_FILE_3));
     }
@@ -194,9 +206,10 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
         // external_warm_aggregates > 0 means the COUNT(*) was served from the schema-cache stats
         // without re-scanning S3. Only after this signal can we be sure that dataset B returning 7
         // reflects cache isolation rather than a cold scan that produced the correct answer by chance.
-        // Stripe reconciliation is async, so retry until warm or the 30 s deadline passes.
+        // Reconcile runs inline before the response on this rail, so this should pass first try; the retry guards
+        // a regression where it stops landing before the response.
         String warmQuery = "FROM " + DATASET_A + " | STATS count = COUNT(*)";
-        assertBusy(() -> assertCoordinatorWarm(warmQuery), 30, TimeUnit.SECONDS);
+        assertBusy(() -> assertCoordinatorWarm(warmQuery, ROWS_A), 30, TimeUnit.SECONDS);
 
         long countB = count("FROM " + DATASET_B + " | STATS count = COUNT(*)");
         assertEquals(
@@ -209,19 +222,10 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
             countB
         );
 
-        // Reading B must not have rewritten A's record. Both datasets name one bucket and key on two stores, and
-        // both blobs are written in the same second, so the two entries agree on path, mtime and format config --
-        // everything a contribution carries. The harvest from B therefore matches A's entry as well, and before the
-        // enrichment path refused an ambiguous match it was written into both: A re-queried answered ROWS_B.
-        assertBusy(() -> assertCoordinatorWarm("FROM " + DATASET_B + " | STATS count = COUNT(*)"), 30, TimeUnit.SECONDS);
-        long countAAgain = count("FROM " + DATASET_A + " | STATS count = COUNT(*)");
-        assertEquals(
-            "Dataset A re-queried after B must still report its own row count; "
-                + ROWS_B
-                + " means B's harvest was enriched into A's cache entry",
-            ROWS_A,
-            countAAgain
-        );
+        // A and B share bucket, key and mtime (uploadFiles gives both blobs one), but B's contribution carries its own
+        // store as provenance, so it warms B's entry only: B is served warm with its own count, A with its own.
+        assertBusy(() -> assertCoordinatorWarm("FROM " + DATASET_B + " | STATS count = COUNT(*)", ROWS_B), 30, TimeUnit.SECONDS);
+        assertCoordinatorWarm("FROM " + DATASET_A + " | STATS count = COUNT(*)", ROWS_A);
     }
 
     /**
@@ -265,7 +269,6 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
         expectThrows(Exception.class, () -> count("FROM " + DATASET_WRONG + " | STATS count = COUNT(*)"));
     }
 
-    @SuppressWarnings("unchecked")
     private long count(String query) throws IOException {
         // coordinator_only ensures both queries run entirely on the coordinator node, so the warm
         // schema entry written by dataset A's stats reconciliation is read from the same in-process
@@ -273,7 +276,11 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
         // the coordinator cache path (canSkipSplitDiscovery) is not exercised.
         Settings pragmas = Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build();
         RestEsqlTestCase.RequestObjectBuilder req = new RestEsqlTestCase.RequestObjectBuilder().query(query).pragmasOk().pragmas(pragmas);
-        Map<String, Object> result = RestEsqlTestCase.runEsqlSync(req, new AssertWarnings.NoWarnings(), null);
+        return singleCount(RestEsqlTestCase.runEsqlSync(req, new AssertWarnings.NoWarnings(), null));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static long singleCount(Map<String, Object> result) {
         List<List<Object>> values = (List<List<Object>>) result.get("values");
         assertNotNull("Expected values in COUNT(*) result", values);
         assertEquals("Expected exactly one row from COUNT(*)", 1, values.size());
@@ -281,12 +288,12 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
     }
 
     /**
-     * Runs {@code query} with profiling enabled and asserts that the coordinator served the result from
+     * Runs {@code query} with profiling enabled and asserts that the coordinator served {@code expectedCount} from
      * the schema-cache (warm path). {@code external_warm_aggregates > 0} in the profile means the
      * {@code COUNT(*)} was short-circuited at the coordinator without re-scanning S3.
      */
     @SuppressWarnings("unchecked")
-    private void assertCoordinatorWarm(String query) throws IOException {
+    private void assertCoordinatorWarm(String query, long expectedCount) throws IOException {
         Settings pragmas = Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build();
         RestEsqlTestCase.RequestObjectBuilder req = new RestEsqlTestCase.RequestObjectBuilder().query(query)
             .pragmasOk()
@@ -301,6 +308,7 @@ public class DatasetCacheIsolationIT extends ESRestTestCase {
             warmAggregates
         );
         assertTrue("Expected external_warm_aggregates > 0 but got " + warmAggregates, warmAggregates.intValue() > 0);
+        assertEquals("Warm count must come from the queried dataset's own cache entry", expectedCount, singleCount(result));
     }
 
     private static byte[] ndjson(int rows) {

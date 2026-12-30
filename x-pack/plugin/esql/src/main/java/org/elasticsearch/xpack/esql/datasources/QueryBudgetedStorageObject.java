@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -15,6 +14,9 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
@@ -103,6 +105,16 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
     }
 
     @Override
+    public String version() {
+        return delegate.version();
+    }
+
+    @Override
+    public String probedVersion() {
+        return delegate.probedVersion();
+    }
+
+    @Override
     public Instant lastModified() throws IOException {
         return delegate.lastModified();
     }
@@ -123,22 +135,8 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
     }
 
     @Override
-    public void abortStream(InputStream stream) throws IOException {
-        if (stream instanceof PermitReleasingInputStream wrapper) {
-            // Route the abort through to the wrapped inner stream so the delegate (and
-            // eventually the storage provider) can do a non-draining abort. Calling
-            // wrapper.close() instead would cascade super.close() → in.close() and trigger
-            // close-time drain we are trying to avoid on providers like S3.
-            try {
-                delegate.abortStream(wrapper.inner());
-            } finally {
-                wrapper.markReleased();
-            }
-            return;
-        }
-        // Not a stream we produced — should be unreachable since the SPI contract requires
-        // the exact instance returned from newStream(). Fall back to the SPI default.
-        stream.close();
+    public void close() throws IOException {
+        delegate.close();
     }
 
     @Override
@@ -210,67 +208,54 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
-        AtomicBoolean permitReleased = new AtomicBoolean();
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
-        SubscribableListener<Void> ticket = budget.acquireAsync(lease, countGets, () -> cancelled.get() || cancel.getAsBoolean(), executor);
-        ticket.addListener(new ActionListener<>() {
-            @Override
-            public void onResponse(Void unused) {
-                if (cancelled.get()) {
-                    releasePermitOnce(lease, countGets, permitReleased);
-                    listener.onFailure(new TaskCancelledException("Cancelled while waiting for query concurrency budget permit"));
-                    return;
-                }
-                try {
-                    StorageRetryCancellation.runWithCancellation(cancel, () -> {
-                        if (scope != null) {
-                            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
-                                startDelegate(
-                                    position,
-                                    length,
-                                    factory,
-                                    executor,
-                                    listener,
-                                    lease,
-                                    countGets,
-                                    permitReleased,
-                                    getHandle,
-                                    cancelled
-                                );
-                            }
-                        } else {
-                            startDelegate(
-                                position,
-                                length,
-                                factory,
-                                executor,
-                                listener,
-                                lease,
-                                countGets,
-                                permitReleased,
-                                getHandle,
-                                cancelled
-                            );
-                        }
-                    });
-                } catch (Exception e) {
-                    releasePermitOnce(lease, countGets, permitReleased);
-                    listener.onFailure(e);
-                }
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                listener.onFailure(e);
-            }
-        });
-        return () -> {
+        Releasable cancelHandle = () -> {
             cancelled.set(true);
             budget.wakeAsyncWaiters();
             Releasable handle = getHandle.get();
             if (handle != null) {
                 handle.close();
             }
+        };
+        Releasable hookReg = StorageRetryCancellation.registerCancel(cancelHandle);
+        ActionListener<DirectReadBuffer> unhookedListener = PermitGuard.runAfter(listener, hookReg::close);
+        SubscribableListener<Runnable> ticket = budget.acquireAsync(
+            lease,
+            countGets,
+            () -> cancelled.get() || cancel.getAsBoolean(),
+            executor
+        );
+        ticket.addListener(new ActionListener<>() {
+            @Override
+            public void onResponse(Runnable releaser) {
+                PermitGuard guard = new PermitGuard(releaser);
+                if (cancelled.get()) {
+                    guard.fail(unhookedListener, new TaskCancelledException("Cancelled while waiting for query concurrency budget permit"));
+                    return;
+                }
+                try {
+                    StorageRetryCancellation.runWithCancellation(cancel, () -> {
+                        if (scope != null) {
+                            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
+                                startDelegate(position, length, factory, executor, unhookedListener, guard, getHandle, cancelled);
+                            }
+                        } else {
+                            startDelegate(position, length, factory, executor, unhookedListener, guard, getHandle, cancelled);
+                        }
+                    });
+                } catch (Exception e) {
+                    guard.finishSubscriberStartFailure(unhookedListener, e);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                unhookedListener.onFailure(e);
+            }
+        });
+        return () -> {
+            hookReg.close();
+            cancelHandle.close();
         };
     }
 
@@ -288,32 +273,21 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             listener.onFailure(e);
             return () -> {};
         }
+        PermitGuard guard = new PermitGuard(() -> releasePermit(token));
         try {
             return delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(DirectReadBuffer result) {
-                    releasePermit(token);
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        try {
-                            result.close();
-                        } catch (Exception closeFailure) {
-                            e.addSuppressed(closeFailure);
-                        }
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    releasePermit(token);
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             }, true);
         } catch (Exception e) {
-            releasePermit(token);
-            listener.onFailure(e);
+            guard.finishSyncStartFailure(listener, e);
             return () -> {};
         }
     }
@@ -327,29 +301,23 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             listener.onFailure(e);
             return;
         }
+        PermitGuard guard = new PermitGuard(() -> releasePermit(token));
         try {
             // Raw ActionListener (see overload above) so a throw from listener.onResponse does
             // not get auto-routed and double-release the budget / double-fire the listener.
             delegate.readBytesAsync(position, target, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(Integer result) {
-                    releasePermit(token);
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    releasePermit(token);
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             });
         } catch (Exception e) {
-            releasePermit(token);
-            listener.onFailure(e);
+            guard.finishSyncStartFailure(listener, e);
         }
     }
 
@@ -366,6 +334,21 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
     @Override
     public StorageObjectMetrics metrics() {
         return delegate.metrics();
+    }
+
+    @Override
+    public DiskCacheStats diskCacheStats() {
+        return delegate.diskCacheStats();
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return delegate.attachDiskCacheStats(target);
+    }
+
+    @Override
+    public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+        delegate.attachMetrics(metrics, scheme);
     }
 
     /**
@@ -387,15 +370,23 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         return new PermitToken(lease, countGets);
     }
 
+    /**
+     * Starts the delegated GET on the grant releaser (SDK completion thread or
+     * {@code esql_worker}). Native-async storage (S3, HTTP, Azure with
+     * {@code blobAsyncClient}) queues SDK I/O and returns without blocking.
+     * Executor-wrapped storage (GCS; Azure/S3 without an async client;
+     * {@link StorageObject} default) submits a blocking read on {@code executor}.
+     * Prefetch passes {@code Runnable::run}, so those reads run on this thread;
+     * forking them onto {@code esql_external_io} would queue a grant with no GET in flight. That
+     * occupancy is a later fix.
+     */
     private void startDelegate(
         long position,
         long length,
         DirectBufferFactory factory,
         Executor executor,
         ActionListener<DirectReadBuffer> listener,
-        RowGroupIo lease,
-        boolean countGets,
-        AtomicBoolean permitReleased,
+        PermitGuard guard,
         AtomicReference<Releasable> getHandle,
         AtomicBoolean cancelled
     ) {
@@ -403,23 +394,12 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             Releasable handle = delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(DirectReadBuffer result) {
-                    releasePermitOnce(lease, countGets, permitReleased);
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        try {
-                            result.close();
-                        } catch (Exception closeFailure) {
-                            e.addSuppressed(closeFailure);
-                        }
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    releasePermitOnce(lease, countGets, permitReleased);
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             }, false);
             getHandle.set(handle);
@@ -427,19 +407,12 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
                 handle.close();
             }
         } catch (Exception e) {
-            releasePermitOnce(lease, countGets, permitReleased);
-            listener.onFailure(e);
+            guard.finishSubscriberStartFailure(listener, e);
         }
     }
 
     private void releasePermit(PermitToken token) {
         budget.release(token.lease, token.countGets);
-    }
-
-    private void releasePermitOnce(RowGroupIo lease, boolean countGets, AtomicBoolean permitReleased) {
-        if (permitReleased.compareAndSet(false, true)) {
-            budget.release(lease, countGets);
-        }
     }
 
     private record PermitToken(RowGroupIo lease, boolean countGets) {}
@@ -457,17 +430,6 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
 
         InputStream inner() {
             return in;
-        }
-
-        /**
-         * Releases the permit without closing the wrapped stream. Used by
-         * {@link QueryBudgetedStorageObject#abortStream(InputStream)} after the inner stream
-         * has been aborted directly via the delegate, so we don't double-close.
-         */
-        void markReleased() {
-            if (released.getAndSet(true) == false) {
-                budget.release(token.lease, token.countGets);
-            }
         }
 
         @Override

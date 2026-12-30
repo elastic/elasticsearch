@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.tree;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Build;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
@@ -16,17 +17,21 @@ import org.elasticsearch.common.Rounding;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.query.TsidPrefixRange;
 import org.elasticsearch.compute.operator.InsertEmptyBucketsOperator.DefaultValue;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.dissect.DissectParser;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
+import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
+import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -34,7 +39,6 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedNamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
@@ -47,16 +51,18 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.tree.SourceTests;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedAttributeTests;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.RemoteFetchHandleFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Pow;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
@@ -65,20 +71,23 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlBuiltinFunc
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
+import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.RemoteFetchSource;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
-import org.elasticsearch.xpack.esql.plan.logical.ViewUnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.inference.DecisionTestUtils;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.InnerJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
@@ -86,6 +95,8 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramFraction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramQuantile;
@@ -95,11 +106,9 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec.Stat;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec.StatsType;
-import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.RemoteFetchExec;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.mockito.exceptions.base.MockitoException;
 
@@ -141,6 +150,7 @@ import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomEsIndex;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomIndexProperties;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomRemotesWithIndices;
 import static org.elasticsearch.xpack.esql.plan.AbstractNodeSerializationTests.randomFieldAttributes;
+import static org.elasticsearch.xpack.esql.plan.logical.IntoSerializationTests.randomIntoOptions;
 import static org.elasticsearch.xpack.esql.plan.physical.LookupJoinExecSerializationTests.randomJoinOnExpression;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomEsField;
 import static org.mockito.Mockito.mock;
@@ -202,11 +212,12 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         CIDRMatch.class,
         Fork.class,
         UnionAll.class,
-        ViewUnionAll.class
+        BranchPlan.class
     );
 
     // List of classes that are "unresolved" NamedExpression subclasses, therefore not suitable for use with logical/physical plan nodes.
     private static final List<Class<?>> UNRESOLVED_EXPRESSIONS = List.of(
+        AnyParam.class,
         UnresolvedAttribute.class,
         UnresolvedException.class,
         UnresolvedFunction.class,
@@ -427,11 +438,12 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             return JoinTypes.ANTI;
         } else if (toBuildClass == MarkJoin.class) {
             return JoinTypes.MARK;
-        } else if (toBuildClass == InnerJoin.class) {
-            return JoinTypes.INNER;
-        } else if (toBuildClass == Join.class || toBuildClass == LookupJoin.class || toBuildClass == InlineJoin.class) {
-            return JoinTypes.LEFT;
-        }
+        } else if (toBuildClass == Join.class
+            || toBuildClass == LookupJoin.class
+            || toBuildClass == InlineJoin.class
+            || toBuildClass == SubqueryJoin.class) {
+                return JoinTypes.LEFT;
+            }
         throw new IllegalArgumentException("Unknown join plan node [" + toBuildClass.getName() + "]; no JoinType mapping defined");
     }
 
@@ -525,9 +537,17 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Grok.Parser.class) {
             // Grok.Parser is a record / final, cannot be mocked
             return Grok.pattern(Source.EMPTY, randomGrokPattern());
+        } else if (argClass == ColumnDescription.class) {
+            // ColumnDescription is a record, cannot be mocked
+            return new ColumnDescription(null, null, randomAlphaOfLength(5), null, List.of(), null, null, List.of(), List.of(), null);
+        } else if (argClass == IntoOptions.class) {
+            return randomIntoOptions();
         } else if (argClass == FileList.class) {
             // FileList implementations are package-private; use coordinator sentinel.
             return FileList.UNRESOLVED;
+        } else if (argClass == LocalSupplier.class) {
+            // ImmediateLocalSupplier equals by Page; vary position count so transform tests can pick another.
+            return LocalSupplier.of(new Page(randomIntBetween(1, 16)));
         } else if (argClass == StoragePath.class) {
             // StoragePath has no public no-arg ctor and is final; provide a deterministic instance.
             return StoragePath.of("s3://bucket/" + randomAlphaOfLength(8));
@@ -543,6 +563,13 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 Map.of(randomAlphaOfLength(4), randomAlphaOfLength(5)),
                 Map.of(randomAlphaOfLength(4), "yyyy-MM-dd"),
                 Set.of(randomAlphaOfLength(4), randomAlphaOfLength(5))
+            );
+        } else if (argClass == PruningConditions.class) {
+            return PruningConditions.of(
+                List.of(
+                    new Literal(Source.EMPTY, randomBoolean(), DataType.BOOLEAN),
+                    new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(4)), DataType.KEYWORD)
+                )
             );
         } else if (argClass == MatchConfig.class) {
             // MatchConfig is final, cannot be mocked
@@ -561,6 +588,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 DenseVector.OutputNaming.explicit(randomAlphaOfLength(5)),
                 DenseVector.OutputNaming.suffixed(randomAlphaOfLength(4))
             );
+        } else if (argClass == DecisionQuestions.class) {
+            // DecisionQuestions is a record and cannot be mocked.
+            return DecisionTestUtils.randomDecisionQuestions();
         } else if (argClass == ResolvingProject.Command.class) {
             return RESOLVING_PROJECT_COMMAND;
         } else if (argClass == AttributeSet.class) {
@@ -574,17 +604,15 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             return randomGeoDistanceSort();
         } else if (toBuildClass == Pow.class && Expression.class.isAssignableFrom(argClass)) {
             return randomResolvedExpression(randomBoolean() ? FieldAttribute.class : Literal.class);
-        } else if (toBuildClass == RemoteFetchHandleFunction.class && argClass == Attribute.class) {
-            // RemoteFetchHandleFunction requires a metadata _doc attribute.
-            return new MetadataAttribute(Source.EMPTY, MetadataAttribute.DOC, DataType.DOC_DATA_TYPE, false);
-        } else if (toBuildClass == RemoteFetchExec.class && argClass == PhysicalPlan.class) {
-            // RemoteFetchExec requires fetch-side shape FragmentExec(RemoteFetchSource).
-            return randomRemoteFetchFragment();
         } else if (isPlanNodeClass(toBuildClass) && Expression.class.isAssignableFrom(argClass)) {
             return randomResolvedExpression(argClass);
         } else if (argClass == Stat.class) {
             // record field
             return new EsStatsQueryExec.BasicStat(randomRealisticUnicodeOfLength(10), randomFrom(StatsType.values()), null);
+        } else if (argClass == BranchIdentity.class) {
+            // BranchIdentity is a record (final), so the mock fallback cannot proxy it; build a real one. BranchPlan's
+            // constructor normalizes the identity map against the branch map, so random keys are fine.
+            return randomFrom(BranchIdentity.INDEX, BranchIdentity.SUBQUERY, BranchIdentity.view(randomIdentifier()));
         } else if (argClass == Integer.class) {
             return randomInt();
         } else if (argClass == Double.class) {
@@ -593,10 +621,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             // SemiJoin/AntiJoin/MarkJoin assert on their config type, so feed the matching one.
             return joinTypeFor(toBuildClass);
         } else if (toBuildClass == ResolvingProject.class && argType == LogicalPlan.class) {
-            // ResolvingProject's ctor asserts at most one $$unmapped_fields in the child output. randomResolvedExpression can draw
+            // ResolvingProject's ctor asserts at most one _unmapped_fields in the child output. randomResolvedExpression can draw
             // UnmappedFieldsAttribute for any Attribute arg, letting the random tree stack two — a shape the analyzer never builds.
             return randomEsRelation();
-        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, ViewUnionAll.class).contains(toBuildClass)
+        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, BranchPlan.class).contains(toBuildClass)
             && argType == LogicalPlan.class) {
                 // limit recursion of plans, in order to prevent stackoverflow errors
                 return randomEsRelation();
@@ -661,8 +689,28 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         if (argClass == EsField.class) {
             return randomEsField(4);
         }
+        if (argClass == NestedEsField.class) {
+            return new NestedEsField(
+                new EsField(randomAlphaOfLength(5), DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of(
+                    randomAlphaOfLength(5),
+                    new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+                ),
+                Set.of()
+            );
+        }
+        if (argClass == DatasetField.class) {
+            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));
+        }
         if (argClass == EsIndex.class) {
             return randomEsIndex();
+        }
+        if (argClass == SliceSelection.class) {
+            // a record, which cannot be mocked
+            return randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.of(randomList(1, 3, () -> randomAlphaOfLengthBetween(1, 8))));
+        }
+        if (argClass == TsidPrefixRange.class) {
+            return new TsidPrefixRange(between(8, 18), between(0, 100), between(101, 200));
         }
         if (argClass == IndexProperties.class) {
             IndexMode mode = randomFrom(IndexMode.availableModes());
@@ -881,7 +929,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 args[i] = nodeCtorArgs[i] == nodeCtorArgs[changedArgOffset] ? changedArgValue : nodeCtorArgs[i];
             }
 
-            T reflectionTransformed = ctor.newInstance(args);
+            T reflectionTransformed = node instanceof Dedup && changedArgValue instanceof LogicalPlan newChild
+                // DEDUP's keys are the columns of its child, so replacing the child derives them again.
+                ? subclass.cast(new Dedup(node.source(), newChild))
+                : ctor.newInstance(args);
             assertEquals(reflectionTransformed, transformed);
         }
     }
@@ -974,11 +1025,6 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             randomIndexProperties(),
             randomFieldAttributes(0, 10, false)
         );
-    }
-
-    private static FragmentExec randomRemoteFetchFragment() {
-        RemoteFetchSource remoteFetchSource = new RemoteFetchSource(Source.EMPTY, randomFieldAttributes(1, 4, false));
-        return new FragmentExec(Source.EMPTY, remoteFetchSource, randomQuery(), between(0, Integer.MAX_VALUE));
     }
 
     static QueryBuilder randomQuery() {

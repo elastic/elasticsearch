@@ -30,7 +30,9 @@ import org.elasticsearch.cluster.NotMasterException;
 import org.elasticsearch.cluster.SimpleBatchedExecutor;
 import org.elasticsearch.cluster.block.ClusterBlocks;
 import org.elasticsearch.cluster.coordination.ClusterStatePublisher;
+import org.elasticsearch.cluster.coordination.CoordinationMetadata;
 import org.elasticsearch.cluster.coordination.FailedToCommitClusterStateException;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProcessClusterEventTimeoutException;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
@@ -86,6 +88,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.ToLongFunction;
 import java.util.function.UnaryOperator;
@@ -438,6 +441,62 @@ public class MasterServiceTests extends ESTestCase {
             ).submitTask("testClusterStateTaskListenerThrowingExceptionIsOkay", new ExpectSuccessTask(), null);
             assertTrue(latch.await(10, TimeUnit.SECONDS));
         }
+    }
+
+    private void runStateUpdateAndAssertLogs(UnaryOperator<ClusterState> update, Consumer<MockLog> addExpectations) throws Exception {
+        try (var mockLog = MockLog.capture(MasterService.class); var masterService = createMasterService(true)) {
+            addExpectations.accept(mockLog);
+            final var processed = new CountDownLatch(1);
+            masterService.submitUnbatchedStateUpdateTask("test", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) {
+                    return update.apply(currentState);
+                }
+
+                @Override
+                public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
+                    processed.countDown();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    throw new AssertionError(e);
+                }
+            });
+            safeAwait(processed);
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    @TestLogging(value = "org.elasticsearch.cluster.service:INFO", reason = "to verify the INFO-level election logging")
+    public void testMasterChangeLogging() throws Exception {
+        runStateUpdateAndAssertLogs(
+            state -> ClusterState.builder(state)
+                .metadata(Metadata.builder(state.metadata()).coordinationMetadata(CoordinationMetadata.builder().term(1).build()))
+                .build(),
+            mockLog -> mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "election",
+                    MasterService.class.getCanonicalName(),
+                    Level.INFO,
+                    "test, term: 1, version: *"
+                )
+            )
+        );
+
+        runStateUpdateAndAssertLogs(
+            state -> ClusterState.builder(state)
+                .nodes(DiscoveryNodes.builder(state.nodes()).add(DiscoveryNodeUtils.builder("node2").roles(emptySet()).build()))
+                .build(),
+            mockLog -> mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no election or node change logging",
+                    MasterService.class.getCanonicalName(),
+                    Level.INFO,
+                    "*"
+                )
+            )
+        );
     }
 
     @TestLogging(value = "org.elasticsearch.cluster.service:TRACE", reason = "to ensure that we log cluster state events on TRACE level")
@@ -2136,6 +2195,73 @@ public class MasterServiceTests extends ESTestCase {
             deterministicTaskQueue.runAllTasks();
             assertMasterQueueMetrics(meterRegistry, "tasks.current", 0L, ignored -> 0L);
             assertMasterQueueMetrics(meterRegistry, "batches.current", 0L, ignored -> 0L);
+        }
+    }
+
+    /**
+     * Runs a random mix of state-changing and no-op tasks, with each publication randomly succeeding or failing to commit, and
+     * verifies that the publication counter reports the number of publications for each result, and does not count no-op tasks.
+     */
+    public void testClusterStatePublicationCounter() {
+        final var deterministicTaskQueue = new DeterministicTaskQueue();
+        final var meterRegistry = new RecordingMeterRegistry();
+        final var threadPool = deterministicTaskQueue.getThreadPool();
+        try (
+            var masterService = createMasterService(
+                true,
+                null,
+                threadPool,
+                new StoppableExecutorServiceWrapper(threadPool.generic()),
+                meterRegistry
+            )
+        ) {
+            final var expectedSuccesses = new AtomicLong();
+            final var expectedFailures = new AtomicLong();
+            final var publishedState = new AtomicReference<>(masterService.state());
+            masterService.setClusterStateSupplier(publishedState::get);
+            masterService.setClusterStatePublisher((clusterStatePublicationEvent, publishListener, ackListener) -> {
+                ClusterServiceUtils.setAllElapsedMillis(clusterStatePublicationEvent);
+                if (randomBoolean()) {
+                    publishedState.set(clusterStatePublicationEvent.getNewState());
+                    expectedSuccesses.incrementAndGet();
+                    publishListener.onResponse(null);
+                } else {
+                    expectedFailures.incrementAndGet();
+                    publishListener.onFailure(new FailedToCommitClusterStateException("simulated publish failure"));
+                }
+            });
+
+            final int taskCount = between(1, 20);
+            for (int i = 0; i < taskCount; i++) {
+                final boolean changesState = frequently();
+                masterService.submitUnbatchedStateUpdateTask("task-" + i, new ClusterStateUpdateTask() {
+                    @Override
+                    public ClusterState execute(ClusterState currentState) {
+                        return changesState ? ClusterState.builder(currentState).build() : currentState;
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        assertThat(e, instanceOf(FailedToCommitClusterStateException.class));
+                    }
+                });
+            }
+            deterministicTaskQueue.runAllTasks();
+
+            meterRegistry.getRecorder().collect();
+            final var measurements = meterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_ASYNC_COUNTER, "es.cluster.state_update.published.total");
+            assertThat(measurements.size(), equalTo(2));
+
+            final var countsByResult = new HashMap<Object, Long>();
+            for (final var measurement : measurements) {
+                countsByResult.put(measurement.attributes().get("es_cluster_state_publication_outcome"), measurement.getLong());
+            }
+            assertThat(countsByResult, equalTo(Map.of("success", expectedSuccesses.get(), "failure", expectedFailures.get())));
+
+            final var stats = masterService.getClusterStateUpdateStats();
+            assertThat(stats.getPublicationSuccessCount(), equalTo(expectedSuccesses.get()));
+            assertThat(stats.getPublicationFailureCount(), equalTo(expectedFailures.get()));
         }
     }
 

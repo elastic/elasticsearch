@@ -10,6 +10,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.sun.net.httpserver.HttpServer;
@@ -62,7 +63,10 @@ public class GcsProxyIntegrationTests extends ESBlobStoreRepositoryIntegTestCase
 
     @Before
     public void setUpHttpServer() {
-        upstreamServer.createContext("/", new ForwardedViaProxyHandler(new GoogleCloudStorageHttpHandler("bucket")));
+        upstreamServer.createContext(
+            "/",
+            new ForwardedViaProxyHandler(new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED))
+        );
         upstreamServer.createContext("/token", new ForwardedViaProxyHandler(new FakeOAuth2HttpHandler()));
     }
 

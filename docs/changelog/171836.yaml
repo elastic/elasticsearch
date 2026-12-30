@@ -1,0 +1,6 @@
+area: EQL
+issues:
+ - 171804
+pr: 171836
+summary: Return 400 instead of 500 for EQL/SQL regex patterns too complex to determinize
+type: bug

@@ -2,3 +2,6 @@ org.elasticsearch.xpack.esql.datasources.datasource.DataSourceCrudIT$TestDataSou
 org.elasticsearch.xpack.esql.action.FileSourceSecretDecryptionIT$CapturingDataSourcePlugin
 org.elasticsearch.xpack.esql.action.FileSourceSecretDecryptionAcrossNodesIT$CapturingDataSourcePlugin
 org.elasticsearch.xpack.esql.action.ExternalAsyncStopAndCancelIT$SlowFileDataSourcePlugin
+org.elasticsearch.xpack.esql.action.CountingDataSourcePlugin
+org.elasticsearch.xpack.esql.action.ExternalSourceConfigChangeForwardIT$GcsTypedDataSourcePlugin
+org.elasticsearch.xpack.esql.action.ExternalStatsProvenanceAcrossNodesIT$IdentifiedDataSourcePlugin

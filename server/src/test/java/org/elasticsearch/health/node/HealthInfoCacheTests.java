@@ -60,7 +60,8 @@ public class HealthInfoCacheTests extends ESTestCase {
             latestDslHealthInfo,
             repoHealthInfo,
             FileSettingsHealthInfo.INDETERMINATE,
-            latestDlmFrozenTransitionsHealthInfo
+            latestDlmFrozenTransitionsHealthInfo,
+            null
         );
         healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE);
 
@@ -161,12 +162,30 @@ public class HealthInfoCacheTests extends ESTestCase {
         );
 
         // update from master (node1) is accepted
-        healthInfoCache.updateNodeHealth(node1.getId(), GREEN, null, null, FileSettingsHealthInfo.INDETERMINATE, fromMaster);
+        healthInfoCache.updateNodeHealth(node1.getId(), GREEN, null, null, FileSettingsHealthInfo.INDETERMINATE, fromMaster, null);
         assertThat(healthInfoCache.getHealthInfo().dlmFrozenTransitionsHealthInfo(), equalTo(fromMaster));
 
         // update from non-master (node2) is rejected; old value is preserved
-        healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE, fromNonMaster);
+        healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE, fromNonMaster, null);
         assertThat(healthInfoCache.getHealthInfo().dlmFrozenTransitionsHealthInfo(), equalTo(fromMaster));
+    }
+
+    public void testDataRecoveryHealthInfoOnlyAcceptedFromMaster() {
+        HealthInfoCache healthInfoCache = HealthInfoCache.create(clusterService);
+        // node1 is local node, master, and health node
+        ClusterState state = ClusterStateCreationUtils.state(node1, node1, node1, allNodes);
+        healthInfoCache.clusterChanged(new ClusterChangedEvent("test", state, state));
+
+        DataRecoveryHealthInfo fromMaster = HealthInfoTests.randomDataRecoveryHealthInfo();
+        DataRecoveryHealthInfo fromNonMaster = randomValueOtherThan(fromMaster, HealthInfoTests::randomDataRecoveryHealthInfo);
+
+        // update from master (node1) is accepted
+        healthInfoCache.updateNodeHealth(node1.getId(), GREEN, null, null, FileSettingsHealthInfo.INDETERMINATE, null, fromMaster);
+        assertThat(healthInfoCache.getHealthInfo().dataRecoveryHealthInfo(), equalTo(fromMaster));
+
+        // update from non-master (node2) is rejected; old value is preserved
+        healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE, null, fromNonMaster);
+        assertThat(healthInfoCache.getHealthInfo().dataRecoveryHealthInfo(), equalTo(fromMaster));
     }
 
     public void testNotAHealthNode() {
@@ -177,7 +196,8 @@ public class HealthInfoCacheTests extends ESTestCase {
             randomDslHealthInfo(),
             randomRepoHealthInfo(),
             FileSettingsHealthInfo.INDETERMINATE,
-            randomDlmFrozenTransitionsHealthInfo()
+            randomDlmFrozenTransitionsHealthInfo(),
+            HealthInfoTests.randomDataRecoveryHealthInfo()
         );
         healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE);
 
@@ -191,6 +211,7 @@ public class HealthInfoCacheTests extends ESTestCase {
         Map<String, RepositoriesHealthInfo> repoHealthInfo = healthInfoCache.getHealthInfo().repositoriesInfoByNode();
         assertThat(repoHealthInfo.isEmpty(), equalTo(true));
         assertThat(healthInfoCache.getHealthInfo().dlmFrozenTransitionsHealthInfo(), is(nullValue()));
+        assertThat(healthInfoCache.getHealthInfo().dataRecoveryHealthInfo(), is(nullValue()));
     }
 
 }

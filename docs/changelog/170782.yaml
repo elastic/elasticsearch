@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 148617
+pr: 170782
+summary: Keep CHANGE_POINT input groupings
+type: bug

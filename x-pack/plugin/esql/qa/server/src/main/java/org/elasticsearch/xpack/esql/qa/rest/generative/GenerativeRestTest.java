@@ -13,11 +13,13 @@ import org.elasticsearch.Build;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
-import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.BackendFixture;
 import org.elasticsearch.xpack.esql.datasources.DatasetRegistry;
 import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
@@ -33,6 +35,7 @@ import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.DissectGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.EnrichGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.EvalGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.GrokGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.HighlightGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.InlineStatsGenerator;
@@ -41,21 +44,28 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.RegisteredDomainGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.RenameGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.UriPartsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.EqlGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromLoadGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.PromQLGenerator;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.qa.rest.ProfileLogger;
 import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Rule;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -94,6 +104,8 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
      * Layered onto the global {@link #ALLOWED_ERRORS} via {@link #additionalAllowedErrors()}
      * so muting a feature-specific failure doesn't widen the surface for runs that don't enable the feature.
      */
+    private static final Set<String> UNMAPPED_FIELDS_LOAD_ERRORS = Set.of();
+
     private static final Map<GenerativeFeature, Set<String>> FEATURE_ALLOWED_ERRORS = Map.of(
         GenerativeFeature.SUBQUERIES,
         Set.of(
@@ -102,25 +114,24 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_UNION_TYPES_CONFLICT_RESOLUTION) treats cross-branch
             // type differences as a hard error instead of merging them via union types like plain "FROM a, b" would.
             // This message is "expected" here, as predicting type conflicts has to be implemented first
-            "has conflicting data types in subqueries"
+            "has conflicting data types in subqueries",
+            // A column merged from subqueries cannot be searched when a branch maps it as text: the merge drops the field's
+            // mapping analyzer, as it does after FORK
+            "(?:(?:\\[(?:MATCH|MATCH_PHRASE)] function)|(?:\\[:\\] operator)) cannot search column \\[.*\\] after subqueries in FROM"
         ),
         GenerativeFeature.UNMAPPED_FIELDS_LOAD,
-        Set.of(
-            // https://github.com/elastic/elasticsearch/issues/141995, https://github.com/elastic/elasticsearch/issues/141990
-            "missing references \\[.*\\]",
-            // https://github.com/elastic/elasticsearch/issues/142026
-            "column \\[.*\\] already resolved",
-            // Subqueries, views and FORK are now supported with unmapped_fields="load" (#142033); this still matches the remaining
-            // restrictions: PROMQL and partially unmapped non-KEYWORD fields.
-            "is not supported with unmapped_fields",
-            "does not support full-text search function",
-            "type \\[null\\] .* not supported",
-            // https://github.com/elastic/elasticsearch/issues/145555
-            "Multiple index patterns should be disabled with unmapped fields",
-            // https://github.com/elastic/elasticsearch/issues/146036
-            "argument of \\[.*\\] must be \\[unsupported\\], found value",
-            // https://github.com/elastic/elasticsearch/issues/146074
-            "Input for REGISTERED_DOMAIN must be of type \\[string\\] but is \\[unsupported\\]"
+        UNMAPPED_FIELDS_LOAD_ERRORS,
+        // Permanent design constraint: keep this pattern matching the message of Verifier.checkLoadAllModeSupportedCommands.
+        GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL,
+        Sets.union(
+            UNMAPPED_FIELDS_LOAD_ERRORS,
+            Set.of(
+                "only supports the FROM, .* and subquery commands; \\[[^\\]]+\\] is not supported yet",
+                // A wildcard DROP that matches the name "_unmapped_fields" (for example "*elds") keeps the column in the output, as
+                // DropGenerator expects, but hides that name from later commands, as it hides any unmapped name that it matches. The
+                // generator picks the column from the output, so a later command that names it fails with an unknown column.
+                "Unknown column \\[_unmapped_fields\\]"
+            )
         ),
         GenerativeFeature.PARQUET_DATASET,
         Set.of(
@@ -132,18 +143,55 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // A wildcard FROM pattern that expands to include an external dataset creates a
             // federated/subquery-like structure internally; FORK cannot follow such a source.
             "FORK after subquery is not supported",
+            // A wildcard FROM pattern such as "parquet*" expands to several external datasets, each one a union branch,
+            // so with FORK the query can exceed the branch cap (esql.query.max_branch_count); the generator cannot predict
+            // how many datasets a pattern matches.
+            "query resolved to \\d+ branches in total, exceeding the limit of \\d+",
             // Full-text functions and the [:] operator are not allowed when the FROM clause resolves
             // to include external (parquet) datasets — the verifier rejects them with a message of the
             // form "[X] function/operator cannot be used after from <pattern>" (explicit index list) or
             // "cannot be used after FROM" (uppercase, when FROM * expands to include parquet indices).
             "(?:(?:\\[(?:KQL|QSTR|MATCH|MATCH_PHRASE|KNN)] function)|(?:\\[:\\] operator)) cannot be used after (?:FROM|from .+)",
+            // A FROM pattern that also matches datasets reads its columns from a union, so a search on a text column can't use
+            // the field's mapped analyzer and is rejected. The generator can't tell whether a wildcard matches datasets.
+            "(?:(?:\\[(?:MATCH|MATCH_PHRASE)] function)|(?:\\[:\\] operator)) cannot search column \\[.*\\] after subqueries in FROM",
             // https://github.com/elastic/elasticsearch/issues/159358
             // CHANGE_POINT + STATS + INLINE STATS causes the physical plan optimizer to lose the
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging
             // schemas across heterogeneous sources (external parquet dataset + ES index).
-            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*"
+            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*",
+            // A LOOKUP JOIN on a dataset can't find its lookup index once a subquery reads an index. Only the lookup indices are
+            // allowed, so a dataset that fails to resolve, which is reported the same way, still fails the test.
+            // https://github.com/elastic/elasticsearch/issues/171753
+            "Unknown index \\[[^\\]]*_lookup\\]"
+        ),
+        GenerativeFeature.METRICS,
+        Set.of(
+            // A JOIN on a subquery can read the TS index with FROM. That isn't supported, but fails with a 500:
+            // https://github.com/elastic/elasticsearch/issues/171752
+            "index pattern '.*' found with different index mode"
+        ),
+        GenerativeFeature.PROMQL,
+        Set.of(
+            // A JOIN on a subquery can read the PROMQL index with FROM. That isn't supported, but fails with a 500:
+            // https://github.com/elastic/elasticsearch/issues/171752
+            "index pattern '.*' found with different index mode"
+        ),
+        GenerativeFeature.EQL,
+        Set.of(
+            // EQL source columns of a type the EQL page converter cannot extract are unsupported, unlike under FROM
+            // https://github.com/elastic/elasticsearch/issues/165569
+            eqlUnconvertibleFieldTypeError()
         )
     );
+
+    private static String eqlUnconvertibleFieldTypeError() {
+        String convertible = EqlRelation.CONVERTIBLE_TYPES.stream()
+            .map(DataType::typeName)
+            .map(Pattern::quote)
+            .collect(Collectors.joining("|"));
+        return "EQL command does not yet support \\[(?!(?:" + convertible + ")\\])[^\\]]+\\] fields";
+    }
 
     public static final Set<String> ALLOWED_ERRORS = Set.of(
         "Reference \\[.*\\] is ambiguous",
@@ -176,7 +224,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         "(?:(?:\\[(?:KQL|QSTR|MATCH|MATCH_PHRASE|KNN)] function)|(?:\\[:\\] operator)) cannot be used after DEDUP",
         // Full-text functions mixed with lookup-side fields via OR cannot be pushed before LOOKUP JOIN _coordinator:
         "cannot be used in a WHERE clause that references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:",
-        "sub-plan execution results too large",  // INLINE STATS limitations
+        "The intermediate results for \\[.*\\] do not fit in memory",
         // this comes from mapping-all-types.json and it gets occasionally picked up by full text functions
         "Inference endpoint not found \\[foo_inference_id\\]",
         // full-text functions are not allowed to match on fields that come from lookup indices
@@ -194,6 +242,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         // see https://github.com/elastic/elasticsearch/issues/145694
         "Found a single entry with .* entries",
         "All SPARKLINE functions in a single STATS command must share the same timestamp, buckets, from, and to value",
+        // FILLNULL with a wildcard over a wide schema, repeated per FORK branch, can exceed esql.query.max_fillnull_fields;
+        // the generator cannot predict how many columns a pattern matches.
+        "FILLNULL would fill \\d+ columns in this query, .* exceeding the limit of \\d+",
 
         // Awaiting fixes for query failure
         "Unknown column \\[<all-fields-projected>\\]", // https://github.com/elastic/elasticsearch/issues/121741,
@@ -239,9 +290,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         "Time-series aggregations require direct use of @timestamp which was not found. If @timestamp was renamed in EVAL, "
             + "use the original @timestamp field instead.", // https://github.com/elastic/elasticsearch/pull/141196
 
-        // _doc field unexpectedly appearing in output after FORK
-        "Output has changed from \\[.*\\] to \\[.*_doc.*\\]", // https://github.com/elastic/elasticsearch/issues/146856
-
         // TopNOperator type mismatch in ValueExtractor
         "Expected \\[.*\\] but was \\[.*\\].*ValueExtractor", // https://github.com/elastic/elasticsearch/issues/146850
 
@@ -261,11 +309,15 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         // https://github.com/elastic/elasticsearch/issues/159298
         "Invalid types \\[DATETIME, NULL\\] If you see this error, there is a bug in DateDiff\\.resolveType\\(\\)",
 
+        // https://github.com/elastic/elasticsearch/issues/162181
+        "Unsupported field type \\[NULL\\]\\. If you're seeing this, there.s a bug in DateExtract\\.resolveType",
+
         // Queries can time out in the test cluster (e.g. ip_location on non-IP values, wide
         // inline-stats schemas, CHANGE_POINT + LOOKUP JOIN). The timeout itself is a test
         // infrastructure limit; the query was valid ES|QL.
+        // The client formats the timeout with the default locale, so its digits and grouping separators vary.
         // https://github.com/elastic/elasticsearch/issues/158881
-        "\\d[\\d ,]*milliseconds timeout on connection.*"
+        "milliseconds timeout on connection"
     );
 
     /**
@@ -373,6 +425,24 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                     throw e;
                 }
             }
+        }
+    }
+
+    /**
+     * The cluster is preserved across {@link com.carrotsearch.randomizedtesting.annotations.ParametersFactory
+     * @ParametersFactory} cases, so external datasets registered by {@link #availableIndices()} would otherwise stay visible
+     * to every case that runs after {@link GenerativeFeature#PARQUET_DATASET}. Wildcard sources such as {@code FROM *} would
+     * then pick them up and fail on commands that are unsupported on federated sources. Remove them after each such case.
+     */
+    @After
+    public void cleanupExternalDatasetsAfterCase() throws IOException {
+        if (isFeatureEnabled(GenerativeFeature.PARQUET_DATASET) == false) {
+            return;
+        }
+        try {
+            DatasetRegistry.cleanup(adminClient());
+        } finally {
+            DatasetRegistry.clearCaches();
         }
     }
 
@@ -514,7 +584,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         }
         List<Integer> keepIndices = new ArrayList<>();
         for (int i = 0; i < qe.outputSchema().size(); i++) {
-            if (ApproximationPlan.isApproximationColumn(qe.outputSchema().get(i).name()) == false) {
+            if (ApproximationColumns.isApproximationColumn(qe.outputSchema().get(i).name()) == false) {
                 keepIndices.add(i);
             }
         }
@@ -532,11 +602,17 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         if (isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD)) {
             return FromLoadGenerator.INSTANCE;
         }
+        if (isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL)) {
+            return FromLoadGenerator.LOAD_ALL_INSTANCE;
+        }
         if (isFeatureEnabled(GenerativeFeature.METRICS)) {
             return EsqlQueryGenerator.timeSeriesSourceCommand();
         }
         if (isFeatureEnabled(GenerativeFeature.PROMQL)) {
             return PromQLGenerator.INSTANCE;
+        }
+        if (isFeatureEnabled(GenerativeFeature.EQL)) {
+            return EqlGenerator.INSTANCE;
         }
         return EsqlQueryGenerator.sourceCommand();
     }
@@ -613,20 +689,19 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         ctx -> isLenientFalseFailedToCreateFullTextQueryError(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isFullTextNullQueryBuilderUnmappedLoadBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isUnsupportedTypeAfterForkError(ctx.normalizedErrorMessage, ctx.query),
-        ctx -> isForkWithSortBranchBug(ctx.normalizedErrorMessage, ctx.query),
-        ctx -> isForkTopNIndexOutOfBoundsBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isForkOptimizedIncorrectlyBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isRenameMvExpandOrderByBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isInlineStatsMvExpandOrderByBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isChangePointLimitByBug(ctx.normalizedErrorMessage, ctx.query),
-        ctx -> isUserAgentLimitByBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isAggregateAbsentToStringSubqueryLookupJoinBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isInlineStatsSubqueryAggregateExecBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isEvalWhereFilterBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isRenameInlineStatsProjectBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isEvalInlineStatsAggregateBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isForkAttributesInSubplansBug(ctx.normalizedErrorMessage, ctx.query),
-        ctx -> isEvalInlineStatsProjectBug(ctx.normalizedErrorMessage, ctx.query), };
+        ctx -> isEvalInlineStatsProjectBug(ctx.normalizedErrorMessage, ctx.query),
+        ctx -> isRangeWithinNullRangeBug(ctx.normalizedErrorMessage, ctx.query),
+        ctx -> isUnionAllUnresolvedKeepWildcardBug(ctx.normalizedErrorMessage, ctx.query), };
 
     /**
      * Returns extra error-message regex patterns the {@link #enabledFeatures()} are allowed to surface. Aggregated
@@ -655,7 +730,14 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                 return true;
             }
         }
-        if (isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD) && isUnmappedFieldsLoadAllowedFailure(ctx)) {
+        if ((isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD) || isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL))
+            && isUnmappedFieldsLoadAllowedFailure(ctx)) {
+            return true;
+        }
+        // Tolerated for the subquery tests only, although their queries without a subquery can hit the bug through LOOKUP JOIN
+        if (isFeatureEnabled(GenerativeFeature.SUBQUERIES)
+            && (isHighlightNoOnFieldPruningBug(ctx.normalizedErrorMessage, ctx.query)
+                || isHighlightOnFieldLostToPruningBug(ctx.normalizedErrorMessage, ctx.query))) {
             return true;
         }
         return false;
@@ -845,10 +927,13 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     }
 
     private static boolean isUnmappedFieldsLoadAllowedFailure(FailureContext ctx) {
-        if (isUnmappedFieldPrefixError(ctx.errorMessage, ctx.query, FromLoadGenerator.SET_LOAD_PREFIX)) {
-            return true;
+        for (String prefix : FromLoadGenerator.LOAD_PREFIXES) {
+            if (isUnmappedFieldPrefixError(ctx.errorMessage, ctx.query, prefix)) {
+                return true;
+            }
         }
-        return isKeywordTypeMismatchForLoadedField(ctx.normalizedErrorMessage);
+        return isKeywordTypeMismatchForLoadedField(ctx.normalizedErrorMessage)
+            || isUnknownNamedUnmappedFieldsColumn(ctx.normalizedErrorMessage, ctx.query, ctx.currentSchema);
     }
 
     private static boolean isKeywordTypeMismatchForLoadedField(String errorMessage) {
@@ -858,6 +943,138 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return UNMAPPED_NAMES.stream().anyMatch(expression::contains);
         }
         return false;
+    }
+
+    private static final Pattern UNKNOWN_COLUMN_PROBLEM_PATTERN = Pattern.compile("Unknown column \\[([^\\]]*)\\]");
+
+    private static final Pattern KEEP_DROP_OR_RENAME_COMMAND_PATTERN = Pattern.compile("(?i)\\s*(keep|drop|rename)\\s+");
+
+    // Permanent design constraint: a named _unmapped_fields is an ordinary unmapped field, which an earlier KEEP, DROP or RENAME can remove
+    static boolean isUnknownNamedUnmappedFieldsColumn(String errorMessage, String query, List<Column> currentSchema) {
+        if (errorMessage == null || query == null || isLoadAllQuery(query) == false) {
+            return false;
+        }
+        if (currentSchema.stream().noneMatch(EsqlQueryGenerator::isUnmappedFieldsColumn)) {
+            return false;
+        }
+        Matcher problems = PROBLEM_LINE.matcher(errorMessage);
+        Matcher unknown = UNKNOWN_COLUMN_PROBLEM_PATTERN.matcher(errorMessage);
+        boolean namesColumn = false;
+        while (problems.find()) {
+            if (unknown.region(problems.end(), errorMessage.length()).lookingAt() == false) {
+                return false;
+            }
+            String column = unknown.group(1);
+            if (column.equals(UnmappedFieldsAttribute.ATTRIBUTE_NAME)) {
+                int line = Integer.parseInt(problems.group(1));
+                int offset = offsetInQuery(query, line, Integer.parseInt(problems.group(2)));
+                if (namesUnmappedFieldsAt(query, offset) == false || unmappedFieldsRemovedBefore(query, offset) == false) {
+                    return false;
+                }
+                namesColumn = true;
+            } else if (UNMAPPED_NAMES.contains(column) == false) {
+                return false;
+            }
+        }
+        return namesColumn;
+    }
+
+    private static boolean unmappedFieldsRemovedBefore(String query, int offset) {
+        List<Integer> commandStarts = new ArrayList<>();
+        Deque<Integer> openGroups = new ArrayDeque<>();
+        boolean inBacktick = false;
+        boolean inQuote = false;
+        for (int i = 0; i < offset; i++) {
+            char c = query.charAt(i);
+            if (c == '`' && inQuote == false) {
+                inBacktick = inBacktick == false;
+            } else if (c == '"' && inBacktick == false) {
+                inQuote = inQuote == false;
+            } else if (inBacktick || inQuote) {
+                continue;
+            } else if (c == '(') {
+                openGroups.push(commandStarts.size());
+                commandStarts.add(i + 1);
+            } else if (c == ')' && openGroups.isEmpty() == false) {
+                commandStarts.subList(openGroups.pop(), commandStarts.size()).clear();
+            } else if (c == '|') {
+                commandStarts.add(i + 1);
+            }
+        }
+        Matcher command = KEEP_DROP_OR_RENAME_COMMAND_PATTERN.matcher(query);
+        if (commandStarts.isEmpty() == false
+            && command.region(commandStarts.getLast(), offset).lookingAt()
+            && command.group(1).equalsIgnoreCase("rename")
+            && projectionsFrom(query.substring(0, offset), command.end()).stream().anyMatch(GenerativeRestTest::renamesToUnmappedFields)) {
+            return false;
+        }
+        for (int s = 0; s < commandStarts.size() - 1; s++) {
+            if (command.region(commandStarts.get(s), offset).lookingAt()) {
+                List<String> projections = projectionsFrom(query, command.end());
+                boolean removes = switch (command.group(1).toLowerCase(Locale.ROOT)) {
+                    case "keep" -> projections.stream().noneMatch(GenerativeRestTest::patternCoversUnmappedFields);
+                    case "drop" -> projections.stream().anyMatch(GenerativeRestTest::patternCoversUnmappedFields);
+                    case "rename" -> projections.stream().anyMatch(GenerativeRestTest::renamesUnmappedFieldsAway);
+                    default -> throw new IllegalStateException("unexpected command [" + command.group(1) + "]");
+                };
+                if (removes) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean renamesUnmappedFieldsAway(String renaming) {
+        Matcher pair = RENAME_PAIR_PATTERN.matcher(renaming);
+        return pair.matches() && isUnmappedFieldsName(pair.group(1)) && isUnmappedFieldsName(pair.group(2)) == false;
+    }
+
+    private static boolean renamesToUnmappedFields(String renaming) {
+        Matcher pair = RENAME_PAIR_PATTERN.matcher(renaming);
+        return pair.matches() && isUnmappedFieldsName(pair.group(1)) == false && isUnmappedFieldsName(pair.group(2));
+    }
+
+    private static boolean isUnmappedFieldsName(String name) {
+        return unquote(name).equals(UnmappedFieldsAttribute.ATTRIBUTE_NAME);
+    }
+
+    private static List<String> projectionsFrom(String query, int from) {
+        List<String> projections = new ArrayList<>();
+        boolean inBacktick = false;
+        int start = from;
+        for (int i = from; i < query.length(); i++) {
+            char c = query.charAt(i);
+            if (c == '`') {
+                inBacktick = inBacktick == false;
+            } else if (inBacktick == false && (c == ',' || c == '|' || c == ')')) {
+                projections.add(query.substring(start, i).strip());
+                if (c != ',') {
+                    return projections;
+                }
+                start = i + 1;
+            }
+        }
+        projections.add(query.substring(start).strip());
+        return projections;
+    }
+
+    private static boolean namesUnmappedFieldsAt(String query, int offset) {
+        String name = UnmappedFieldsAttribute.ATTRIBUTE_NAME;
+        String quoted = EsqlQueryGenerator.quote(name);
+        int end;
+        if (query.startsWith(quoted, offset)) {
+            end = offset + quoted.length();
+        } else if (query.startsWith(name, offset)) {
+            end = offset + name.length();
+        } else {
+            return false;
+        }
+        return end == query.length() || continuesName(query.charAt(end)) == false;
+    }
+
+    private static boolean continuesName(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '.' || c == '*' || c == '`';
     }
 
     /**
@@ -995,6 +1212,24 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             case StatsGenerator.STATS, InlineStatsGenerator.INLINE_STATS -> {
                 return newSchema.stream().map(col -> new Column(col.name(), col.type(), col.originalTypes(), false)).toList();
             }
+            case FillNullGenerator.FILL_NULL -> {
+                // FILLNULL turns each filled column into a reference attribute. The all-fields form fills every column
+                // except the internals and those whose name starts with an underscore (FillNull#leftAloneByAllFields),
+                // so clear the flag for all but the underscore columns; the targeted form only touches its targets. An
+                // underscore column keeps its previous indexMapped flag (newSchema is rebuilt from the REST response with
+                // every flag set to true, so a derived column such as a keyword renamed to _foo must inherit prevMapped
+                // rather than be taken as mapped).
+                if (Boolean.TRUE.equals(command.context().get(FillNullGenerator.ALL_FIELDS))) {
+                    return newSchema.stream().map(col -> {
+                        boolean mapped = col.name().startsWith("_") && prevMapped.getOrDefault(col.name(), false);
+                        return new Column(col.name(), col.type(), col.originalTypes(), mapped);
+                    }).toList();
+                }
+                Object filled = command.context().get(FillNullGenerator.FILLED_FIELDS);
+                if (filled instanceof List<?> list) {
+                    list.forEach(name -> createdColumns.add((String) name));
+                }
+            }
             case RenameGenerator.RENAME -> {
                 return handleRenameIndexMapped(newSchema, prevMapped, command.commandString());
             }
@@ -1029,6 +1264,21 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                 Object highlightColumns = command.context().get(HighlightGenerator.HIGHLIGHT_COLUMNS);
                 if (highlightColumns instanceof List<?> highlightColumnList) {
                     highlightColumnList.forEach(name -> createdColumns.add((String) name));
+                }
+            }
+            case SubqueryJoinGenerator.SUBQUERY_JOIN -> {
+                // The right side is materialized, even when one of its columns shadows a mapped left column.
+                if (command.context().get(SubqueryJoinGenerator.RIGHT_COLUMNS) instanceof List<?> rightColumns) {
+                    rightColumns.forEach(name -> createdColumns.add((String) name));
+                }
+                // https://github.com/elastic/elasticsearch/issues/170923 adds a flattened sub-field to the right side too, where it
+                // replaces a left column of the same name, though it isn't one of the right columns. That happens even when every
+                // right column is a key, so every sub-field of a flattened field that the JOIN reads is marked.
+                if (command.context().get(SubqueryJoinGenerator.FLATTENED_FIELDS) instanceof List<?> flattened) {
+                    newSchema.stream()
+                        .map(Column::name)
+                        .filter(name -> flattened.stream().anyMatch(field -> name.startsWith(field + ".")))
+                        .forEach(createdColumns::add);
                 }
             }
             case LookupJoinGenerator.LOOKUP_JOIN -> {
@@ -1199,7 +1449,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             || errorMessage.contains("because \"builder\" is null") == false) {
             return false;
         }
-        return query.contains(FromLoadGenerator.SET_LOAD_PREFIX) && FULL_TEXT_FUNCTION_CALL_PATTERN.matcher(query).find();
+        return FromLoadGenerator.LOAD_PREFIXES.stream().anyMatch(query::contains) && FULL_TEXT_FUNCTION_CALL_PATTERN.matcher(query).find();
     }
 
     /**
@@ -1226,48 +1476,207 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         Pattern.DOTALL
     );
 
-    private static final Pattern FORK_WITH_SORT_BRANCH_PATTERN = Pattern.compile(
-        "(?is)\\bFORK\\b.*\\bSORT\\b.*\\|\\s*WHERE\\s+_fork\\s*=="
-    );
+    private static final Pattern RANGE_WITHIN_FUNCTION_PATTERN = Pattern.compile("(?i)\\bRANGE_WITHIN\\s*\\(");
 
     /**
-     * FORK with an in-branch SORT on a field that becomes unused after the FORK currently
-     * triggers two distinct bugs depending on the surrounding pipeline:
-     * <ul>
-     *   <li>{@code Plan [OrderBy[...]] optimized incorrectly due to missing references [...]}
-     *       — see <a href="https://github.com/elastic/elasticsearch/issues/148382">#148382</a></li>
-     *   <li>{@code ClassCastException} between compute {@code Block} subclasses (e.g.
-     *       {@code BytesRefArrayBlock} cast to {@code IntBlock}) downstream of the FORK
-     *       — see <a href="https://github.com/elastic/elasticsearch/issues/148386">#148386</a></li>
-     * </ul>
+     * {@code RANGE_WITHIN} picks the datetime point evaluator when its range argument is {@code NULL}-typed (e.g.
+     * {@code COALESCE} over an unmapped field), which then fails to read a {@code double} point block as a {@code LongBlock}.
+     * See <a href="https://github.com/elastic/elasticsearch/issues/162183">#162183</a>.
      */
-    static boolean isForkWithSortBranchBug(String errorMessage, String query) {
+    static boolean isRangeWithinNullRangeBug(String errorMessage, String query) {
         if (errorMessage == null || query == null) {
             return false;
         }
-        if (OPTIMIZED_INCORRECTLY_ORDERBY_PATTERN.matcher(errorMessage).matches() == false
-            && COMPUTE_BLOCK_CLASS_CAST_PATTERN.matcher(errorMessage).matches() == false) {
-            return false;
-        }
-        return FORK_WITH_SORT_BRANCH_PATTERN.matcher(query).find();
+        return COMPUTE_BLOCK_CLASS_CAST_PATTERN.matcher(errorMessage).matches() && RANGE_WITHIN_FUNCTION_PATTERN.matcher(query).find();
     }
 
-    private static final Pattern ARRAY_INDEX_OUT_OF_BOUNDS_PATTERN = Pattern.compile(
-        ".*array_index_out_of_bounds_exception.*Index \\d+ out of bounds for length \\d+.*",
+    private static final Pattern UNRESOLVED_OBJECT_PATTERN = Pattern.compile(
+        ".*Invalid call to attribute on an unresolved object \\?.*",
         Pattern.DOTALL
     );
+    private static final Pattern KEEP_WILDCARD_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*KEEP\\b[^|]*\\*");
 
     /**
-     * See https://github.com/elastic/elasticsearch/issues/148475
+     * {@code ResolveUnionTypesInUnionAll.replaceConvertFunctions} asks an unresolved wildcard {@code KEEP} for its output when a
+     * {@code UnionAll} (subquery or multi-dataset {@code FROM}) pushed a conversion down.
+     * See <a href="https://github.com/elastic/elasticsearch/issues/162184">#162184</a>.
      */
-    static boolean isForkTopNIndexOutOfBoundsBug(String errorMessage, String query) {
+    static boolean isUnionAllUnresolvedKeepWildcardBug(String errorMessage, String query) {
         if (errorMessage == null || query == null) {
             return false;
         }
-        if (ARRAY_INDEX_OUT_OF_BOUNDS_PATTERN.matcher(errorMessage).matches() == false) {
+        return UNRESOLVED_OBJECT_PATTERN.matcher(errorMessage).matches() && KEEP_WILDCARD_COMMAND_PATTERN.matcher(query).find();
+    }
+
+    private static final Pattern HIGHLIGHT_MISSING_FIELDS_PATTERN = Pattern.compile(
+        "line 1:(\\d+): (?:HIGHLIGHT found no text or keyword fields to highlight; add an explicit ON clause"
+            + "|Invalid query \\[.*?\\] in HIGHLIGHT: failed to create query: field \\[.*?\\] is not one of the searchable fields)",
+        Pattern.DOTALL
+    );
+    private static final Pattern HIGHLIGHT_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*HIGHLIGHT\\b[^|]*");
+    private static final Pattern ON_PATTERN = Pattern.compile("(?i)\\bON\\b");
+    private static final Pattern KEEP_OR_STATS_PATTERN = Pattern.compile("(?i)\\|\\s*(?:KEEP|STATS)\\b");
+
+    /**
+     * A {@code HIGHLIGHT} without {@code ON} loads only the fields the query names when a {@code KEEP} or {@code STATS} comes before
+     * it. The string fields that a {@code LOOKUP JOIN} after that command adds are then missing, and so are those of the other
+     * {@code FROM} sources when the command is inside a subquery. The {@code HIGHLIGHT} finds no fields, or its query names a field
+     * that was not loaded.
+     * TODO: remove this rule once https://github.com/elastic/elasticsearch/issues/171764 is fixed.
+     */
+    static boolean isHighlightNoOnFieldPruningBug(String errorMessage, String query) {
+        if (errorMessage == null || query == null) {
             return false;
         }
-        return FORK_COMMAND_PATTERN.matcher(query).find();
+        Matcher error = HIGHLIGHT_MISSING_FIELDS_PATTERN.matcher(errorMessage);
+        if (error.find() == false) {
+            return false;
+        }
+        // The error points at the HIGHLIGHT command, or at the query inside it
+        int errorOffset = Integer.parseInt(error.group(1)) - 1;
+        String failingHighlight = null;
+        int failingHighlightStart = -1;
+        Matcher highlight = HIGHLIGHT_COMMAND_PATTERN.matcher(query);
+        while (highlight.find() && highlight.start() <= errorOffset) {
+            failingHighlight = highlight.group();
+            failingHighlightStart = highlight.start();
+        }
+        if (failingHighlight == null || ON_PATTERN.matcher(failingHighlight).find()) {
+            return false;
+        }
+        return highlightLosesFields(query, failingHighlightStart);
+    }
+
+    private static final Pattern HIGHLIGHT_ON_NULL_FIELD_PATTERN = Pattern.compile(
+        "line 1:(\\d+): HIGHLIGHT ON field \\[[^\\]]+\\] must be \\[text\\] or \\[keyword\\], found \\[null\\]"
+    );
+    private static final Pattern UNMAPPED_FIELDS_NULLIFY_PATTERN = Pattern.compile("(?i)\\bunmapped_fields\\s*=\\s*\"nullify\"");
+
+    /**
+     * With {@code unmapped_fields="nullify"} the {@code highlight_*} columns of a {@code HIGHLIGHT} without {@code ON} that is hit by
+     * {@link #isHighlightNoOnFieldPruningBug} do not disappear: they are typed {@code null}. A later {@code HIGHLIGHT ... ON} that names
+     * one, possibly after a {@code RENAME}, then fails with "must be [text] or [keyword], found [null]" instead of with the errors above.
+     * TODO: remove this rule once https://github.com/elastic/elasticsearch/issues/171764 is fixed.
+     */
+    static boolean isHighlightOnFieldLostToPruningBug(String errorMessage, String query) {
+        if (errorMessage == null || query == null || UNMAPPED_FIELDS_NULLIFY_PATTERN.matcher(query).find() == false) {
+            return false;
+        }
+        Matcher error = HIGHLIGHT_ON_NULL_FIELD_PATTERN.matcher(errorMessage);
+        int errors = 0;
+        while (error.find()) {
+            errors++;
+            // The error points at a field of the HIGHLIGHT command
+            int errorOffset = Integer.parseInt(error.group(1)) - 1;
+            int failingStart = -1;
+            boolean failingHasOn = false;
+            Matcher highlight = HIGHLIGHT_COMMAND_PATTERN.matcher(query);
+            while (highlight.find() && highlight.start() <= errorOffset) {
+                failingStart = highlight.start();
+                failingHasOn = ON_PATTERN.matcher(highlight.group()).find();
+            }
+            if (failingHasOn == false) {
+                return false;
+            }
+            boolean earlierHighlightLosesFields = false;
+            highlight = HIGHLIGHT_COMMAND_PATTERN.matcher(query);
+            while (highlight.find() && highlight.start() < failingStart) {
+                earlierHighlightLosesFields |= ON_PATTERN.matcher(highlight.group()).find() == false
+                    && highlightLosesFields(query, highlight.start());
+            }
+            if (earlierHighlightLosesFields == false) {
+                return false;
+            }
+        }
+        // Any other problem in the message is not explained by the bug
+        return errors > 0 && errors == errorMessage.split("line \\d+:", -1).length - 1;
+    }
+
+    /** Whether the {@code HIGHLIGHT} without {@code ON} at {@code highlightStart} has the shape of #171764, see above. */
+    private static boolean highlightLosesFields(String query, int highlightStart) {
+        String beforeHighlight = query.substring(0, highlightStart);
+        // A HIGHLIGHT inside a subquery only reads what that subquery has before it, not its sibling subqueries
+        beforeHighlight = beforeHighlight.substring(enclosingSubqueryStart(beforeHighlight));
+        // Skips the first character, the parenthesis of the enclosing subquery if there is one, to find the complete ones after it
+        List<String> subqueries = subqueryBodies(beforeHighlight.substring(1));
+        String outer = beforeHighlight;
+        for (String subquery : subqueries) {
+            outer = outer.replace(subquery, "");
+        }
+        // A KEEP or STATS of the outer query does narrow the input of the HIGHLIGHT, unless a LOOKUP JOIN adds fields after it
+        int lastOuterKeepOrStats = -1;
+        Matcher outerKeepOrStats = KEEP_OR_STATS_PATTERN.matcher(outer);
+        while (outerKeepOrStats.find()) {
+            lastOuterKeepOrStats = outerKeepOrStats.end();
+        }
+        if (lastOuterKeepOrStats >= 0) {
+            return LOOKUP_JOIN_COMMAND_PATTERN.matcher(outer).find(lastOuterKeepOrStats);
+        }
+        return subqueries.stream().anyMatch(subquery -> KEEP_OR_STATS_PATTERN.matcher(subquery).find());
+    }
+
+    /** Where the innermost subquery that {@code query} ends inside of starts, or 0 when it ends outside of any subquery. */
+    static int enclosingSubqueryStart(String query) {
+        Deque<Integer> open = new ArrayDeque<>();
+        boolean inString = false;
+        for (int i = 0; i < query.length(); i++) {
+            char c = query.charAt(i);
+            if (inString) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == '(') {
+                open.push(i);
+            } else if (c == ')' && open.isEmpty() == false) {
+                open.pop();
+            }
+        }
+        for (int start : open) {
+            if (SUBQUERY_IN_FROM_PATTERN.matcher(query).region(start, query.length()).lookingAt()) {
+                return start;
+            }
+        }
+        return 0;
+    }
+
+    /** The text of each complete subquery of a {@code FROM}. Nested subqueries are part of the outer one. */
+    static List<String> subqueryBodies(String query) {
+        List<String> bodies = new ArrayList<>();
+        Matcher subquery = SUBQUERY_IN_FROM_PATTERN.matcher(query);
+        int end = 0;
+        while (subquery.find(end)) {
+            int depth = 0;
+            boolean inString = false;
+            boolean closed = false;
+            end = query.length();
+            for (int i = subquery.start(); i < query.length(); i++) {
+                char c = query.charAt(i);
+                if (inString) {
+                    if (c == '\\') {
+                        i++;
+                    } else if (c == '"') {
+                        inString = false;
+                    }
+                } else if (c == '"') {
+                    inString = true;
+                } else if (c == '(') {
+                    depth++;
+                } else if (c == ')' && --depth == 0) {
+                    end = i + 1;
+                    closed = true;
+                    break;
+                }
+            }
+            // A subquery that is cut before its closing parenthesis is not one the query went through
+            if (closed) {
+                bodies.add(query.substring(subquery.start(), end));
+            }
+        }
+        return bodies;
     }
 
     private static final Pattern OPTIMIZED_INCORRECTLY_PATTERN = Pattern.compile(
@@ -1347,26 +1756,127 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return CHANGE_POINT_COMMAND_PATTERN.matcher(query).find();
     }
 
-    private static final Pattern USER_AGENT_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*USER_AGENT\\b");
-    private static final Pattern LIMIT_BY_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*LIMIT\\s+\\d+\\s+BY\\b");
     private static final Pattern EVAL_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*EVAL\\b");
-    private static final Pattern WHERE_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*WHERE\\b");
 
-    /**
-     * The LIMIT BY optimizer prunes the {@code USER_AGENT} input field from {@code ProjectExec}
-     * because it does not appear in the LIMIT BY output columns, but {@code UserAgentExec} still
-     * needs it as its source reference.
-     * See https://github.com/elastic/elasticsearch/issues/154069
-     */
-    static boolean isUserAgentLimitByBug(String errorMessage, String query) {
-        if (errorMessage == null || query == null) {
+    private static final Pattern PROBLEM_LINE = Pattern.compile("line (-?\\d+):(-?\\d+)(?: \\(in view \\[[^\\]]*\\]\\))?: ");
+
+    private static final Pattern LATER_UNMAPPED_FIELDS_SETTING = Pattern.compile("(?i)set\\s+`?unmapped_fields`?\\s*=");
+
+    private static final Object ANY_STRING = new Object();
+
+    private static boolean isLoadAllQuery(String query) {
+        if (query.startsWith(FromLoadGenerator.SET_LOAD_ALL_PREFIX) == false) {
             return false;
         }
-        if (OPTIMIZED_INCORRECTLY_PATTERN.matcher(errorMessage).matches() == false) {
-            return false;
-        }
-        return USER_AGENT_COMMAND_PATTERN.matcher(query).find() && LIMIT_BY_COMMAND_PATTERN.matcher(query).find();
+        String rest = query.substring(FromLoadGenerator.SET_LOAD_ALL_PREFIX.length());
+        return LATER_UNMAPPED_FIELDS_SETTING.matcher(rest).find() == false;
     }
+
+    private static int offsetInQuery(String query, int line, int column) {
+        if (line < 1 || column < 1) {
+            return -1;
+        }
+        int lineNumber = 1;
+        int index = 0;
+        while (index < query.length() && lineNumber < line) {
+            if (query.charAt(index) == '\n') {
+                lineNumber++;
+            }
+            index++;
+        }
+        if (lineNumber != line) {
+            return -1;
+        }
+        return index + column - 1;
+    }
+
+    private static boolean patternCoversUnmappedFields(String pattern) {
+        return matchesPattern(patternAtoms(pattern), 0, UnmappedFieldsAttribute.ATTRIBUTE_NAME, 0);
+    }
+
+    private static List<Object> patternAtoms(String pattern) {
+        List<Object> atoms = new ArrayList<>();
+        for (String fragment : patternFragments(pattern)) {
+            if (fragment.isEmpty()) {
+                continue;
+            }
+            if (fragment.charAt(0) == '`' && fragment.charAt(fragment.length() - 1) == '`' && fragment.length() >= 2) {
+                appendLiteral(atoms, fragment.substring(1, fragment.length() - 1).replace("``", "`"));
+            } else {
+                int start = 0;
+                for (int i = 0; i < fragment.length(); i++) {
+                    if (fragment.charAt(i) == '*') {
+                        appendLiteral(atoms, fragment.substring(start, i));
+                        atoms.add(ANY_STRING);
+                        start = i + 1;
+                    }
+                }
+                appendLiteral(atoms, fragment.substring(start));
+            }
+        }
+        return atoms;
+    }
+
+    private static void appendLiteral(List<Object> atoms, String literal) {
+        if (literal.isEmpty()) {
+            return;
+        }
+        if (atoms.isEmpty() == false && atoms.get(atoms.size() - 1) instanceof String previous) {
+            atoms.set(atoms.size() - 1, previous + literal);
+        } else {
+            atoms.add(literal);
+        }
+    }
+
+    private static List<String> patternFragments(String pattern) {
+        List<String> fragments = new ArrayList<>();
+        boolean inQuotes = false;
+        int from = 0;
+        for (int offset = 0; offset < pattern.length(); offset++) {
+            if (pattern.charAt(offset) != '`') {
+                continue;
+            }
+            if (inQuotes == false) {
+                if (offset > from) {
+                    fragments.add(pattern.substring(from, offset));
+                }
+                from = offset;
+                inQuotes = true;
+            } else if (offset + 1 < pattern.length() && pattern.charAt(offset + 1) == '`') {
+                offset++;
+            } else {
+                fragments.add(pattern.substring(from, offset + 1));
+                from = offset + 1;
+                inQuotes = false;
+            }
+        }
+        if (from < pattern.length()) {
+            fragments.add(pattern.substring(from));
+        }
+        return fragments;
+    }
+
+    private static boolean matchesPattern(List<Object> atoms, int atomIndex, String name, int nameIndex) {
+        if (atomIndex == atoms.size()) {
+            return nameIndex == name.length();
+        }
+        Object atom = atoms.get(atomIndex);
+        if (atom == ANY_STRING) {
+            for (int next = nameIndex; next <= name.length(); next++) {
+                if (matchesPattern(atoms, atomIndex + 1, name, next)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        String literal = (String) atom;
+        if (name.startsWith(literal, nameIndex) == false) {
+            return false;
+        }
+        return matchesPattern(atoms, atomIndex + 1, name, nameIndex + literal.length());
+    }
+
+    private static final Pattern WHERE_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*WHERE\\b");
 
     private static final Pattern SUBQUERY_IN_FROM_PATTERN = Pattern.compile("(?i)\\(\\s*from\\b");
     private static final Pattern OPTIMIZED_INCORRECTLY_AGGREGATE_PATTERN = Pattern.compile(
@@ -1520,6 +2030,18 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return isAllowedFailure(new FailureContext(result.exception().getMessage(), result.query(), previousCommands, currentSchema));
     }
 
+    /** Lets {@link IntoRoundTrip}, which is not a test, create the index an {@code INTO} writes to. */
+    void createIntoTarget(String name, Settings settings, String mapping) throws IOException {
+        createIndex(name, settings, mapping);
+        // The target is read back right after the write, by a search. On serverless a search runs on the replica, so the target
+        // keeps the default replica and is waited for; on a single node that replica stays unassigned, hence not green.
+        ensureYellowAndNoInitializingShards(name, "70s");
+    }
+
+    void deleteIntoTarget(String name) throws IOException {
+        deleteIndex(name);
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     public QueryExecuted execute(String query, int depth) {
@@ -1576,10 +2098,16 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return originalTypes;
     }
 
+    /**
+     * Large datasets that the random queries shouldn't use, because they make the queries slow.
+     */
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("few_series", "many_numbers", "many_series");
+
     protected List<String> availableIndices() throws IOException {
         List<String> indices = new ArrayList<>(
             availableDatasetsForEs(true, supportsSourceFieldMapping(), false, requiresTimeSeries(), cap -> false).stream()
                 .filter(x -> x.inferenceEndpoints().isEmpty())
+                .filter(x -> EXCLUDED_DATASETS.contains(x.indexName()) == false)
                 .map(x -> x.indexName())
                 .toList()
         );

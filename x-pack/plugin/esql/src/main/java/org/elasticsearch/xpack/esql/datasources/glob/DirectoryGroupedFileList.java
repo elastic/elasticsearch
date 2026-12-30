@@ -34,6 +34,9 @@ final class DirectoryGroupedFileList implements FileList {
     @Nullable
     private final long[] groupMtimes;
     private final String[] leafNames;
+    /** Per-file object version, {@code null} when no file has one. Never grouped: versions are unique per object. */
+    @Nullable
+    private final ListingVersions versions;
     @Nullable
     private final String sharedExtension;
     @Nullable
@@ -49,6 +52,7 @@ final class DirectoryGroupedFileList implements FileList {
     @Nullable
     private final FileSetFingerprint fileSetFingerprint;
     private final List<String> listingWarnings;
+    private final long estimatedBytes;
 
     DirectoryGroupedFileList(
         String basePath,
@@ -58,6 +62,7 @@ final class DirectoryGroupedFileList implements FileList {
         @Nullable long[] mtimesMillis,
         @Nullable long[] groupMtimes,
         String[] leafNames,
+        @Nullable ListingVersions versions,
         @Nullable String sharedExtension,
         @Nullable String originalPattern,
         @Nullable PartitionMetadata partitionMetadata,
@@ -74,12 +79,14 @@ final class DirectoryGroupedFileList implements FileList {
         this.mtimesMillis = mtimesMillis;
         this.groupMtimes = groupMtimes;
         this.leafNames = leafNames;
+        this.versions = versions;
         this.sharedExtension = sharedExtension;
         this.originalPattern = originalPattern;
         this.partitionMetadata = partitionMetadata;
         this.fileCount = fileCount;
         this.fileSetFingerprint = fileSetFingerprint;
         this.listingWarnings = listingWarnings == null || listingWarnings.isEmpty() ? List.of() : List.copyOf(listingWarnings);
+        this.estimatedBytes = computeEstimatedBytes();
     }
 
     @Override
@@ -119,6 +126,12 @@ final class DirectoryGroupedFileList implements FileList {
 
     @Override
     @Nullable
+    public String version(int i) {
+        return versions == null ? null : versions.version(i);
+    }
+
+    @Override
+    @Nullable
     public String originalPattern() {
         return originalPattern;
     }
@@ -139,8 +152,19 @@ final class DirectoryGroupedFileList implements FileList {
         return fileCount == 0;
     }
 
+    /**
+     * Computed once at construction. The shared {@code Cache} runs its weigher twice on every hit that is not
+     * already at the LRU head - {@code Cache.promote} sends an existing entry through {@code relinkAtHead}, whose
+     * {@code unlink} subtracts {@code weigher.applyAsLong} and whose {@code linkAtHead} adds it back - and this
+     * weight is not a constant: it walks the group directories and the leaf names. A listing is immutable, so
+     * one computation is exact.
+     */
     @Override
     public long estimatedBytes() {
+        return estimatedBytes;
+    }
+
+    private long computeEstimatedBytes() {
         // object header + reference fields
         long bytes = 64;
         // basePath String
@@ -162,6 +186,9 @@ final class DirectoryGroupedFileList implements FileList {
         for (String leaf : leafNames) {
             bytes += 40 + leaf.length() * (long) Character.BYTES;
         }
+        if (versions != null) {
+            bytes += versions.ramBytesUsed();
+        }
         if (sharedExtension != null) {
             bytes += 40 + sharedExtension.length() * (long) Character.BYTES;
         }
@@ -171,5 +198,51 @@ final class DirectoryGroupedFileList implements FileList {
     @Override
     public List<String> listingWarnings() {
         return listingWarnings;
+    }
+
+    String basePath() {
+        return basePath;
+    }
+
+    int groupDirCount() {
+        return groupDirs.length;
+    }
+
+    String groupDirAt(int i) {
+        return groupDirs[i];
+    }
+
+    short fileGroupAt(int i) {
+        return fileGroups[i];
+    }
+
+    long sizeAt(int i) {
+        return sizes[i];
+    }
+
+    boolean hasGroupMtimes() {
+        return groupMtimes != null;
+    }
+
+    long fileMtimeAt(int i) {
+        return mtimesMillis[i];
+    }
+
+    long groupMtimeAt(int i) {
+        return groupMtimes[i];
+    }
+
+    String leafNameAt(int i) {
+        return leafNames[i];
+    }
+
+    @Nullable
+    ListingVersions versions() {
+        return versions;
+    }
+
+    @Nullable
+    String sharedExtension() {
+        return sharedExtension;
     }
 }

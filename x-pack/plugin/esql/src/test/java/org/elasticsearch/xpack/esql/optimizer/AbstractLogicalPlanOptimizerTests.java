@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.BeforeClass;
 
@@ -56,7 +57,7 @@ import static org.elasticsearch.xpack.core.enrich.EnrichPolicy.MATCH_TYPE;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
@@ -112,14 +113,25 @@ public abstract class AbstractLogicalPlanOptimizerTests extends ESTestCase {
 
     protected static Map<String, EsField> mapping;
 
+    /**
+     * The fetch phase moves columns above a {@code TopN}, which would show up in the plans of every other rule. Its own
+     * tests turn it on.
+     */
+    private static final EsqlFlags NO_FETCH_PHASE = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
+
     // Built in the constructor rather than @Before so subclass field initializers can already use the version.
     protected AbstractLogicalPlanOptimizerTests(VersionMode versionMode) {
         this.versionMode = versionMode;
         minimumVersion = versionMode.version.get();
-        logicalOptimizerCtx = logicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), minimumVersion);
+        logicalOptimizerCtx = new LogicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), minimumVersion, NO_FETCH_PHASE);
         logicalOptimizer = new LogicalPlanOptimizer(logicalOptimizerCtx);
         logicalOptimizerWithLatestVersion = new LogicalPlanOptimizer(
-            logicalOptimizerContext(logicalOptimizerCtx.configuration(), logicalOptimizerCtx.foldCtx(), TransportVersion.current())
+            new LogicalOptimizerContext(
+                logicalOptimizerCtx.configuration(),
+                logicalOptimizerCtx.foldCtx(),
+                TransportVersion.current(),
+                NO_FETCH_PHASE
+            )
         );
     }
 
@@ -320,6 +332,11 @@ public abstract class AbstractLogicalPlanOptimizerTests extends ESTestCase {
      * for the golden-test equivalent of this same pattern).
      */
     protected LogicalPlan datasetPlan(String query, String datasetName, String resource, List<Attribute> schema) {
+        return optimize(analyzedDatasetPlan(query, datasetName, resource, schema));
+    }
+
+    /** Like {@link #datasetPlan} but stops after analysis, for tests that apply a single rule to the plan. */
+    protected LogicalPlan analyzedDatasetPlan(String query, String datasetName, String resource, List<Attribute> schema) {
         assumeTrue("requires FROM <dataset> capability", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         String dataSourceName = datasetName + "_ds";
         ProjectMetadata datasetMetadata = ProjectMetadata.builder(ProjectId.DEFAULT)
@@ -329,14 +346,16 @@ public abstract class AbstractLogicalPlanOptimizerTests extends ESTestCase {
             )
             .datasets(Map.of(datasetName, new Dataset(datasetName, new DataSourceReference(dataSourceName), resource, null, Map.of())))
             .build();
-        LogicalPlan rewritten = DatasetRewriter.rewriteUnsecured(
+        LogicalPlan rewritten = rewriteDatasetsUnsecured(
             TEST_PARSER.parseQuery(query),
             datasetMetadata,
             TestIndexNameExpressionResolver.newInstance(),
             // These cases name their datasets exactly, which reaches them at the wildcards_match_datasets default.
             false
         );
-        return optimize(analyzer().externalSourceResolution(resource, schema, FileList.UNRESOLVED).buildAnalyzer().analyze(rewritten));
+        return analyzer().externalSourceResolution(datasetMetadata, resource, schema, FileList.UNRESOLVED)
+            .buildAnalyzer()
+            .analyze(rewritten);
     }
 
     /**

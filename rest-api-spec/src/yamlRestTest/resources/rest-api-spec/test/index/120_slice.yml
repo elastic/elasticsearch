@@ -21,11 +21,18 @@ setup:
 
 ---
 "Same _id in different slices are distinct documents":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
   - do:
       index:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
           refresh: true
           body:   { value: va }
   - match: { _id: "1" }
@@ -35,7 +42,7 @@ setup:
       index:
           index:  slice_index
           id:     "1"
-          slice: b
+          _slice: b
           refresh: true
           body:   { value: vb }
   - match: { _id: "1" }
@@ -46,7 +53,7 @@ setup:
       get:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
   - match: { _id: "1" }
   - match: { _source.value: va }
 
@@ -54,35 +61,84 @@ setup:
       get:
           index:  slice_index
           id:     "1"
-          slice: b
+          _slice: b
   - match: { _id: "1" }
   - match: { _source.value: vb }
 
-  # a slice-scoped search sees only its slice; _all sees both
+  # a slice-scoped search sees only its slice; a search without a slice is rejected
   - do:
       search:
           index:  slice_index
-          slice: a
+          _slice: a
           body:   { query: { match_all: {} } }
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "1" }
   - match: { hits.hits.0._source.value: va }
 
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       search:
           index:  slice_index
-          slice: _all
           body:   { query: { match_all: {} } }
-  - match: { hits.total.value: 2 }
 
   # an ids query is slice-scoped too
   - do:
       search:
           index:  slice_index
-          slice: b
+          _slice: b
           body:   { query: { ids: { values: ["1"] } } }
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._source.value: vb }
+
+---
+"A slice search spans multiple comma-separated indices":
+  - do:
+      indices.create:
+          index: slice_index_2
+          body:
+              settings:
+                  number_of_shards: 1
+                  index.slice.enabled: true
+              mappings:
+                  properties:
+                      value:
+                          type: keyword
+
+  # the same slice holds a doc in each index
+  - do:
+      index:
+          index:  slice_index
+          id:     "1"
+          _slice: a
+          refresh: true
+          body:   { value: va1 }
+  - do:
+      index:
+          index:  slice_index_2
+          id:     "1"
+          _slice: a
+          refresh: true
+          body:   { value: va2 }
+
+  # searching both indices in a single slice path request returns hits from each
+  - do:
+      search:
+          index:  slice_index,slice_index_2
+          _slice: a
+          body:   { query: { match_all: {} } }
+  - match: { hits.total.value: 2 }
+
+  # the hits come from both indices
+  - do:
+      search:
+          index:  slice_index,slice_index_2
+          _slice: a
+          body:   { query: { match_all: {} }, sort: [ { _index: asc } ] }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._index: slice_index }
+  - match: { hits.hits.0._source.value: va1 }
+  - match: { hits.hits.1._index: slice_index_2 }
+  - match: { hits.hits.1._source.value: va2 }
 
 ---
 "Overwrite and delete are scoped to the slice":
@@ -90,14 +146,14 @@ setup:
       index:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
           refresh: true
           body:   { value: va }
   - do:
       index:
           index:  slice_index
           id:     "1"
-          slice: b
+          _slice: b
           refresh: true
           body:   { value: vb }
 
@@ -106,7 +162,7 @@ setup:
       index:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
           refresh: true
           body:   { value: va2 }
   - match: { result: updated }
@@ -116,14 +172,14 @@ setup:
       get:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
   - match: { _source.value: va2 }
 
   - do:
       get:
           index:  slice_index
           id:     "1"
-          slice: b
+          _slice: b
   - match: { _source.value: vb }
 
   # deleting _id 1 in slice a leaves slice b intact
@@ -131,7 +187,7 @@ setup:
       delete:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
           refresh: true
   - match: { result: deleted }
 
@@ -140,7 +196,7 @@ setup:
       get:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
 
   # delete and update of the now-missing (slice a, id 1) report missing/404, not a wrong-slice error
   - do:
@@ -148,21 +204,21 @@ setup:
       delete:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
 
   - do:
       catch: missing
       update:
           index:  slice_index
           id:     "1"
-          slice: a
+          _slice: a
           body:   { doc: { value: vX } }
 
   - do:
       get:
           index:  slice_index
           id:     "1"
-          slice: b
+          _slice: b
   - match: { _source.value: vb }
 
 ---
@@ -171,7 +227,7 @@ setup:
       index:
           index:  slice_index
           id:     "only-a"
-          slice: a
+          _slice: a
           refresh: true
           body:   { value: va }
 
@@ -181,12 +237,12 @@ setup:
       get:
           index:  slice_index
           id:     "only-a"
-          slice: b
+          _slice: b
 
   - do:
       search:
           index:  slice_index
-          slice: b
+          _slice: b
           body:   { query: { ids: { values: ["only-a"] } } }
   - match: { hits.total.value: 0 }
 
@@ -195,14 +251,14 @@ setup:
       delete:
           index:  slice_index
           id:     "only-a"
-          slice: b
+          _slice: b
 
   - do:
       catch: missing
       update:
           index:  slice_index
           id:     "only-a"
-          slice: b
+          _slice: b
           body:   { doc: { value: vb } }
 
   # slice a is untouched by the missing-slice operations
@@ -210,5 +266,79 @@ setup:
       get:
           index:  slice_index
           id:     "only-a"
-          slice: a
+          _slice: a
   - match: { _source.value: va }
+
+---
+"A slice is a filter: an index without slices matches nothing, a sliced index needs one":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - do:
+      indices.create:
+          index: plain_index
+          body:
+              settings:
+                  number_of_shards: 1
+              mappings:
+                  properties:
+                      value:
+                          type: keyword
+
+  # routing is given only because an index created after a slice-enabled one is reported as requiring it (#167192)
+  - do:
+      index:
+          index:  plain_index
+          id:     "1"
+          routing: r
+          refresh: true
+          body:   { value: plain }
+  - do:
+      index:
+          index:  slice_index
+          id:     "1"
+          _slice: a
+          refresh: true
+          body:   { value: va }
+
+  # an index without slices holds no document of any slice
+  - do:
+      search:
+          index:  plain_index
+          _slice: a
+          body:   { query: { match_all: {} } }
+  - match: { hits.total.value: 0 }
+
+  # over a mix of indices only the sliced index contributes
+  - do:
+      search:
+          index:  plain_index,slice_index
+          _slice: a
+          body:   { query: { match_all: {} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._index: slice_index }
+  - match: { hits.hits.0._slice: a }
+
+  # without a slice the mix is rejected as a whole, whether the sliced index is named or matched by a pattern
+  - do:
+      catch: '/\[_slice\] is required when \[index.slice.enabled\] is true for search request: at least one targeted index is slice-enabled/'
+      search:
+          index:  plain_index,slice_index
+          body:   { query: { match_all: {} } }
+
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      search:
+          index:  "*_index"
+          body:   { query: { match_all: {} } }
+
+  # the index without slices is searched on its own as before
+  - do:
+      search:
+          index:  plain_index
+          body:   { query: { match_all: {} } }
+  - match: { hits.total.value: 1 }

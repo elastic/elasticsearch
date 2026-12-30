@@ -9,7 +9,12 @@ package org.elasticsearch.xpack.spatial.search.runtime;
 
 import org.apache.lucene.geo.Polygon;
 import org.elasticsearch.common.geo.ShapeRelation;
+import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
+
+import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -59,6 +64,25 @@ public class GeoShapeScriptFieldGeoShapeQueryTests extends AbstractGeoShapeScrip
     public void testMatches() {
         assertTrue(createTestInstance().matches(new Point(1, 2, randomIntBetween(1, Integer.MAX_VALUE))));
         assertFalse(createTestInstance().matches(new Point(20, 0, randomIntBetween(1, Integer.MAX_VALUE))));
+    }
+
+    /**
+     * An empty geometry has nothing to relate, even with a query shape covering (0, 0), the placeholder
+     * coordinates of {@link Point#EMPTY}.
+     */
+    public void testEmptyGeometryMatchesNothing() {
+        for (ShapeRelation relation : List.of(ShapeRelation.INTERSECTS, ShapeRelation.DISJOINT, ShapeRelation.WITHIN)) {
+            GeoShapeScriptFieldGeoShapeQuery query = new GeoShapeScriptFieldGeoShapeQuery(
+                randomScript(),
+                leafFactory,
+                randomAlphaOfLength(5),
+                relation,
+                polygon1
+            );
+            for (Geometry empty : List.<Geometry>of(Point.EMPTY, MultiPoint.EMPTY, new GeometryCollection<>(List.of(Point.EMPTY)))) {
+                assertFalse(relation + " " + empty, query.matches(empty));
+            }
+        }
     }
 
     @Override

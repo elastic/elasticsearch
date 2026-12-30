@@ -13,6 +13,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
@@ -98,9 +99,12 @@ public class StringConstantLengthTests extends ColumnarStringTestCase {
                     () -> cursor(docSlots),
                     StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE),
                     null,
+                    null,
                     dir,
                     IOContext.DEFAULT,
-                    out.outputs()
+                    out.outputs(),
+                    out.skipIndex(),
+                    ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE
                 )
             );
             assertTrue(e.getMessage(), e.getMessage().contains("counted at 8"));

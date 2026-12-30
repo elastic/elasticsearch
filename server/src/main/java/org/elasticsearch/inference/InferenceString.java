@@ -23,6 +23,8 @@ import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParseException;
+import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.net.URI;
@@ -44,6 +46,7 @@ public record InferenceString(DataType dataType, DataFormat dataFormat, String v
     public static final TransportVersion URL_INPUT_FORMAT_SUPPORT_ADDED = TransportVersion.fromName(
         "inference_api_url_input_format_support"
     );
+    public static final TransportVersion HTML_INPUT_SUPPORT_ADDED = TransportVersion.fromName("inference_api_html_input_support");
 
     // Caps regex cost regardless of total input size; real MIME types are well under this.
     static final int MAX_DATA_URI_PREFIX_LENGTH = 256;
@@ -74,6 +77,24 @@ public record InferenceString(DataType dataType, DataFormat dataFormat, String v
         PARSER.declareString(constructorArg(), DataType::fromString, new ParseField(TYPE_FIELD));
         PARSER.declareString(optionalConstructorArg(), DataFormat::fromString, new ParseField(FORMAT_FIELD));
         PARSER.declareString(constructorArg(), new ParseField(VALUE_FIELD));
+    }
+
+    /**
+     * Parses the object the parser is on as an {@link InferenceString}. Use this for the entries of an array in place of
+     * {@link #PARSER}, which, when it is not on the start of an object, moves on to the next token and so silently drops a value that is
+     * followed by an object.
+     *
+     * @throws XContentParseException if the parser is not on the start of an object
+     */
+    public static InferenceString parseObject(XContentParser parser) throws IOException {
+        var token = parser.currentToken();
+        if (token != XContentParser.Token.START_OBJECT) {
+            throw new XContentParseException(
+                parser.getTokenLocation(),
+                Strings.format("Expected an object with [%s] and [%s] but found [%s]", TYPE_FIELD, VALUE_FIELD, token)
+            );
+        }
+        return PARSER.parse(parser, null);
     }
 
     /**
@@ -263,6 +284,13 @@ public record InferenceString(DataType dataType, DataFormat dataFormat, String v
             throw new ElasticsearchStatusException(
                 "Cannot send an inference request with audio, video or pdf inputs to an older node. "
                     + "Please wait until all nodes are upgraded before using audio, video or pdf inputs",
+                RestStatus.BAD_REQUEST
+            );
+        }
+        if (out.getTransportVersion().supports(HTML_INPUT_SUPPORT_ADDED) == false && dataType.equals(DataType.HTML)) {
+            throw new ElasticsearchStatusException(
+                "Cannot send an inference request with html inputs to an older node. "
+                    + "Please wait until all nodes are upgraded before using html inputs",
                 RestStatus.BAD_REQUEST
             );
         }

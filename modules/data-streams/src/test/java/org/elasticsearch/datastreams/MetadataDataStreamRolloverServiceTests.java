@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.metadata.IndexWriteLoad;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -46,8 +47,9 @@ import java.util.List;
 import java.util.Set;
 
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_INDEX_UUID;
-import static org.elasticsearch.datastreams.DataStreamIndexSettingsProvider.FORMATTER;
 import static org.elasticsearch.datastreams.DataStreamsPlugin.LOOK_AHEAD_TIME_DEFAULT;
+import static org.elasticsearch.datastreams.DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL_DEFAULT;
+import static org.elasticsearch.datastreams.TimeSeriesIndexSettingsProvider.FORMATTER;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -259,7 +261,7 @@ public class MetadataDataStreamRolloverServiceTests extends ESTestCase {
             Instant endTime = IndexSettings.TIME_SERIES_END_TIME.get(im.getSettings());
             assertThat(startTime.isBefore(endTime), is(true));
             assertThat(startTime, equalTo(now.minus(2, ChronoUnit.HOURS)));
-            assertThat(endTime, equalTo(now.plus(9, ChronoUnit.MINUTES)));
+            assertThat(endTime, equalTo(now.plus(LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT, ChronoUnit.MINUTES)));
         } finally {
             testThreadPool.shutdown();
         }
@@ -359,7 +361,7 @@ public class MetadataDataStreamRolloverServiceTests extends ESTestCase {
             endTime = IndexSettings.TIME_SERIES_END_TIME.get(im.getSettings());
             assertThat(startTime.isBefore(endTime), is(true));
             assertThat(startTime, equalTo(now.minus(2, ChronoUnit.HOURS)));
-            assertThat(endTime, equalTo(now.plus(LOOK_AHEAD_TIME_DEFAULT, ChronoUnit.MINUTES)));
+            assertThat(endTime, equalTo(now.plus(LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT, ChronoUnit.MINUTES)));
         } finally {
             testThreadPool.shutdown();
         }
@@ -447,7 +449,13 @@ public class MetadataDataStreamRolloverServiceTests extends ESTestCase {
                 var lastStartTime = IndexSettings.TIME_SERIES_START_TIME.get(im.getSettings());
                 var kastEndTime = IndexSettings.TIME_SERIES_END_TIME.get(im.getSettings());
                 assertThat(lastStartTime, equalTo(now.minus(2, ChronoUnit.HOURS).truncatedTo(ChronoUnit.SECONDS)));
-                assertThat(kastEndTime, equalTo(now.plus(LOOK_AHEAD_TIME_DEFAULT, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.SECONDS)));
+                assertThat(
+                    kastEndTime,
+                    equalTo(
+                        now.plus(LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT, ChronoUnit.MINUTES)
+                            .truncatedTo(ChronoUnit.SECONDS)
+                    )
+                );
                 assertThat(im.getIndexMode(), equalTo(IndexMode.TIME_SERIES));
             }
         } finally {
@@ -535,9 +543,11 @@ public class MetadataDataStreamRolloverServiceTests extends ESTestCase {
         return ClusterState.builder(new ClusterName("test")).putProjectMetadata(builder).build();
     }
 
-    static DataStreamIndexSettingsProvider createSettingsProvider(NamedXContentRegistry xContentRegistry) {
-        return new DataStreamIndexSettingsProvider(
-            im -> MapperTestUtils.newMapperService(xContentRegistry, createTempDir(), im.getSettings(), im.getIndex().getName())
+    static TimeSeriesIndexSettingsProvider createSettingsProvider(NamedXContentRegistry xContentRegistry) {
+        return TimeSeriesIndexSettingsProvider.create(
+            im -> MapperTestUtils.newMapperService(xContentRegistry, createTempDir(), im.getSettings(), im.getIndex().getName()),
+            Settings.EMPTY,
+            new ClusterSettings(Settings.EMPTY, Set.of(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL))
         );
     }
 

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 166610
+pr: 171371
+summary: Batch the lazy path of COALESCE
+type: enhancement

@@ -55,6 +55,7 @@ import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
@@ -1338,10 +1339,9 @@ public class MetadataCreateIndexService {
     ) {
         final boolean isDataStreamIndex = request.dataStreamName() != null;
 
-        // Create builders for the template and request settings. We transform these into builders
+        // Create a builder for the request settings. We transform these into a builder
         // because we may want settings to be "removed" from these prior to being set on the new
         // index (see more comments below)
-        final Settings.Builder templateSettings = Settings.builder().put(combinedTemplateSettings);
         final Settings.Builder requestSettings = Settings.builder().put(request.settings());
 
         // Create a combined builder that serves two purposes:
@@ -1372,73 +1372,23 @@ public class MetadataCreateIndexService {
 
             // Loop through all the explicit index setting providers, adding them to the
             // additionalIndexSettings map
-            final Settings.Builder additionalIndexSettings = Settings.builder();
-            final var resolvedAt = Instant.ofEpochMilli(request.getNameResolvedAt());
-            Set<String> overrulingSettings = new HashSet<>();
-            for (IndexSettingProvider provider : indexSettingProviders) {
-                Settings.Builder builder = Settings.builder();
-                provider.provideAdditionalSettings(
-                    request.index(),
-                    request.dataStreamName(),
-                    templateIndexMode,
-                    registryInstalledTemplate,
-                    projectMetadata,
-                    resolvedAt,
-                    templateAndRequestSettings,
-                    combinedTemplateMappings,
-                    createdVersion,
-                    builder
-                );
-                var newAdditionalSettings = builder.build();
-                validateAdditionalSettings(provider, newAdditionalSettings, additionalIndexSettings);
-                additionalIndexSettings.put(newAdditionalSettings);
-                if (provider.overrulesTemplateAndRequestSettings()) {
-                    overrulingSettings.addAll(newAdditionalSettings.keySet());
-                }
-            }
+            final IndexSettingProviders.AdditionalSettings providedSettings = IndexSettingProviders.collectAdditionalSettings(
+                indexSettingProviders,
+                request.index(),
+                request.dataStreamName(),
+                templateIndexMode,
+                registryInstalledTemplate,
+                projectMetadata,
+                Instant.ofEpochMilli(request.getNameResolvedAt()),
+                templateAndRequestSettings,
+                combinedTemplateMappings,
+                createdVersion
+            );
 
-            for (String explicitSetting : additionalIndexSettings.keys()) {
-                if (overrulingSettings.contains(explicitSetting)) {
-                    // Remove any conflicting template and request settings to use the provided values.
-                    templateSettings.remove(explicitSetting);
-                    requestSettings.remove(explicitSetting);
-                } else {
-                    // For all the explicit settings, we go through the template and request level settings
-                    // and see if either a template or the request has "cancelled out" an explicit default
-                    // setting. For example, if a plugin had as an explicit setting:
-                    // "index.mysetting": "blah
-                    // And either a template or create index request had:
-                    // "index.mysetting": null
-                    // We want to remove the explicit setting not only from the explicitly set settings, but
-                    // also from the template and request settings, so that from the newly create index's
-                    // perspective it is as though the setting has not been set at all (using the default
-                    // value).
-                    if (templateSettings.keys().contains(explicitSetting) && templateSettings.get(explicitSetting) == null) {
-                        logger.debug(
-                            "removing default [{}] setting as it is set to null in a template for [{}] creation",
-                            explicitSetting,
-                            request.index()
-                        );
-                        additionalIndexSettings.remove(explicitSetting);
-                        templateSettings.remove(explicitSetting);
-                    }
-                    if (requestSettings.keys().contains(explicitSetting) && requestSettings.get(explicitSetting) == null) {
-                        logger.debug(
-                            "removing default [{}] setting as it is set to null in the request for [{}] creation",
-                            explicitSetting,
-                            request.index()
-                        );
-                        additionalIndexSettings.remove(explicitSetting);
-                        requestSettings.remove(explicitSetting);
-                    }
-                }
-            }
-
-            // Finally, we actually add the explicit defaults prior to the template settings and the
-            // request settings, so that the precedence goes:
-            // Explicit Defaults -> Template -> Request -> Filter out failure store settings -> Necessary Settings (# of shards, uuid, etc)
-            indexSettingsBuilder.put(additionalIndexSettings.build());
-            indexSettingsBuilder.put(templateSettings.build());
+            // Resolve the provided settings against the template and request settings. A setting set to null in the template or the
+            // request cancels the provided value, and settings of overruling providers replace the template and request values.
+            // The precedence is: Provided Settings -> Template -> Request
+            providedSettings.applyTo(templateAndRequestSettings, indexSettingsBuilder, requestSettings);
         }
         if (request.isFailureIndex()) {
             DataStreamFailureStoreDefinition.filterUserDefinedSettings(indexSettingsBuilder);
@@ -1523,6 +1473,7 @@ public class MetadataCreateIndexService {
             );
         }
 
+        trimIgnoreDynamicBeyondLimit(indexSettingsBuilder, request.settings());
         Settings indexSettings = indexSettingsBuilder.build();
         /*
          * We can not validate settings until we have applied templates, otherwise we do not know the actual settings
@@ -1533,6 +1484,36 @@ public class MetadataCreateIndexService {
         validateTranslogRetentionSettings(indexSettings);
         validateStoreTypeSetting(indexSettings);
         return indexSettings;
+    }
+
+    /**
+     * Removes {@code index.mapping.total_fields.ignore_dynamic_beyond_limit: true} from the settings of a strictly columnar index, see
+     * {@link MapperService#isIgnoreDynamicBeyondLimitIgnored}. Warns only if the request set it, because templates, including built-in
+     * ones like {@code logs@settings}, set it too and users can't act on those. Reads the creation version from the builder, because a
+     * resize target takes the one of its source index.
+     */
+    private static void trimIgnoreDynamicBeyondLimit(Settings.Builder indexSettingsBuilder, Settings requestSettings) {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        String value = indexSettingsBuilder.get(key);
+        if (value == null || Booleans.parseBoolean(value) == false) {
+            return;
+        }
+        Settings resolvedSettings = indexSettingsBuilder.build();
+        IndexMode mode = IndexMode.fromIndexSettingsWithoutValidation(resolvedSettings);
+        IndexVersion createdVersion = IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(resolvedSettings);
+        if (MapperService.isIgnoreDynamicBeyondLimitIgnored(mode, createdVersion) == false) {
+            return;
+        }
+        indexSettingsBuilder.remove(key);
+        if (requestSettings.getAsBoolean(key, false)) {
+            deprecationLogger.warn(
+                DeprecationCategory.SETTINGS,
+                "ignore_dynamic_beyond_limit_ignored_in_columnar",
+                "[{}: true] is ignored in columnar index modes, because fields beyond the limit can't be kept in _source. "
+                    + "Documents that exceed the limit are rejected instead.",
+                key
+            );
+        }
     }
 
     /**
@@ -1753,6 +1734,25 @@ public class MetadataCreateIndexService {
             .build();
     }
 
+    /**
+     * Whether a new index starts with {@link IndexSettings#RETAINS_UNMAPPED_FIELDS_SETTING} set: its mapping can keep a field it
+     * does not declare, or the index it is a copy of has that setting.
+     */
+    private static boolean retainsUnmappedFields(
+        Settings indexSettings,
+        @Nullable IndexMetadata sourceMetadata,
+        @Nullable DocumentMapper docMapper
+    ) {
+        if (IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(indexSettings).before(IndexVersions.TRACKS_UNMAPPED_FIELD_RETENTION)) {
+            return false;
+        }
+        if (sourceMetadata != null
+            && IndexSettings.retainsUnmappedFields(sourceMetadata.getCreationVersion(), sourceMetadata.getSettings())) {
+            return true;
+        }
+        return docMapper != null && docMapper.mapping().getRoot().canRetainUnmappedFields();
+    }
+
     static IndexMetadata buildIndexMetadata(
         String indexName,
         List<AliasMetadata> aliases,
@@ -1764,12 +1764,15 @@ public class MetadataCreateIndexService {
         Map<String, DiffableStringMap> customData,
         TransportVersion minClusterTransportVersion
     ) {
+        DocumentMapper docMapper = documentMapperSupplier.get();
+        if (retainsUnmappedFields(indexSettings, sourceMetadata, docMapper)) {
+            indexSettings = Settings.builder().put(indexSettings).put(IndexSettings.RETAINS_UNMAPPED_FIELDS_SETTING.getKey(), true).build();
+        }
         IndexMetadata.Builder indexMetadataBuilder = createIndexMetadataBuilder(indexName, sourceMetadata, indexSettings, routingNumShards);
         indexMetadataBuilder.system(isSystem);
         indexMetadataBuilder.transportVersion(minClusterTransportVersion);
         // now, update the mappings with the actual source
         Map<String, MappingMetadata> mappingsMetadata = new HashMap<>();
-        DocumentMapper docMapper = documentMapperSupplier.get();
         if (docMapper != null) {
             MappingMetadata mappingMd = new MappingMetadata(docMapper);
             mappingsMetadata.put(docMapper.type(), mappingMd);
@@ -2025,6 +2028,7 @@ public class MetadataCreateIndexService {
         IndexSettings.MODE.getKey(),
         IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(),
         IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(),
+        IndexSortConfig.INDEX_SORT_SETTING.getKey(),
         IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(),
         IndexSortConfig.INDEX_SORT_ORDER_SETTING.getKey(),
         IndexSortConfig.INDEX_SORT_MODE_SETTING.getKey(),
@@ -2144,6 +2148,7 @@ public class MetadataCreateIndexService {
             final Predicate<String> sourceSettingsPredicate = (s) -> (s.startsWith("index.similarity.")
                 || s.startsWith("index.analysis.")
                 || s.startsWith("index.sort.")
+                || s.equals(IndexSortConfig.INDEX_SORT_SETTING.getKey())
                 || s.equals("index.soft_deletes.enabled")) && indexSettingsBuilder.keys().contains(s) == false;
             builder.put(sourceMetadata.getSettings().filter(sourceSettingsPredicate));
         }

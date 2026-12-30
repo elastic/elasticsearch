@@ -14,6 +14,7 @@ import org.apache.parquet.format.ColumnIndex;
 import org.apache.parquet.format.OffsetIndex;
 import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -68,6 +69,26 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
         assertTrue("Page [800,900) should be included", result.overlaps(800, 900));
         assertTrue("Page [900,1000) should be included", result.overlaps(900, 1000));
         assertFalse("Page [0,100) should be excluded (max=99, not > 700)", result.overlaps(0, 100));
+    }
+
+    public void testGtIntOnDottedLeafUnderStruct() {
+        // attributes -> "http.status": keyed by exact ColumnPath, not by its dotted string.
+        PreloadedRowGroupMetadata flat = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
+        String key = PreloadedRowGroupMetadata.key(0, ColumnPath.get("attributes", "http.status"));
+        PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+            Map.of(key, flat.getColumnIndex(0, "id")),
+            Map.of(key, flat.getOffsetIndex(0, "id")),
+            new MessageType(
+                "test",
+                Types.requiredGroup().required(PrimitiveType.PrimitiveTypeName.INT32).named("http.status").named("attributes")
+            )
+        );
+        FilterPredicate pred = FilterApi.gt(ParquetFilterColumns.intColumn("attributes", "http.status"), 700);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, ROW_GROUP_ROW_COUNT);
+
+        assertTrue(result.overlaps(900, 1000));
+        assertFalse(result.overlaps(0, 100));
     }
 
     public void testGtEqIntIncludesMatchingPages() {
@@ -368,19 +389,55 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
         assertTrue("NaN-min page must be kept conservatively", result.overlaps(3L * PAGE_SIZE, 4L * PAGE_SIZE));
     }
 
-    public void testNotEqKeepsNaNStatsPagesConservatively() {
-        // NaN stats can never be proven equal to the value, so NotEq cannot prune NaN-stats pages.
-        // The constant value-50 page (min == max == 50) is the only one safely prunable.
-        double[] mins = { 50.0, -5.0, Double.NaN };
-        double[] maxes = { 50.0, Double.NaN, 60.0 };
+    public void testNotEqKeepsConstantDoublePageBecauseNanMayHide() {
+        // Parquet min/max omit NaN, so a min==max==50 page can still hold a NaN row that
+        // satisfies != 50. DOUBLE NotEq therefore keeps every page.
+        double[] mins = { 50.0, 5.0, Double.NaN };
+        double[] maxes = { 50.0, 5.0, 60.0 };
         PreloadedRowGroupMetadata metadata = buildDoubleMetadataExplicit("score", mins, maxes, PAGE_SIZE);
         FilterPredicate pred = FilterApi.notEq(FilterApi.doubleColumn("score"), 50.0);
 
         RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, 3L * PAGE_SIZE);
 
-        assertFalse("Constant value-50 page must be pruned by NotEq(50)", result.overlaps(0, PAGE_SIZE));
-        assertTrue("NaN-max page must be kept conservatively", result.overlaps(PAGE_SIZE, 2L * PAGE_SIZE));
+        assertTrue("Constant value-50 page must be kept: it may hide NaN", result.overlaps(0, PAGE_SIZE));
+        assertTrue("Constant value-5 page must be kept by NotEq(50)", result.overlaps(PAGE_SIZE, 2L * PAGE_SIZE));
         assertTrue("NaN-min page must be kept conservatively", result.overlaps(2L * PAGE_SIZE, 3L * PAGE_SIZE));
+    }
+
+    public void testEqKeepsNegativeZeroPageForPositiveZeroLiteral() {
+        double[] mins = { -0.0, 1.0 };
+        double[] maxes = { -0.0, 1.0 };
+        PreloadedRowGroupMetadata metadata = buildDoubleMetadataExplicit("score", mins, maxes, PAGE_SIZE);
+        FilterPredicate pred = FilterApi.eq(FilterApi.doubleColumn("score"), 0.0);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, 2L * PAGE_SIZE);
+
+        assertTrue("IEEE == treats -0.0 as 0.0, so the -0.0 page must be kept", result.overlaps(0, PAGE_SIZE));
+        assertFalse("Finite non-zero page must be excluded", result.overlaps(PAGE_SIZE, 2L * PAGE_SIZE));
+    }
+
+    public void testGtEqKeepsNegativeZeroPageForPositiveZeroLiteral() {
+        double[] mins = { -0.0, -1.0 };
+        double[] maxes = { -0.0, -1.0 };
+        PreloadedRowGroupMetadata metadata = buildDoubleMetadataExplicit("score", mins, maxes, PAGE_SIZE);
+        FilterPredicate pred = FilterApi.gtEq(FilterApi.doubleColumn("score"), 0.0);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, 2L * PAGE_SIZE);
+
+        assertTrue("IEEE >= treats -0.0 as 0.0, so the -0.0 page must be kept", result.overlaps(0, PAGE_SIZE));
+        assertFalse("Page whose max is -1.0 must be excluded", result.overlaps(PAGE_SIZE, 2L * PAGE_SIZE));
+    }
+
+    public void testLtEqKeepsPositiveZeroPageForNegativeZeroLiteral() {
+        double[] mins = { 0.0, 1.0 };
+        double[] maxes = { 0.0, 1.0 };
+        PreloadedRowGroupMetadata metadata = buildDoubleMetadataExplicit("score", mins, maxes, PAGE_SIZE);
+        FilterPredicate pred = FilterApi.ltEq(FilterApi.doubleColumn("score"), -0.0);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, 2L * PAGE_SIZE);
+
+        assertTrue("IEEE <= treats 0.0 as -0.0, so the +0.0 page must be kept", result.overlaps(0, PAGE_SIZE));
+        assertFalse("Page whose min is 1.0 must be excluded", result.overlaps(PAGE_SIZE, 2L * PAGE_SIZE));
     }
 
     // -----------------------------------------------------------------------------------
@@ -465,7 +522,7 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
     }
 
     // -----------------------------------------------------------------------------------
-    // esql-planning#1030: a Parquet uint32 column (physical INT32) whose true max exceeds
+    // A Parquet uint32 column (physical INT32) whose true max exceeds
     // Integer.MAX_VALUE stores a raw int32 that reads as negative under Java's signed
     // Integer ordering, even though the ColumnIndex's own min/max were computed by the
     // writer using unsigned ordering. Comparisons here must agree with the writer's
@@ -820,5 +877,33 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
 
     private static ByteBuffer doubleToBuffer(double value) {
         return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(value).flip();
+    }
+
+    public void testPageRangeColumnsFiltersUnusedPredicates() {
+        var ipCol = FilterApi.binaryColumn("src_ip");
+        var idCol = FilterApi.longColumn("id");
+        var tsCol = FilterApi.longColumn("ts");
+        var dCol = FilterApi.doubleColumn("d");
+        FilterPredicate udp = FilterApi.userDefined(ipCol, IpIntervalSetPredicate.points(new byte[16]));
+
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(null));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(udp));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.not(udp)));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.not(FilterApi.eq(idCol, 5L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.notIn(idCol, Set.of(1L, 2L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.eq(idCol, null)));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.notEq(dCol, 1.0d)));
+        assertEquals(Set.of("id"), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.and(udp, FilterApi.eq(idCol, 5L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.or(udp, FilterApi.eq(idCol, 5L))));
+        assertEquals(
+            Set.of("id", "ts"),
+            ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.or(FilterApi.eq(idCol, 5L), FilterApi.gt(tsCol, 10L)))
+        );
+        assertEquals(
+            Set.of("ts"),
+            ColumnIndexRowRangesComputer.pageRangeColumns(
+                FilterApi.and(FilterApi.or(udp, FilterApi.eq(idCol, 5L)), FilterApi.gt(tsCol, 10L))
+            )
+        );
     }
 }

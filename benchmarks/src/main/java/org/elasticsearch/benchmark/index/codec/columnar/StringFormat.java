@@ -35,14 +35,17 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefHash;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
-import org.elasticsearch.columnar.ColumnarStringMatchQuery;
+import org.elasticsearch.columnar.ColumnarStringAnyOfQuery;
+import org.elasticsearch.columnar.ColumnarStringRangeQuery;
 import org.elasticsearch.columnar.ColumnarStringTermQuery;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.ScanBudget;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -50,6 +53,8 @@ import org.elasticsearch.columnar.string.DictionaryStringColumnReader;
 import org.elasticsearch.columnar.string.PageBudget;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringBlockSink;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.columnar.string.SummaryPolicy;
@@ -64,6 +69,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NavigableSet;
 
 /** The storage shapes a keyword column can take, and how each one answers a grouping pass. */
 public enum StringFormat {
@@ -76,8 +82,18 @@ public enum StringFormat {
     ES819_BINARY,
     /** ES95 as {@code SORTED}, whose ordinals go through its own numeric codec rather than Lucene's. */
     ES95_SORTED,
-    /** ColumNAR with no dictionary: values in written order. */
+    /** ColumNAR with no dictionary and no plain skip index: values in written order. */
     COLUMNAR_PLAIN,
+    /** ColumNAR with no dictionary, which records the bounds of its chunks where they rule chunks out. */
+    COLUMNAR_PLAIN_ADAPTIVE,
+    /** ColumNAR with no dictionary and the plain skip index on, as written for the primary field of an index sort. */
+    COLUMNAR_PLAIN_BOUNDED,
+    /** ColumNAR with no dictionary and a Bloom filter per chunk at 6 bits a value. */
+    COLUMNAR_PLAIN_MEMBERSHIP_6,
+    /** ColumNAR with no dictionary and a Bloom filter per chunk at 10 bits a value. */
+    COLUMNAR_PLAIN_MEMBERSHIP_10,
+    /** ColumNAR with no dictionary and a Bloom filter per chunk at 16 bits a value. */
+    COLUMNAR_PLAIN_MEMBERSHIP_16,
     /** ColumNAR with a dictionary, an ordinal per document, and an exception stream. */
     COLUMNAR_DICTIONARY,
     /** ColumNAR as it ships: the shape is whichever the values earn under the default policy. */
@@ -87,7 +103,22 @@ public enum StringFormat {
     private static final String COLUMNAR_FILE = "string.cnd";
 
     boolean isColumnar() {
-        return this == COLUMNAR_PLAIN || this == COLUMNAR_DICTIONARY || this == COLUMNAR;
+        return this == COLUMNAR_PLAIN
+            || this == COLUMNAR_PLAIN_ADAPTIVE
+            || this == COLUMNAR_PLAIN_BOUNDED
+            || membershipBits() > 0
+            || this == COLUMNAR_DICTIONARY
+            || this == COLUMNAR;
+    }
+
+    /** Bits a value the format spends on a filter of each chunk, or zero. */
+    int membershipBits() {
+        return switch (this) {
+            case COLUMNAR_PLAIN_MEMBERSHIP_6 -> 6;
+            case COLUMNAR_PLAIN_MEMBERSHIP_10 -> 10;
+            case COLUMNAR_PLAIN_MEMBERSHIP_16 -> 16;
+            default -> 0;
+        };
     }
 
     /** Writes the column and returns the bytes it occupies. */
@@ -148,6 +179,10 @@ public enum StringFormat {
         // any merge measured afterwards describing something else entirely.
         iwc.setMergePolicy(merge ? new LogByteSizeMergePolicy() : NoMergePolicy.INSTANCE);
         iwc.getMergePolicy().setNoCFSRatio(0.0);
+        // Only the explicit flushes below may end a segment. The default RAM buffer flushes on its own, which
+        // cuts the segments at other places than the ones asked for.
+        iwc.setMaxBufferedDocs(Integer.MAX_VALUE);
+        iwc.setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         try (IndexWriter writer = new IndexWriter(directory, iwc)) {
             for (int i = 0; i < values.length; i++) {
                 writer.addDocument(document(values[i]));
@@ -159,14 +194,21 @@ public enum StringFormat {
                 writer.forceMerge(1);
             }
         }
+        return docValuesBytes(directory);
+    }
+
+    /** The bytes of every file a stock or a columnar doc values format keeps, the skip index and the value lengths included. */
+    private static long docValuesBytes(Directory directory) throws IOException {
         long bytes = 0;
         for (String file : directory.listAll()) {
             if (file.endsWith(".dvd")
                 || file.endsWith(".dvm")
                 || file.endsWith(".cnd")
                 || file.endsWith(".cna")
+                || file.endsWith(".cnl")
                 || file.endsWith(".cnn")
-                || file.endsWith(".cnm")) {
+                || file.endsWith(".cnm")
+                || file.endsWith(".cns")) {
                 bytes += directory.fileLength(file);
             }
         }
@@ -186,24 +228,24 @@ public enum StringFormat {
         try (IndexWriter writer = new IndexWriter(directory, iwc)) {
             writer.forceMerge(1);
         }
-        long bytes = 0;
-        for (String file : directory.listAll()) {
-            if (file.endsWith(".dvd")
-                || file.endsWith(".dvm")
-                || file.endsWith(".cnd")
-                || file.endsWith(".cna")
-                || file.endsWith(".cnn")
-                || file.endsWith(".cnm")) {
-                bytes += directory.fileLength(file);
-            }
-        }
-        return bytes;
+        return docValuesBytes(directory);
     }
 
     /** Segments in the directory, so a merge benchmark can refuse to measure a merge that has nothing to do. */
     static int segmentCount(Directory directory) throws IOException {
         try (DirectoryReader reader = DirectoryReader.open(directory)) {
             return reader.leaves().size();
+        }
+    }
+
+    /** The number of documents of each segment in the directory, in order. */
+    static int[] segmentDocs(Directory directory) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(directory)) {
+            final int[] docs = new int[reader.leaves().size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = reader.leaves().get(i).reader().maxDoc();
+            }
+            return docs;
         }
     }
 
@@ -246,7 +288,8 @@ public enum StringFormat {
             // Enough for every shape here to name all of its values: a budget that stops short leaves a
             // dictionary most values escape, which measures the shortfall rather than the layout.
             case COLUMNAR_DICTIONARY -> new DictionaryPolicy(4 << 20, 0.0, Double.MAX_VALUE);
-            case COLUMNAR_PLAIN -> DictionaryPolicy.NONE;
+            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_ADAPTIVE, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_PLAIN_MEMBERSHIP_6, COLUMNAR_PLAIN_MEMBERSHIP_10,
+                COLUMNAR_PLAIN_MEMBERSHIP_16 -> DictionaryPolicy.NONE;
             default -> throw new IllegalStateException("not a columnar format: " + this);
         };
     }
@@ -257,9 +300,68 @@ public enum StringFormat {
             case COLUMNAR -> ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY;
             case COLUMNAR_DICTIONARY -> SummaryPolicy.sized(4 << 20);
             // Nothing is surveyed where no dictionary is allowed, so there is nothing to leave behind either.
-            case COLUMNAR_PLAIN -> SummaryPolicy.NONE;
+            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_ADAPTIVE, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_PLAIN_MEMBERSHIP_6, COLUMNAR_PLAIN_MEMBERSHIP_10,
+                COLUMNAR_PLAIN_MEMBERSHIP_16 -> SummaryPolicy.NONE;
             default -> throw new IllegalStateException("not a columnar format: " + this);
         };
+    }
+
+    private ColumNARDocValuesFormat columnarFormat() {
+        return new ColumNARDocValuesFormat(
+            (fieldName, fieldType) -> org.elasticsearch.columnar.numeric.NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy(), summaryPolicy())
+                    .withPlainSkipIndex(this == COLUMNAR_PLAIN_BOUNDED)
+                    .withChunkRanges(this == COLUMNAR_PLAIN_ADAPTIVE)
+                    .withMembershipFilter(membershipBits())
+            ),
+            FormatVersion.CURRENT
+        );
+    }
+
+    /**
+     * Throws unless the column is plain and carries a skip index exactly when the format asks for one. A format that
+     * decides from the values may carry one or not.
+     */
+    void requirePlainLayout(Column column, int numDocs, boolean ordered) throws IOException {
+        if (column.shape().startsWith("plain") == false) {
+            throw new IllegalStateException(this + " produced a non-plain layout: " + column.shape());
+        }
+        if (membershipBits() > 0) {
+            // A column that ascends writes no filters and one that descends does, so only a column out of order is checked.
+            final boolean hasFilters = column.skipIndexBytes() >= emptySkipIndexBytes() + MIN_PLAIN_BOUNDS_BYTES;
+            if (ordered == false && hasFilters == false) {
+                throw new IllegalStateException(
+                    this + " wrote a skip index of " + column.skipIndexBytes() + " bytes for " + numDocs + " documents: " + column.shape()
+                );
+            }
+            return;
+        }
+        final boolean hasBounds = column.skipIndexBytes() >= emptySkipIndexBytes() + MIN_PLAIN_BOUNDS_BYTES;
+        if (this != COLUMNAR_PLAIN_ADAPTIVE && hasBounds != (this == COLUMNAR_PLAIN_BOUNDED && ordered)) {
+            throw new IllegalStateException(
+                this + " wrote a skip index of " + column.skipIndexBytes() + " bytes for " + numDocs + " documents: " + column.shape()
+            );
+        }
+    }
+
+    /** The header of a region, one directory entry of a long, an int and a long, and the length of a separator. */
+    private static final long MIN_PLAIN_BOUNDS_BYTES = Byte.BYTES + Long.BYTES + (Long.BYTES + Integer.BYTES + Long.BYTES) + Integer.BYTES;
+
+    /** The size of a skip index with nothing in it, which is what a plain column without bounds leaves. */
+    private static long emptySkipIndexBytes() throws IOException {
+        try (Directory directory = new ByteBuffersDirectory()) {
+            COLUMNAR_PLAIN.write(directory, new BytesRef[] { new BytesRef("a") });
+            long bytes = 0;
+            for (String file : directory.listAll()) {
+                if (file.endsWith(".cns")) {
+                    bytes += directory.fileLength(file);
+                }
+            }
+            return bytes;
+        }
     }
 
     private Codec codecFor() {
@@ -268,13 +370,8 @@ public enum StringFormat {
             case ES819_SORTED -> new ES819TSDBDocValuesFormat();
             case ES819_BINARY -> new ES819TSDBDocValuesFormat(BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_1);
             case ES95_SORTED -> ES95TSDBDocValuesFormatFactory.create(false, false, false, null);
-            case COLUMNAR_PLAIN, COLUMNAR_DICTIONARY, COLUMNAR -> new ColumNARDocValuesFormat(
-                (fieldName, fieldType) -> org.elasticsearch.columnar.numeric.NumericPipeline::defaultPipeline,
-                field -> ColumnarFieldType.STRING,
-                ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-                dictionaryPolicy(),
-                summaryPolicy()
-            );
+            case COLUMNAR_PLAIN, COLUMNAR_PLAIN_ADAPTIVE, COLUMNAR_PLAIN_BOUNDED, COLUMNAR_PLAIN_MEMBERSHIP_6, COLUMNAR_PLAIN_MEMBERSHIP_10,
+                COLUMNAR_PLAIN_MEMBERSHIP_16, COLUMNAR_DICTIONARY, COLUMNAR -> columnarFormat();
         };
         return new Elasticsearch96Codec() {
             @Override
@@ -288,13 +385,7 @@ public enum StringFormat {
         final FieldType type = new FieldType();
         type.setDocValuesType(DocValuesType.BINARY);
         type.freeze();
-        final DocValuesFormat dv = new ColumNARDocValuesFormat(
-            (fieldName, fieldType) -> org.elasticsearch.columnar.numeric.NumericPipeline::defaultPipeline,
-            field -> ColumnarFieldType.STRING,
-            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            dictionaryPolicy(),
-            summaryPolicy()
-        );
+        final DocValuesFormat dv = columnarFormat();
         final Codec codec = new Elasticsearch96Codec() {
             @Override
             public DocValuesFormat getDocValuesFormatForField(String field) {
@@ -317,7 +408,12 @@ public enum StringFormat {
         }
         long bytes = 0;
         for (String file : directory.listAll()) {
-            if (file.endsWith(".cnd") || file.endsWith(".cna") || file.endsWith(".cnl") || file.endsWith(".cnn") || file.endsWith(".cnm")) {
+            if (file.endsWith(".cnd")
+                || file.endsWith(".cna")
+                || file.endsWith(".cnl")
+                || file.endsWith(".cnn")
+                || file.endsWith(".cnm")
+                || file.endsWith(".cns")) {
                 bytes += directory.fileLength(file);
             }
         }
@@ -391,10 +487,26 @@ public enum StringFormat {
         /** How the column stored its values, for a run to report what it measured. */
         String shape() throws IOException;
 
+        /** The bytes of the skip-index file, which holds the numeric and plain skip indexes of the segment. */
+        default long skipIndexBytes() throws IOException {
+            return 0;
+        }
+
         /** The prefix as a query, the shape of {@code LIKE "x*"}. */
         long queryPrefix(BytesRef prefix) throws IOException;
 
-        /** Documents whose value falls in {@code [lower, upper]}, inclusive. */
+        /**
+         * Documents holding any of {@code terms}. On ColumNAR this uses {@code ColumnarStringAnyOfQuery}: a
+         * sorted column bisects each term to its own run of ranks, a dictionary column bisects the dictionary
+         * once per term, and a plain column compares bytes.
+         */
+        long queryTerms(NavigableSet<BytesRef> terms) throws IOException;
+
+        /**
+         * Documents whose value falls in {@code [lower, upper]}, inclusive. On ColumNAR this uses
+         * {@code ColumnarStringRangeQuery}: sorted columns bisect, dictionary columns bisect to ordinals,
+         * and plain columns compare bytes.
+         */
         long queryRange(BytesRef lower, BytesRef upper) throws IOException;
     }
 
@@ -410,7 +522,16 @@ public enum StringFormat {
         private final int[] docs;
         private final int pageSize;
 
+        private final long skipIndexBytes;
+
         ColumnarColumn(Directory directory, int docCount, int pageSize) throws IOException {
+            long skipBytes = 0;
+            for (String file : directory.listAll()) {
+                if (file.endsWith(".cns")) {
+                    skipBytes += directory.fileLength(file);
+                }
+            }
+            this.skipIndexBytes = skipBytes;
             this.directoryReader = DirectoryReader.open(directory);
             this.searcher = new IndexSearcher(directoryReader);
             this.searcher.setQueryCache(null);
@@ -440,7 +561,16 @@ public enum StringFormat {
 
         @Override
         public long queryTerm(BytesRef term) throws IOException {
-            return bulkCount(searcher, directoryReader.leaves().get(0), ColumnarStringTermQuery.term(FIELD, term, ScanBudget.UNLIMITED));
+            return bulkCount(
+                searcher,
+                directoryReader.leaves().get(0),
+                ColumnarStringTermQuery.term(FIELD, term, false, ScanBudget.UNLIMITED)
+            );
+        }
+
+        @Override
+        public long skipIndexBytes() {
+            return skipIndexBytes;
         }
 
         @Override
@@ -454,24 +584,26 @@ public enum StringFormat {
             return bulkCount(
                 searcher,
                 directoryReader.leaves().get(0),
-                ColumnarStringTermQuery.prefix(FIELD, prefix, ScanBudget.UNLIMITED)
+                ColumnarStringTermQuery.prefix(FIELD, prefix, false, ScanBudget.UNLIMITED)
+            );
+        }
+
+        @Override
+        public long queryTerms(NavigableSet<BytesRef> terms) throws IOException {
+            return bulkCount(
+                searcher,
+                directoryReader.leaves().get(0),
+                new ColumnarStringAnyOfQuery(FIELD, terms, false, ScanBudget.UNLIMITED)
             );
         }
 
         @Override
         public long queryRange(BytesRef lower, BytesRef upper) throws IOException {
-            final BytesRef low = BytesRef.deepCopyOf(lower);
-            final BytesRef high = BytesRef.deepCopyOf(upper);
-            final String identity = "range=[" + low + "," + high + "]";
-            final Query query = new ColumnarStringMatchQuery(FIELD, value -> {
-                final int cmpLow = value.compareTo(low);
-                if (cmpLow < 0) {
-                    return false;
-                }
-                final int cmpHigh = value.compareTo(high);
-                return cmpHigh <= 0;
-            }, identity, ScanBudget.UNLIMITED);
-            return bulkCount(searcher, directoryReader.leaves().get(0), query);
+            return bulkCount(
+                searcher,
+                directoryReader.leaves().get(0),
+                new ColumnarStringRangeQuery(FIELD, lower, true, upper, true, false, ScanBudget.UNLIMITED)
+            );
         }
 
         private static long count(DocIdSetIterator matches) throws IOException {
@@ -751,6 +883,21 @@ public enum StringFormat {
                 terms.add(BytesRef.deepCopyOf(term));
             }
             return terms.isEmpty() ? 0 : bulkCount(searcher, reader.leaves().get(0), SortedDocValuesField.newSlowSetQuery(FIELD, terms));
+        }
+
+        @Override
+        public long queryTerms(NavigableSet<BytesRef> terms) throws IOException {
+            if (format == ES819_BINARY) {
+                final BinaryDocValues values = leaf.getBinaryDocValues(FIELD);
+                long found = 0;
+                for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    if (terms.contains(values.binaryValue())) {
+                        found++;
+                    }
+                }
+                return found;
+            }
+            return bulkCount(searcher, reader.leaves().get(0), SortedDocValuesField.newSlowSetQuery(FIELD, terms));
         }
 
         @Override

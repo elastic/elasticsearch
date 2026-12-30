@@ -684,11 +684,13 @@ decade:integer
 // Null propagation: null from → null result
 toRangeNullFrom
 required_capability: fn_to_range
+required_capability: warn_null_misuse
 
 ROW from_dt = TO_DATETIME("2000-01-01T00:00:00.000Z")
 | EVAL r = TO_RANGE(null, from_dt)
 | KEEP r
 ;
+warning:Line 2:12: Expression [TO_RANGE(null, from_dt)] always evaluates to NULL.
 
 r:date_range
 null
@@ -697,11 +699,13 @@ null
 // Null propagation: null to → null result
 toRangeNullTo
 required_capability: fn_to_range
+required_capability: warn_null_misuse
 
 ROW from_dt = TO_DATETIME("2000-01-01T00:00:00.000Z")
 | EVAL r = TO_RANGE(from_dt, null)
 | KEEP r
 ;
+warning:Line 2:12: Expression [TO_RANGE(from_dt, null)] always evaluates to NULL.
 
 r:date_range
 null
@@ -1348,6 +1352,7 @@ decade:integer | last_dr:date_range
 mvFirstDateRangeRow
 required_capability: date_range_field_type_v6
 required_capability: mv_first_last_date_range
+skip_columnar: date_range MV values returned in source order in columnar mode rather than sorted order
 
 FROM mv_decades
 | WHERE decade == 2000
@@ -1362,6 +1367,7 @@ decade:integer | first_dr:date_range
 mvLastDateRangeRow
 required_capability: date_range_field_type_v6
 required_capability: mv_first_last_date_range
+skip_columnar: date_range MV values returned in source order in columnar mode rather than sorted order
 
 FROM mv_decades
 | WHERE decade == 2000

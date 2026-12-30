@@ -9,12 +9,17 @@
 
 package org.elasticsearch.index.query;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.LowerCaseFilter;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queries.spans.SpanNearQuery;
 import org.apache.lucene.queries.spans.SpanOrQuery;
 import org.apache.lucene.queries.spans.SpanTermQuery;
+import org.apache.lucene.queryparser.classic.ParseException;
 import org.apache.lucene.search.AutomatonQuery;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanClause.Occur;
@@ -44,6 +49,8 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -56,6 +63,7 @@ import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.search.QueryStringQueryParser;
 import org.elasticsearch.lucene.queries.BlendedTermQuery;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.AbstractQueryTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -81,9 +89,12 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertBool
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.startsWith;
 
 public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStringQueryBuilder> {
 
@@ -578,6 +589,38 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
         assertThat(query, equalTo(expectedQuery));
     }
 
+    public void testAnalyzedPrefixQueryIsNormalizedWhenTokenStreamFails() throws Exception {
+        Analyzer failingAnalyzer = new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                Tokenizer tokenizer = new Tokenizer() {
+                    @Override
+                    public boolean incrementToken() {
+                        return false;
+                    }
+
+                    @Override
+                    public void reset() throws IOException {
+                        super.reset();
+                        throw new IOException("boom");
+                    }
+                };
+                return new TokenStreamComponents(tokenizer);
+            }
+
+            @Override
+            protected TokenStream normalize(String fieldName, TokenStream in) {
+                return new LowerCaseFilter(in);
+            }
+        };
+        QueryStringQueryParser queryParser = new QueryStringQueryParser(createSearchExecutionContext(), TEXT_FIELD_NAME);
+        queryParser.setAnalyzeWildcard(true);
+        queryParser.setForceAnalyzer(failingAnalyzer);
+        Query query = queryParser.parse("FOO*");
+        assertThat(query, instanceOf(PrefixQuery.class));
+        assertThat(((PrefixQuery) query).getPrefix(), equalTo(new Term(TEXT_FIELD_NAME, "foo")));
+    }
+
     public void testToQueryWilcardQueryWithSynonyms() throws Exception {
         for (Operator op : Operator.values()) {
             BooleanClause.Occur defaultOp = op.toBooleanClauseOccur();
@@ -778,6 +821,68 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
     }
 
     /**
+     * A large malformed query must not be copied in full into the error: a shard failure keeps the error of each failed shard.
+     */
+    public void testToQueryLargeMalformedQueryTruncatesError() {
+        int length = randomIntBetween(100_000, 200_000);
+        String queryString = "(" + "a".repeat(length);
+        QueryShardException e = expectThrows(
+            QueryShardException.class,
+            () -> queryStringQuery(queryString).defaultField(TEXT_FIELD_NAME).toQuery(createSearchExecutionContext())
+        );
+        String truncatedQuery = queryString.substring(0, QueryStringQueryBuilder.MAX_QUERY_LENGTH_IN_ERROR);
+        assertEquals("Failed to parse query [" + truncatedQuery + "]", e.getMessage());
+        assertThat(e.getCause(), instanceOf(ParseException.class));
+        assertThat(e.getCause().getMessage(), startsWith("Cannot parse '" + truncatedQuery + "': Encountered \"<EOF>\""));
+        assertThat(e.getCause().getMessage(), containsString("at line 1, column " + (length + 1) + "."));
+        // The bound allows for the fixed text around the truncated parts
+        assertThat(e.getCause().getMessage().length(), lessThanOrEqualTo(2 * QueryStringQueryBuilder.MAX_QUERY_LENGTH_IN_ERROR + 20));
+        assertThat(e.getCause().getStackTrace().length, greaterThan(0));
+        assertNull(e.getCause().getCause());
+        // A shard failure keeps the stack trace as its reason, which held the query at least twice without the truncation
+        assertThat(new ShardSearchFailure(e).reason().length(), lessThan(queryString.length()));
+    }
+
+    /**
+     * A lexical error repeats the query in its own message too, so its detail is truncated as well.
+     */
+    public void testToQueryLargeLexicalErrorTruncatesError() {
+        String queryString = "\"" + "a".repeat(randomIntBetween(10_000, 100_000));
+        QueryShardException e = expectThrows(
+            QueryShardException.class,
+            () -> queryStringQuery(queryString).defaultField(TEXT_FIELD_NAME).toQuery(createSearchExecutionContext())
+        );
+        // The bounds allow for the fixed text around the truncated parts
+        assertThat(e.getMessage().length(), lessThanOrEqualTo(QueryStringQueryBuilder.MAX_QUERY_LENGTH_IN_ERROR + 30));
+        assertThat(e.getCause().getMessage(), containsString("Lexical error at line 1"));
+        assertThat(e.getCause().getMessage().length(), lessThanOrEqualTo(2 * QueryStringQueryBuilder.MAX_QUERY_LENGTH_IN_ERROR + 20));
+        assertNull(e.getCause().getCause());
+    }
+
+    /**
+     * A short parse error is kept as Lucene built it.
+     */
+    public void testToQueryShortMalformedQueryKeepsError() {
+        QueryShardException e = expectThrows(
+            QueryShardException.class,
+            () -> queryStringQuery("(foo").defaultField(TEXT_FIELD_NAME).toQuery(createSearchExecutionContext())
+        );
+        assertEquals("Failed to parse query [(foo]", e.getMessage());
+        assertThat(e.getCause().getMessage(), startsWith("Cannot parse '(foo': Encountered \"<EOF>\" at line 1, column 4."));
+        assertNotNull(e.getCause().getCause());
+    }
+
+    /**
+     * A long error with no cause falls back to its own message.
+     */
+    public void testTruncateParseExceptionWithoutCause() {
+        ParseException e = new ParseException("x".repeat(10_000));
+        ParseException truncated = QueryStringQueryBuilder.truncateParseException(e, "q");
+        assertEquals("Cannot parse 'q': " + "x".repeat(QueryStringQueryBuilder.MAX_QUERY_LENGTH_IN_ERROR), truncated.getMessage());
+        assertArrayEquals(e.getStackTrace(), truncated.getStackTrace());
+    }
+
+    /**
      * Validates that {@code max_determinized_states} can be parsed and lowers the allowed number of determinized states.
      */
     public void testToQueryRegExpQueryMaxDeterminizedStatesParsing() throws Exception {
@@ -916,7 +1021,20 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
                     "query":"%s:[2012 TO 2014]"
                 }
             }""", DATE_FIELD_NAME);
-        expectThrows(DateTimeException.class, () -> parseQuery(invalidQueryAsString));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> parseQuery(invalidQueryAsString));
+        assertThat(e.getCause(), instanceOf(DateTimeException.class));
+    }
+
+    public void testUnknownTimezoneIsBadRequest() {
+        String queryAsString = Strings.format("""
+            {
+                "query_string":{
+                    "time_zone":"Mars",
+                    "query":"%s:[2012 TO 2014]"
+                }
+            }""", DATE_FIELD_NAME);
+        Exception e = expectThrows(Exception.class, () -> parseQuery(queryAsString));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     public void testToQueryBooleanQueryMultipleBoosts() throws Exception {
@@ -1520,5 +1638,21 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
             }
         });
         return found;
+    }
+
+    /**
+     * A long term on a date field fails in the date parser, which cuts it in the error.
+     */
+    public void testToQueryLongIllegalDateIsTruncatedInShardFailure() {
+        // Much longer than the stack trace the reason holds
+        String value = "x".repeat(100_000);
+        SearchExecutionContext context = createSearchExecutionContext();
+        QueryShardException e = expectThrows(
+            QueryShardException.class,
+            () -> context.toQuery(queryStringQuery(value).defaultField(DATE_FIELD_NAME))
+        );
+        assertThat(e.getMessage(), containsString("failed to parse date field [xxx"));
+        // Without the truncation the reason holds the value five times
+        assertThat(new ShardSearchFailure(e).reason().length(), lessThan(value.length()));
     }
 }

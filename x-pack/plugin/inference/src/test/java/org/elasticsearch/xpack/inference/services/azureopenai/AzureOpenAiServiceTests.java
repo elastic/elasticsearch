@@ -9,7 +9,7 @@
 
 package org.elasticsearch.xpack.inference.services.azureopenai;
 
-import org.apache.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
@@ -1001,7 +1001,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
             assertThat(result.asMap(), Matchers.is(buildExpectationFloat(List.of(new float[] { 0.0123F, -0.0123F }))));
             assertThat(webServer.requests(), hasSize(1));
             assertNull(webServer.requests().get(0).getUri().getQuery());
-            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
             assertThat(webServer.requests().get(0).getHeader(API_KEY_HEADER), equalTo(API_KEY_VALUE));
 
             var requestMap = entityAsMap(webServer.requests().get(0).getBody());
@@ -1181,7 +1181,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
 
             assertThat(webServer.requests(), hasSize(1));
             assertNull(webServer.requests().get(0).getUri().getQuery());
-            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
             assertThat(webServer.requests().get(0).getHeader(API_KEY_HEADER), equalTo(API_KEY_VALUE));
 
             var requestMap = entityAsMap(webServer.requests().get(0).getBody());
@@ -1475,6 +1475,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                               },
                               "configurations": {
                                   "tenant_id": {
+                                      "authentication_method": "oauth2",
                                       "description": "The directory tenant that you want to request permission from.",
                                       "label": "OAuth2 Tenant ID",
                                       "required": false,
@@ -1488,6 +1489,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "api_key": {
+                                      "authentication_method": "api_key",
                                       "description": "You must provide exactly one of API key, Entra ID, or OAuth2 client secret.",
                                       "label": "API Key",
                                       "required": false,
@@ -1501,6 +1503,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "entra_id": {
+                                      "authentication_method": "entra_id",
                                       "description": "You must provide exactly one of API key, Entra ID, or OAuth2 client secret.",
                                       "label": "Entra ID",
                                       "required": false,
@@ -1540,6 +1543,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "client_secret": {
+                                      "authentication_method": "oauth2",
                                       "description": "You must provide exactly one of API key, Entra ID, or OAuth2 client secret.",
                                       "label": "OAuth2 Client Secret",
                                       "required": false,
@@ -1553,6 +1557,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "scopes": {
+                                      "authentication_method": "oauth2",
                                       "description": "The permissions that the application is requesting.",
                                       "label": "OAuth2 Scopes",
                                       "required": false,
@@ -1592,6 +1597,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "client_id": {
+                                      "authentication_method": "oauth2",
                                       "description": "ID of application registered with the authorization server.",
                                       "label": "OAuth2 Client ID",
                                       "required": false,

@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionConfig;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 
 import java.util.HashMap;
@@ -498,6 +499,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             return null;
         } catch (Exception e) {
+            // The factory throws for stored settings that resolve no auth (for example a data source stored empty).
             return null;
         }
     }
@@ -523,10 +525,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
     @Override
     public Map<String, DataSourceSetting> validateDatasource(Map<String, Object> datasourceSettings, Set<String> existingSecretKeys) {
-        if (datasourceSettings == null || datasourceSettings.isEmpty()) {
-            return Map.of();
-        }
-        DataSourceConfiguration config = configFactory.apply(datasourceSettings, existingSecretKeys);
+        Map<String, Object> settings = datasourceSettings == null ? Map.of() : datasourceSettings;
+        DataSourceConfiguration config = configFactory.apply(settings, existingSecretKeys);
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
@@ -538,7 +538,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             datasourceCheck.accept(config, errors);
             errors.throwIfValidationErrorsExist();
         }
-        warnDeprecatedDatasourceKeys(datasourceSettings);
+        warnDeprecatedDatasourceKeys(settings);
         return config != null ? config.toStoredSettings() : Map.of();
     }
 
@@ -559,6 +559,12 @@ public class FileDataSourceValidator implements DataSourceValidator {
         ValidationException errors = new ValidationException();
 
         boolean schemeCheckFailed = validateResource(resource, errors);
+
+        // The format filter is per listing, so a list that mixes a folder with other resources would either skip the
+        // filter on the folder or drop what the other segments name. Refuse it rather than pick one.
+        if (GlobExpander.isMixedFolderList(resource)) {
+            errors.addValidationError(GlobExpander.MIXED_FOLDER_LIST_MESSAGE + ", but was [" + resource + "]");
+        }
 
         if (datasetSettings == null) {
             datasetSettings = Map.of();
@@ -755,7 +761,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
     }
 
     private boolean isFederatedIdentityUsed(DataSourceConfiguration config) {
-        return (config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth();
+        return config != null
+            && ((config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth());
     }
 
     /**
@@ -843,6 +850,21 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             rejectUnknownFields(nonFormatSettings, effective, errors);
             return effective;
+        }
+        // A folder names no object, so nothing in the resource implies a format: say so rather than report the
+        // generic inference failure. Like that failure, it is a consequence of a broken resource when an earlier check
+        // already refused it (an S3 location with no bucket also ends in a slash), so it is not reported on top.
+        if (GlobExpander.isFoldersOnly(resource)) {
+            if (errors.validationErrors().isEmpty()) {
+                errors.addValidationError(
+                    "["
+                        + FormatNameResolver.CONFIG_FORMAT
+                        + "] is required when [resource] names a folder (ends in '/') but was ["
+                        + resource
+                        + "]"
+                );
+            }
+            return null;
         }
         try {
             String impliedFormat = impliedDatasetFormat(settings, resource);

@@ -8,33 +8,42 @@
 package org.elasticsearch.xpack.stateless.objectstore.gc;
 
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.ClusterStateApplier;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedSupplier;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.DeleteResult;
 import org.elasticsearch.common.blobstore.OperationPurpose;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.Index;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.disruption.BlockClusterStateProcessing;
 import org.elasticsearch.test.disruption.NetworkDisruption;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryPlugin;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
+import org.elasticsearch.xpack.stateless.reshard.ReshardIndexRequest;
+import org.elasticsearch.xpack.stateless.reshard.TransportReshardAction;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -48,13 +57,19 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.cluster.coordination.FollowersChecker.FOLLOWER_CHECK_INTERVAL_SETTING;
 import static org.elasticsearch.cluster.coordination.FollowersChecker.FOLLOWER_CHECK_RETRY_COUNT_SETTING;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.elasticsearch.xpack.stateless.reshard.SplitSourceService.RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -110,6 +125,94 @@ public class StaleIndicesGCIT extends AbstractStatelessPluginIntegTestCase {
             final var indexRoutingTable = routingTable.index(indexName);
             return indexRoutingTable != null && indexRoutingTable.allPrimaryShardsActive();
         }).toArray(String[]::new);
+    }
+
+    public void testRestoreBeforeReshardCleansRemovedShards() throws Exception {
+        restoreBeforeReshardCleansRemovedShards(false);
+    }
+
+    public void testRestoreClosedIndexBeforeReshardCleansRemovedShards() throws Exception {
+        restoreBeforeReshardCleansRemovedShards(true);
+    }
+
+    private void restoreBeforeReshardCleansRemovedShards(boolean closeBeforeRestore) throws Exception {
+        internalCluster().setBootstrapMasterNodeIndex(0);
+        startMasterNode();
+        final String indexNode = startIndexNode(
+            Settings.builder()
+                .put(RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD.getKey(), TimeValue.ZERO)
+                .put(StatelessClusterConsistencyService.DELAYED_CLUSTER_CONSISTENCY_INTERVAL_SETTING.getKey(), "100ms")
+                .build()
+        );
+        startSearchNode();
+        final String indexName = "restored";
+        createIndex(indexName, indexSettings(1, 1).build());
+        indexDocsAndRefresh(indexName, 20);
+        createRepository("test-repo", "fs");
+        createSnapshot("test-repo", "before-reshard", List.of(indexName), List.of());
+        final var identity = resolveIndex(indexName);
+        client(indexNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+        awaitClusterState(state -> state.metadata().getProject().index(indexName).getReshardingMetadata() == null);
+        ensureGreen(indexName);
+        final int expandedShards = getNumShards(indexName).numPrimaries;
+        assertThat(expandedShards, greaterThan(1));
+        prepareIndex(indexName).setId("after-reshard").setSource("field", "new").get();
+        flush(indexName);
+        createSnapshot("test-repo", "after-reshard", List.of(indexName), List.of());
+        final var objectStore = getObjectStoreService(indexNode);
+        final var removedContainer = objectStore.getProjectBlobContainer(new ShardId(identity, expandedShards - 1));
+        assertBusy(() -> assertTrue(hasShardFiles(removedContainer)));
+
+        for (String snapshot : List.of("before-reshard", "after-reshard", "before-reshard")) {
+            if (closeBeforeRestore) {
+                assertAcked(indicesAdmin().prepareClose(indexName));
+            }
+            final var restore = clusterAdmin().prepareRestoreSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", snapshot)
+                .setIndices(indexName)
+                .setWaitForCompletion(true);
+            restore.request().restoreOverExisting(closeBeforeRestore == false);
+            assertEquals(0, restore.get().getRestoreInfo().failedShards());
+            ensureGreen(indexName);
+            assertEquals(identity, resolveIndex(indexName));
+            assertHitCount(prepareSearch(indexName), snapshot.equals("before-reshard") ? 20 : 21);
+            if (snapshot.equals("before-reshard")) {
+                assertEquals(1, getNumShards(indexName).numPrimaries);
+                assertBusy(() -> assertFalse(hasShardFiles(removedContainer)), 30, TimeUnit.SECONDS);
+            } else {
+                assertEquals(expandedShards, getNumShards(indexName).numPrimaries);
+            }
+        }
+        // Reusing the removed IDs through another reshard must be safe too, not just through a larger snapshot restore.
+        final var beforeSplit = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().metadata().getProject().index(indexName);
+        client(indexNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+        awaitClusterState(state -> state.metadata().getProject().index(indexName).getReshardingMetadata() == null);
+        ensureGreen(indexName);
+        assertEquals(expandedShards, getNumShards(indexName).numPrimaries);
+        final var afterSplit = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().metadata().getProject().index(indexName);
+        for (int shard = 1; shard < expandedShards; shard++) {
+            assertThat(afterSplit.primaryTerm(shard), greaterThanOrEqualTo(beforeSplit.primaryTerm(0)));
+        }
+        assertHitCount(prepareSearch(indexName), 20);
+        // Snapshot data must remain usable after the removed live shard files have been collected.
+        final var restore = clusterAdmin().prepareRestoreSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "after-reshard")
+            .setIndices(indexName)
+            .setWaitForCompletion(true);
+        restore.request().restoreOverExisting(true);
+        assertEquals(0, restore.get().getRestoreInfo().failedShards());
+        ensureGreen(indexName);
+        assertHitCount(prepareSearch(indexName), 21);
+    }
+
+    private static boolean hasShardFiles(BlobContainer container) throws IOException {
+        if (container.listBlobs(OperationPurpose.INDICES).isEmpty() == false) {
+            return true;
+        }
+        for (BlobContainer child : container.children(OperationPurpose.INDICES).values()) {
+            if (hasShardFiles(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public void testStaleIndicesAreCleanedEventually() throws Exception {
@@ -321,6 +424,67 @@ public class StaleIndicesGCIT extends AbstractStatelessPluginIntegTestCase {
         disruption.stopDisrupting();
     }
 
+    /// The state that creates an index can also assign its primary, so the node running the GC can start writing into the new index's
+    /// directory before it finishes applying that state. The master applies a state only after every node applied it, so at that point
+    /// the master's applied state lacks the new index too. The GC must wait for the creating state instead of deleting the directory.
+    /// See https://github.com/elastic/elasticsearch/issues/168587.
+    public void testGCDoesNotDeleteIndexCreatedInStateBeingApplied() throws Exception {
+        internalCluster().setBootstrapMasterNodeIndex(0);
+        final var gcDisabled = Settings.builder().put(ObjectStoreGCTask.STALE_INDICES_GC_ENABLED_SETTING.getKey(), false).build();
+        final var masterNode = startMasterNode(gcDisabled);
+        final var indexNode = startIndexNode(gcDisabled);
+        ensureStableCluster(2);
+
+        final var indexName = randomIdentifier();
+        final var newIndex = new AtomicReference<Index>();
+        final var applying = new CountDownLatch(1);
+        final var release = new CountDownLatch(1);
+        final var indexNodeClusterService = internalCluster().getInstance(ClusterService.class, indexNode);
+        final ClusterStateApplier blockingApplier = event -> {
+            final var index = event.state().metadata().getProject().index(indexName);
+            if (index != null && event.previousState().metadata().getProject().hasIndex(indexName) == false) {
+                newIndex.set(index.getIndex());
+                applying.countDown();
+                safeAwait(release, TimeValue.timeValueSeconds(60));
+            }
+        };
+        indexNodeClusterService.addLowPriorityApplier(blockingApplier);
+
+        final var createFuture = client(masterNode).admin().indices().prepareCreate(indexName).setSettings(indexSettings(1, 0)).execute();
+        safeAwait(applying);
+        try {
+            final var masterClusterService = internalCluster().getInstance(ClusterService.class, masterNode);
+            assertFalse(indexNodeClusterService.state().metadata().getProject().hasIndex(indexName));
+            assertFalse(masterClusterService.state().metadata().getProject().hasIndex(indexName));
+
+            // Stands in for the new primary writing its first blob while the node is still applying the creating state.
+            final var objectStore = getObjectStoreService(indexNode);
+            final var blobContainer = objectStore.getProjectBlobContainer(new ShardId(newIndex.get(), 0), 1);
+            final var blobName = randomAlphaOfLength(10);
+            blobContainer.writeBlob(OperationPurpose.INDICES, blobName, new BytesArray(randomByteArrayOfLength(between(1, 100))), true);
+
+            final var gcService = new StaleIndicesGCService(
+                () -> objectStore,
+                indexNodeClusterService,
+                internalCluster().getInstance(ThreadPool.class, indexNode),
+                client(indexNode)
+            );
+            final var gcFuture = new PlainActionFuture<Void>();
+            gcService.cleanStaleIndices(gcFuture);
+            // Without the fix the GC completes almost immediately, so give it a chance to do so before checking that it waited.
+            assertFalse("GC completed while the creating state was being applied", waitUntil(gcFuture::isDone, 2, TimeUnit.SECONDS));
+            assertTrue(blobContainer.blobExists(OperationPurpose.INDICES, blobName));
+
+            release.countDown();
+            safeGet(gcFuture);
+            safeGet(createFuture);
+            assertTrue(blobContainer.blobExists(OperationPurpose.INDICES, blobName));
+        } finally {
+            release.countDown();
+            indexNodeClusterService.removeApplier(blockingApplier);
+        }
+    }
+
     public void testIndexDeletionAndGCConcurrentDeletes() throws Exception {
         internalCluster().setBootstrapMasterNodeIndex(0);
         startMasterNode();
@@ -420,7 +584,7 @@ public class StaleIndicesGCIT extends AbstractStatelessPluginIntegTestCase {
                 long blobSize,
                 boolean failIfAlreadyExists
             ) throws IOException {
-                if (BatchedCompoundCommit.startsWithBlobPrefix(blobName)) {
+                if (BccBlob.startsWithBlobPrefix(blobName)) {
                     logger.info("--> simulate failure on [{}]", blobName);
                     failed.countDown();
                     throw new IOException("simulate failure after write");

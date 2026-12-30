@@ -23,6 +23,8 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -36,6 +38,7 @@ import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
@@ -44,6 +47,9 @@ import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.crossproject.ProjectRoutingRequestInfo;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -84,6 +90,7 @@ import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.view.InMemoryViewService;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.mockito.stubbing.Answer;
 
 import java.util.ArrayList;
@@ -101,6 +108,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.queryClusterSettings;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.action.EsqlExecutionInfoTests.createEsqlExecutionInfo;
 import static org.elasticsearch.xpack.esql.querylog.EsqlQueryLogTests.mockLogFieldProvider;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
@@ -130,6 +138,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
     ) {
         ClusterService clusterService = createMockClusterService();
         return new TransportActionServices(
+            mock(Client.class),
             createMockTransportService(),
             mock(SearchService.class),
             null,
@@ -142,7 +151,9 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             IpLocationService.NOOP,
             blockFactoryProvider,
             new PlannerSettings.Holder(clusterService),
-            cpsDecider
+            cpsDecider,
+            null,
+            null
         );
     }
 
@@ -219,7 +230,9 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             // test a failed query: xyz field doesn't exist
             request.query("from test | stats m = max(xyz)");
             request.allowPartialResults(false);
-            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> fail("this shouldn't happen");
+            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> fail(
+                "this shouldn't happen"
+            );
             IndicesExpressionGrouper groupIndicesByCluster = (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(
                 "",
                 new OriginalIndices(new String[] { "test" }, IndicesOptions.DEFAULT)
@@ -240,7 +253,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                     MOCK_TRANSPORT_ACTION_SERVICES,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE,
                     1,
-                    () -> false,
+                    new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+                    NoopCircuitBreaker.INSTANCE,
                     new ActionListener<>() {
                         @Override
                         public void onResponse(Versioned<Result> result) {
@@ -259,11 +273,14 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("queries._all.failed"));
             assertEquals(1, planExecutor.metrics().stats().get("queries._all.total"));
             assertEquals(0, planExecutor.metrics().stats().get("features.stats"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.unknown.total"));
 
             // fix the failing query: foo field does exist
             request.query("from test | stats m = max(foo)");
             var successExecutionInfo = createEsqlExecutionInfo(randomBoolean());
-            runPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
+            runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onResponse(
                 createPlanRunnerResult(configuration, successExecutionInfo)
             );
             try (InMemoryViewService viewService = InMemoryViewService.makeViewService()) {
@@ -281,7 +298,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                     MOCK_TRANSPORT_ACTION_SERVICES,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE,
                     1,
-                    () -> false,
+                    new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+                    NoopCircuitBreaker.INSTANCE,
                     new ActionListener<>() {
                         @Override
                         public void onResponse(Versioned<Result> result) {}
@@ -298,6 +316,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("queries._all.failed"));
             assertEquals(2, planExecutor.metrics().stats().get("queries._all.total"));
             assertEquals(1, planExecutor.metrics().stats().get("features.stats"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
+            assertEquals(2, planExecutor.metrics().stats().get("source_commands.from.total"));
         }
     }
 
@@ -307,16 +327,21 @@ public class PlanExecutorMetricsTests extends ESTestCase {
      * transport action has to. The plan runner stands in for resolution and compute by charging the query-scoped
      * reservation and a {@link ExternalPlanningReservation.Run} it leaves open, so a missing release of either shows up
      * on a real request breaker.
+     * <p>
+     * The reservation charges the breaker of the query's coordination part, as the transport actions pass it, so the
+     * planning memory is the query's on the node and not only the node's: the block factory's breaker sees none of it.
      */
     public void testExternalPlanningReservationReleasedOnSuccessAndFailure() throws Exception {
-        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
-        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        CircuitBreaker requestBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        CircuitBreaker blockFactoryBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(blockFactoryBreaker).build();
         TransportActionServices services = createTransportActionServices(
             new UsageService(),
             CrossProjectModeDecider.NOOP,
             new BlockFactoryProvider(blockFactory)
         );
-        long baseline = breaker.getUsed();
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, requestBreaker);
+        long baseline = requestBreaker.getUsed();
         long queryCharge = randomLongBetween(1, 64 * 1024);
         long runCharge = randomLongBetween(1, 64 * 1024);
 
@@ -327,27 +352,37 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             request.allowPartialResults(false);
 
             for (Outcome outcome : Outcome.values()) {
+                TaskId queryId = new TaskId("coordinator", randomNonNegativeLong());
                 var executionInfo = createEsqlExecutionInfo(randomBoolean());
                 AtomicReference<ExternalPlanningReservation.Run> openRun = new AtomicReference<>();
-                EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> {
+                EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> {
                     ExternalPlanningReservation reservation = executionInfo.externalPlanning();
                     reservation.chargeQuery(queryCharge);
                     // Left open on purpose: closing the query reservation must refund a run its owner never closed.
                     ExternalPlanningReservation.Run run = reservation.openRun();
                     run.charge(runCharge);
                     openRun.set(run);
-                    assertEquals(baseline + queryCharge + runCharge, breaker.getUsed());
+                    assertEquals(queryCharge + runCharge, scheduler.memoryBytes(queryId));
+                    assertEquals(baseline + queryCharge + runCharge, requestBreaker.getUsed());
+                    assertEquals(0L, blockFactoryBreaker.getUsed());
                     switch (outcome) {
                         case SUCCESS -> r.onResponse(createPlanRunnerResult(configuration, executionInfo));
                         case FAILURE -> r.onFailure(new IllegalStateException("simulated compute failure"));
                         case THROW -> throw new IllegalStateException("simulated synchronous failure");
                     }
                 };
-                PlainActionFuture<Versioned<Result>> future = new PlainActionFuture<>();
-                executeEsql(planExecutor, services, request, executionInfo, runPhase, future);
-                switch (outcome) {
-                    case SUCCESS -> future.actionGet();
-                    case FAILURE, THROW -> expectThrows(IllegalStateException.class, future::actionGet);
+                try (
+                    QueryScheduler.QueryPart coordination = scheduler.part(queryId, randomNonNegativeLong());
+                    InMemoryViewService viewService = InMemoryViewService.makeViewService()
+                ) {
+                    PlainActionFuture<Versioned<Result>> future = new PlainActionFuture<>();
+                    executeEsql(planExecutor, services, viewService, request, executionInfo, runPhase, coordination.breaker(), future);
+                    switch (outcome) {
+                        case SUCCESS -> future.actionGet();
+                        case FAILURE, THROW -> expectThrows(IllegalStateException.class, future::actionGet);
+                    }
+                    // Released before the caller is notified, so while the coordination part is still open.
+                    assertEquals(0L, scheduler.memoryBytes(queryId));
                 }
 
                 ExternalPlanningReservation reservation = executionInfo.externalPlanning();
@@ -355,13 +390,68 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                 assertNotNull("plan runner did not run for " + outcome, openRun.get());
                 assertEquals(0L, reservation.queryHeld());
                 assertEquals(0L, openRun.get().held());
-                assertEquals(baseline, breaker.getUsed());
+                assertEquals(baseline, requestBreaker.getUsed());
                 expectThrows(IllegalStateException.class, reservation::openRun);
 
                 // A second close, e.g. from a caller that still releases it itself, must not refund again.
                 reservation.close();
-                assertEquals(baseline, breaker.getUsed());
+                assertEquals(baseline, requestBreaker.getUsed());
+                assertEquals("the query is forgotten once its part closes and its memory is released", 0, scheduler.queries());
             }
+        }
+    }
+
+    /**
+     * Overflowing refill scan tallies must not fail a successful query (even with profiling disabled)
+     * or bypass result delivery and page release.
+     */
+    public void testOverflowingRefillScanStatsDoesNotFailQueryOrLeakPages() throws Exception {
+        CircuitBreaker requestBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        CircuitBreaker blockFactoryBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(blockFactoryBreaker).build();
+        TransportActionServices services = createTransportActionServices(
+            new UsageService(),
+            CrossProjectModeDecider.NOOP,
+            new BlockFactoryProvider(blockFactory)
+        );
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, requestBreaker);
+        long baseline = requestBreaker.getUsed();
+
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("from test | stats m = max(foo)");
+            request.profile(false);
+            request.allowPartialResults(false);
+
+            TaskId queryId = new TaskId("coordinator", randomNonNegativeLong());
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> {
+                ExternalPlanningReservation reservation = executionInfo.externalPlanning();
+                reservation.planningIo().addRefillScanStats(Integer.MAX_VALUE, Integer.MAX_VALUE, 1024L);
+                reservation.planningIo().addRefillScanStats(1, 10, 512L);
+                Page page = new Page(blockFactory.newConstantIntBlockWith(1, 10));
+                assertThat(blockFactoryBreaker.getUsed(), org.hamcrest.Matchers.greaterThan(0L));
+                executionInfo.markEndQuery();
+                r.onResponse(new Result(List.of(), List.of(page), null, configuration, DriverCompletionInfo.EMPTY, executionInfo, null));
+            };
+            Versioned<Result> result;
+            try (
+                QueryScheduler.QueryPart coordination = scheduler.part(queryId, randomNonNegativeLong());
+                InMemoryViewService viewService = InMemoryViewService.makeViewService()
+            ) {
+                PlainActionFuture<Versioned<Result>> future = new PlainActionFuture<>();
+                executeEsql(planExecutor, services, viewService, request, executionInfo, runPhase, coordination.breaker(), future);
+                result = future.actionGet();
+            }
+            for (Page page : result.inner().pages()) {
+                page.releaseBlocks();
+            }
+            assertEquals(0L, blockFactoryBreaker.getUsed());
+            assertEquals(baseline, requestBreaker.getUsed());
+            assertEquals(Integer.MAX_VALUE, executionInfo.queryProfile().filesScanned());
+            assertEquals(Integer.MAX_VALUE, executionInfo.queryProfile().splitsScanned());
+            assertEquals(1536L, executionInfo.queryProfile().bytesPlanned());
         }
     }
 
@@ -386,9 +476,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             request.query("SET time_zone=\"UTC\"; FROM test | KEEP foo");
             request.allowPartialResults(false);
             final var executionInfo1 = createEsqlExecutionInfo(randomBoolean());
-            EsqlSession.PlanRunner runTimeZonePhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
-                createPlanRunnerResult(configuration, executionInfo1)
-            );
+            EsqlSession.PlanRunner runTimeZonePhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r
+                .onResponse(createPlanRunnerResult(configuration, executionInfo1));
 
             executeEsql(planExecutor, request, executionInfo1, runTimeZonePhase, new ActionListener<>() {
                 @Override
@@ -403,15 +492,18 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             // time_zone should now be 1
             assertEquals(1L, planExecutor.metrics().stats().get("settings.time_zone"));
             assertEquals(0L, planExecutor.metrics().stats().get("settings.unmapped_fields"));
+            // every query reports the value of every setting, including defaults
+            assertEquals(1L, planExecutor.metrics().stats().get("resolved_settings.time_zone.default"));
+            assertEquals(1L, planExecutor.metrics().stats().get("resolved_settings.unmapped_fields.default"));
+            assertEquals(1L, planExecutor.metrics().stats().get("resolved_settings.approximation.false"));
 
             // Run another query with unmapped_fields setting
             request = new EsqlQueryRequest();
             request.query("SET unmapped_fields=\"NULLIFY\"; FROM test | KEEP foo");
             request.allowPartialResults(false);
             final var executionInfo2 = createEsqlExecutionInfo(randomBoolean());
-            EsqlSession.PlanRunner runUnmappedFieldsPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
-                createPlanRunnerResult(configuration, executionInfo2)
-            );
+            EsqlSession.PlanRunner runUnmappedFieldsPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r
+                .onResponse(createPlanRunnerResult(configuration, executionInfo2));
             executeEsql(planExecutor, request, executionInfo2, runUnmappedFieldsPhase, new ActionListener<>() {
                 @Override
                 public void onResponse(Versioned<Result> result) {}
@@ -425,15 +517,18 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             // Both should now have values
             assertEquals(1L, planExecutor.metrics().stats().get("settings.time_zone"));
             assertEquals(1L, planExecutor.metrics().stats().get("settings.unmapped_fields"));
+            assertEquals(2L, planExecutor.metrics().stats().get("resolved_settings.time_zone.default"));
+            assertEquals(1L, planExecutor.metrics().stats().get("resolved_settings.unmapped_fields.default"));
+            assertEquals(1L, planExecutor.metrics().stats().get("resolved_settings.unmapped_fields.nullify"));
+            assertEquals(2L, planExecutor.metrics().stats().get("resolved_settings.approximation.false"));
 
             // Run a query with multiple settings
             request = new EsqlQueryRequest();
             request.query("SET time_zone=\"America/New_York\"; SET unmapped_fields=\"NULLIFY\"; FROM test | KEEP foo");
             request.allowPartialResults(false);
             final var executionInfo3 = createEsqlExecutionInfo(randomBoolean());
-            EsqlSession.PlanRunner runBothSettingsPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
-                createPlanRunnerResult(configuration, executionInfo3)
-            );
+            EsqlSession.PlanRunner runBothSettingsPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r
+                .onResponse(createPlanRunnerResult(configuration, executionInfo3));
             executeEsql(planExecutor, request, executionInfo3, runBothSettingsPhase, new ActionListener<>() {
                 @Override
                 public void onResponse(Versioned<Result> result) {}
@@ -447,6 +542,80 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             // Both should be incremented
             assertEquals(2L, planExecutor.metrics().stats().get("settings.time_zone"));
             assertEquals(2L, planExecutor.metrics().stats().get("settings.unmapped_fields"));
+        }
+    }
+
+    public void testSettingsMetricsNotRecordedWhenViewResolutionFails() throws Exception {
+        IndexResolver indexResolver = mockIndexResolver();
+
+        try (
+            DataSourceModule dataSourceModule = makeDataSourceModule();
+            InMemoryViewService viewService = InMemoryViewService.makeViewService()
+        ) {
+            var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule);
+
+            // A view that references itself fails during view resolution, before analysis.
+            viewService.putView(
+                ProjectId.DEFAULT,
+                new PutViewAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    new View("circular_view", "FROM circular_view", null)
+                ),
+                ActionListener.wrap(r -> {}, e -> fail("failed to create view: " + e.getMessage()))
+            );
+
+            var request = new EsqlQueryRequest();
+            request.query("SET time_zone=\"UTC\"; FROM circular_view");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+            Exception failure = ESTestCase.<Versioned<Result>>safeAwaitFailure(
+                listener -> executeEsql(
+                    planExecutor,
+                    MOCK_TRANSPORT_ACTION_SERVICES,
+                    viewService,
+                    request,
+                    executionInfo,
+                    (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> fail("this shouldn't happen"),
+                    NoopCircuitBreaker.INSTANCE,
+                    listener
+                )
+            );
+
+            assertThat(failure, instanceOf(VerificationException.class));
+            assertThat(failure.getMessage(), containsString("circular view reference 'circular_view'"));
+            assertEquals(1, planExecutor.metrics().stats().get("queries._all.failed"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.unknown.total"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.unknown.failed"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.from.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("settings.time_zone"));
+            assertEquals(0, planExecutor.metrics().stats().get("resolved_settings.time_zone.default"));
+            assertEquals(0, planExecutor.metrics().stats().get("resolved_settings.time_zone.set"));
+        }
+    }
+
+    public void testSucceededQueryWithoutDataSourceIsCountedAsOther() throws Exception {
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("ROW x = 1");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+
+            safeAwait(
+                (ActionListener<Versioned<Result>> listener) -> executeEsql(
+                    planExecutor,
+                    request,
+                    executionInfo,
+                    planRunnerFor(executionInfo),
+                    listener
+                )
+            );
+
+            assertEquals(1, planExecutor.metrics().stats().get("queries.rest.total"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.other.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.other.failed"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.unknown.total"));
         }
     }
 
@@ -467,7 +636,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             request.query("SET time_zone=\"UTC\"; SET time_zone=\"America/New_York\"; FROM test | KEEP foo");
             request.allowPartialResults(false);
             final var executionInfo1 = createEsqlExecutionInfo(randomBoolean());
-            EsqlSession.PlanRunner runDedupPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
+            EsqlSession.PlanRunner runDedupPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onResponse(
                 createPlanRunnerResult(configuration, executionInfo1)
             );
 
@@ -489,9 +658,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             request.query("SET time_zone=\"UTC\"; SET time_zone=\"UTC\"; SET time_zone=\"UTC\"; FROM test | KEEP foo");
             request.allowPartialResults(false);
             final var executionInfo2 = createEsqlExecutionInfo(randomBoolean());
-            EsqlSession.PlanRunner runTripleSetPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
-                createPlanRunnerResult(configuration, executionInfo2)
-            );
+            EsqlSession.PlanRunner runTripleSetPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r
+                .onResponse(createPlanRunnerResult(configuration, executionInfo2));
             executeEsql(planExecutor, request, executionInfo2, runTripleSetPhase, new ActionListener<>() {
                 @Override
                 public void onResponse(Versioned<Result> result) {}
@@ -525,7 +693,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             request.query("SET approximation=true; FROM test | STATS COUNT(foo)");
             request.allowPartialResults(false);
             var executionInfo = createEsqlExecutionInfo(randomBoolean());
-            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> r.onFailure(
+            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onFailure(
                 new IllegalStateException("skip approximation execution; telemetry collected at parse time")
             );
 
@@ -567,7 +735,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             var request = new EsqlQueryRequest();
             request.query("SET project_routing=\"test\"; FROM test | KEEP foo");
             request.allowPartialResults(false);
-            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, r) -> fail(
+            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> fail(
                 "should not reach execution phase"
             );
 
@@ -685,7 +853,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
     }
 
     private EsqlSession.PlanRunner planRunnerFor(EsqlExecutionInfo executionInfo) {
-        return (role, p, configuration, foldContext, planTimeProfile, r) -> r.onResponse(
+        return (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onResponse(
             createPlanRunnerResult(configuration, executionInfo)
         );
     }
@@ -708,29 +876,52 @@ public class PlanExecutorMetricsTests extends ESTestCase {
         EsqlSession.PlanRunner runPhase,
         ActionListener<Versioned<Result>> listener
     ) {
+        try (InMemoryViewService viewService = InMemoryViewService.makeViewService()) {
+            executeEsql(
+                planExecutor,
+                services,
+                viewService,
+                request,
+                executionInfo,
+                runPhase,
+                services.blockFactoryProvider().blockFactory().breaker(),
+                listener
+            );
+        }
+    }
+
+    private void executeEsql(
+        PlanExecutor planExecutor,
+        TransportActionServices services,
+        InMemoryViewService viewService,
+        EsqlQueryRequest request,
+        EsqlExecutionInfo executionInfo,
+        EsqlSession.PlanRunner runPhase,
+        CircuitBreaker planningBreaker,
+        ActionListener<Versioned<Result>> listener
+    ) {
         IndicesExpressionGrouper groupIndicesByCluster = (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(
             "",
             new OriginalIndices(new String[] { "test" }, IndicesOptions.DEFAULT)
         );
-        try (InMemoryViewService viewService = InMemoryViewService.makeViewService()) {
-            planExecutor.esql(
-                request,
-                randomAlphaOfLength(10),
-                TransportVersion.current(),
-                queryClusterSettings(),
-                mockEnrichResolver(),
-                viewService.getViewResolver(),
-                noDatasetsResolver(),
-                executionInfo,
-                groupIndicesByCluster,
-                runPhase,
-                services,
-                EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                1,
-                () -> false,
-                listener
-            );
-        }
+        planExecutor.esql(
+            request,
+            randomAlphaOfLength(10),
+            TransportVersion.current(),
+            queryClusterSettings(),
+            mockEnrichResolver(),
+            viewService.getViewResolver(),
+            noDatasetsResolver(),
+            executionInfo,
+            groupIndicesByCluster,
+            runPhase,
+            services,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            1,
+            new CancellableTask(1, "transport", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of()),
+            planningBreaker,
+            listener
+        );
     }
 
     /**
@@ -756,7 +947,9 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                     IndexMode.STANDARD,
                     0,
                     0,
-                    0
+                    0,
+                    0,
+                    null
                 )
             );
         }

@@ -13,6 +13,9 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -23,6 +26,7 @@ import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.collapse.CollapseBuilder;
 
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -82,6 +86,9 @@ class ExpandSearchPhase extends SearchPhase {
         if (collapseBuilder.getMaxConcurrentGroupRequests() > 0) {
             multiRequest.maxConcurrentSearchRequests(collapseBuilder.getMaxConcurrentGroupRequests());
         }
+        // The group searches carry the query of this search, and so the values that its lookups resolved. They charge their requests
+        // while they are sent if this search does.
+        final boolean chargeQueryRequestsWhileSent = context.getTask().chargeQueryRequestsWhileSent();
         for (SearchHit hit : searchHits.getHits()) {
             BoolQueryBuilder groupQuery = new BoolQueryBuilder();
             Object collapseValue = hit.field(collapseBuilder.getField()).getValue();
@@ -101,6 +108,9 @@ class ExpandSearchPhase extends SearchPhase {
                     .runtimeMappings(searchRequest.source().runtimeMappings())
                     .pointInTimeBuilder(searchRequest.source().pointInTimeBuilder());
                 SearchRequest groupRequest = new SearchRequest(searchRequest);
+                if (chargeQueryRequestsWhileSent) {
+                    groupRequest.setChargeQueryRequestsWhileSent();
+                }
                 if (searchRequest.pointInTimeBuilder() != null) {
                     // if the original request has a point in time, we propagate it to the inner search request
                     // and clear the indices and preference from the inner search request
@@ -112,30 +122,58 @@ class ExpandSearchPhase extends SearchPhase {
             }
         }
         context.getSearchTransport().sendExecuteMultiSearch(multiRequest, context.getTask(), ActionListener.wrap(response -> {
+            // Charged hits must stay fully charged, since multi-search does not count them again.
+            final boolean chargeHits = searchResponseSections.hasCoordinatorFetchCharge();
+            final List<Releasable> innerHitsCharges = new ArrayList<>();
             Iterator<MultiSearchResponse.Item> it = response.iterator();
             SearchHit[] outerHits = searchHits.getHits();
-            for (int i = 0; i < outerHits.length; i++) {
-                SearchHit hit = outerHits[i];
-                Map<String, SearchHits> innerHitsMap = Maps.newMapWithExpectedSize(innerHitBuilders.size());
-                for (InnerHitBuilder innerHitBuilder : innerHitBuilders) {
-                    MultiSearchResponse.Item item = it.next();
-                    if (item.isFailure()) {
-                        innerHitsMap.values().forEach(SearchHits::decRef);
-                        phaseFailure(item.getFailure());
-                        return;
+            try {
+                for (int i = 0; i < outerHits.length; i++) {
+                    SearchHit hit = outerHits[i];
+                    Map<String, SearchHits> innerHitsMap = Maps.newMapWithExpectedSize(innerHitBuilders.size());
+                    for (InnerHitBuilder innerHitBuilder : innerHitBuilders) {
+                        MultiSearchResponse.Item item = it.next();
+                        if (item.isFailure()) {
+                            innerHitsMap.values().forEach(SearchHits::decRef);
+                            Releasables.close(innerHitsCharges);
+                            phaseFailure(item.getFailure());
+                            return;
+                        }
+                        if (chargeHits) {
+                            innerHitsCharges.add(chargeInnerHits(item.getResponse()));
+                        }
+                        SearchHits innerHits = item.getResponse().getHits();
+                        innerHits.mustIncRef();
+                        innerHitsMap.put(innerHitBuilder.getName(), innerHits);
                     }
-                    SearchHits innerHits = item.getResponse().getHits();
-                    innerHits.mustIncRef();
-                    innerHitsMap.put(innerHitBuilder.getName(), innerHits);
+                    if (hit.isPooled()) {
+                        hit.setInnerHits(innerHitsMap);
+                    } else {
+                        searchHits.replaceHit(i, hit.withInnerHits(innerHitsMap));
+                    }
                 }
-                if (hit.isPooled()) {
-                    hit.setInnerHits(innerHitsMap);
-                } else {
-                    searchHits.replaceHit(i, hit.withInnerHits(innerHitsMap));
-                }
+            } catch (Exception e) {
+                // The charges taken from the inner responses are only held here until the outer response takes them.
+                Releasables.close(innerHitsCharges);
+                throw e;
+            }
+            if (chargeHits) {
+                searchResponseSections.addCoordinatorFetchCharge(Releasables.wrap(innerHitsCharges));
             }
             onPhaseDone();
         }, this::phaseFailure));
+    }
+
+    /**
+     * The inner search releases its charge with its response, but the outer hits keep its hits alive, so the charge
+     * moves to them. An inner search is never a scroll, since collapse can't scroll, and other searches charge their
+     * hits. So a response without a charge has no hits.
+     */
+    @Nullable
+    private static Releasable chargeInnerHits(SearchResponse response) {
+        Releasable charge = response.transferCoordinatorFetchCharge();
+        assert charge != null || response.getHits().getHits().length == 0 : "the inner search returned hits it did not charge";
+        return charge;
     }
 
     private void phaseFailure(Exception ex) {

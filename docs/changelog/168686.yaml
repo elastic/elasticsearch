@@ -1,0 +1,6 @@
+area: PromQL
+issues:
+ - 168189
+pr: 168686
+summary: Fix PromQL `or` keeping the right-hand value beside arithmetic between aggregations
+type: bug

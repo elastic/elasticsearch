@@ -11,8 +11,15 @@ package org.elasticsearch.health.node;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.routing.ShardAllocationId;
+import org.elasticsearch.cluster.routing.allocation.shards.LocalRecoveryRetriesHealthInfo;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.health.HealthStatus;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -24,6 +31,7 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.core.Tuple.tuple;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -42,7 +50,8 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
             randomBoolean() ? randomDslHealthInfo() : null,
             repositoriesInfoByNode,
             randomBoolean() ? FileSettingsHealthInfo.INDETERMINATE : mutateFileSettingsHealthInfo(FileSettingsHealthInfo.INDETERMINATE),
-            randomBoolean() ? randomDlmFrozenTransitionsHealthInfo() : null
+            randomBoolean() ? randomDlmFrozenTransitionsHealthInfo() : null,
+            randomBoolean() ? randomDataRecoveryHealthInfo() : null
         );
     }
 
@@ -57,7 +66,8 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
         var repoHealth = originalHealthInfo.repositoriesInfoByNode();
         var fsHealth = originalHealthInfo.fileSettingsHealthInfo();
         var dlmFrozenTransitionsHealth = originalHealthInfo.dlmFrozenTransitionsHealthInfo();
-        switch (randomInt(4)) {
+        var dataRecoveryHealth = originalHealthInfo.dataRecoveryHealthInfo();
+        switch (randomInt(5)) {
             case 0 -> diskHealth = mutateMap(
                 originalHealthInfo.diskInfoByNode(),
                 () -> randomAlphaOfLength(10),
@@ -74,9 +84,28 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
                 dlmFrozenTransitionsHealth,
                 HealthInfoTests::randomDlmFrozenTransitionsHealthInfo
             );
+            case 5 -> dataRecoveryHealth = randomValueOtherThan(dataRecoveryHealth, HealthInfoTests::randomDataRecoveryHealthInfo);
             default -> throw new IllegalStateException("unexpected random value");
         }
-        return new HealthInfo(diskHealth, dslHealth, repoHealth, fsHealth, dlmFrozenTransitionsHealth);
+        return new HealthInfo(diskHealth, dslHealth, repoHealth, fsHealth, dlmFrozenTransitionsHealth, dataRecoveryHealth);
+    }
+
+    public void testOlderTransportVersionOmitsDataRecoveryHealthInfo() throws IOException {
+        DlmFrozenTransitionsHealthInfo dlmFrozen = randomDlmFrozenTransitionsHealthInfo();
+        HealthInfo original = new HealthInfo(
+            Map.of(),
+            null,
+            Map.of(),
+            FileSettingsHealthInfo.INDETERMINATE,
+            dlmFrozen,
+            randomDataRecoveryHealthInfo()
+        );
+        // Use a version that supports the DLM frozen field but not data_recovery_health_info, verifying only the data recovery field is
+        // dropped and the earlier field is still round-tripped.
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("data_recovery_health_info"));
+        HealthInfo copy = copyInstance(original, oldVersion);
+        assertThat(copy.dataRecoveryHealthInfo(), nullValue());
+        assertThat(copy.dlmFrozenTransitionsHealthInfo(), equalTo(dlmFrozen));
     }
 
     public void testOlderTransportVersionOmitsDlmFrozenTransitionsHealthInfo() throws IOException {
@@ -90,6 +119,58 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
         HealthInfo copy = copyInstance(original, oldVersion);
         assertThat(copy.dlmFrozenTransitionsHealthInfo(), nullValue());
         assertThat(copy.fileSettingsHealthInfo(), equalTo(distinctFileSettingsInfo));
+    }
+
+    /**
+     * Local recovery retries are no longer tracked, so {@link HealthInfo} no longer carries that data at all.
+     * But still needs to receive it from a peer running an older build without choking.
+     */
+    public void testDiscardsLegacyLocalRecoveryRetriesHealthInfoFromOlderNode() throws IOException {
+        HealthInfo original = createTestInstance();
+        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(
+            RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION
+        );
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(versionBeforeRemoval);
+        out.writeMap(original.diskInfoByNode(), StreamOutput::writeWriteable);
+        out.writeOptionalWriteable(original.dslHealthInfo());
+        out.writeMap(original.repositoriesInfoByNode(), StreamOutput::writeWriteable);
+        out.writeOptionalWriteable(original.fileSettingsHealthInfo());
+        out.writeOptionalWriteable(original.dlmFrozenTransitionsHealthInfo());
+        out.writeOptionalWriteable(original.dataRecoveryHealthInfo());
+        // A real (non-empty) legacy payload, unlike the empty one our own writeTo would send in this version window.
+        out.writeMap(Map.of(randomAlphaOfLength(5), randomLocalRecoveryRetriesHealthInfo()), StreamOutput::writeWriteable);
+
+        StreamInput in = out.bytes().streamInput();
+        in.setTransportVersion(versionBeforeRemoval);
+        HealthInfo copy = new HealthInfo(in);
+        assertThat(copy, equalTo(original));
+        assertThat(in.available(), equalTo(0));
+    }
+
+    /**
+     * Once both ends are new enough to no longer send this field at all ({@code recovery_local_retry_count_removed}),
+     * confirm nothing extra is written on the wire for it.
+     */
+    public void testWritesNothingForLocalRecoveryRetriesHealthInfoOnceRemoved() throws IOException {
+        HealthInfo original = createTestInstance();
+        TransportVersion versionAfterRemoval = RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(versionAfterRemoval);
+        original.writeTo(out);
+
+        BytesStreamOutput expected = new BytesStreamOutput();
+        expected.setTransportVersion(versionAfterRemoval);
+        expected.writeMap(original.diskInfoByNode(), StreamOutput::writeWriteable);
+        expected.writeOptionalWriteable(original.dslHealthInfo());
+        expected.writeMap(original.repositoriesInfoByNode(), StreamOutput::writeWriteable);
+        expected.writeOptionalWriteable(original.fileSettingsHealthInfo());
+        expected.writeOptionalWriteable(original.dlmFrozenTransitionsHealthInfo());
+        expected.writeOptionalWriteable(original.dataRecoveryHealthInfo());
+
+        assertThat(BytesReference.toBytes(out.bytes()), equalTo(BytesReference.toBytes(expected.bytes())));
     }
 
     /**
@@ -162,6 +243,43 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
 
     public static RepositoriesHealthInfo randomRepoHealthInfo() {
         return new RepositoriesHealthInfo(randomList(5, () -> randomAlphaOfLength(10)), randomList(5, () -> randomAlphaOfLength(10)));
+    }
+
+    public static DataRecoveryHealthInfo randomDataRecoveryHealthInfo() {
+        return new DataRecoveryHealthInfo(
+            randomMap(0, 3, () -> tuple(randomProjectIdOrDefault(), randomDataRecoveryProjectSummary())),
+            randomNonNegativeLong(),
+            randomLongBetween(1, Long.MAX_VALUE)
+        );
+    }
+
+    public static DataRecoveryHealthInfo.ProjectSummary randomDataRecoveryProjectSummary() {
+        if (randomBoolean()) {
+            return new DataRecoveryHealthInfo.ProjectSummary(
+                DataRecoveryHealthInfo.ProjectSummary.NONE,
+                DataRecoveryHealthInfo.ProjectSummary.NONE,
+                0,
+                0,
+                0
+            );
+        }
+        int backupCount = randomIntBetween(1, 200);
+        long newestStartMillis = randomNonNegativeLong();
+        return new DataRecoveryHealthInfo.ProjectSummary(
+            newestStartMillis,
+            randomLongBetween(0, newestStartMillis),
+            backupCount,
+            randomIntBetween(0, backupCount),
+            randomIntBetween(0, 50)
+        );
+    }
+
+    public static LocalRecoveryRetriesHealthInfo randomLocalRecoveryRetriesHealthInfo() {
+        return new LocalRecoveryRetriesHealthInfo(randomMap(0, 5, () -> tuple(randomShardAllocationId(), randomIntBetween(1, 10))));
+    }
+
+    public static ShardAllocationId randomShardAllocationId() {
+        return new ShardAllocationId(new ShardId(randomAlphaOfLength(8), randomUUID(), randomIntBetween(0, 5)), randomUUID());
     }
 
     public static DlmFrozenTransitionsHealthInfo randomDlmFrozenTransitionsHealthInfo() {

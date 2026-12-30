@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.core.security.cloud.CloudCredential;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialManager;
 import org.elasticsearch.xpack.core.security.cloud.InternalCloudApiKeyService;
 import org.elasticsearch.xpack.core.security.cloud.PersistedCloudCredential;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDatafeedQueryValidator;
 import org.elasticsearch.xpack.ml.datafeed.persistence.DatafeedConfigProvider;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
@@ -131,6 +132,7 @@ public final class CredentialTransitions {
     private final NamedXContentRegistry xContentRegistry;
     private final DatafeedConfigProvider datafeedConfigProvider;
     private final CrossProjectModeDecider crossProjectModeDecider;
+    private final EsqlDatafeedQueryValidator esqlQueryValidator;
     private final MintFailureLogThrottle mintFailureLogThrottle = new MintFailureLogThrottle();
 
     public CredentialTransitions(
@@ -149,6 +151,7 @@ public final class CredentialTransitions {
         this.xContentRegistry = xContentRegistry;
         this.datafeedConfigProvider = datafeedConfigProvider;
         this.crossProjectModeDecider = crossProjectModeDecider;
+        this.esqlQueryValidator = new EsqlDatafeedQueryValidator();
     }
 
     public static Intent decideForUpdate(TransitionContext ctx) {
@@ -208,26 +211,32 @@ public final class CredentialTransitions {
             String jobId = request.getDatafeed().getJobId();
             Map<String, String> headers = threadPool.getThreadContext().getHeaders();
             CloudCredential carriedCredential = request.getCloudCredential();
-            validateSearchBeforeMint(request.getDatafeed(), headers, carriedCredential, listener.delegateFailureAndWrap((l, ignored) -> {
-                mintCpsKeyForDatafeed(datafeedId, jobId, threadPool, securityContext, carriedCredential, clusterState, l, minted -> {
-                    DatafeedConfig.Builder builder = new DatafeedConfig.Builder(request.getDatafeed());
-                    builder.setCloudInternalCredential(minted.credential());
-                    PutDatafeedAction.Request updatedRequest = new PutDatafeedAction.Request(builder.build());
-                    updatedRequest.masterNodeTimeout(request.masterNodeTimeout());
-                    // putDatafeedConfig re-runs getPersistableSafeSecurityHeaders on these headers; that is
-                    // idempotent here. The update path has no such downstream pass, so the mint-side call is
-                    // load-bearing and must not be removed as "duplicate".
-                    persistFn.put(
-                        updatedRequest,
-                        minted.headers(),
-                        clusterState,
-                        revokeKeyOnFailure(minted.credential(), jobId, ActionListener.wrap(response -> {
-                            auditor.info(jobId, Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_CPS_KEY_MINTED));
-                            l.onResponse(response);
-                        }, l::onFailure))
-                    );
-                });
-            }));
+            validateSearchBeforeMint(
+                request.getDatafeed(),
+                headers,
+                carriedCredential,
+                DatafeedProjectRoutingDiagnostics.Action.CREATE,
+                listener.delegateFailureAndWrap((l, ignored) -> {
+                    mintCpsKeyForDatafeed(datafeedId, jobId, threadPool, securityContext, carriedCredential, clusterState, l, minted -> {
+                        DatafeedConfig.Builder builder = new DatafeedConfig.Builder(request.getDatafeed());
+                        builder.setCloudInternalCredential(minted.credential());
+                        PutDatafeedAction.Request updatedRequest = new PutDatafeedAction.Request(builder.build());
+                        updatedRequest.masterNodeTimeout(request.masterNodeTimeout());
+                        // putDatafeedConfig re-runs getPersistableSafeSecurityHeaders on these headers; that is
+                        // idempotent here. The update path has no such downstream pass, so the mint-side call is
+                        // load-bearing and must not be removed as "duplicate".
+                        persistFn.put(
+                            updatedRequest,
+                            minted.headers(),
+                            clusterState,
+                            revokeKeyOnFailure(minted.credential(), jobId, ActionListener.wrap(response -> {
+                                auditor.info(jobId, Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_CPS_KEY_MINTED));
+                                l.onResponse(response);
+                            }, l::onFailure))
+                        );
+                    });
+                })
+            );
         } else {
             persistFn.put(request, threadPool.getThreadContext().getHeaders(), clusterState, listener);
         }
@@ -343,12 +352,14 @@ public final class CredentialTransitions {
         });
 
         // The hook is invoked by DatafeedConfigProvider after GET+apply, ensuring the probe
-        // and mint run against the single authoritative applied config (no duplicate apply).
+        // and mint run against the single authoritative applied config. The manager's earlier
+        // preflight update.apply only fails fast before this point; its result is discarded.
         Change.Mint mintChange = new Change.Mint(
             (applied, mintedListener) -> validateSearchBeforeMint(
                 applied,
                 headers,
                 request.getCloudCredential(),
+                DatafeedProjectRoutingDiagnostics.Action.UPDATE,
                 mintedListener.delegateFailureAndWrap(
                     (cl, ignored) -> mintCpsKeyForDatafeed(
                         datafeedId,
@@ -417,6 +428,7 @@ public final class CredentialTransitions {
         DatafeedConfig config,
         Map<String, String> headers,
         @Nullable CloudCredential carriedCredential,
+        DatafeedProjectRoutingDiagnostics.Action action,
         ActionListener<Void> listener
     ) {
         final CloudCredentialManager credentialManager = credentialManagerSupplier.get();
@@ -427,6 +439,11 @@ public final class CredentialTransitions {
             crossProjectModeDecider,
             callerCredential != null
         );
+        final Client searchClient = credentialManager.wrapClient(client, callerCredential);
+        if (effectiveConfig.getEsqlQuery() != null) {
+            validateEsqlAccessBeforeMint(effectiveConfig, headers, searchClient, action, listener);
+            return;
+        }
         SearchSourceBuilder sourceBuilder = new SearchSourceBuilder().size(0);
         QueryBuilder query = effectiveConfig.getParsedQuery(xContentRegistry);
         if (query != null) {
@@ -441,7 +458,6 @@ public final class CredentialTransitions {
         if (effectiveConfig.getProjectRouting() != null) {
             searchRequest.setProjectRouting(effectiveConfig.getProjectRouting());
         }
-        final Client searchClient = credentialManager.wrapClient(client, callerCredential);
         boolean flatWorldOnly = effectiveConfig.getIndices().stream().noneMatch(RemoteClusterAware::isRemoteIndexName);
         ActionListener<Void> probeListener = listener.delegateResponse((l, e) -> {
             if (flatWorldOnly && ExceptionsHelper.unwrapCause(e) instanceof NoMatchingProjectException) {
@@ -458,14 +474,7 @@ public final class CredentialTransitions {
                 );
                 l.onResponse(null);
             } else {
-                l.onFailure(
-                    DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
-                        effectiveConfig.getId(),
-                        effectiveConfig.getProjectRouting(),
-                        e,
-                        DatafeedProjectRoutingDiagnostics.Phase.VALIDATE_BEFORE_MINT
-                    )
-                );
+                l.onFailure(enrichProbeFailure(effectiveConfig, action, e));
             }
         });
         executeWithHeadersAsync(
@@ -502,6 +511,28 @@ public final class CredentialTransitions {
                 l.onResponse(null);
             })
         );
+    }
+
+    private void validateEsqlAccessBeforeMint(
+        DatafeedConfig effectiveConfig,
+        Map<String, String> headers,
+        Client searchClient,
+        DatafeedProjectRoutingDiagnostics.Action action,
+        ActionListener<Void> listener
+    ) {
+        // ES|QL datafeeds have no indices or indices options, so a DSL SearchRequest cannot be built from them.
+        esqlQueryValidator.validateAccessForMint(
+            searchClient,
+            headers,
+            effectiveConfig.getEsqlQuery(),
+            effectiveConfig.getProjectRouting(),
+            listener.delegateResponse((l, e) -> l.onFailure(enrichProbeFailure(effectiveConfig, action, e))),
+            effectiveConfig.getId()
+        );
+    }
+
+    private static Exception enrichProbeFailure(DatafeedConfig config, DatafeedProjectRoutingDiagnostics.Action action, Exception e) {
+        return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(config.getId(), e, action);
     }
 
     private void mintCpsKeyForDatafeed(

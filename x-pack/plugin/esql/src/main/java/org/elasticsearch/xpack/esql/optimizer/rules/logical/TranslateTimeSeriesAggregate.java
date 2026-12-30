@@ -29,9 +29,12 @@ import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Avg;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.SummationMode;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
@@ -51,11 +54,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 
 /**
  * Time-series aggregation is special because it must be computed per time series, regardless of the grouping keys.
@@ -184,7 +187,8 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         if (inputAggregate.resolved() == false) {
             return inputAggregate;
         }
-        TimeSeriesAggregate aggregate = replaceSurrogateTimeseriesAggs(inputAggregate);
+        TimeSeriesAggregate unshadowed = replaceSurrogateTimeseriesAggs(inputAggregate);
+        TimeSeriesAggregate aggregate = removeShadowedExpressions(unshadowed, context);
         Holder<Attribute> tsid = new Holder<>();
         // Only look at the time-series source feeding this aggregate. Do not cross into nested sub-plans
         // (the right-hand side of a join, e.g. an IN-subquery rewritten to a SemiJoin), which carry their
@@ -200,30 +204,12 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         TemporaryNameGenerator internalNames = new TemporaryNameGenerator.Monotonic();
         for (NamedExpression agg : aggregate.aggregates()) {
             if (agg instanceof Alias alias && alias.child() instanceof Function function) {
-                final Expression inlineFilter;
-                if (function instanceof AggregateFunction af && af.hasFilter()) {
-                    inlineFilter = af.filter();
-                    function = af.withFilter(Literal.TRUE);
-                } else {
-                    inlineFilter = null;
-                }
                 // due to InsertDefaultInnerTimeSeriesAggregate, we'll always have a TimeSeriesAggregateFunction here
-                Expression outerAgg = function.transformDown(TimeSeriesAggregateFunction.class, tsAgg -> {
-                    if (inlineFilter != null) {
-                        if (tsAgg.hasFilter() == false) {
-                            throw new IllegalStateException("inline filter isn't propagated to time-series aggregation");
-                        }
+                Expression outerAgg = function.transformDown(AggregateFunction.class, af -> {
+                    if (af instanceof TimeSeriesAggregateFunction tsAgg) {
+                        return addToFirstPass(tsAgg, timeSeriesAggs, firstPassAggs, internalNames, requiredTimeSeriesSource);
                     }
-                    if (tsAgg.requiredTimeSeriesSource()) {
-                        requiredTimeSeriesSource.set(Boolean.TRUE);
-                    }
-                    AggregateFunction firstStageFn = tsAgg.perTimeSeriesAggregation();
-                    Alias newAgg = timeSeriesAggs.computeIfAbsent(firstStageFn, k -> {
-                        Alias firstStageAlias = new Alias(tsAgg.source(), internalNames.next(tsAgg.functionName()), firstStageFn);
-                        firstPassAggs.add(firstStageAlias);
-                        return firstStageAlias;
-                    });
-                    return newAgg.toAttribute();
+                    return withLossySummation(withoutInlineFilter(af));
                 });
                 secondPassAggs.add(new Alias(alias.source(), alias.name(), outerAgg, agg.id()));
             } else if (agg instanceof Alias alias && alias.child() instanceof Literal) {
@@ -234,7 +220,7 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         List<Expression> firstPassGroupings = new ArrayList<>();
         firstPassGroupings.add(tsid.get());
         List<Attribute> packDimensions = new ArrayList<>();
-        List<Attribute> unpackDimensions = new ArrayList<>();
+        Map<NameId, Attribute> unpackDimensions = new LinkedHashMap<>();
         List<Expression> secondPassGroupings = new ArrayList<>();
         Holder<NamedExpression> timeBucketRef = new Holder<>();
         Holder<Bucket> timeBucketSpecRef = new Holder<>();
@@ -291,7 +277,6 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
             .map(NamedExpression.class::cast)
             .forEach(extractTimeBucket);
         NamedExpression timeBucket = timeBucketRef.get();
-        boolean[] packPositions = new boolean[aggregate.groupings().size()];
         for (int i = 0; i < aggregate.groupings().size(); i++) {
             var group = aggregate.groupings().get(i);
             if (group instanceof Attribute || group instanceof Alias) {
@@ -313,11 +298,21 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
                 } else {
                     var unwrapped = Alias.unwrap(g);
                     if (unwrapped instanceof Attribute a) {
-                        addAttribute(g, a, firstPassAggs, secondPassGroupings, context, packDimensions, unpackDimensions, packPositions, i);
+                        addAttribute(g, a, firstPassAggs, secondPassGroupings, context, packDimensions, unpackDimensions);
                     } else {
                         assert g instanceof Alias : "g must be an Alias at this point";
                         if (unwrapped instanceof Bucket bucket && bucket.field().dataType().isHistogram()) {
-                            Bucket secondPassBucket = histogramBucketForSecondPass(bucket, firstPassAggs);
+                            // Search the aggregates before shadowing: the only one over the histogram may have a shadowed output,
+                            // and the grouping still needs its per-series aggregation.
+                            TimeSeriesAggregateFunction histogramAgg = histogramAggregation(bucket, unshadowed.aggregates());
+                            Attribute bucketInput = addToFirstPass(
+                                histogramAgg,
+                                timeSeriesAggs,
+                                firstPassAggs,
+                                internalNames,
+                                requiredTimeSeriesSource
+                            );
+                            Bucket secondPassBucket = histogramBucketForSecondPass(bucket, bucketInput);
                             secondPassGroupings.add(new Alias(g.source(), g.name(), secondPassBucket, g.id()));
                         } else if (unwrapped instanceof Bucket && timeBucket == null) {
                             throw new IllegalArgumentException(
@@ -349,7 +344,8 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
             mergeExpressions(firstPassAggs, firstPassGroupings),
             userBucket,
             aggregate.timestamp(),
-            aggregate.origin()
+            aggregate.origin(),
+            false
         );
         checkWindow(firstPhase);
         if (packDimensions.isEmpty()) {
@@ -369,26 +365,27 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
             Alias packedGrouping = PackDims.newPackedGrouping(aggregate.source(), packDims.packed());
             secondPassGroupings.add(packedGrouping);
 
-            // Drop second-pass aggs whose names collide with user groupings before building Aggregate/Project.
-            // PackDims would otherwise emit Project[[alias, grouping]]; optimizer RemoveStatsOverride cannot fix that.
-            shadowAggsOverriddenByGroupings(aggregate, context, secondPassAggs);
-
             var secondPhase = new Aggregate(
                 aggregate.source(),
                 packDims,
                 secondPassGroupings,
                 mergeExpressions(secondPassAggs, secondPassGroupings)
             );
-            UnpackDims unpackDims = new UnpackDims(aggregate.source(), secondPhase, packedGrouping.toAttribute(), unpackDimensions);
+            UnpackDims unpackDims = new UnpackDims(
+                aggregate.source(),
+                secondPhase,
+                packedGrouping.toAttribute(),
+                List.copyOf(unpackDimensions.values())
+            );
             List<NamedExpression> projects = new ArrayList<>();
             for (NamedExpression agg : secondPassAggs) {
                 projects.add(Expressions.attribute(agg));
             }
             int groupPos = 0;
-            int dimPos = 0;
-            for (int i = 0; i < aggregate.groupings().size(); i++) {
-                if (packPositions[i]) {
-                    projects.add(unpackDimensions.get(dimPos++));
+            for (Expression group : aggregate.groupings()) {
+                NamedExpression g = (NamedExpression) group;
+                if (Alias.unwrap(g) instanceof Attribute a && unpackDimensions.get(a.id()) instanceof Attribute unpacked) {
+                    projects.add(unpacked.id().equals(g.id()) ? unpacked : new Alias(g.source(), g.name(), unpacked, g.id()));
                 } else {
                     projects.add(Expressions.attribute(secondPassGroupings.get(groupPos++)));
                 }
@@ -397,54 +394,127 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         }
     }
 
-    private static Bucket histogramBucketForSecondPass(Bucket bucket, List<NamedExpression> firstPassAggs) {
-        Alias bucketInput = null;
-        AggregateFunction bucketInputAggregation = null;
-        for (NamedExpression candidate : firstPassAggs) {
-            if (candidate instanceof Alias alias
-                && Alias.unwrap(alias) instanceof TimeSeriesAggregateFunction aggregation
-                && aggregation.field().semanticEquals(bucket.field())) {
-                if (bucketInputAggregation != null && bucketInputAggregation.semanticEquals(aggregation) == false) {
-                    throw new EsqlIllegalArgumentException(
-                        "all uses of histogram field [{}] must have the same per-series aggregation",
-                        bucket.field().sourceText()
-                    );
-                }
-                bucketInput = alias;
-                bucketInputAggregation = aggregation;
-            }
+    /**
+     * An inline filter is pushed onto every aggregate function of the expression it applies to, including those nested in
+     * expressions such as {@code max(...) - min(...)}. It can only be evaluated per time-series, because the fields it references
+     * are not available after the first pass. So drop it from the second-pass aggregate once the nested time-series aggregates
+     * carry it.
+     */
+    private static AggregateFunction withoutInlineFilter(AggregateFunction secondPassAgg) {
+        if (secondPassAgg.hasFilter() == false) {
+            return secondPassAgg;
         }
-        if (bucketInput == null) {
+        secondPassAgg.forEachDown(TimeSeriesAggregateFunction.class, tsAgg -> {
+            if (tsAgg.hasFilter() == false) {
+                throw new IllegalStateException("inline filter isn't propagated to time-series aggregation");
+            }
+        });
+        return secondPassAgg.withFilter(Literal.TRUE);
+    }
+
+    /**
+     * Use lossy summation for time-series aggregations
+     */
+    private static AggregateFunction withLossySummation(AggregateFunction secondPassAgg) {
+        return switch (secondPassAgg) {
+            case Sum sum when sum.field().dataType() == DataType.DOUBLE -> new Sum(
+                sum.source(),
+                sum.field(),
+                sum.filter(),
+                sum.window(),
+                SummationMode.LOSSY_LITERAL,
+                sum.longOverflowMode()
+            );
+            case Avg avg when avg.field().dataType() == DataType.DOUBLE -> new Avg(
+                avg.source(),
+                avg.field(),
+                avg.filter(),
+                avg.window(),
+                SummationMode.LOSSY_LITERAL,
+                avg.allowNonFinite()
+            );
+            default -> secondPassAgg;
+        };
+    }
+
+    /**
+     * Adds the per-series aggregation of {@code tsAgg} to the first pass, unless an equal one is already there.
+     *
+     * @return the first-pass output that holds the result
+     */
+    private static Attribute addToFirstPass(
+        TimeSeriesAggregateFunction tsAgg,
+        Map<AggregateFunction, Alias> timeSeriesAggs,
+        List<NamedExpression> firstPassAggs,
+        TemporaryNameGenerator internalNames,
+        Holder<Boolean> requiredTimeSeriesSource
+    ) {
+        if (tsAgg.requiredTimeSeriesSource()) {
+            requiredTimeSeriesSource.set(Boolean.TRUE);
+        }
+        return timeSeriesAggs.computeIfAbsent(tsAgg.perTimeSeriesAggregation(), firstStageFn -> {
+            Alias firstStageAlias = new Alias(tsAgg.source(), internalNames.next(tsAgg.functionName()), firstStageFn);
+            firstPassAggs.add(firstStageAlias);
+            return firstStageAlias;
+        }).toAttribute();
+    }
+
+    /**
+     * Finds the aggregate function that provides the per-series aggregation of the histogram that {@code bucket} groups by.
+     */
+    private static TimeSeriesAggregateFunction histogramAggregation(Bucket bucket, List<? extends NamedExpression> aggregates) {
+        List<TimeSeriesAggregateFunction> candidates = new ArrayList<>();
+        for (NamedExpression aggregate : aggregates) {
+            aggregate.forEachDown(TimeSeriesAggregateFunction.class, tsAgg -> {
+                if (tsAgg.perTimeSeriesAggregation() instanceof TimeSeriesAggregateFunction perSeries
+                    && perSeries.field().semanticEquals(bucket.field())) {
+                    candidates.add(tsAgg);
+                }
+            });
+        }
+        if (candidates.isEmpty()) {
             throw new EsqlIllegalArgumentException(
                 "histogram field [{}] used in BUCKET must also be aggregated in the same STATS command",
                 bucket.field().sourceText()
             );
         }
+        TimeSeriesAggregateFunction first = candidates.getFirst();
+        AggregateFunction expected = first.perTimeSeriesAggregation();
+        if (candidates.stream().anyMatch(candidate -> expected.semanticEquals(candidate.perTimeSeriesAggregation()) == false)) {
+            throw new EsqlIllegalArgumentException(
+                "all uses of histogram field [{}] must have the same per-series aggregation",
+                bucket.field().sourceText()
+            );
+        }
+        return first;
+    }
+
+    private static Bucket histogramBucketForSecondPass(Bucket bucket, Attribute bucketInput) {
         List<Expression> children = new ArrayList<>(bucket.children());
-        children.set(0, bucketInput.toAttribute());
+        children.set(0, bucketInput);
         return (Bucket) bucket.replaceChildren(children);
     }
 
-    private static void shadowAggsOverriddenByGroupings(
-        TimeSeriesAggregate inputAggregate,
-        AnalyzerContext context,
-        List<NamedExpression> secondPassAggs
-    ) {
-        var aggsThenGroupings = new ArrayList<NamedExpression>(secondPassAggs.size() + inputAggregate.groupings().size());
-        aggsThenGroupings.addAll(secondPassAggs);
-        for (var g : inputAggregate.groupings()) {
-            aggsThenGroupings.add(Expressions.attribute(g));
+    /**
+     * Applies the same "last one wins" shadowing as {@link RemoveStatsOverride} does for a regular {@code STATS}, with the same warnings.
+     * It has to run here, before the rewrite: the optimizer rule runs too late. The rewrite gives every grouping a first-pass alias
+     * named after it, and {@link Aggregate#output()} keeps only the last attribute of each name, so two groupings with the same name
+     * leave the second pass with a missing reference. The rewrite also ends some plans with a {@link Project} over the groupings and
+     * aggregates, which {@link RemoveStatsOverride} does not touch.
+     * <p>
+     * The grouping attributes are taken from the groupings and not from the aggregates, because the implicit {@code _timeseries}
+     * grouping has no attribute in the aggregates. An aggregate alias with the name of any grouping gives way to the grouping.
+     */
+    private static TimeSeriesAggregate removeShadowedExpressions(TimeSeriesAggregate aggregate, AnalyzerContext context) {
+        Consumer<String> warn = context.deferredHeaderWarnings()::add;
+        List<Expression> groupings = RemoveStatsOverride.keepLastNamedExpression(aggregate.groupings(), warn);
+        List<? extends NamedExpression> aliases = aggregate.aggregates().stream().filter(Alias.class::isInstance).toList();
+        List<? extends NamedExpression> merged = mergeExpressions(aliases, groupings);
+        List<? extends NamedExpression> aggregates = RemoveStatsOverride.keepLastNamedExpression(merged, warn);
+        if (groupings == aggregate.groupings() && aggregates == merged) {
+            return aggregate;
         }
-
-        List<NamedExpression> unique = RemoveStatsOverride.keepLastNamedExpression(
-            aggsThenGroupings,
-            context.deferredHeaderWarnings()::add
-        );
-
-        Set<NameId> originalAggIds = secondPassAggs.stream().map(NamedExpression::id).collect(Collectors.toUnmodifiableSet());
-
-        secondPassAggs.clear();
-        secondPassAggs.addAll(unique.stream().filter(e -> originalAggIds.contains(e.id())).toList());
+        return aggregate.with(aggregate.child(), groupings, aggregates);
     }
 
     private TimeSeriesAggregate replaceSurrogateTimeseriesAggs(TimeSeriesAggregate aggregate) {
@@ -466,20 +536,27 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         List<Expression> secondPassGroupings,
         AnalyzerContext context,
         List<Attribute> packDimensions,
-        List<Attribute> unpackDimensions,
-        boolean[] packPositions,
-        int position
+        Map<NameId, Attribute> unpackDimensions
     ) {
+        if (attribute.isDimension() && unpackDimensions.containsKey(attribute.id())) {
+            return;
+        }
         var valuesAgg = new Alias(group.source(), group.name(), valuesAggregate(context, attribute));
         firstPassAggs.add(valuesAgg);
         if (attribute.isDimension()) {
             packDimensions.add(valuesAgg.toAttribute());
-            unpackDimensions.add(
+            unpackDimensions.put(
+                attribute.id(),
                 new ReferenceAttribute(group.source(), null, group.name(), attribute.dataType(), Nullability.TRUE, group.id(), false)
             );
-            packPositions[position] = true;
         } else {
-            secondPassGroupings.add(new Alias(group.source(), group.name(), valuesAgg.toAttribute(), group.id()));
+            // VALUES turns TEXT into KEYWORD. Keep the original type on the grouping so that the output type does not drift
+            // from what parent plans (e.g. a Project created by DROP/KEEP) resolved against before this translation.
+            Attribute values = valuesAgg.toAttribute();
+            if (values.dataType() != attribute.dataType() && values.dataType() == attribute.dataType().noText()) {
+                values = values.withDataType(attribute.dataType());
+            }
+            secondPassGroupings.add(new Alias(group.source(), group.name(), values, group.id()));
         }
     }
 

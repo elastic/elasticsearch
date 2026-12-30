@@ -26,6 +26,7 @@ import org.elasticsearch.action.admin.cluster.configuration.TransportClearVoting
 import org.elasticsearch.action.admin.cluster.node.stats.NodeStats;
 import org.elasticsearch.action.admin.indices.stats.CommonStatsFlags;
 import org.elasticsearch.action.admin.indices.stats.CommonStatsFlags.Flag;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.DestructiveOperations;
 import org.elasticsearch.action.support.RefCountingRunnable;
@@ -99,6 +100,7 @@ import org.elasticsearch.node.NodeValidationException;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -124,6 +126,7 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
@@ -199,7 +202,7 @@ public final class InternalTestCluster extends TestCluster {
 
     /**
      * Temporarily adds node paths based entitlements based on a node's {@code settings} and {@code configPath}
-     * until the returned handle is closed.
+     * until the returned handle is closed. The cluster closes the handles once it confirms all its nodes stopped.
      */
     public interface EntitledNodePathsProvider {
         Closeable addEntitledNodePaths(Settings settings, Path configPath);
@@ -307,6 +310,12 @@ public final class InternalTestCluster extends TestCluster {
     private int bootstrapMasterNodeIndex = BOOTSTRAP_MASTER_NODE_INDEX_AUTO;
 
     private final EntitledNodePathsProvider entitledNodePathsProvider;
+
+    // handles of the entitled paths of all nodes ever started by this cluster, closed when the cluster closes; guarded by this
+    private final List<Closeable> entitledNodePaths = new ArrayList<>();
+
+    // Nodes whose shutdown has not been confirmed, including nodes no longer in the cluster map; guarded by this.
+    private final Set<MockNode> nodesPendingShutdown = new HashSet<>();
 
     public InternalTestCluster(
         final long clusterSeed,
@@ -484,6 +493,12 @@ public final class InternalTestCluster extends TestCluster {
         // and fails shards when a master abdicates, which breaks many tests.
         builder.put(NoMasterBlockService.NO_MASTER_BLOCK_SETTING.getKey(), randomFrom(random, "write", "metadata_write"));
         builder.put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), false);
+        // Drawn here rather than in the per-node settings so that all nodes agree.
+        // Turning the kill switch off covers the non-batch path for indices that opt into batch
+        // indexing by default, such as columnar ones.
+        if (random.nextBoolean()) {
+            builder.put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false);
+        }
         defaultSettings = builder.build();
     }
 
@@ -823,13 +838,7 @@ public final class InternalTestCluster extends TestCluster {
             secureSettings = ((MockSecureSettings) secureSettings).clone();
         }
         Path configPath = nodeConfigurationSource.nodeConfigPath(nodeId);
-        MockNode node = new MockNode(
-            settings,
-            plugins,
-            configPath,
-            forbidPrivateIndexSettings,
-            entitledNodePathsProvider.addEntitledNodePaths(settings, configPath)
-        );
+        MockNode node = newMockNode(settings, plugins, configPath);
         node.injector().getInstance(TransportService.class).addLifecycleListener(new LifecycleListener() {
             @Override
             public void afterStart() {
@@ -974,23 +983,54 @@ public final class InternalTestCluster extends TestCluster {
 
     @Override
     public synchronized void close() throws IOException {
-        if (this.open.compareAndSet(true, false)) {
-            if (activeDisruptionScheme != null) {
-                activeDisruptionScheme.testClusterClosed();
-                activeDisruptionScheme = null;
-            }
-            // There is a WARN level log in NodeConnectionsService which logs when a node connection attempt fails. As we stop nodes one by
-            // one, this logs a bunch of noise. Temporarily raise the log level to ERROR while stopping cluster.
-            Logger nodeConnectionLogger = LogManager.getLogger(NodeConnectionsService.class);
-            Level initialLogLevel = nodeConnectionLogger.getLevel();
-            Loggers.setLevel(nodeConnectionLogger, Level.ERROR);
-            try {
-                IOUtils.close(nodes.values());
-            } finally {
-                nodes = Collections.emptyNavigableMap();
-                Loggers.setLevel(nodeConnectionLogger, initialLogLevel);
-            }
+        if (open.getAndSet(false) == false && nodesPendingShutdown.isEmpty() && entitledNodePaths.isEmpty()) {
+            return;
         }
+        if (activeDisruptionScheme != null) {
+            activeDisruptionScheme.testClusterClosed();
+            activeDisruptionScheme = null;
+        }
+        // Attempt every shutdown even if another node fails. Failed nodes remain pending for a later close() call.
+        List<Closeable> nodesToClose = new ArrayList<>(nodes.values());
+        Set<MockNode> detachedNodes = new HashSet<>(nodesPendingShutdown);
+        nodes.values().forEach(nodeAndClient -> detachedNodes.remove(nodeAndClient.node));
+        detachedNodes.forEach(node -> nodesToClose.add(() -> closeNode(node)));
+        nodesToClose.add(() -> {
+            if (nodesPendingShutdown.isEmpty()) {
+                IOUtils.close(entitledNodePaths);
+                entitledNodePaths.clear();
+            }
+        });
+
+        // Suppress connection failures between nodes as they close one at a time.
+        Logger nodeConnectionLogger = LogManager.getLogger(NodeConnectionsService.class);
+        Level initialLogLevel = nodeConnectionLogger.getLevel();
+        Loggers.setLevel(nodeConnectionLogger, Level.ERROR);
+        try {
+            CloseableTestClusterWrapper.closeAll(nodesToClose);
+        } finally {
+            nodes = Collections.emptyNavigableMap();
+            Loggers.setLevel(nodeConnectionLogger, initialLogLevel);
+        }
+    }
+
+    /**
+     * Creates a node whose entitled paths are owned by the cluster rather than by the node.
+     * The cluster can still access the paths of a closed node, e.g. to wipe its data directories in
+     * {@link #wipePendingDataDirectories()} using server's {@code FileSystemUtils}, which is subject to entitlement checks
+     * (ES-10920).
+     */
+    private MockNode newMockNode(Settings settings, Collection<Class<? extends Plugin>> plugins, @Nullable Path configPath) {
+        assert Thread.holdsLock(this);
+        entitledNodePaths.add(entitledNodePathsProvider.addEntitledNodePaths(settings, configPath));
+        MockNode node = new MockNode(settings, plugins, configPath, forbidPrivateIndexSettings, () -> {});
+        nodesPendingShutdown.add(node);
+        return node;
+    }
+
+    private void closeNode(MockNode node) throws IOException {
+        assert Thread.holdsLock(this);
+        node.closeAndAwait(() -> nodesPendingShutdown.remove(node));
     }
 
     private final class NodeAndClient implements Closeable {
@@ -1118,12 +1158,7 @@ public final class InternalTestCluster extends TestCluster {
                 .put(NodeEnvironment.NODE_ID_SEED_SETTING.getKey(), newIdSeed)
                 .build();
             Collection<Class<? extends Plugin>> plugins = node.getClasspathPlugins();
-            node = new MockNode(
-                finalSettings,
-                plugins,
-                forbidPrivateIndexSettings,
-                entitledNodePathsProvider.addEntitledNodePaths(finalSettings, null)
-            );
+            node = newMockNode(finalSettings, plugins, null);
             node.injector().getInstance(TransportService.class).addLifecycleListener(new LifecycleListener() {
                 @Override
                 public void afterStart() {
@@ -1142,14 +1177,7 @@ public final class InternalTestCluster extends TestCluster {
             } finally {
                 closed.set(true);
                 markNodeDataDirsAsPendingForWipe();
-                node.close();
-                try {
-                    if (node.awaitClose(10, TimeUnit.SECONDS) == false) {
-                        throw new AssertionError("Node didn't close within 10 seconds.");
-                    }
-                } catch (InterruptedException e) {
-                    throw new AssertionError("Interruption while waiting for the node to close", e);
-                }
+                closeNode(node);
             }
         }
 
@@ -1459,6 +1487,15 @@ public final class InternalTestCluster extends TestCluster {
                 }
             }
         }, 60, TimeUnit.SECONDS);
+    }
+
+    /** Asserts that no node's analyzer cache holds references beyond those of its indices, e.g. from an unclosed MapperService. */
+    public void assertNoLeakedAnalyzerReferences() throws Exception {
+        assertBusy(() -> {
+            for (IndicesService indicesService : getInstances(IndicesService.class)) {
+                assertEquals(OptionalLong.of(0), indicesService.leakedAnalyzerReferences());
+            }
+        });
     }
 
     /**
@@ -2205,10 +2242,19 @@ public final class InternalTestCluster extends TestCluster {
     }
 
     /**
-     * Blocks until {@code vacatingNode} holds no shards of {@code index} (the node has been vacated for that index).
+     * Blocks until {@code vacatingNode} has applied a cluster state in which no shard of {@code index} is assigned to it, and additionally
+     * has finished closing the shards. This method observes the cluster state applied by the vacating node itself.
      */
     public void awaitNodeVacated(String index, String vacatingNode) {
-        awaitNodesInclude(index, nodes -> nodes.contains(vacatingNode) == false);
+        safeAwait(
+            ClusterServiceUtils.addTemporaryStateListener(
+                clusterService(vacatingNode),
+                clusterState -> nodesInclude(clusterState, index).contains(vacatingNode) == false
+            )
+        );
+        final var shardsClosed = new CountDownLatch(1);
+        getInstance(IndicesClusterStateService.class, vacatingNode).onClusterStateShardsClosed(shardsClosed::countDown);
+        safeAwait(shardsClosed);
     }
 
     /**
@@ -2623,6 +2669,12 @@ public final class InternalTestCluster extends TestCluster {
                     });
                 } catch (Exception e) {
                     throw new AssertionError("Exception during check for request breaker reset to 0", e);
+                }
+                try {
+                    QueryScheduler queryScheduler = getInstanceFromNode(SearchService.class, nodeAndClient.node).queryScheduler();
+                    assertBusy(() -> assertThat("Queries still tracked on node: " + name, queryScheduler.queries(), equalTo(0)));
+                } catch (Exception e) {
+                    throw new AssertionError("Exception during check for queries no longer tracked", e);
                 }
 
                 NodeService nodeService = getInstanceFromNode(NodeService.class, nodeAndClient.node);

@@ -22,6 +22,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskManager;
 
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -52,7 +53,20 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
      * Use this method when the transport action should continue to run in the context of the current task
      */
     protected final void executeDirect(Task task, Request request, ActionListener<Response> listener) {
-        handleExecution(task, request, listener, this::doExecute);
+        if (executor == EsExecutors.DIRECT_EXECUTOR_SERVICE) {
+            handleExecution(task, request, listener, this::doExecute);
+            return;
+        }
+        final String allocatedExecutor = EsExecutors.executorName(Thread.currentThread());
+        handleExecution(task, request, listener, (t, r, l) -> {
+            if (Objects.equals(allocatedExecutor, EsExecutors.executorName(Thread.currentThread()))) {
+                // Still on the action executor; filters did not leave its pool.
+                doExecute(t, r, l);
+            } else {
+                // Resumed on a different pool after async filters: re-fork via doExecuteForking (#166896).
+                doExecuteForking(t, r, l);
+            }
+        });
     }
 
     public final void execute(Task task, Request request, ActionListener<Response> listener) {
@@ -97,7 +111,9 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
     }
 
     private void doExecuteForking(Task task, Request request, ActionListener<Response> listener) {
-        executor.execute(ActionRunnable.wrap(listener, l -> doExecute(task, request, listener)));
+        // handleExecution releases its request ref when this method returns (submit), so retain across the fork
+        request.mustIncRef();
+        executor.execute(ActionRunnable.wrapReleasing(listener, request::decRef, l -> doExecute(task, request, l)));
     }
 
     protected abstract void doExecute(Task task, Request request, ActionListener<Response> listener);

@@ -29,6 +29,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
+import org.elasticsearch.reindex.ReindexSettings;
 import org.elasticsearch.reindex.RethrottleRequestBuilder;
 import org.elasticsearch.reindex.TransportReindexAction;
 import org.elasticsearch.reindex.management.ReindexManagementPlugin;
@@ -130,6 +131,13 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
 
         ensureStableCluster(3);
 
+        // At the default size these small docs go out as a single bulk per page. Half the time, cap bulks at 1kb so a page (83 to 166
+        // hits) takes 6 to 11 of them (a cap of 1 byte would mean a bulk per doc, so over 10,000 across the job). That gives the shutdown a
+        // chance to relocate the task part way through a page.
+        if (randomBoolean()) {
+            updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "1kb"));
+        }
+
         // Exceed the default cap so Status#total accuracy across relocation is meaningfully exercised.
         final int numDocs = SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO + randomIntBetween(
             1,
@@ -205,6 +213,13 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
         final var reportedTotal = (Integer) responseMap.get(BulkByPaginatedSearchTask.Status.TOTAL_FIELD);
         assertNotNull("relocated reindex response must include Status#total", reportedTotal);
         assertEquals("relocated reindex Status#total must equal numDocs across the relocation boundary", numDocs, reportedTotal.intValue());
+        // Relocation must not write a doc twice, for example by resuming a page from the start. The destination starts empty, so the
+        // first write of a doc is a create and any later write of it is an update, which means no updates shows none were repeated.
+        assertEquals(
+            "relocated reindex must not write any doc twice",
+            0,
+            ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue()
+        );
 
         // Asserts that the reindexing task is relocated to another node and succeeds
         assertBusy(() -> {

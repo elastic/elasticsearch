@@ -29,6 +29,7 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MappingLookup;
+import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -50,6 +51,7 @@ import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterCo
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService.RecoveredCommitsReleasable;
+import org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTestUtils;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -82,6 +84,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTe
 import static org.elasticsearch.xpack.stateless.snapshots.SnapshotsCommitService.RECOVERY_RETAINED_COMMITS_HISTOGRAM;
 import static org.elasticsearch.xpack.stateless.snapshots.SnapshotsCommitService.RECOVERY_RETAINED_DURATION_HISTOGRAM;
 import static org.elasticsearch.xpack.stateless.snapshots.SnapshotsCommitService.SHARD_RELOCATED_TOTAL;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -664,6 +667,41 @@ public class SnapshotsCommitServiceTests extends ESTestCase {
         }
     }
 
+    public void testAcquireAndMaybeRegisterCommitForRecoveringShard() throws Exception {
+        try (var fixture = createTestFixture()) {
+            final var testHarness = fixture.node;
+            final var shardId = testHarness.shardId;
+            final var snapshot = randomSnapshot();
+            ClusterServiceUtils.setState(testHarness.clusterService, createClusterStateWithSnapshotsInProgress(testHarness, snapshot));
+
+            final var recoveringState = randomFrom(IndexShardState.CREATED, IndexShardState.RECOVERING);
+            final var indexShard = mock(IndexShard.class);
+            final var indexService = mock(IndexService.class);
+            when(testHarness.indicesService.indexServiceSafe(shardId.getIndex())).thenReturn(indexService);
+            when(indexService.getShard(shardId.id())).thenReturn(indexShard);
+            when(indexShard.routingEntry()).thenReturn(
+                TestShardRouting.newShardRouting(shardId, randomIdentifier(), true, ShardRoutingState.INITIALIZING)
+            );
+            when(indexShard.shardId()).thenReturn(shardId);
+            when(indexShard.state()).thenReturn(recoveringState);
+
+            final var notSupportedException = expectThrows(
+                IndexShardSnapshotFailedException.class,
+                () -> testHarness.snapshotsCommitService.acquireAndMaybeRegisterCommitForSnapshot(shardId, snapshot, false, null)
+            );
+            assertThat(notSupportedException.getMessage(), containsString("shard didn't fully recover yet"));
+            assertFalse(testHarness.snapshotsCommitService.hasTrackingForShard(shardId));
+
+            final var supportedException = expectThrows(
+                IllegalIndexShardStateException.class,
+                () -> testHarness.snapshotsCommitService.acquireAndMaybeRegisterCommitForSnapshot(shardId, snapshot, true, null)
+            );
+            assertThat(supportedException.currentState(), equalTo(recoveringState));
+            assertThat(supportedException.getMessage(), containsString("shard didn't fully recover yet"));
+            assertFalse(testHarness.snapshotsCommitService.hasTrackingForShard(shardId));
+        }
+    }
+
     public void testRaceBetweenAbortAndAcquire() throws Exception {
         try (var fixture = createTestFixture()) {
             final var testHarness = fixture.node;
@@ -855,7 +893,12 @@ public class SnapshotsCommitServiceTests extends ESTestCase {
 
     private TestFixture createTestFixture(RecordingMeterRegistry meterRegistry, TimeProvider timeProvider) throws IOException {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
-        final var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        final var commitCleaner = new StatelessCommitCleaner(
+            null,
+            null,
+            mock(ObjectStoreService.class),
+            StatelessCommitServiceTestUtils.commitCleanerClusterSettings()
+        ) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);

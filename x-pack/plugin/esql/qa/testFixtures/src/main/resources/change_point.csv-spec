@@ -656,9 +656,9 @@ required_capability: change_point
 
 FROM k8s
   | STATS count=COUNT() BY @timestamp=BUCKET(@timestamp, 1 MINUTE)
-  | EVAL @timestamp=CASE(@timestamp=="2024-05-10T00:04:00.000Z", NULL, @timestamp)
-  | EVAL @timestamp=CASE(@timestamp=="2024-05-10T00:08:00.000Z", NULL, @timestamp)
-  | EVAL count=count+CASE(@timestamp<="2024-05-10T00:11:00.000Z", 100, 0)
+  | EVAL @timestamp=CASE(@timestamp=="2024-05-10T00:13:00.000Z", NULL, @timestamp)
+  | EVAL @timestamp=CASE(@timestamp=="2024-05-10T00:14:00.000Z", NULL, @timestamp)
+  | EVAL count=count+CASE(@timestamp<="2024-05-10T00:09:00.000Z", 100, 0)
   | CHANGE_POINT count ON @timestamp AS type, pvalue
   | SORT @timestamp, count
 ;
@@ -668,15 +668,15 @@ FROM k8s
 2024-05-10T00:01:00.000Z | 104        | null         | null
 2024-05-10T00:02:00.000Z | 108        | null         | null
 2024-05-10T00:03:00.000Z | 108        | null         | null
+2024-05-10T00:04:00.000Z | 105        | null         | null
 2024-05-10T00:05:00.000Z | 108        | null         | null
 2024-05-10T00:06:00.000Z | 110        | null         | null
 2024-05-10T00:07:00.000Z | 105        | null         | null
+2024-05-10T00:08:00.000Z | 112        | null         | null
 2024-05-10T00:09:00.000Z | 120        | null         | null
-2024-05-10T00:10:00.000Z | 105        | null         | null
-2024-05-10T00:11:00.000Z | 107        | null         | null
-2024-05-10T00:12:00.000Z | 8          | step_change  | 0..1E-16
-2024-05-10T00:13:00.000Z | 9          | null         | null
-2024-05-10T00:14:00.000Z | 9          | null         | null
+2024-05-10T00:10:00.000Z | 5          | step_change  | 0..1E-16
+2024-05-10T00:11:00.000Z | 7          | null         | null
+2024-05-10T00:12:00.000Z | 8          | null         | null
 2024-05-10T00:15:00.000Z | 11         | null         | null
 2024-05-10T00:16:00.000Z | 7          | null         | null
 2024-05-10T00:17:00.000Z | 15         | null         | null
@@ -685,8 +685,8 @@ FROM k8s
 2024-05-10T00:20:00.000Z | 10         | null         | null
 2024-05-10T00:21:00.000Z | 4          | null         | null
 2024-05-10T00:22:00.000Z | 9          | null         | null
-null                     | 5          | null         | null
-null                     | 12         | null         | null
+null                     | 9          | null         | null
+null                     | 9          | null         | null
 ;
 
 null values
@@ -1100,6 +1100,7 @@ time:integer | values:null | type:keyword | pvalue:double
 
 values evals to null
 required_capability: change_point
+required_capability: warn_null_misuse
 
 FROM employees
   | KEEP emp_no
@@ -1108,6 +1109,7 @@ FROM employees
   | LIMIT 5
 ;
 
+warning: Line 3:17: Expression [emp_no + NULL] always evaluates to NULL.
 warning: Line 4:3: evaluation of [CHANGE_POINT values ON emp_no] failed, treating result as null. Only first 20 failures recorded.
 warning: Line 4:3: java.lang.IllegalArgumentException: not enough buckets to calculate change_point. Requires at least [22]; found [0]
 warning: Line 4:3: java.lang.IllegalArgumentException: values contain nulls; skipping them
@@ -1322,6 +1324,42 @@ key:integer | value:integer | type:keyword | pvalue:double
 // end::changePointForDocs-result[]
 ;
 
+example for docs (after STATS with a named bucket)
+required_capability: change_point_multiple_events
+
+// tag::changePointForDocsAfterStats[]
+FROM k8s
+| STATS events = SUM(events_received) BY bucket = BUCKET(@timestamp, 1 minute)
+| CHANGE_POINT events ON bucket
+| WHERE type IS NOT NULL
+// end::changePointForDocsAfterStats[]
+;
+
+// tag::changePointForDocsAfterStats-result[]
+events:long | bucket:datetime          | type:keyword | pvalue:double
+248         | 2024-05-10T00:09:00.000Z | spike        | 0.0036713293038345305
+// end::changePointForDocsAfterStats-result[]
+;
+
+example for docs (after STATS with empty buckets as zero)
+required_capability: change_point_multiple_events
+required_capability_coordinator: bucket_include_empty_buckets
+
+// tag::changePointForDocsEmptyBuckets[]
+FROM k8s
+| STATS events = SUM(events_received) BY bucket = BUCKET(@timestamp, 1 minute, "2024-05-10T00:00:00Z", "2024-05-10T00:23:00Z", {"include_empty_buckets": true})
+| EVAL events = COALESCE(events, 0)
+| CHANGE_POINT events ON bucket
+| WHERE type IS NOT NULL
+// end::changePointForDocsEmptyBuckets[]
+;
+
+// tag::changePointForDocsEmptyBuckets-result[]
+bucket:datetime          | events:long | type:keyword | pvalue:double
+2024-05-10T00:09:00.000Z | 248         | spike        | 0.0036713293038345305
+// end::changePointForDocsEmptyBuckets-result[]
+;
+
 
 example for docs (two clear change points)
 required_capability: change_point_multiple_events
@@ -1496,6 +1534,60 @@ k:integer | region:keyword | service:keyword | value:integer | type:keyword
 13        | eu             | web             | 42            | step_change
 13        | us             | db              | 42            | spike
 13        | us             | web             | 42            | spike
+;
+
+
+detect changes when output aliases shadow grouping columns
+required_capability: fix_change_point_grouping_shadow
+
+ROW k=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25], g=[0,1]
+| MV_EXPAND k
+| MV_EXPAND g
+| EVAL grp=CASE(g==0, "a", "b"), value=CASE(g==0, CASE(k<13, 0, 42), CASE(k==14, 42, 0))
+| CHANGE_POINT value ON k AS grp, g BY grp, g
+| WHERE grp IS NOT NULL
+| KEEP k, grp
+| SORT k
+;
+
+k:integer | grp:keyword
+13        | step_change
+14        | spike
+;
+
+
+detect changes when output alias shadows grouping column on employees
+required_capability: fix_change_point_grouping_shadow
+
+FROM employees
+| WHERE gender IS NOT NULL
+| SORT emp_no
+| CHANGE_POINT salary ON emp_no AS gender, salary BY gender
+| STATS n = COUNT(*)
+;
+
+n:long
+90
+;
+
+
+detect changes when only one grouping is shadowed by the default alias
+required_capability: fix_change_point_grouping_shadow
+
+ROW k=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25], region=["eu","us"], type=["a","b"]
+| MV_EXPAND k
+| MV_EXPAND region
+| MV_EXPAND type
+| EVAL value=CASE(type=="a", CASE(region=="eu", CASE(k<13, 0, 42), CASE(k==13, 42, 0)), 0)
+| CHANGE_POINT value ON k BY region, type
+| WHERE type IS NOT NULL
+| KEEP k, region, type
+| SORT region, k
+;
+
+k:integer | region:keyword | type:keyword
+13        | eu             | step_change
+13        | us             | spike
 ;
 
 

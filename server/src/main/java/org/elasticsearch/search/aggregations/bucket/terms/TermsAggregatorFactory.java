@@ -254,6 +254,7 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
         this.aggregatorSupplier = aggregatorSupplier;
         this.order = order;
         this.includeExclude = includeExclude;
+        IncludeExclude.validateRegex(includeExclude, context);
         this.executionHint = executionHint;
         this.collectMode = collectMode;
         this.bucketCountThresholds = bucketCountThresholds;
@@ -402,7 +403,7 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
             ) throws IOException {
                 IncludeExclude.StringFilter filter = includeExclude == null
                     ? null
-                    : includeExclude.convertToStringFilter(valuesSourceConfig.format());
+                    : includeExclude.convertToStringFilter(valuesSourceConfig.format(), context);
                 return new MapStringTermsAggregator(
                     name,
                     factories,
@@ -445,6 +446,12 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
                 ValuesSource.Bytes.WithOrdinals ordinalsValuesSource = (ValuesSource.Bytes.WithOrdinals) valuesSourceConfig
                     .getValuesSource();
                 SortedSetDocValues values = globalOrdsValues(context, ordinalsValuesSource);
+                // Built once: the filter-by-filter attempt below can decline and fall through to the standard aggregator,
+                // and compiling the include/exclude regex twice per shard doubles the cost this class bounds.
+                // The accepted ordinals stay charged until the request ends even if filter-by-filter succeeds and drops them.
+                // That is tolerated: filter-by-filter needs at most MAX_ORDS_TO_TRY_FILTERS ordinals, so the bit set is at most
+                // about 170 bytes, less than the filters built from it.
+                LongPredicate acceptedOrds = gloabalOrdsFilter(includeExclude, valuesSourceConfig.format(), values, context);
                 long maxOrd = values.getValueCount();
                 if (maxOrd > 0
                     && maxOrd <= MAX_ORDS_TO_TRY_FILTERS
@@ -462,7 +469,7 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
                         valuesSourceConfig,
                         order,
                         bucketCountThresholds,
-                        gloabalOrdsFilter(includeExclude, valuesSourceConfig.format(), values),
+                        acceptedOrds,
                         () -> globalOrdsValues(context, ordinalsValuesSource)
                     );
                     if (adapted != null) {
@@ -557,7 +564,7 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
                     order,
                     valuesSourceConfig.format(),
                     bucketCountThresholds,
-                    gloabalOrdsFilter(includeExclude, valuesSourceConfig.format(), values),
+                    acceptedOrds,
                     context,
                     parent,
                     remapGlobalOrds,
@@ -617,12 +624,20 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
         return valuesSource.globalOrdinalsValues(reader.leaves().get(0));
     }
 
-    public static LongPredicate gloabalOrdsFilter(IncludeExclude includeExclude, DocValueFormat format, SortedSetDocValues values)
-        throws IOException {
+    /**
+     * The global ordinals that {@code includeExclude} accepts. They are charged to {@code context} for the rest of the request, so build
+     * them once per aggregator.
+     */
+    public static LongPredicate gloabalOrdsFilter(
+        IncludeExclude includeExclude,
+        DocValueFormat format,
+        SortedSetDocValues values,
+        AggregationContext context
+    ) throws IOException {
 
         if (includeExclude == null) {
             return GlobalOrdinalsStringTermsAggregator.ALWAYS_TRUE;
         }
-        return includeExclude.convertToOrdinalsFilter(format).acceptedGlobalOrdinals(values)::get;
+        return includeExclude.convertToOrdinalsFilter(format, context).acceptedGlobalOrdinals(values)::get;
     }
 }

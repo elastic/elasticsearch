@@ -16,12 +16,12 @@ import org.elasticsearch.search.aggregations.BucketOrder;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregatorFactory.ExecutionMode;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.SortedSet;
 import java.util.TreeSet;
-import java.util.function.ToLongFunction;
 
 public class TermsTests extends BaseAggregationTestCase<TermsAggregationBuilder> {
 
@@ -166,14 +166,32 @@ public class TermsTests extends BaseAggregationTestCase<TermsAggregationBuilder>
         return orders;
     }
 
+    public void testSupportsParallelCollectionWithExactCardinality() {
+        TermsAggregationBuilder terms = new TermsAggregationBuilder("terms").field("field");
+        FieldCardinalityResolver resolver = new FieldCardinalityResolver() {
+            @Override
+            public long applyAsLong(String field) {
+                return 100;
+            }
+
+            @Override
+            public long cardinality(String field, long limit) {
+                // the default shard size for a size of 10
+                assertEquals(25, limit);
+                return 3;
+            }
+        };
+        assertTrue(terms.supportsParallelCollection(resolver));
+    }
+
     public void testSupportsParallelCollection() {
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms").executionHint("map");
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(-1, 100)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(-1, 100)));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms").executionHint("global_ordinals");
-            assertTrue(terms.supportsParallelCollection(field -> 0));
+            assertTrue(terms.supportsParallelCollection((field, limit) -> 0));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
@@ -181,7 +199,7 @@ public class TermsTests extends BaseAggregationTestCase<TermsAggregationBuilder>
             if (randomBoolean()) {
                 terms.shardSize(randomIntBetween(1, 100));
             }
-            assertTrue(terms.supportsParallelCollection(field -> randomIntBetween(0, 49)));
+            assertTrue(terms.supportsParallelCollection((field, limit) -> randomIntBetween(0, 49)));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
@@ -189,37 +207,37 @@ public class TermsTests extends BaseAggregationTestCase<TermsAggregationBuilder>
             if (randomBoolean()) {
                 terms.shardSize(randomIntBetween(1, 100));
             }
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(51, 100)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(51, 100)));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
-            assertFalse(terms.supportsParallelCollection(field -> -1));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> -1));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
-            assertTrue(terms.supportsParallelCollection(field -> 0));
+            assertTrue(terms.supportsParallelCollection((field, limit) -> 0));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
             terms.subAggregation(new TermsAggregationBuilder("name") {
                 @Override
-                public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+                public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
                     return false;
                 }
             });
-            assertFalse(terms.supportsParallelCollection(field -> 0));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> 0));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
             terms.shardSize(10);
-            assertTrue(terms.supportsParallelCollection(field -> randomIntBetween(1, 9)));
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(10, 100)));
+            assertTrue(terms.supportsParallelCollection((field, limit) -> randomIntBetween(1, 9)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(10, 100)));
         }
         {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
             terms.shardSize(randomIntBetween(1, 100));
             terms.minDocCount(0);
-            assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(1, 100)));
+            assertFalse(terms.supportsParallelCollection((field, limit) -> randomIntBetween(1, 100)));
         }
     }
 }

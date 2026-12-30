@@ -3,6 +3,8 @@
 ### SPACE
 Returns a string made of `number` spaces.
 
+Note: If `number` is greater than 1048576, `SPACE` returns `null` and emits a warning. If `number` is a constant above that limit, the query fails instead.
+
 ```esql
 ROW message = CONCAT("Hello", SPACE(1), "World!");
 ```

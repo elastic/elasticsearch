@@ -11,13 +11,21 @@ package org.elasticsearch.cluster.routing.allocation;
 
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.ClusterInfo;
+import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.DiskUsage;
+import org.elasticsearch.cluster.SearchCopyDemand;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 
@@ -87,6 +95,35 @@ public class RoutingAllocationTests extends ESTestCase {
         );
     }
 
+    /** The resolver is bound to the original ClusterInfo, so a replacement must not change either demand source. */
+    public void testSimulatedClusterInfoMustNotChangeSourceMetrics() {
+        final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), 2);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final var nodeAndShard = new ClusterInfo.NodeAndShard(randomIdentifier(), shardId);
+        final SearchCopyDemand perShardDemand = new SearchCopyDemand(10d, 4d);
+        final SearchCopyDemand copyDemand = new SearchCopyDemand(3d, 1d);
+        final RoutingAllocation allocation = TestRoutingAllocationFactory.forClusterState(clusterState(index))
+            .clusterInfo(clusterInfo(Map.of(shardId, perShardDemand), Map.of(nodeAndShard, copyDemand)))
+            .build()
+            .mutableCloneForSimulation();
+
+        // identical source metrics are accepted
+        allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, perShardDemand), Map.of(nodeAndShard, copyDemand)));
+
+        final SearchCopyDemand different = randomValueOtherThanMany(
+            demand -> demand.equals(perShardDemand) || demand.equals(copyDemand),
+            () -> new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true))
+        );
+        expectThrows(
+            AssertionError.class,
+            () -> allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, different), Map.of(nodeAndShard, copyDemand)))
+        );
+        expectThrows(
+            AssertionError.class,
+            () -> allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, perShardDemand), Map.of(nodeAndShard, different)))
+        );
+    }
+
     public void testDecisionPopulatesLabelForInterestingDecisionsWhenNotDebugging() {
         final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
             ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
@@ -130,11 +167,61 @@ public class RoutingAllocationTests extends ESTestCase {
         assertNotSame(result, routingAllocation.decision(Decision.NO, label, "reason [%s]", "param"));
     }
 
+    public void testInlineShardStarterCanBeSetWhenSimulating() {
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
+            ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
+        ).build().mutableCloneForSimulation();
+        final UnaryOperator<ShardRouting> starter = UnaryOperator.identity();
+        routingAllocation.setInlineShardStarter(starter);
+        assertSame(starter, routingAllocation.inlineShardStarter());
+    }
+
+    public void testInlineShardStarterCannotBeSetWhenNotSimulating() {
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
+            ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
+        ).build();
+        assertFalse(routingAllocation.isSimulating());
+        expectThrows(AssertionError.class, () -> routingAllocation.setInlineShardStarter(UnaryOperator.identity()));
+    }
+
+    public void testInlineShardStarterCannotBeSetOnImmutableAllocation() {
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
+            ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
+        ).immutable();
+        expectThrows(AssertionError.class, () -> routingAllocation.setInlineShardStarter(UnaryOperator.identity()));
+    }
+
     private void expectMaxShardWriteLoadProportion(ClusterState clusterState, Map<ShardId, Double> clusterInfoWriteLoads, double expected) {
         final var node0 = clusterState.getRoutingNodes().node("node_0");
         final var routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
             .clusterInfo(ClusterInfo.builder().shardWriteLoads(clusterInfoWriteLoads).build())
             .build();
         assertThat(routingAllocation.maxShardWriteLoadProportionForNode(node0), equalTo(expected));
+    }
+
+    private static IndexMetadata indexWithReplicas(int shards, int replicas) {
+        return IndexMetadata.builder(randomIdentifier()).settings(indexSettings(IndexVersion.current(), shards, replicas)).build();
+    }
+
+    private static ClusterState clusterState(IndexMetadata index) {
+        return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(index, false)).build();
+    }
+
+    /** Disk totals, free bytes, and a shard size are present and unused by the assertions. */
+    private static ClusterInfo clusterInfo(
+        Map<ShardId, SearchCopyDemand> perShardDemands,
+        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands
+    ) {
+        final String nodeId = randomIdentifier();
+        final long totalBytes = randomLongBetween(1L, 1_000_000_000L);
+        final long freeBytes = randomLongBetween(0L, totalBytes);
+        final DiskUsage diskUsage = new DiskUsage(nodeId, randomIdentifier(), randomIdentifier(), totalBytes, freeBytes);
+        return ClusterInfo.builder()
+            .leastAvailableSpaceUsage(Map.of(nodeId, diskUsage))
+            .mostAvailableSpaceUsage(Map.of(nodeId, diskUsage))
+            .shardSizes(Map.of(randomIdentifier(), randomLongBetween(0L, totalBytes)))
+            .perShardDemands(perShardDemands)
+            .searchCopyDemands(searchCopyDemands)
+            .build();
     }
 }

@@ -7,20 +7,25 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToCounter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToGauge;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
+import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry.PromqlContext;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.RangeSelector;
 
 import java.io.IOException;
 import java.util.List;
@@ -32,9 +37,9 @@ import java.util.Objects;
  * This is a surrogate logical plan that encapsulates a PromQL function invocation
  * and delegates to the PromqlFunctionRegistry for validation and ESQL function construction.
  */
-public abstract sealed class PromqlFunctionCall extends UnaryPlan implements PromqlPlan permits AcrossSeriesAggregate,
-    AcrossSeriesReduction, HistogramFunctionCall, MetadataManipulationFunction, ScalarConversionFunction, WithinSeriesAggregate,
-    ValueTransformationFunction, VectorConversionFunction {
+public abstract sealed class PromqlFunctionCall extends UnaryPlan implements PromqlPlan permits AbsentFunction, AcrossSeriesAggregate,
+    AcrossSeriesReduction, HistogramFunctionCall, MetadataManipulationFunction, ScalarConversionFunction, SortByLabelFunction, SortFunction,
+    WithinSeriesAggregate, ValueTransformationFunction, VectorConversionFunction {
     // implements TelemetryAware {
 
     private final List<Expression> parameters;
@@ -113,8 +118,9 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
      *
      * @param target the primary input expression (child vector or scalar), or {@code null} for zero-argument functions
      * @param ctx    the PromQL evaluation context (timestamp, window, step, configuration)
+     * @param minimumVersion the version of the oldest node that runs the query
      */
-    public Expression buildEsqlFunction(Expression target, PromqlFunctionRegistry.PromqlContext ctx) {
+    public Expression buildEsqlFunction(Expression target, PromqlFunctionRegistry.PromqlContext ctx, TransportVersion minimumVersion) {
         try {
             // PromQL accepts any numeric range vector. ES|QL distinguishes counter from gauge types
             // internally, so plain numerics are wrapped with to_counter() for counter-required
@@ -123,7 +129,8 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
                 var counterSupport = definition.counterSupport();
                 if (counterSupport == PromqlFunctionDefinition.CounterSupport.REQUIRED && DataType.isCounter(target.dataType()) == false) {
                     target = new ToCounter(source(), target);
-                } else if (counterSupport == PromqlFunctionDefinition.CounterSupport.UNSUPPORTED && DataType.isCounter(target.dataType())) {
+                } else if (DataType.isCounter(target.dataType()) && definition.takesCounter(minimumVersion) == false) {
+                    // gauge-only can also mean that an older node of the query rejects a counter
                     target = new ToGauge(source(), target);
                 }
             }
@@ -134,6 +141,11 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
     }
 
     public abstract FunctionType functionType();
+
+    /** Whether the result drops the metric name, as Prometheus does for most functions over each series. */
+    protected boolean dropsMetricName() {
+        return false;
+    }
 
     /**
      * {@inheritDoc}
@@ -148,5 +160,26 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
     @Override
     public final PromqlDataType returnType() {
         return functionType().outputType;
+    }
+
+    /**
+     * Translates a generic PromQL function call (rate, ceil, abs, etc.) into an expression over the child's value.
+     * Shared by the function families that need no special lowering; each still declares its own
+     * {@link #translate} so a new family cannot inherit this lowering by accident.
+     */
+    protected final IntermediateResult translateValueFunction(TranslationContext context) {
+        IntermediateResult child = dropsMetricName()
+            ? context.withoutMetricName(context.withoutMetricName().translate(child()))
+            : context.translate(child());
+        if (child.kind().constant) {
+            return child;
+        }
+        Expression window = AggregateFunction.NO_WINDOW;
+        if (child() instanceof RangeSelector rangeSelector) {
+            window = context.cmd().resolveRangeWindow(rangeSelector.range());
+        }
+        var promqlCtx = new PromqlContext(context.time(), window, child.step(), context.configuration(), context.cmd().timestamp());
+        Expression function = buildEsqlFunction(child.value(), promqlCtx, context.minimumVersion());
+        return context.eval(child, TranslationContext.emptyRangeAsNull(function, context.time()));
     }
 }

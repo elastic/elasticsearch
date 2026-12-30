@@ -24,7 +24,7 @@
   - match:
       $body: |
                /^#  node\s+         host\s+ ip\s+                   attr\s+     value\s* \n
-                    (((\S+\s?){1,10})\s+(\S+)\s+[0-9a-f:.%]+\s+(\S+)\s+    (\S+)\s* \n)+
+                    ((\S+(\s\S+){0,9})\s+(\S+)\s+[0-9a-f:.%]+\s+(\S+)\s+    (\S+)\s* \n)+
                $/
   # A specific planted attribute is present and looks good
   - match:
@@ -33,8 +33,9 @@
                     (\S+(\s\S+){0,7})\s+ (\S+)\s+ [0-9a-f:.%]+\s+testattr\s+ test \s* \n
                /
   # Note for future editors: its quite possible to construct a regex with an
-  # intense amount of backtracking if you use something like (\S\s?)+ to match
-  # node name.
+  # intense amount of backtracking if you use something like (\S\s?)+ or
+  # (\S+\s?){1,10} to match node name, because they can split a single word at
+  # any character. Only split node names on whitespace, as (\S+(\s\S+){0,9}) does.
 
   - do:
       cat.nodeattrs:
@@ -43,7 +44,7 @@
   - match:
       $body: |
                /^   node\s+        host\s+ ip\s+                   attr\s+     value\s* \n
-                    (((\S+\s?){1,10})\s+(\S+)\s+[0-9a-f:.%]+\s+(\S+)\s+    (\S+)\s* \n)+
+                    ((\S+(\s\S+){0,9})\s+(\S+)\s+[0-9a-f:.%]+\s+(\S+)\s+    (\S+)\s* \n)+
                $/
   # A specific planted attribute is present and looks good
   - match:

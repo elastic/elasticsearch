@@ -1,7 +1,7 @@
 {
   "license.get_trial_status": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-license-get-trial-status",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-license-get-trial-status",
       "description": "Get the trial status"
     },
     "stability": "stable",
@@ -20,6 +20,13 @@
           ]
         }
       ]
+    },
+    "params": {
+      "master_timeout": {
+        "type": "time",
+        "default": "30s",
+        "description": "Timeout for processing on master node"
+      }
     }
   }
 }

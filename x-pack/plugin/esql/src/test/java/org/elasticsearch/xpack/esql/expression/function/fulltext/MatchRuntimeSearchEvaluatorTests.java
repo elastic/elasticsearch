@@ -7,7 +7,16 @@
 
 package org.elasticsearch.xpack.esql.expression.function.fulltext;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.standard.StandardTokenizer;
+import org.apache.lucene.analysis.synonym.SynonymGraphFilter;
+import org.apache.lucene.analysis.synonym.SynonymMap;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.CharsRef;
+import org.apache.lucene.util.CharsRefBuilder;
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -15,8 +24,16 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.index.query.AbstractQueryBuilder;
+import org.elasticsearch.index.query.MatchQueryBuilder;
+import org.elasticsearch.index.query.Operator;
+import org.elasticsearch.index.query.ZeroTermsQueryOption;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -24,20 +41,37 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
+import org.elasticsearch.xpack.esql.score.ScoreMapper;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
+import static org.elasticsearch.xpack.esql.core.type.DataType.IP;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
+import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
+import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateNanosToLong;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeToLong;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToIP;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToUnsignedLong;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToVersion;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -51,6 +85,44 @@ import static org.hamcrest.Matchers.instanceOf;
  * positions, and the thread-safety of the shared per-thread scratch {@link BytesRef} are exercised too.
  */
 public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvaluatorTests {
+
+    // Option names and values, taken from the classes that define them.
+    private static final String OPERATOR = MatchQueryBuilder.OPERATOR_FIELD.getPreferredName();
+    private static final String BOOST = AbstractQueryBuilder.BOOST_FIELD.getPreferredName();
+    private static final String ZERO_TERMS_QUERY = MatchQueryBuilder.ZERO_TERMS_QUERY_FIELD.getPreferredName();
+    private static final String ANALYZER = MatchQueryBuilder.ANALYZER_FIELD.getPreferredName();
+    private static final String LENIENT = MatchQueryBuilder.LENIENT_FIELD.getPreferredName();
+    private static final String SYNONYMS_PHRASE_QUERY = MatchQueryBuilder.GENERATE_SYNONYMS_PHRASE_QUERY.getPreferredName();
+    private static final String FUZZINESS = Fuzziness.FIELD.getPreferredName();
+    private static final String MINIMUM_SHOULD_MATCH = MatchQueryBuilder.MINIMUM_SHOULD_MATCH_FIELD.getPreferredName();
+    private static final String PREFIX_LENGTH = MatchQueryBuilder.PREFIX_LENGTH_FIELD.getPreferredName();
+    private static final String MAX_EXPANSIONS = MatchQueryBuilder.MAX_EXPANSIONS_FIELD.getPreferredName();
+    private static final String FUZZY_TRANSPOSITIONS = MatchQueryBuilder.FUZZY_TRANSPOSITIONS_FIELD.getPreferredName();
+    private static final String FUZZY_REWRITE = MatchQueryBuilder.FUZZY_REWRITE_FIELD.getPreferredName();
+
+    private static final String OR = Operator.OR.name();
+    private static final String AND = Operator.AND.name();
+    private static final String ZERO_TERMS_NONE = ZeroTermsQueryOption.NONE.name();
+    private static final String ZERO_TERMS_ALL = ZeroTermsQueryOption.ALL.name();
+    private static final String DEFAULT_BOOST = String.valueOf(AbstractQueryBuilder.DEFAULT_BOOST);
+    private static final String OTHER_BOOST = String.valueOf(AbstractQueryBuilder.DEFAULT_BOOST * 2);
+    private static final String STANDARD_ANALYZER = "standard";
+    private static final String SYNONYMS_ANALYZER = "synonyms";
+    private static final String STOP_ANALYZER = "stop";
+    // "the" is a stop word, so the "stop" analyzer leaves a position gap between "quick" and "fox"
+    private static final String QUERY_WITH_STOP_WORD = "quick the fox";
+    // "is" and "the" are both stop words, so the "stop" analyzer leaves no query terms
+    private static final String QUERY_OF_STOP_WORDS = "is the";
+    private static final String OTHER_ANALYZER = "whitespace";
+    private static final String ONE_EDIT = Fuzziness.ONE.asString();
+    private static final String INVALID_ENUM_VALUE = "xyz";
+    // "constant_score" with a typo
+    private static final String INVALID_FUZZY_REWRITE = "constant_scor";
+    private static final String NEGATIVE_NUMBER = "-1";
+    private static final String ZERO = "0";
+    private static final String INVALID_FUZZINESS = "abc";
+    // "standard" with a typo
+    private static final String UNKNOWN_ANALYZER = "standrd";
 
     private static Match runtimeMatch(DataType fieldType, Object queryValue, DataType queryType) {
         ReferenceAttribute field = new ReferenceAttribute(Source.EMPTY, "field", fieldType);
@@ -274,6 +346,69 @@ public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvalu
         assertArrayEquals(new Boolean[] { true, false, false }, result);
     }
 
+    public void testIp() {
+        Boolean[] result = evaluate(runtimeMatch(IP, new BytesRef("10.0.0.2"), KEYWORD), factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(stringToIP("10.0.0.1"));
+            builder.beginPositionEntry();
+            builder.appendBytesRef(stringToIP("10.0.0.1"));
+            builder.appendBytesRef(stringToIP("10.0.0.2"));
+            builder.endPositionEntry();
+            builder.appendNull();
+        }));
+        assertArrayEquals(new Boolean[] { false, true, false }, result);
+    }
+
+    public void testVersion() {
+        Boolean[] result = evaluate(runtimeMatch(VERSION, new BytesRef("1.2.3"), KEYWORD), factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(stringToVersion("1.2.3"));
+            builder.appendBytesRef(stringToVersion("1.2.30"));
+        }));
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    public void testDatetime() {
+        long match = dateTimeToLong("2024-01-02T00:00:00Z");
+        Boolean[] result = evaluate(runtimeMatch(DATETIME, new BytesRef("2024-01-02T00:00:00Z"), KEYWORD), factory -> {
+            try (var builder = factory.newLongBlockBuilder(3)) {
+                builder.appendLong(dateTimeToLong("2024-01-01T00:00:00Z"));
+                builder.appendLong(match);
+                builder.appendNull();
+                return builder.build();
+            }
+        });
+        assertArrayEquals(new Boolean[] { false, true, false }, result);
+    }
+
+    public void testDateNanos() {
+        long match = dateNanosToLong("2024-01-02T00:00:00.000000001Z");
+        Boolean[] result = evaluate(runtimeMatch(DATE_NANOS, new BytesRef("2024-01-02T00:00:00.000000001Z"), KEYWORD), factory -> {
+            try (var builder = factory.newLongBlockBuilder(2)) {
+                builder.appendLong(match);
+                builder.appendLong(match + 1);
+                return builder.build();
+            }
+        });
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    public void testUnsignedLong() {
+        // a value above Long.MAX_VALUE, so it only matches if the query and the block use the same encoding
+        long match = stringToUnsignedLong("18446744073709551615");
+        Boolean[] result = evaluate(runtimeMatch(UNSIGNED_LONG, new BytesRef("18446744073709551615"), KEYWORD), factory -> {
+            try (var builder = factory.newLongBlockBuilder(2)) {
+                builder.appendLong(stringToUnsignedLong("42"));
+                builder.appendLong(match);
+                return builder.build();
+            }
+        });
+        assertArrayEquals(new Boolean[] { false, true }, result);
+    }
+
+    public void testNonTextNonLenientUnconvertibleValueThrows() {
+        Match match = runtimeMatchWithOptions(LONG, new BytesRef("not_a_number"), KEYWORD, mapOptions("lenient", "false"));
+        expectThrows(InvalidArgumentException.class, () -> match.toEvaluator(toEvaluator()));
+    }
+
     public void testTextWithZeroTermsQueryUsesConstantBlock() {
         Match match = runtimeMatch(TEXT, new BytesRef("! ! !"), TEXT);
         assertThat(match.toEvaluator(toEvaluator()), instanceOf(ConstantEvaluators.CONSTANT_FALSE_FACTORY.getClass()));
@@ -333,6 +468,244 @@ public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvalu
     public void testTextWithOptionsUsesLuceneQueryEvaluator() {
         Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, mapOptions("operator", "AND"));
         assertThat(match.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class));
+    }
+
+    /** Each redundant option on its own gives the same result as no options, so it keeps the token-stream path. */
+    public void testRedundantOptionsUseTokenStreamEvaluator() {
+        assertTokenStreamEvaluator(mapOptions(OPERATOR, OR));
+        assertTokenStreamEvaluator(mapOptions(OPERATOR, "or")); // the operator is case-insensitive
+        assertTokenStreamEvaluator(mapOptions(BOOST, DEFAULT_BOOST));
+        assertTokenStreamEvaluator(mapOptions(ZERO_TERMS_QUERY, ZERO_TERMS_NONE));
+        assertTokenStreamEvaluator(mapOptions(ANALYZER, STANDARD_ANALYZER));
+        assertTokenStreamEvaluator(mapOptions(LENIENT, "true"));
+        assertTokenStreamEvaluator(mapOptions(SYNONYMS_PHRASE_QUERY, "true"));
+    }
+
+    /** Redundant options together are still redundant. */
+    public void testAllRedundantOptionsTogetherUseTokenStreamEvaluator() {
+        assertTokenStreamEvaluator(
+            mapOptions(OPERATOR, OR, ZERO_TERMS_QUERY, ZERO_TERMS_NONE, ANALYZER, STANDARD_ANALYZER, BOOST, DEFAULT_BOOST)
+        );
+    }
+
+    /** Without {@code fuzziness}, the fuzzy-only options are redundant. */
+    public void testFuzzyOnlyOptionsWithoutFuzzinessUseTokenStreamEvaluator() {
+        assertTokenStreamEvaluator(mapOptions(PREFIX_LENGTH, "2"));
+        assertTokenStreamEvaluator(mapOptions(MAX_EXPANSIONS, "10"));
+        assertTokenStreamEvaluator(mapOptions(FUZZY_TRANSPOSITIONS, "false"));
+        assertTokenStreamEvaluator(mapOptions(FUZZY_REWRITE, "constant_score"));
+    }
+
+    /** With {@code fuzziness}, the fuzzy-only options change the query. */
+    public void testFuzzyOnlyOptionsWithFuzzinessUseLuceneQueryEvaluator() {
+        assertLuceneQueryEvaluator(mapOptions(FUZZINESS, ONE_EDIT, PREFIX_LENGTH, "2"));
+        assertLuceneQueryEvaluator(mapOptions(FUZZINESS, ONE_EDIT, MAX_EXPANSIONS, "10"));
+        assertLuceneQueryEvaluator(mapOptions(FUZZINESS, ONE_EDIT, FUZZY_TRANSPOSITIONS, "false"));
+        assertLuceneQueryEvaluator(mapOptions(FUZZINESS, ONE_EDIT, FUZZY_REWRITE, "constant_score"));
+    }
+
+    /** Options that change what is matched, or its score, keep the Lucene-query path. */
+    public void testNonRedundantOptionsUseLuceneQueryEvaluator() {
+        assertLuceneQueryEvaluator(mapOptions(OPERATOR, AND));
+        assertLuceneQueryEvaluator(mapOptions(BOOST, OTHER_BOOST));
+        assertLuceneQueryEvaluator(mapOptions(FUZZINESS, ONE_EDIT));
+        assertLuceneQueryEvaluator(mapOptions(MINIMUM_SHOULD_MATCH, "2"));
+        assertLuceneQueryEvaluator(mapOptions(ZERO_TERMS_QUERY, ZERO_TERMS_ALL));
+        assertLuceneQueryEvaluator(mapOptions(ANALYZER, OTHER_ANALYZER));
+        assertLuceneQueryEvaluator(mapOptions(LENIENT, "false"));
+    }
+
+    /** One non-redundant option keeps the Lucene-query path, whatever redundant options come with it. */
+    public void testNonRedundantOptionNextToRedundantOneUsesLuceneQueryEvaluator() {
+        assertLuceneQueryEvaluator(mapOptions(OPERATOR, OR, MINIMUM_SHOULD_MATCH, "2"));
+        assertLuceneQueryEvaluator(mapOptions(OPERATOR, OR, BOOST, OTHER_BOOST));
+        assertLuceneQueryEvaluator(mapOptions(OPERATOR, OR, FUZZINESS, ONE_EDIT));
+        assertLuceneQueryEvaluator(mapOptions(OPERATOR, OR, ZERO_TERMS_QUERY, ZERO_TERMS_ALL));
+        assertLuceneQueryEvaluator(mapOptions(OPERATOR, OR, ANALYZER, OTHER_ANALYZER));
+        // the order of the options does not matter
+        assertLuceneQueryEvaluator(mapOptions(MINIMUM_SHOULD_MATCH, "1", OPERATOR, OR));
+    }
+
+    private void assertTokenStreamEvaluator(MapExpression options) {
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, options);
+        assertThat(options.toString(), match.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextEvaluator.Factory.class));
+    }
+
+    private void assertLuceneQueryEvaluator(MapExpression options) {
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, options);
+        assertThat(
+            options.toString(),
+            match.toEvaluator(toEvaluator()),
+            instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class)
+        );
+    }
+
+    /**
+     * The values the token-stream path hard-codes must equal the {@code MatchQueryBuilder} defaults. If the first
+     * half fails, a {@code MatchQueryBuilder} default moved; if only the second fails, a {@code Match} rule did.
+     */
+    public void testRedundantOptionsMatchMatchQueryBuilderDefaults() {
+        MatchQueryBuilder defaults = new MatchQueryBuilder("field", "value");
+        assertThat(defaults.operator(), equalTo(Operator.OR));
+        assertThat(defaults.zeroTermsQuery(), equalTo(ZeroTermsQueryOption.NONE));
+        assertThat(defaults.boost(), equalTo(AbstractQueryBuilder.DEFAULT_BOOST));
+
+        assertTrue(Match.isRedundantOption(OPERATOR, defaults.operator().name(), false, null));
+        assertTrue(Match.isRedundantOption(ZERO_TERMS_QUERY, defaults.zeroTermsQuery().name(), false, null));
+        assertTrue(Match.isRedundantOption(BOOST, defaults.boost(), false, null));
+    }
+
+    /**
+     * {@code fuzziness}, {@code analyzer} and {@code minimum_should_match} are unset by default, so no value of them
+     * equals "not set" and none is redundant, except {@code analyzer} naming the values analyzer.
+     */
+    public void testOptionsUnsetByDefaultAreNeverRedundant() {
+        MatchQueryBuilder defaults = new MatchQueryBuilder("field", "value");
+        assertNull(defaults.fuzziness());
+        assertNull(defaults.analyzer());
+        assertNull(defaults.minimumShouldMatch());
+
+        assertFalse(Match.isRedundantOption(FUZZINESS, ONE_EDIT, false, null));
+        assertFalse(Match.isRedundantOption(MINIMUM_SHOULD_MATCH, "1", false, null));
+    }
+
+    /**
+     * Any value of the fuzzy-only options is redundant without {@code fuzziness}, so the {@code MatchQueryBuilder}
+     * defaults are used only to show that, and none is redundant once {@code fuzziness} is set.
+     */
+    public void testFuzzyOnlyOptionsAreRedundantOnlyWithoutFuzziness() {
+        MatchQueryBuilder defaults = new MatchQueryBuilder("field", "value");
+        assertTrue(Match.isRedundantOption(PREFIX_LENGTH, defaults.prefixLength(), false, null));
+        assertTrue(Match.isRedundantOption(MAX_EXPANSIONS, defaults.maxExpansions(), false, null));
+        assertTrue(Match.isRedundantOption(FUZZY_TRANSPOSITIONS, defaults.fuzzyTranspositions(), false, null));
+        assertTrue(Match.isRedundantOption(FUZZY_REWRITE, "constant_score", false, null));
+
+        assertFalse(Match.isRedundantOption(PREFIX_LENGTH, defaults.prefixLength(), true, null));
+        assertFalse(Match.isRedundantOption(MAX_EXPANSIONS, defaults.maxExpansions(), true, null));
+        assertFalse(Match.isRedundantOption(FUZZY_TRANSPOSITIONS, defaults.fuzzyTranspositions(), true, null));
+        assertFalse(Match.isRedundantOption(FUZZY_REWRITE, "constant_score", true, null));
+    }
+
+    /**
+     * {@code lenient} is the one rule that does not follow the {@code MatchQueryBuilder} default: the builder defaults
+     * to {@code false}, but a runtime {@code match} is lenient, so {@code true} is redundant and {@code false} is not.
+     */
+    public void testLenientIsRedundantOnlyWhenTrue() {
+        MatchQueryBuilder defaults = new MatchQueryBuilder("field", "value");
+        assertFalse(defaults.lenient());
+
+        assertTrue(Match.isRedundantOption(LENIENT, true, false, null));
+        assertFalse(Match.isRedundantOption(LENIENT, defaults.lenient(), false, null));
+    }
+
+    /** Any value of the synonyms option is redundant, since the overlap check already rules out token graphs. */
+    public void testSynonymsPhraseQueryIsAlwaysRedundant() {
+        MatchQueryBuilder defaults = new MatchQueryBuilder("field", "value");
+        assertTrue(defaults.autoGenerateSynonymsPhraseQuery());
+
+        assertTrue(Match.isRedundantOption(SYNONYMS_PHRASE_QUERY, true, false, null));
+        assertTrue(Match.isRedundantOption(SYNONYMS_PHRASE_QUERY, false, false, null));
+    }
+
+    /** {@code analyzer} is redundant against the declared values analyzer; other options only with their own value. */
+    public void testIsRedundantOption() {
+        assertTrue(Match.isRedundantOption(ANALYZER, STANDARD_ANALYZER, false, null));
+        assertTrue(Match.isRedundantOption(ANALYZER, "english", false, "english"));
+        assertFalse(Match.isRedundantOption(ANALYZER, STANDARD_ANALYZER, false, "english"));
+        assertFalse(Match.isRedundantOption(ANALYZER, "english", false, null));
+
+        assertFalse(Match.isRedundantOption(OPERATOR, AND, false, null));
+        assertFalse(Match.isRedundantOption(OPERATOR, "not-an-operator", false, null));
+        assertFalse(Match.isRedundantOption(BOOST, 1.5f, false, null));
+        assertFalse(Match.isRedundantOption(ZERO_TERMS_QUERY, ZERO_TERMS_ALL, false, null));
+        assertFalse(Match.isRedundantOption(ZERO_TERMS_QUERY, "not-a-zero-terms-query", false, null));
+        assertFalse(Match.isRedundantOption("not_an_option", "x", false, null));
+    }
+
+    /** An invalid option value fails the query before routing, so neither path accepts it. */
+    public void testInvalidOperatorFails() {
+        assertInvalidOptionFails(IllegalArgumentException.class, mapOptions(OPERATOR, INVALID_ENUM_VALUE));
+    }
+
+    public void testInvalidZeroTermsQueryFails() {
+        assertInvalidOptionFails(ElasticsearchException.class, mapOptions(ZERO_TERMS_QUERY, INVALID_ENUM_VALUE));
+    }
+
+    public void testNegativeBoostFails() {
+        assertInvalidOptionFails(IllegalArgumentException.class, mapOptions(BOOST, NEGATIVE_NUMBER));
+    }
+
+    /**
+     * Without {@code fuzziness} this option would count as redundant, but the builder setter rejects the value
+     * while the query is built, before routing.
+     */
+    public void testNegativePrefixLengthFails() {
+        assertInvalidOptionFails(
+            IllegalArgumentException.class,
+            "requires prefix length to be non-negative",
+            mapOptions(PREFIX_LENGTH, NEGATIVE_NUMBER)
+        );
+    }
+
+    /** Same as {@link #testNegativePrefixLengthFails}, for {@code max_expansions}. */
+    public void testZeroMaxExpansionsFails() {
+        assertInvalidOptionFails(IllegalArgumentException.class, "requires maxExpansions to be positive", mapOptions(MAX_EXPANSIONS, ZERO));
+    }
+
+    /** {@code fuzzy_rewrite} does nothing without {@code fuzziness}, but a bad value still fails. */
+    public void testInvalidFuzzyRewriteWithoutFuzzinessFails() {
+        assertInvalidOptionFails(IllegalArgumentException.class, mapOptions(FUZZY_REWRITE, INVALID_FUZZY_REWRITE));
+    }
+
+    public void testInvalidFuzzyRewriteWithFuzzinessFails() {
+        assertInvalidOptionFails(IllegalArgumentException.class, mapOptions(FUZZINESS, ONE_EDIT, FUZZY_REWRITE, INVALID_FUZZY_REWRITE));
+    }
+
+    /** {@code fuzziness} has no redundancy rule, so a bad value fails on the Lucene-query path. */
+    public void testInvalidFuzzinessFails() {
+        assertInvalidOptionFails(IllegalArgumentException.class, mapOptions(FUZZINESS, INVALID_FUZZINESS));
+    }
+
+    /** A misspelled analyzer is not the values analyzer, so it is not redundant and fails to resolve. */
+    public void testUnknownAnalyzerFails() {
+        assertInvalidOptionFails(InvalidArgumentException.class, mapOptions(ANALYZER, UNKNOWN_ANALYZER));
+    }
+
+    private void assertInvalidOptionFails(Class<? extends Exception> expected, MapExpression options) {
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, options);
+        expectThrows(expected, () -> match.toEvaluator(toEvaluator()));
+    }
+
+    private void assertInvalidOptionFails(Class<? extends Exception> expected, String message, MapExpression options) {
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, options);
+        Exception e = expectThrows(expected, () -> match.toEvaluator(toEvaluator()));
+        assertThat(e.getMessage(), containsString(message));
+    }
+
+    /**
+     * Redundant options must match exactly the rows that no options match, including multivalued rows. Both take the
+     * token-stream path, so {@code minimum_should_match: 1}, which means OR but is not redundant, adds a Lucene-query
+     * reference.
+     */
+    public void testTextWithRedundantOptionsMatchesLikeNoOptionsAndLucene() {
+        Boolean[] expected = new Boolean[] { true, false, true };
+        assertArrayEquals(expected, matchRows(runtimeMatch(TEXT, new BytesRef("quick fox"), KEYWORD)));
+        assertArrayEquals(expected, matchRows(runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, mapOptions(OPERATOR, OR))));
+        assertArrayEquals(
+            expected,
+            matchRows(runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, mapOptions(MINIMUM_SHOULD_MATCH, "1")))
+        );
+    }
+
+    private Boolean[] matchRows(Match match) {
+        return evaluate(match, factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("The Quick brown"));
+            builder.appendBytesRef(new BytesRef("lazy dog"));
+            builder.beginPositionEntry();
+            builder.appendBytesRef(new BytesRef("lazy dog"));
+            builder.appendBytesRef(new BytesRef("a FOX"));
+            builder.endPositionEntry();
+        }));
     }
 
     // ---- text with options: Lucene-query evaluator path ----
@@ -860,6 +1233,220 @@ public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvalu
         }
     }
 
+    /**
+     * Redundant options take the token-stream scorer, so comparing them with no options would compare it to itself.
+     * {@code minimum_should_match: 1} means OR but is not redundant, so it forces the Lucene-query scorer and is an
+     * independent reference.
+     */
+    public void testScoreTextRedundantOptionsAgreeWithLuceneScorer() {
+        assertRedundantOptionsScoreLikeLuceneScorer("fox dog");
+        assertRedundantOptionsScoreLikeLuceneScorer("fox fox");
+        assertRedundantOptionsScoreLikeLuceneScorer("fox dog cat");
+    }
+
+    private void assertRedundantOptionsScoreLikeLuceneScorer(String query) {
+        Function<BlockFactory, Block> rows = factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("a brown fox"));
+            builder.appendBytesRef(new BytesRef("fox and dog"));
+            builder.appendBytesRef(new BytesRef("nothing here"));
+            builder.beginPositionEntry();
+            builder.appendBytesRef(new BytesRef("quick fox"));
+            builder.appendBytesRef(new BytesRef("lazy dog"));
+            builder.endPositionEntry();
+            builder.appendNull();
+        });
+        String message = "query [" + query + "]";
+        Double[] lucene = scoreWith(query, mapOptions(MINIMUM_SHOULD_MATCH, "1"), rows);
+        assertArrayEquals(message, lucene, scoreWith(query, mapOptions(OPERATOR, OR), rows));
+        assertArrayEquals(message, lucene, scoreWith(query, mapOptions(BOOST, DEFAULT_BOOST), rows));
+        assertArrayEquals(message, lucene, scoreWith(query, mapOptions(ANALYZER, STANDARD_ANALYZER), rows));
+    }
+
+    private Double[] scoreWith(String query, MapExpression options, Function<BlockFactory, Block> rows) {
+        return score(runtimeMatchWithOptions(TEXT, new BytesRef(query), KEYWORD, options), rows);
+    }
+
+    /**
+     * A values analyzer that drops stop words leaves a position gap in the query ({@code "quick the fox"}). With
+     * {@code OR} the Lucene query is still one optional term query per term, so redundant options keep the
+     * token-stream path.
+     */
+    public void testTextRedundantOptionsWithStopWordGapUseTokenStreamEvaluator() {
+        Match match = runtimeMatchOnToText(STOP_ANALYZER, QUERY_WITH_STOP_WORD, mapOptions(OPERATOR, OR));
+        assertThat(match.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextEvaluator.Factory.class));
+    }
+
+    /** A gap is not a token graph, so the synonyms option, to either value, keeps the token-stream path too. */
+    public void testTextSynonymsPhraseQueryOptionWithStopWordGapUsesTokenStreamEvaluator() {
+        assertTokenStreamEvaluatorWithStopWordGap(mapOptions(SYNONYMS_PHRASE_QUERY, "true"));
+        assertTokenStreamEvaluatorWithStopWordGap(mapOptions(SYNONYMS_PHRASE_QUERY, "false"));
+    }
+
+    private void assertTokenStreamEvaluatorWithStopWordGap(MapExpression options) {
+        Match match = runtimeMatchOnToText(STOP_ANALYZER, QUERY_WITH_STOP_WORD, options);
+        assertThat(options.toString(), match.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextEvaluator.Factory.class));
+    }
+
+    /**
+     * A query with a stop-word gap matches and scores the same on the token-stream path ({@code operator: OR}) as on
+     * the Lucene-query path ({@code minimum_should_match: 1}, which means OR but is not redundant).
+     */
+    public void testTextWithStopWordGapMatchesAndScoresLikeLucene() {
+        Function<BlockFactory, Block> rows = factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("a quick dog"));
+            builder.appendBytesRef(new BytesRef("the fox and the quick cat"));
+            builder.appendBytesRef(new BytesRef("the lazy dog"));
+            builder.beginPositionEntry();
+            builder.appendBytesRef(new BytesRef("lazy dog"));
+            builder.appendBytesRef(new BytesRef("a fox"));
+            builder.endPositionEntry();
+            builder.appendNull();
+        });
+        Match tokenStream = runtimeMatchOnToText(STOP_ANALYZER, QUERY_WITH_STOP_WORD, mapOptions(OPERATOR, OR));
+        Match lucene = runtimeMatchOnToText(STOP_ANALYZER, QUERY_WITH_STOP_WORD, mapOptions(MINIMUM_SHOULD_MATCH, "1"));
+        assertThat(tokenStream.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextEvaluator.Factory.class));
+        assertThat(lucene.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class));
+        assertArrayEquals(new Boolean[] { true, true, false, true, false }, evaluate(tokenStream, rows));
+        assertArrayEquals(evaluate(lucene, rows), evaluate(tokenStream, rows));
+        assertArrayEquals(score(lucene, rows), score(tokenStream, rows));
+    }
+
+    /**
+     * A query made only of stop words has no terms left. With {@code zero_terms_query: none}, the default, both paths
+     * match nothing: the token-stream path ({@code operator: OR}) and the Lucene-query path
+     * ({@code minimum_should_match: 1}) give the same rows and scores. Only {@code zero_terms_query: all}, which is
+     * not redundant, matches every row.
+     */
+    public void testTextWithOnlyStopWordsMatchesNothingLikeLucene() {
+        Function<BlockFactory, Block> rows = factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("the brown fox"));
+            builder.appendBytesRef(new BytesRef("is it"));
+            builder.appendNull();
+        });
+        Match noOptions = runtimeMatchOnToText(STOP_ANALYZER, QUERY_OF_STOP_WORDS, null);
+        Match tokenStream = runtimeMatchOnToText(STOP_ANALYZER, QUERY_OF_STOP_WORDS, mapOptions(OPERATOR, OR));
+        Match lucene = runtimeMatchOnToText(STOP_ANALYZER, QUERY_OF_STOP_WORDS, mapOptions(MINIMUM_SHOULD_MATCH, "1"));
+        Match zeroTermsAll = runtimeMatchOnToText(STOP_ANALYZER, QUERY_OF_STOP_WORDS, mapOptions(ZERO_TERMS_QUERY, ZERO_TERMS_ALL));
+        Boolean[] expected = new Boolean[] { false, false, false };
+        assertArrayEquals(expected, evaluate(noOptions, rows));
+        assertArrayEquals(expected, evaluate(tokenStream, rows));
+        assertArrayEquals(expected, evaluate(lucene, rows));
+        assertArrayEquals(score(lucene, rows), score(tokenStream, rows));
+        assertThat(zeroTermsAll.toEvaluator(toEvaluator()), instanceOf(ConstantEvaluators.CONSTANT_TRUE_FACTORY.getClass()));
+    }
+
+    /**
+     * A multi-word synonym has a different shape from a stop word: the synonym's tokens overlap at one position
+     * instead of leaving a gap. {@code "ny"} analyzes to {@code ny}, {@code new}, {@code york}, with {@code new} at
+     * the position of {@code ny}. Redundant options, and the synonyms option with either value, must keep the
+     * Lucene-query path, which turns the overlap into a phrase query.
+     */
+    public void testTextMultiWordSynonymsKeepLuceneEvaluator() throws IOException {
+        try (Analyzer synonyms = multiWordSynonymAnalyzer()) {
+            assertLuceneQueryEvaluatorWithMultiWordSynonym(synonyms, mapOptions(OPERATOR, OR));
+            assertLuceneQueryEvaluatorWithMultiWordSynonym(synonyms, mapOptions(SYNONYMS_PHRASE_QUERY, "true"));
+            assertLuceneQueryEvaluatorWithMultiWordSynonym(synonyms, mapOptions(SYNONYMS_PHRASE_QUERY, "false"));
+        }
+    }
+
+    /** The same values analyzer keeps the token-stream path for a query that holds no synonym. */
+    public void testTextWithSynonymAnalyzerButNoSynonymInQueryUsesTokenStreamEvaluator() throws IOException {
+        try (Analyzer synonyms = multiWordSynonymAnalyzer()) {
+            Match match = runtimeMatchOnToText(SYNONYMS_ANALYZER, "quick fox", mapOptions(OPERATOR, OR));
+            assertThat(match.toEvaluator(toEvaluatorWith(synonyms)), instanceOf(RuntimeSearchTextEvaluator.Factory.class));
+        }
+    }
+
+    private void assertLuceneQueryEvaluatorWithMultiWordSynonym(Analyzer synonyms, MapExpression options) {
+        Match match = runtimeMatchOnToText(SYNONYMS_ANALYZER, "ny", options);
+        assertThat(
+            options.toString(),
+            match.toEvaluator(toEvaluatorWith(synonyms)),
+            instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class)
+        );
+    }
+
+    /** An analyzer that expands {@code ny} to {@code new york} and keeps the original token. */
+    private static Analyzer multiWordSynonymAnalyzer() throws IOException {
+        SynonymMap.Builder builder = new SynonymMap.Builder();
+        builder.add(new CharsRef("ny"), SynonymMap.Builder.join(new String[] { "new", "york" }, new CharsRefBuilder()), true);
+        SynonymMap map = builder.build();
+        return new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                Tokenizer tokenizer = new StandardTokenizer();
+                return new TokenStreamComponents(tokenizer, new SynonymGraphFilter(tokenizer, map, true));
+            }
+        };
+    }
+
+    /** The test {@code ToEvaluator}, resolving the {@link #SYNONYMS_ANALYZER} name to {@code analyzer}. */
+    private static EvaluatorMapper.ToEvaluator toEvaluatorWith(Analyzer analyzer) {
+        EvaluatorMapper.ToEvaluator base = toEvaluator();
+        return new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                return base.apply(expression);
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return base.foldCtx();
+            }
+
+            @Override
+            public Analyzer getAnalyzer(String name) {
+                return name.equals(SYNONYMS_ANALYZER) ? analyzer : base.getAnalyzer(name);
+            }
+        };
+    }
+
+    /** The scorer makes its own routing decision, so it is checked on its own, not only through the scores it gives. */
+    public void testScoreTextWithoutOptionsUsesTokenStreamScorer() {
+        assertThat(
+            scorer(runtimeMatch(TEXT, new BytesRef("quick fox"), KEYWORD)),
+            instanceOf(MatchScoreTokenStreamEvaluator.Factory.class)
+        );
+    }
+
+    /** Redundant options keep the token-stream scorer. */
+    public void testScoreTextWithRedundantOptionsUsesTokenStreamScorer() {
+        assertTokenStreamScorer(mapOptions(OPERATOR, OR));
+        assertTokenStreamScorer(mapOptions(BOOST, DEFAULT_BOOST));
+        assertTokenStreamScorer(mapOptions(ANALYZER, STANDARD_ANALYZER));
+        assertTokenStreamScorer(
+            mapOptions(OPERATOR, OR, ZERO_TERMS_QUERY, ZERO_TERMS_NONE, ANALYZER, STANDARD_ANALYZER, BOOST, DEFAULT_BOOST)
+        );
+    }
+
+    /** One non-redundant option sends the scorer to the Lucene-query path, whatever redundant options come with it. */
+    public void testScoreTextWithNonRedundantOptionsUsesLuceneQueryScorer() {
+        assertLuceneQueryScorer(mapOptions(OPERATOR, AND));
+        assertLuceneQueryScorer(mapOptions(BOOST, OTHER_BOOST));
+        assertLuceneQueryScorer(mapOptions(MINIMUM_SHOULD_MATCH, "1"));
+        assertLuceneQueryScorer(mapOptions(OPERATOR, OR, BOOST, OTHER_BOOST));
+    }
+
+    private void assertTokenStreamScorer(MapExpression options) {
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, options);
+        assertThat(options.toString(), scorer(match), instanceOf(MatchScoreTokenStreamEvaluator.Factory.class));
+    }
+
+    private void assertLuceneQueryScorer(MapExpression options) {
+        Match match = runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), KEYWORD, options);
+        assertThat(options.toString(), scorer(match), instanceOf(RuntimeSearchScoreLuceneQueryEvaluator.Factory.class));
+    }
+
+    /** Same overlap test as the evaluator: a stop-word gap keeps the token-stream scorer. */
+    public void testScoreTextRedundantOptionsWithStopWordGapUseTokenStreamScorer() {
+        Match match = runtimeMatchOnToText(STOP_ANALYZER, QUERY_WITH_STOP_WORD, mapOptions(OPERATOR, OR));
+        assertThat(scorer(match), instanceOf(MatchScoreTokenStreamEvaluator.Factory.class));
+    }
+
+    private ExpressionEvaluator.Factory scorer(Match match) {
+        return ScoreMapper.toScorer(match, EmptyIndexedByShardId.instance(), toEvaluator());
+    }
+
     public void testScoreKeywordExact() {
         Double[] result = score(runtimeMatch(KEYWORD, new BytesRef("hello"), KEYWORD), factory -> bytesRefBlock(factory, builder -> {
             builder.appendBytesRef(new BytesRef("hello"));
@@ -942,5 +1529,194 @@ public class MatchRuntimeSearchEvaluatorTests extends AbstractRuntimeSearchEvalu
                 }
             }
         });
+    }
+
+    /**
+     * Each value is read for the query's terms before it is analyzed, so these cover what that read must not drop:
+     * a term spelled in another case, a value holding a byte outside ASCII, a value of a row whose others spell
+     * nothing, and an analyzer whose tokens are not the whole value.
+     */
+    public void testAValueSpellingTheTermInAnotherCaseAnswers() {
+        Boolean[] result = evaluate(runtimeMatch(TEXT, new BytesRef("quick"), TEXT), factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("The QUICK brown fox"));
+            builder.appendBytesRef(new BytesRef("nothing of the sort"));
+        }));
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    public void testAValueOutsideAsciiAnswers() {
+        Boolean[] result = evaluate(runtimeMatch(TEXT, new BytesRef("na\u00efve"), TEXT), factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("a na\u00efve answer"));
+            builder.appendBytesRef(new BytesRef("a plain one"));
+        }));
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    public void testARowAnswersOnAValueItsOthersDoNotSpell() {
+        Boolean[] result = evaluate(runtimeMatch(TEXT, new BytesRef("fox"), TEXT), factory -> bytesRefBlock(factory, builder -> {
+            builder.beginPositionEntry();
+            builder.appendBytesRef(new BytesRef("nothing here"));
+            builder.appendBytesRef(new BytesRef("a brown fox"));
+            builder.endPositionEntry();
+            builder.beginPositionEntry();
+            builder.appendBytesRef(new BytesRef("nothing here"));
+            builder.appendBytesRef(new BytesRef("nor there"));
+            builder.endPositionEntry();
+        }));
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    /**
+     * Under the keyword analyzer the whole value is one token, so a value spelling the query somewhere inside it is
+     * kept by the read and then answered no by analyzing it, as it was before.
+     */
+    public void testAValueSpellingTheTermIsStillAnsweredByItsTokens() {
+        Boolean[] result = evaluate(runtimeMatchOnToText("keyword", "brown fox", null), factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("brown fox"));
+            builder.appendBytesRef(new BytesRef("a brown fox here"));
+        }));
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    /**
+     * All of a row's values are one document, so a conjunction is answered by values spelling its terms between
+     * them. Reading the values for those terms must keep such a row, which reading each value on its own would not.
+     */
+    public void testAConjunctionIsAnsweredAcrossARowsValues() {
+        Boolean[] result = evaluate(
+            runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), TEXT, mapOptions("operator", "AND")),
+            factory -> bytesRefBlock(factory, builder -> {
+                builder.beginPositionEntry();
+                builder.appendBytesRef(new BytesRef("the quick one"));
+                builder.appendBytesRef(new BytesRef("a brown fox"));
+                builder.endPositionEntry();
+                builder.beginPositionEntry();
+                builder.appendBytesRef(new BytesRef("the quick one"));
+                builder.appendBytesRef(new BytesRef("a brown bear"));
+                builder.endPositionEntry();
+                builder.appendBytesRef(new BytesRef("nothing of the sort"));
+            })
+        );
+        assertArrayEquals(new Boolean[] { true, false, false }, result);
+    }
+
+    public void testAConjunctionSpelledInAnotherCaseAnswers() {
+        Boolean[] result = evaluate(
+            runtimeMatchWithOptions(TEXT, new BytesRef("quick fox"), TEXT, mapOptions("operator", "AND")),
+            factory -> bytesRefBlock(factory, builder -> {
+                builder.appendBytesRef(new BytesRef("The QUICK brown FOX"));
+                builder.appendBytesRef(new BytesRef("the quick brown bear"));
+            })
+        );
+        assertArrayEquals(new Boolean[] { true, false }, result);
+    }
+
+    /**
+     * {@code operator: AND} with a {@code minimum_should_match} asks for optional clauses a conjunction does not
+     * have, which nothing answers, as an indexed field answers it. Holding the terms must not answer it either.
+     */
+    public void testAConjunctionAskingForOptionalClausesItLacksMatchesNothing() {
+        Match match = runtimeMatchWithOptions(
+            TEXT,
+            new BytesRef("cat dog"),
+            TEXT,
+            mapOptions("operator", "AND", "minimum_should_match", "1")
+        );
+        Function<BlockFactory, Block> data = factory -> bytesRefBlock(factory, builder -> {
+            builder.appendBytesRef(new BytesRef("cat dog"));
+            builder.appendBytesRef(new BytesRef("Cat dog"));
+            builder.appendBytesRef(new BytesRef("a bird"));
+        });
+        assertArrayEquals(new Boolean[] { false, false, false }, evaluate(match, data));
+        assertArrayEquals(new Double[] { 0.0, 0.0, 0.0 }, score(match, data));
+    }
+
+    /**
+     * The read of each value's bytes held to the scorer, which analyzes every row and reads none of them: a row
+     * matches exactly where it scores. Values, queries and options are drawn at random over every analyzer whose
+     * values are read, with the rows a block can hold.
+     */
+    public void testMatchingAgreesWithScoring() {
+        final String[] analyzers = { "standard", "simple", "stop", "whitespace", "keyword" };
+        int matched = 0;
+        for (int iteration = 0; iteration < 300; iteration++) {
+            final String valuesAnalyzer = randomBoolean() ? null : randomFrom(analyzers);
+            final String query = randomRuntimeText(1, 4);
+            final List<String> options = new ArrayList<>();
+            if (randomBoolean()) {
+                options.addAll(List.of("analyzer", randomFrom(analyzers)));
+            }
+            if (randomBoolean()) {
+                options.addAll(List.of("operator", randomFrom("AND", "OR")));
+            }
+            if (randomBoolean()) {
+                options.addAll(List.of("minimum_should_match", randomFrom("1", "2", "3", "50%", "-1")));
+            }
+            final Match match = runtimeMatchOnToText(
+                valuesAnalyzer,
+                query,
+                options.isEmpty() ? null : mapOptions(options.toArray(String[]::new))
+            );
+            final List<List<String>> rows = new ArrayList<>();
+            for (int row = between(1, 6); row > 0; row--) {
+                final List<String> values = new ArrayList<>();
+                // No values is a null row, and an empty string is a value of no tokens.
+                for (int value = randomFrom(0, 1, 1, 1, 2, 3); value > 0; value--) {
+                    values.add(randomBoolean() && randomBoolean() ? "" : randomRuntimeText(0, 8));
+                }
+                rows.add(values);
+            }
+            final Function<BlockFactory, Block> data = factory -> bytesRefBlock(factory, builder -> {
+                for (List<String> values : rows) {
+                    if (values.isEmpty()) {
+                        builder.appendNull();
+                    } else if (values.size() == 1) {
+                        builder.appendBytesRef(new BytesRef(values.get(0)));
+                    } else {
+                        builder.beginPositionEntry();
+                        for (String value : values) {
+                            builder.appendBytesRef(new BytesRef(value));
+                        }
+                        builder.endPositionEntry();
+                    }
+                }
+            });
+            final Boolean[] matches = evaluate(match, data);
+            final Double[] scores = score(match, data);
+            for (int p = 0; p < rows.size(); p++) {
+                final boolean scored = scores[p] != null && scores[p] > 0;
+                assertEquals(
+                    "match [" + query + "] " + options + " over " + rows.get(p) + " analyzed by " + valuesAnalyzer,
+                    scored,
+                    Boolean.TRUE.equals(matches[p])
+                );
+                if (scored) {
+                    matched++;
+                }
+            }
+        }
+        assertThat("no row ever matched, so the comparison proved nothing", matched, greaterThan(50));
+    }
+
+    /**
+     * Text of a few words, drawn so that the read of a value meets what it must tell apart: another case, a word
+     * inside a longer one, a digit or an underscore running a word on, the punctuation that can join two words, a
+     * control character a folded compare takes for a digit, a run longer than the longest token, and text outside
+     * ASCII.
+     */
+    private static String randomRuntimeText(int minWords, int maxWords) {
+        final StringBuilder text = new StringBuilder();
+        for (int word = between(minWords, maxWords); word > 0; word--) {
+            if (text.isEmpty() == false) {
+                text.append(randomFrom(" ", " ", ", ", ".", "'", "_", "-", "\u0011", "\t"));
+            }
+            text.append(switch (between(0, 9)) {
+                case 0 -> "x".repeat(between(250, 258)) + "cat";
+                case 1 -> randomFrom("catalog", "bobcat", "cat5", "_cat", "c\u0011t");
+                case 2 -> randomFrom("café", "naïve", "Kat", "東京");
+                default -> randomFrom("cat", "Cat", "CAT", "dog", "Dog", "the", "k9", "11", "a", "fox");
+            });
+        }
+        return text.toString();
     }
 }

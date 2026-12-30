@@ -17,14 +17,23 @@ import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.sort.LongTopNSet;
 import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
+import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.search.sort.SortOrder;
 
 public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
-    public record Factory(ElementType elementType, int channel, boolean asc, boolean nullsFirst, int limit) implements OperatorFactory {
+    public record Factory(
+        ElementType elementType,
+        int channel,
+        boolean asc,
+        boolean nullsFirst,
+        int limit,
+        @Nullable SharedMinCompetitive.Supplier minCompetitive
+    ) implements OperatorFactory {
         public Factory {
             if (limit <= 0) {
                 throw new IllegalArgumentException("limit must be positive; got [" + limit + "]");
@@ -36,7 +45,7 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
 
         @Override
         public Operator get(DriverContext driverContext) {
-            return new TopNPreFilterOperator(driverContext, channel, asc, nullsFirst, limit);
+            return new TopNPreFilterOperator(driverContext, channel, asc, nullsFirst, limit, minCompetitive);
         }
 
         @Override
@@ -51,12 +60,19 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
     private final int limit;
     private final LongTopNPreFilter preFilter;
 
-    TopNPreFilterOperator(DriverContext driverContext, int channel, boolean asc, boolean nullsFirst, int limit) {
+    TopNPreFilterOperator(
+        DriverContext driverContext,
+        int channel,
+        boolean asc,
+        boolean nullsFirst,
+        int limit,
+        @Nullable SharedMinCompetitive.Supplier minCompetitive
+    ) {
         this.channel = channel;
         this.asc = asc;
         this.nullsFirst = nullsFirst;
         this.limit = limit;
-        this.preFilter = new LongTopNPreFilter(driverContext.bigArrays(), driverContext.breaker(), asc, nullsFirst, limit);
+        this.preFilter = new LongTopNPreFilter(driverContext.bigArrays(), driverContext.breaker(), asc, nullsFirst, limit, minCompetitive);
     }
 
     @Override
@@ -82,13 +98,32 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
         private final LongTopNSet topValues;
         private int[] positions = new int[0];
         private long usedBytes;
+        private final SharedMinCompetitive minCompetitive;
+        private boolean published;
+        private long publishedBottom;
 
-        LongTopNPreFilter(BigArrays bigArrays, CircuitBreaker breaker, boolean asc, boolean nullsFirst, int limit) {
+        LongTopNPreFilter(
+            BigArrays bigArrays,
+            CircuitBreaker breaker,
+            boolean asc,
+            boolean nullsFirst,
+            int limit,
+            @Nullable SharedMinCompetitive.Supplier minCompetitive
+        ) {
             this.breaker = breaker;
             this.asc = asc;
             this.nullsFirst = nullsFirst;
             this.limit = limit;
             this.topValues = new LongTopNSet(bigArrays, asc ? SortOrder.ASC : SortOrder.DESC, limit);
+            boolean success = false;
+            try {
+                this.minCompetitive = minCompetitive == null ? null : minCompetitive.get();
+                success = true;
+            } finally {
+                if (success == false) {
+                    topValues.close();
+                }
+            }
         }
 
         Page process(Page page, int channel) {
@@ -104,6 +139,7 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
                     return page.shallowCopy();
                 }
                 final long bottom = topValues.getWorstValue();
+                publish(bottom);
                 final int positionCount = page.getPositionCount();
                 ensurePositionsCapacity(positionCount);
                 int selected = vector != null ? filterVector(vector, bottom) : filterBlock(block, bottom);
@@ -117,6 +153,19 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
             } finally {
                 page.releaseBlocks();
             }
+        }
+
+        private void publish(long bottom) {
+            if (minCompetitive == null || (published && bottom == publishedBottom)) {
+                return;
+            }
+            try (BreakingBytesRefBuilder key = new BreakingBytesRefBuilder(breaker, "top_n_pre_filter")) {
+                key.append(nullsFirst ? TopNOperator.BIG_NULL : TopNOperator.SMALL_NULL);
+                TopNEncoder.DEFAULT_SORTABLE.toSortable(asc).encodeLong(bottom, key);
+                minCompetitive.offer(key.bytesRefView());
+            }
+            published = true;
+            publishedBottom = bottom;
         }
 
         private void collectVector(LongVector vector) {
@@ -207,7 +256,7 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
 
         @Override
         public void close() {
-            Releasables.close(topValues, () -> breaker.addWithoutBreaking(-usedBytes));
+            Releasables.close(topValues, minCompetitive, () -> breaker.addWithoutBreaking(-usedBytes));
         }
     }
 }

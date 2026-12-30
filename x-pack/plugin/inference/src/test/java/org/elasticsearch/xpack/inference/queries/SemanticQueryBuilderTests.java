@@ -101,8 +101,10 @@ import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.INF
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_QUERY_MULTIPLE_INFERENCE_IDS_TV;
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_SEARCH_CCS_SUPPORT;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQueryBuilder> {
@@ -228,7 +230,7 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         );
         if (sourceToParse != null) {
             ParsedDocument parsedDocument = mapperService.documentMapper().parse(sourceToParse);
-            mapperService.merge("_doc", parsedDocument.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_UPDATE);
+            mapperService.merge("_doc", parsedDocument.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_AUTO_UPDATE);
         }
     }
 
@@ -559,6 +561,20 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
                 assertThat(e.getMessage(), containsString("One or more nodes does not support semantic query cross-cluster search"));
             }
         }
+    }
+
+    public void testCaptureCoordinatorInferenceResults() {
+        assumeTrue("requires an inference endpoint", inferenceResultType != InferenceResultType.NONE);
+        var original = new SemanticQueryBuilder(SEMANTIC_TEXT_FIELD, "query text");
+        assertThat(original.getInferenceResults().keySet(), empty());
+        var rewritten = (SemanticQueryBuilder) rewriteAndFetch(original, createQueryRewriteContext());
+        assertThat(rewritten.getInferenceResults().keySet(), not(empty()));
+        assertThat(original.getInferenceResults().keySet(), empty());
+        // Capture consumers cannot modify the query builder's own map
+        expectThrows(UnsupportedOperationException.class, () -> rewritten.getInferenceResults().clear());
+        expectThrows(UnsupportedOperationException.class, () -> original.getInferenceResults().clear());
+        // Logging still uses the query text; capture consumers access the inference results directly.
+        assertEquals(original.toString(), rewritten.toString());
     }
 
     public void testToXContent() throws IOException {

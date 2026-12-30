@@ -169,8 +169,10 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         "lookupJoinWithSemanticFilterDeduplicationComplex",
         // Lookup join after FORK is not support in CCS yet
         "forkBeforeLookupJoin",
+        "anyAfterForkAndLookupJoin",
         // Lookup join after FROM-union subquery with remote indices is not supported in CCS yet
         "inSubqueryWithInSubqueryInsideFromSubqueryWithLookupJoin",
+        "anyAfterSubqueryAndLookupJoin",
         // Lookup join after INLINE STATS (coordinator-only) is not supported in CCS yet
         "Inline stats by and lookup join",
         "lookupBlocksAroundInlineStats",

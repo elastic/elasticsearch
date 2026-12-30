@@ -72,6 +72,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownLimitAndOrde
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownRegexExtract;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitIntoEqlRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitToKnn;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushNestedReadsIntoMerges;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RemoveStatsOverride;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReorderLimitProjectAndOrderBy;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceAggregateAggExpressionWithEval;
@@ -374,6 +375,9 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     protected static Batch<LogicalPlan> operators() {
         return new Batch<>(
             "Operator Optimization",
+            // Before any other rule moves a command past a read of the nested documents of a merge's rows: it moves the read into
+            // the branches, past the commands between it and the merge.
+            new PushNestedReadsIntoMerges(),
             new HoistRemoteEnrichLimit(),
             new CombineProjections(),
             new CombineEvals(),

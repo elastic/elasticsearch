@@ -24,6 +24,8 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -382,17 +384,21 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         return expanded;
     }
 
-    private static void checkNoCollectionRead(LogicalPlan plan, Set<String> expanded) {
+    /**
+     * A predicate of a merge's collection column reads that column as the collection it is, so only its body is checked, see
+     * {@link MergedNestedPredicate#column}.
+     */
+    private static void checkNoCollectionRead(LogicalPlan node, Set<String> expanded) {
         // DEDUP compares the columns of its child, which is no read of a collection as a value: it keeps only those that hold one
-        if (plan instanceof LeafPlan
-            || plan instanceof MergePlan
-            || plan instanceof Project
-            || plan instanceof AbstractNestedExpand
-            || plan instanceof Dedup) {
+        if (node instanceof LeafPlan
+            || node instanceof MergePlan
+            || node instanceof Project
+            || node instanceof AbstractNestedExpand
+            || node instanceof Dedup) {
             return;
         }
         // LIMIT BY compares a grouping column by its value, as DEDUP does; an expression over a collection still reads it
-        if (plan instanceof LimitBy limitBy) {
+        if (node instanceof LimitBy limitBy) {
             limitBy.groupings().forEach(grouping -> {
                 if (grouping instanceof Attribute == false) {
                     grouping.forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
@@ -400,6 +406,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             });
             return;
         }
+        LogicalPlan plan = node.transformExpressionsOnly(MergedNestedPredicate.class, AbstractNestedPredicate::body);
         if (plan instanceof Eval eval) {
             eval.fields().forEach(field -> {
                 if (field.child() instanceof Attribute == false) {

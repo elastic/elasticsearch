@@ -22,9 +22,12 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -38,6 +41,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -45,6 +49,7 @@ import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.asLimit;
@@ -54,13 +59,15 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
 /**
- * The logical rules that move other commands past {@code NESTED_EXPAND} or narrow it. The index is the one
+ * The logical rules that move other commands past {@code NESTED_EXPAND} or narrow it, and that move it and {@code NESTED_ANY}
+ * into the branches of a merge. The index is the one
  * {@link org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests} describes: {@code ne} has {@code id} and a nested
  * {@code items} with {@code sku}, {@code qty} and the {@code geo_point} {@code loc}. The dataset is the {@code ds} of
  * {@link AnalyzerNestedExpandDatasetTests}, whose {@code items} is a list of structs.
@@ -447,6 +454,158 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /** The rows of a merge come from its branches, which read their own nested documents, so each branch expands its rows. */
+    public void testExpansionAfterForkMovesIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku, _fork"
+        );
+        assertThat(names(plan.output()), contains("id", "items.sku", "_fork"));
+        assertExpandedInEveryBranch(plan, 2);
+    }
+
+    public void testExpansionAfterSubqueryMovesIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan("FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items" + KEEP);
+        assertThat(names(plan.output()), contains("id", "items.sku", "items.qty"));
+        assertExpandedInEveryBranch(plan, 2);
+    }
+
+    public void testExpansionMovesPastRenameEvalFilterAndSort() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | EVAL x = CONCAT(id, \"-\")"
+                + " | WHERE x != \"3-\" | SORT x | NESTED_EXPAND i | KEEP x, i.sku"
+        );
+        assertThat(names(plan.output()), contains("x", "i.sku"));
+        assertExpandedInEveryBranch(plan, 2);
+    }
+
+    /** A branch without the collection has no objects, so its rows keep null children and only the other branch expands. */
+    public void testExpansionAfterAMergeWithABranchWithoutTheCollection() {
+        LogicalPlan plan = nestedPlan("FROM ne, (FROM ne_orders) | NESTED_EXPAND items" + KEEP);
+        assertThat(names(plan.output()), contains("id", "items.sku", "items.qty"));
+        assertThat(plan.collect(AbstractNestedExpand.class), hasSize(1));
+        assertThat(plan.collect(AbstractNestedExpand.class).getFirst(), instanceOf(NestedExpand.class));
+    }
+
+    public void testExpansionAfterAMergeInsideABranchMovesIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne, (FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\")) | NESTED_EXPAND items | KEEP id, items.sku"
+        );
+        assertThat(names(plan.output()), contains("id", "items.sku"));
+        assertThat(plan.collect(AbstractNestedExpand.class), hasSize(3));
+        assertThat(plan.collect(AbstractNestedExpand.class), everyItem(instanceOf(NestedExpand.class)));
+    }
+
+    /** Each branch filters its own rows with the predicate, so each can run it as a search of its child documents. */
+    public void testPredicateAfterForkFiltersEveryBranch() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\") | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | WHERE NESTED_ANY(i.sku == \"a\") | KEEP id",
+            "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.qty > 1) AND id != \"3\" | KEEP id"
+        )) {
+            LogicalPlan plan = nestedPlan(query);
+            assertThat(query, names(plan.output()), contains("id"));
+            assertPredicateInEveryBranch(plan, 2);
+            for (LogicalPlan branch : merge(plan).children()) {
+                assertThat(query, branch.collect(Filter.class).stream().anyMatch(AbstractNestedPredicate::usedBy), is(true));
+            }
+        }
+    }
+
+    /**
+     * The filter on the merged rows moves below the LOOKUP JOIN, whose index has no collection, and then into each branch, which
+     * reads its own collection.
+     */
+    public void testPredicateAfterAMergeAndALookupJoinFiltersEveryBranch() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LOOKUP JOIN ne_lookup_note ON id"
+                + " | WHERE NESTED_ANY(items.qty > 1) | KEEP id, note",
+            "FROM ne, (FROM ne | WHERE id == \"1\") | LOOKUP JOIN ne_lookup_note ON id | WHERE NESTED_ANY(items.qty > 1) | KEEP id, note"
+        )) {
+            LogicalPlan plan = nestedPlan(query);
+            assertThat(query, names(plan.output()), contains("id", "note"));
+            assertPredicateInEveryBranch(plan, 2);
+            for (LogicalPlan branch : merge(plan).children()) {
+                assertThat(query, branch.collect(Filter.class).stream().anyMatch(AbstractNestedPredicate::usedBy), is(true));
+            }
+        }
+    }
+
+    public void testPredicateInAnEvalAfterForkMovesIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h"
+        );
+        assertThat(names(plan.output()), contains("id", "h"));
+        assertPredicateInEveryBranch(plan, 2);
+    }
+
+    /** The branches compute the predicate, and the condition over a column computed after the merge stays above it. */
+    public void testPredicateInAConditionOnAComputedColumnMovesIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL x = CONCAT(id, \"-\")"
+                + " | WHERE NESTED_ANY(items.sku == \"a\") OR x == \"3-\" | KEEP id"
+        );
+        assertThat(names(plan.output()), contains("id"));
+        assertPredicateInEveryBranch(plan, 2);
+    }
+
+    /** A branch without the collection has no objects, so the predicate is false for each of its rows. */
+    public void testPredicateAfterAMergeWithABranchWithoutTheCollection() {
+        LogicalPlan plan = nestedPlan("FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id");
+        assertThat(names(plan.output()), contains("id"));
+        assertThat(predicates(plan), hasSize(1));
+        assertThat(predicates(plan), everyItem(instanceOf(NestedPredicate.class)));
+    }
+
+    /** A branch whose objects lack the searched child has no object that matches the search. */
+    public void testFullTextSearchAfterAMergeWithABranchWithoutTheChild() {
+        for (String query : List.of(
+            "FROM ne_text, (FROM ne) | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | KEEP id",
+            "FROM ne_text, (FROM ne) | EVAL h = NESTED_ANY(MATCH_PHRASE(items.note, \"a b\")) | KEEP id, h"
+        )) {
+            List<LogicalPlan> branches = merge(nestedPlan(query)).children();
+            assertThat(query, branches, hasSize(2));
+            assertThat(query, predicates(branches.get(0)).getFirst().body(), instanceOf(FullTextFunction.class));
+            assertThat(query, predicates(branches.get(1)), hasSize(1));
+            assertThat(query, as(predicates(branches.get(1)).getFirst().body(), Literal.class).value(), is(false));
+        }
+    }
+
+    /**
+     * A predicate after a command that keeps each row tied to its document, but selects or repeats rows, is computed in each branch
+     * as a column. A condition on it stays above that command.
+     */
+    public void testPredicateAfterAMergeAndARowSelectingCommandIsComputedInEveryBranch() {
+        for (String query : List.of(
+            "FROM ne, (FROM ne) | SORT id | LIMIT 10 | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | WHERE NOT NESTED_ANY(items.qty > 1) | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | MV_EXPAND id | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
+        )) {
+            LogicalPlan plan = nestedPlan(query);
+            assertPredicateInEveryBranch(plan, 2);
+            for (LogicalPlan branch : merge(plan).children()) {
+                assertThat(query, branch.collect(Filter.class).stream().noneMatch(AbstractNestedPredicate::usedBy), is(true));
+            }
+        }
+    }
+
+    /** An expansion repeats the rows, so it cannot move below a LIMIT of the merged rows. */
+    public void testExpansionAfterAMergeAndALimitIsRefused() {
+        Map<String, String> queries = Map.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "NESTED_EXPAND reads each row's nested documents, so it cannot follow [LIMIT 10]",
+            "FROM ne, (FROM ne) | SORT id | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "NESTED_EXPAND reads each row's nested documents, so it cannot follow [SORT id | LIMIT 10]"
+        );
+        for (Map.Entry<String, String> query : queries.entrySet()) {
+            LogicalPlan analyzed = analyze(query.getKey());
+            VerificationException e = expectThrows(VerificationException.class, () -> optimize(analyzed));
+            assertThat(query.getKey(), e.getMessage(), containsString(query.getValue()));
+            assertThat(query.getKey(), e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));
@@ -524,6 +683,39 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private static AbstractNestedExpand expand(LogicalPlan plan) {
         return plan.collect(AbstractNestedExpand.class).getFirst();
+    }
+
+    private static MergePlan merge(LogicalPlan plan) {
+        List<MergePlan> merges = plan.collect(MergePlan.class);
+        assertThat(plan.toString(), merges, hasSize(1));
+        return merges.getFirst();
+    }
+
+    /** Each branch of the one merge of {@code plan} expands its own rows, and nothing above the merge expands. */
+    private static void assertExpandedInEveryBranch(LogicalPlan plan, int branches) {
+        MergePlan merge = merge(plan);
+        assertThat(merge.children(), hasSize(branches));
+        for (LogicalPlan branch : merge.children()) {
+            assertThat(branch.toString(), branch.collect(NestedExpand.class), hasSize(1));
+        }
+        assertThat(plan.toString(), plan.collect(AbstractNestedExpand.class), hasSize(branches));
+    }
+
+    /** Each branch of the one merge of {@code plan} reads its own rows' nested documents, and nothing above the merge does. */
+    private static void assertPredicateInEveryBranch(LogicalPlan plan, int branches) {
+        MergePlan merge = merge(plan);
+        assertThat(merge.children(), hasSize(branches));
+        for (LogicalPlan branch : merge.children()) {
+            assertThat(branch.toString(), predicates(branch), hasSize(1));
+        }
+        assertThat(plan.toString(), predicates(plan), hasSize(branches));
+        assertThat(predicates(plan), everyItem(instanceOf(NestedPredicate.class)));
+    }
+
+    private static List<AbstractNestedPredicate> predicates(LogicalPlan plan) {
+        List<AbstractNestedPredicate> found = new ArrayList<>();
+        plan.forEachExpressionDown(AbstractNestedPredicate.class, found::add);
+        return found;
     }
 
     private static ExternalRelation relation(LogicalPlan plan) {

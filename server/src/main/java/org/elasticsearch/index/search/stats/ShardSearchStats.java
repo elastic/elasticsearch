@@ -427,9 +427,9 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
-     * Notes the bytes of the segments of {@code reader} in each window, unless they were noted less than
+     * Notes the bytes of the segments of {@code reader} in each window, unless they were noted for the same reader less than
      * {@link #WINDOWS_MAX_AGE_NANOS} ago, since a segment changes window as it ages. The load that no segment accounts for is split
-     * by them.
+     * by them, so a search of the current reader should note it.
      */
     public void observeReader(IndexReader reader) {
         if (windows != null) {
@@ -463,7 +463,7 @@ public final class ShardSearchStats implements SearchOperationListener {
     /**
      * The bytes of the segments of a reader in each window, as of {@code notedAtNanos}.
      */
-    private record SegmentWindows(long notedAtNanos, long[] bytes) {}
+    private record SegmentWindows(Object readerKey, long notedAtNanos, long[] bytes) {}
 
     /**
      * The load, CPU and waiting rates of each window of a shard.
@@ -497,15 +497,18 @@ public final class ShardSearchStats implements SearchOperationListener {
         }
 
         void observe(IndexReader reader, long nowInNanos) {
+            // wrapped readers share the cache key of the reader they wrap, so the windows are noted once per refresh
+            IndexReader.CacheHelper cacheHelper = reader.getReaderCacheHelper();
+            Object readerKey = cacheHelper == null ? reader : cacheHelper.getKey();
             SegmentWindows noted = segmentWindows;
-            if (noted != null && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS) {
+            if (noted != null && noted.readerKey == readerKey && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS) {
                 return;
             }
             long[] bytes = new long[load.length];
             for (LeafReaderContext leaf : reader.leaves()) {
                 bytes[windowOf(leaf)] += sizeInBytes(leaf);
             }
-            segmentWindows = new SegmentWindows(nowInNanos, bytes);
+            segmentWindows = new SegmentWindows(readerKey, nowInNanos, bytes);
         }
 
         /**

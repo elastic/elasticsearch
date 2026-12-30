@@ -165,7 +165,7 @@ public class ShardSearchStatsTests extends ESTestCase {
     }
 
     /**
-     * The bytes of each window are noted once, until they get old, since segments age.
+     * The bytes of each window are noted once for a reader, until they get old, since segments age.
      */
     public void testTheWindowsAreNotedOnceUntilTheyGetOld() throws IOException {
         try (Directory dir = newDirectory()) {
@@ -179,6 +179,11 @@ public class ShardSearchStatsTests extends ESTestCase {
                 assertThat(lookups.get(), equalTo(2));
                 stats.observeReader(reader, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS);
                 assertThat(lookups.get(), equalTo(4));
+            }
+            segments(dir, new int[][] { { 1, 2 } });
+            try (DirectoryReader refreshed = DirectoryReader.open(dir)) {
+                stats.observeReader(refreshed, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS);
+                assertThat(lookups.get(), equalTo(7));
             }
         }
     }

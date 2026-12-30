@@ -762,6 +762,50 @@ public class FramedRunTests extends ComputeTestCase {
         await(scope::close);
     }
 
+    /**
+     * Past its allowance a run's index is a charge like any other: with the breaker at its limit the record whose entry
+     * needs the growth fails with the breaker's exception and the writer gives everything back, and with room the run
+     * grows on and seals.
+     */
+    public void testPastItsAllowanceARunsIndexIsChargedWithACheck() {
+        long limit = ByteSizeValue.ofKb(between(128, 512)).getBytes();
+        breaker = blockFactory(ByteSizeValue.ofBytes(limit)).breaker();
+        SpillScope scope = store.newScope("q", breaker);
+        // the index starts with 64 slots and doubles: the growth that reaches the allowance is the last without a check
+        int allowance = 64 << between(0, 3);
+        var options = new FramedRunWriter.Options(FramedRunLayout.KIND_PAGE, chunkSize, depth, FramedRunMaxima.DEFAULT, allowance);
+        FramedRunWriter writer = this.<FramedRunWriter>await(l -> FramedRunWriter.create(scope, "run", breaker, codec(), options, l));
+        long ownerState = limit - breaker.getUsed();
+        breaker.addEstimateBytesAndMaybeBreak(ownerState, "the owner's state");
+        for (int i = 0; i < allowance; i++) {
+            append(writer, 0, randomRecord(chunkSize));
+        }
+        // until it has delivered an append's completion the store accounts the chunk, which the exact figure excludes
+        awaitStoreIdle();
+        long unchecked = (allowance - 64L) * FramedRunLayout.INDEX_ENTRY_BYTES;
+        assertThat("within the allowance the index is counted on top of the limit", breaker.getUsed(), equalTo(limit + unchecked));
+
+        byte[] next = randomRecord(chunkSize);
+        if (randomBoolean()) {
+            Throwable e = this.<Long>awaitFailure(l -> writer.append(0, out -> out.writeBytes(next, 0, next.length), null, l));
+            assertThat(e, instanceOf(CircuitBreakingException.class));
+            assertThat(this.<FramedRun>awaitFailure(writer::finish), instanceOf(IllegalStateException.class));
+            await(writer::abort);
+            awaitStoreIdle();
+            assertThat("the buffers and the index went back", breaker.getUsed(), equalTo(ownerState));
+            breaker.addWithoutBreaking(-ownerState);
+        } else {
+            breaker.addWithoutBreaking(-ownerState);
+            append(writer, 0, next);
+            assertThat(writer.indexBytesRetained(), equalTo(2L * allowance * FramedRunLayout.INDEX_ENTRY_BYTES));
+            FramedRun run = await(writer::finish);
+            assertThat(run.records(), equalTo(allowance + 1L));
+            awaitStoreIdle();
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+        await(scope::close);
+    }
+
     public void testAPageIsHeldUntilItsBytesAreInTheStream() {
         MemorySpillStore deferred = replaceStore(MemorySpillStore.Completion.DEFERRED);
         chunkSize = between(1, 64);

@@ -46,14 +46,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * acquires lazily: a writer that exists never allocates under pressure. That charge is the one this writer makes with a
  * check, since the creation is the last point where a refusal costs nothing.
  * <p>
- * The index of an open run is counted but never refused: its growth while records are appended and its encoded copy at
- * the finish are charged without a check. A record that is indexed has already moved more bytes out of its owner than
- * its entry takes, and the run is what frees them, so a refusal there would fail the very spill that relieves the
- * breaker, typically right after the trip that started it. What the breaker may be taken over its limit by is bounded:
- * 16 bytes per record held, up to 32 right after the arrays double, plus 16 per record and per partition for the copy
- * at the finish, all of it returned at the seal or when the writer fails. The maxima cap the records of one run, and so
- * its index; they do not make it small. An owner whose records are not much larger than their entries has to coalesce
- * them or roll its runs.
+ * The index of an open run is counted but not refused up to an allowance, {@link Options#uncheckedIndexEntries}: its
+ * growth while records are appended and its encoded copy at the finish are charged without a check. A record that is
+ * indexed has already moved more bytes out of its owner than its entry takes, and the run is what frees them, so a
+ * refusal there would fail the very spill that relieves the breaker, typically right after the trip that started it.
+ * What the breaker may be taken over its limit by is the allowance: 16 bytes per record the arrays have room for, 16 MiB
+ * by default, plus as much and 16 bytes per partition for the copy at the finish, all of it returned at the seal or when
+ * the writer fails. Past the allowance the index is a charge like any other, growth and copy alike, and a refusal fails
+ * the run with the breaker's exception: a run that long was not started by the trip it would be refused after. An owner
+ * that must not be refused rolls its runs within the allowance; one whose records are not much larger than their
+ * entries coalesces them.
  * <p>
  * A failure, a cancellation or an oversized record poisons the writer: every later append and the finish fail, the
  * backend writer is aborted and the buffers and the index charge go back.
@@ -64,8 +66,13 @@ public final class FramedRunWriter {
      * @param kind one of the layout's kinds
      * @param chunkSize payload bytes per chunk
      * @param depth chunk buffers charged up front; the serialized bytes in flight never exceed depth times chunk size
+     * @param uncheckedIndexEntries the records whose index entries the run counts without a check; the index of a run
+     *                              that grows past them is charged with one
      */
-    public record Options(int kind, int chunkSize, int depth, FramedRunMaxima maxima) {
+    public record Options(int kind, int chunkSize, int depth, FramedRunMaxima maxima, int uncheckedIndexEntries) {
+        /** The allowance of a run whose owner names none: 16 MiB of index. */
+        public static final int UNCHECKED_INDEX_ENTRIES = 1 << 20;
+
         public Options {
             if (chunkSize <= 0 || chunkSize > maxima.chunkBytes()) {
                 throw new IllegalArgumentException("chunk size [" + chunkSize + "] outside (0, " + maxima.chunkBytes() + "]");
@@ -73,6 +80,13 @@ public final class FramedRunWriter {
             if (depth <= 0) {
                 throw new IllegalArgumentException("depth [" + depth + "] must be positive");
             }
+            if (uncheckedIndexEntries < 0) {
+                throw new IllegalArgumentException("unchecked index entries [" + uncheckedIndexEntries + "] must not be negative");
+            }
+        }
+
+        public Options(int kind, int chunkSize, int depth, FramedRunMaxima maxima) {
+            this(kind, chunkSize, depth, maxima, UNCHECKED_INDEX_ENTRIES);
         }
     }
 
@@ -393,8 +407,12 @@ public final class FramedRunWriter {
                 if (released.get()) {
                     throw failedEarlier(failure == null ? new IllegalStateException("released") : failure);
                 }
-                // counted, not refused: the record this entry is for has left its owner, see the class comment
-                breaker.addWithoutBreaking(add);
+                if (grown <= options.uncheckedIndexEntries()) {
+                    // counted, not refused: the record this entry is for has left its owner, see the class comment
+                    breaker.addWithoutBreaking(add);
+                } else {
+                    breaker.addEstimateBytesAndMaybeBreak(add, "spill run index");
+                }
                 indexCharged += add;
             }
             offsets = Arrays.copyOf(offsets, grown);
@@ -419,8 +437,12 @@ public final class FramedRunWriter {
                     + FramedRunLayout.INDEX_CRC_BYTES
             );
             // the encoded index is one array; charged before it exists, returned once it has been appended. Without a
-            // check, like the index's growth: a run whose records are all in the stream is not refused its seal
-            breaker.addWithoutBreaking(indexBytes);
+            // check within the allowance, like the index's growth: such a run is not refused its seal
+            if (records <= options.uncheckedIndexEntries()) {
+                breaker.addWithoutBreaking(indexBytes);
+            } else {
+                breaker.addEstimateBytesAndMaybeBreak(indexBytes, "spill run index encoding");
+            }
             try {
                 out.appendRaw(encodeIndex(partitionCount, indexBytes));
             } finally {

@@ -43,6 +43,13 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         SimdVecLibraryTests.setup();
     }
 
+    public void testInt7DotProductMaxValues() {
+        assumeTrue(notSupportedMsg(), supported());
+        assumeTrue("dot product only", function == SimdVecLibrary.SimilarityFunction.DOT_PRODUCT);
+        var vector = arena.allocate(size).fill(MAX_INT7_VALUE);
+        assertEquals(size * MAX_INT7_VALUE * MAX_INT7_VALUE, similarity(vector, vector, size));
+    }
+
     public void testInt7BinaryVectors() {
         assumeTrue(notSupportedMsg(), supported());
         final int dims = size;

@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.core.security.authz.support;
 
 import org.apache.lucene.search.join.ScoreMode;
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
@@ -27,11 +28,14 @@ import org.elasticsearch.join.query.HasParentQueryBuilder;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
 
 import java.io.IOException;
 import java.util.List;
 
+import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
 public class DLSRoleQueryValidatorTests extends ESTestCase {
@@ -123,6 +127,47 @@ public class DLSRoleQueryValidatorTests extends ESTestCase {
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(nested), XCONTENT_REGISTRY)
         );
         assertThat(e.getCause().getMessage(), equalTo("bitmap_terms query with lookup isn't supported as part of a role query"));
+    }
+
+    public void testTemplateQueryWithKibanaPrincipalIsRejectedInRoleDefinition() {
+        final String source = randomFrom(
+            "{\"term\":{\"principal_id\":\"{{_kibana_principal.id}}\"}}",
+            "{{#_kibana_principal.known}}{\"match_all\":{}}{{/_kibana_principal.known}}"
+        );
+        final RoleDescriptor.IndicesPrivileges[] privileges = new RoleDescriptor.IndicesPrivileges[] {
+            indicesPrivileges("{\"match_all\":{}}"),
+            indicesPrivileges(templateQuery(source)) };
+
+        final ElasticsearchParseException e = expectThrows(
+            ElasticsearchParseException.class,
+            () -> DLSRoleQueryValidator.validateQueryField(privileges, XCONTENT_REGISTRY)
+        );
+
+        assertThat(
+            e.getMessage(),
+            equalTo("failed to parse field 'query' for indices [principal-docs] at index privilege [1] of role descriptor")
+        );
+        assertThat(e.getCause(), instanceOf(IllegalArgumentException.class));
+        assertThat(e.getCause().getMessage(), equalTo("[_kibana_principal] is not supported in a role query"));
+    }
+
+    public void testTemplateQueryWithoutKibanaPrincipalIsAcceptedInRoleDefinition() {
+        final RoleDescriptor.IndicesPrivileges[] privileges = new RoleDescriptor.IndicesPrivileges[] {
+            indicesPrivileges(templateQuery("{\"term\":{\"field\":\"{{_user.username}}\"}}")) };
+
+        DLSRoleQueryValidator.validateQueryField(privileges, XCONTENT_REGISTRY);
+    }
+
+    private static RoleDescriptor.IndicesPrivileges indicesPrivileges(String query) {
+        return RoleDescriptor.IndicesPrivileges.builder().indices("principal-docs").privileges("read").query(query).build();
+    }
+
+    private static String templateQuery(String source) {
+        try {
+            return Strings.toString(jsonBuilder().startObject().startObject("template").field("source", source).endObject().endObject());
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
     }
 
     public void testHasStoredScript() throws IOException {

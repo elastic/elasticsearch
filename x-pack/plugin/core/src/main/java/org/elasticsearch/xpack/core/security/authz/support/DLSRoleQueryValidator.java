@@ -54,6 +54,15 @@ public final class DLSRoleQueryValidator {
                 try {
                     if (query != null) {
                         if (isTemplateQuery(query, xContentRegistry)) {
+                            // The DLS principal variable is reserved for queries that are granted implicitly, so that a role
+                            // definition cannot depend on it.
+                            if (query.utf8ToString().contains(SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE)) {
+                                throw new IllegalArgumentException(
+                                    "["
+                                        + SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE
+                                        + "] is not supported in a role query"
+                                );
+                            }
                             // skip template query, this requires runtime information like 'User' information.
                             continue;
                         }

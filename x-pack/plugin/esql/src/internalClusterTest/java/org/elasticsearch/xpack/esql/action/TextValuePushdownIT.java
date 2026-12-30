@@ -85,6 +85,7 @@ public class TextValuePushdownIT extends AbstractEsqlIntegTestCase {
         assertSame("WHERE body LIKE \"*quick*\"");
         assertSame("WHERE body LIKE \"quick\"");
         assertSame("WHERE body RLIKE \"the quick.*\"");
+        assertSame("WHERE body RLIKE \"~(quick)\"");
         assertSame("WHERE starts_with(body, \"the\")");
         assertSame("WHERE ends_with(body, \"fox\")");
         assertSame("WHERE contains(body, \"brown\")");
@@ -113,6 +114,7 @@ public class TextValuePushdownIT extends AbstractEsqlIntegTestCase {
         for (String tail : List.of(
             "WHERE body LIKE \"the quick*\"",
             "WHERE body RLIKE \"the quick.*\"",
+            "WHERE body RLIKE \"~(quick)\"",
             "WHERE body == \"quick\"",
             "WHERE body IN (\"quick\", \"the quick brown fox\")",
             "WHERE body > \"q\"",

@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -37,6 +40,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -613,24 +617,36 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
         assertThat(expected, equalTo(List.of(List.of(2L, 2L))));
 
-        // Phase 1 stays bounded to partition_sample_size=1 for Hive-only auto (no template), rejecting the
-        // cached UNBOUNDED p:keyword listing: samples p=1 (integer), reads p=us as null, and Phase 2 serves
-        // the cached entries via warmPager (0 backend listObjectsPage calls).
+        // EAGER_STATS lists fully on Hive while keeping the sample-inferred partition schema (p: INTEGER),
+        // so p=us reads null and STATS matches WHERE TRUE | STATS under paged reducers (1, 2).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> inferredWhereTrue;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + inferredDs + " | WHERE TRUE | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            inferredWhereTrue = getValuesList(response);
+        }
+        assertThat(inferredWhereTrue, equalTo(List.of(List.of(1L, 2L))));
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         try (
             EsqlQueryResponse response = query(coordinator, "FROM " + inferredDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
         ) {
-            assertThat(getValuesList(response), equalTo(List.of(List.of(1L, 2L))));
+            assertThat(getValuesList(response), equalTo(inferredWhereTrue));
         }
         assertThat(
-            "warm Phase 2 serves the cached entries via warmPager without backend listObjectsPage calls",
+            "inferred partition column lists fully in Phase 1 using the cached listing",
             CountingStorageProvider.listingPages(),
             equalTo(0L)
         );
         awaitRequestBreakerZero(coordinator);
 
-        // Uniform declared partition_types also keeps Phase 1 bounded and pages Phase 2 (cold cache key).
+        // Uniform declared partition_types also lists fully in Phase 1 for EAGER_STATS.
         Path p3 = root.resolve("p=3");
         Files.createDirectories(p3);
         Files.writeString(p3.resolve("c.csv"), "id,v\n3,c\n", StandardCharsets.UTF_8);
@@ -647,15 +663,14 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(response), equalTo(List.of(List.of(3L, 3L))));
         }
         assertThat(
-            "uniform declared partition_types keeps Phase 1 bounded and pages Phase 2",
+            "uniform declared partition_types lists fully in Phase 1 for EAGER_STATS",
             CountingStorageProvider.listingPages(),
-            greaterThan(0L)
+            equalTo(0L)
         );
         awaitRequestBreakerZero(coordinator);
 
-        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword keep Phase 1 bounded:
-        // eager drops p and reads physical column p (2, 2); paged samples p=1, rejects the warm schema mismatch,
-        // and reads missing q=us as null (1, 2) via warmPager (0 backend listObjectsPage calls).
+        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword: eager drops p and
+        // reads physical column p (2, 2); paged EAGER_STATS keeps p from the sample and matches WHERE TRUE (1, 2).
         Path mismatchRoot = createTempDir();
         Path mp = mismatchRoot.resolve("p=1");
         Path mq = mismatchRoot.resolve("q=us");
@@ -676,19 +691,209 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             mismatchExpected = getValuesList(response);
         }
         assertThat(mismatchExpected, equalTo(List.of(List.of(2L, 2L))));
+        List<List<Object>> mismatchWhereTrue;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + mismatchDs + " | WHERE TRUE | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            mismatchWhereTrue = getValuesList(response);
+        }
+        assertThat(mismatchWhereTrue, equalTo(List.of(List.of(1L, 2L))));
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         try (
             EsqlQueryResponse response = query(coordinator, "FROM " + mismatchDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
         ) {
-            assertThat(getValuesList(response), equalTo(List.of(List.of(1L, 2L))));
+            assertThat(getValuesList(response), equalTo(mismatchWhereTrue));
         }
-        assertThat(
-            "warm Phase 2 serves the cached entries via warmPager without backend listObjectsPage calls",
-            CountingStorageProvider.listingPages(),
-            equalTo(0L)
+        assertThat("mismatched partition keys list fully in Phase 1 for EAGER_STATS", CountingStorageProvider.listingPages(), equalTo(0L));
+        awaitRequestBreakerZero(coordinator);
+
+        // Exact bpintea repro: inferred mismatched keys (p=1 vs q=us, no physical p) with partition_sample_size=1.
+        // STATS COUNT(p) must resolve p from the sample and match WHERE TRUE | STATS COUNT(p) both cold and warm.
+        Path keyMismatchRoot = createTempDir();
+        Path kp = keyMismatchRoot.resolve("p=1");
+        Path kq = keyMismatchRoot.resolve("q=us");
+        Files.createDirectories(kp);
+        Files.createDirectories(kq);
+        Files.writeString(kp.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(kq.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String keyMismatchGlob = CountingStorageProvider.location(keyMismatchRoot) + "/*/*.csv";
+        String keyMismatchDs = registerDataset(
+            "key_mismatch_part_stats",
+            keyMismatchGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        // Cold EAGER_STATS (no prior cache entry for this dataset)
+        List<List<Object>> coldKeyMismatch;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + keyMismatchDs + " | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            coldKeyMismatch = getValuesList(response);
+        }
+        List<List<Object>> keyMismatchWhereTrue;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + keyMismatchDs + " | WHERE TRUE | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            keyMismatchWhereTrue = getValuesList(response);
+        }
+        assertThat(keyMismatchWhereTrue, equalTo(List.of(List.of(1L, 2L))));
+        assertThat(coldKeyMismatch, equalTo(keyMismatchWhereTrue));
+        // Warm EAGER_STATS (cached unbounded listing present)
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + keyMismatchDs + " | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            assertThat(getValuesList(response), equalTo(keyMismatchWhereTrue));
+        }
+        assertThat("key-mismatch EAGER_STATS lists fully in Phase 1", CountingStorageProvider.listingPages(), equalTo(0L));
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    /**
+     * Eager Hive sample overlay must surface the same missing-key and type-mismatch warnings as
+     * {@code WHERE TRUE} on both cold and warm runs, including when Phase 2 is completely skipped
+     * by metadata folding.
+     */
+    public void testHiveSampleOverlayEmitsWarningsColdWarmAndMetadataFolded() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. Missing-key CSV (p=1 vs q=us, partition_sample_size=1): cold and warm EAGER_STATS warn.
+        Path keyRoot = createTempDir();
+        Path kp = keyRoot.resolve("p=1");
+        Path kq = keyRoot.resolve("q=us");
+        Files.createDirectories(kp);
+        Files.createDirectories(kq);
+        Files.writeString(kp.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(kq.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String keyDs = registerDataset(
+            "overlay_warn_key_csv",
+            CountingStorageProvider.location(keyRoot) + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        QueryWarningResult coldKey = queryWithWarnings(
+            coordinator,
+            "FROM " + keyDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(coldKey.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "cold missing-key EAGER_STATS must warn: " + coldKey.warnings(),
+            coldKey.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+        QueryWarningResult warmKey = queryWithWarnings(
+            coordinator,
+            "FROM " + keyDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(warmKey.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "warm missing-key EAGER_STATS must warn: " + warmKey.warnings(),
+            warmKey.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+
+        // 2. Type-mismatch CSV (p=1 vs p=us, partition_sample_size=1): cold and warm EAGER_STATS warn.
+        Path typeRoot = createTempDir();
+        Path tp1 = typeRoot.resolve("p=1");
+        Path tpus = typeRoot.resolve("p=us");
+        Files.createDirectories(tp1);
+        Files.createDirectories(tpus);
+        Files.writeString(tp1.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(tpus.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String typeDs = registerDataset(
+            "overlay_warn_type_csv",
+            CountingStorageProvider.location(typeRoot) + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        QueryWarningResult coldType = queryWithWarnings(
+            coordinator,
+            "FROM " + typeDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(coldType.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "cold type-mismatch EAGER_STATS must warn: " + coldType.warnings(),
+            coldType.warnings()
+                .stream()
+                .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+        );
+        QueryWarningResult warmType = queryWithWarnings(
+            coordinator,
+            "FROM " + typeDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(warmType.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "warm type-mismatch EAGER_STATS must warn: " + warmType.warnings(),
+            warmType.warnings()
+                .stream()
+                .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+        );
+
+        // 3. Fully metadata-folded Parquet query (zero splits scanned, Phase 2 skipped completely).
+        Path foldRoot = createTempDir();
+        Path fp1 = foldRoot.resolve("p=1");
+        Path fq = foldRoot.resolve("q=us");
+        Files.createDirectories(fp1);
+        Files.createDirectories(fq);
+        String pqSchema = "message test { required int64 id; }";
+        writeParquet(fp1.resolve("a.parquet"), pqSchema, 2, 16 * 1024, (g, r) -> g.add("id", (long) r));
+        writeParquet(fq.resolve("b.parquet"), pqSchema, 3, 16 * 1024, (g, r) -> g.add("id", (long) r + 10));
+        String foldDs = registerDataset(
+            "overlay_warn_folded_pq",
+            CountingStorageProvider.location(foldRoot) + "/*/*.parquet",
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        QueryWarningResult coldFold = queryWithWarnings(coordinator, "FROM " + foldDs + " | STATS c = COUNT(*)", pagedReducers());
+        assertThat(coldFold.values(), equalTo(List.of(List.of(5L))));
+        assertThat("cold COUNT(*) on Parquet must fold completely without scanning splits", coldFold.profile().splitsScanned(), equalTo(0));
+        assertTrue(
+            "cold metadata-folded query must warn on missing partition key: " + coldFold.warnings(),
+            coldFold.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+        QueryWarningResult warmFold = queryWithWarnings(coordinator, "FROM " + foldDs + " | STATS c = COUNT(*)", pagedReducers());
+        assertThat(warmFold.values(), equalTo(List.of(List.of(5L))));
+        assertThat("warm COUNT(*) on Parquet must fold completely without scanning splits", warmFold.profile().splitsScanned(), equalTo(0));
+        assertTrue(
+            "warm metadata-folded query must warn on missing partition key: " + warmFold.warnings(),
+            warmFold.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
         );
         awaitRequestBreakerZero(coordinator);
+    }
+
+    private record QueryWarningResult(List<List<Object>> values, List<String> warnings, EsqlQueryProfile profile) {}
+
+    private QueryWarningResult queryWithWarnings(String coordinator, String esql, QueryPragmas pragmas) throws Exception {
+        EsqlQueryRequest request = syncEsqlQueryRequest(esql).pragmas(pragmas).acceptedPragmaRisks(true).profile(true);
+        ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator).getThreadPool().getThreadContext();
+        PlainActionFuture<QueryWarningResult> future = new PlainActionFuture<>();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            client(coordinator).execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
+                List<String> warnings = threadContext.getResponseHeaders()
+                    .getOrDefault("Warning", List.of())
+                    .stream()
+                    .map(w -> HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(w, false)))
+                    .toList();
+                future.onResponse(new QueryWarningResult(getValuesList(response), warnings, response.getExecutionInfo().queryProfile()));
+            }, future::onFailure));
+        }
+        return future.actionGet();
     }
 
     public void testExactSampleSizeEqualityWhenEofKnownKeepsCompleteListingShortcut() throws Exception {
@@ -1851,6 +2056,162 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             CountingStorageProvider.listingPages(),
             equalTo(0L)
         );
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    /**
+     * Regression test for the ethereum P-FS0/P-FS3 shape: 48 Hive day folders holding one Parquet file each
+     * must gather footers concurrently in Phase 1 (default pragmas), stay on the eager/cached-aggregate path,
+     * and never read data pages.
+     */
+    public void testParquetFooterStatsOverOneFilePerHiveFolderReadConcurrently() throws Exception {
+        final int folders = 48;
+        final int rowsPerFile = 2000;
+        Path root = createTempDir();
+        List<Path> files = new ArrayList<>(folders);
+        LocalDate start = LocalDate.of(2020, 1, 1);
+        for (int i = 0; i < folders; i++) {
+            int fileIdx = i;
+            Path folder = root.resolve("date=" + start.plusDays(i));
+            Files.createDirectories(folder);
+            Path file = folder.resolve("part-00000.parquet");
+            writeParquet(file, "message test { required int64 id; required binary pad (UTF8); }", rowsPerFile, 128 * 1024, (g, r) -> {
+                g.add("id", (long) fileIdx * rowsPerFile + r);
+                g.add("pad", "hive_footer_concurrency_padding_payload_for_footer_separation_" + r);
+            });
+            assertThat(Files.size(file), greaterThan(75_000L));
+            files.add(file);
+        }
+        String ds = registerDataset(
+            "pq_hive_one_file_per_folder",
+            CountingStorageProvider.location(root) + "/date=*/*.parquet",
+            Map.of("schema_resolution", "first_file_wins", "partition_detection", "hive", "partition_sample_size", 4)
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        String q = "FROM " + ds + " | STATS c = COUNT(*), mn = MIN(id), mx = MAX(id)";
+        List<List<Object>> expected = List.of(List.of((long) folders * rowsPerFile, 0L, (long) folders * rowsPerFile - 1L));
+
+        // Warm only file 0's schema so the read gate fires on the uncached parallel footer gather, not schema discovery.
+        warmSchema(coordinator, ds);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdReadsUntil(4);
+        EsqlQueryProfile coldProfile;
+        try (EsqlQueryResponse cold = queryWithProfile(coordinator, q, null)) {
+            assertThat(getValuesList(cold), equalTo(expected));
+            coldProfile = cold.getExecutionInfo().queryProfile();
+        }
+        assertThat(
+            "footer reads must execute concurrently across Hive folders",
+            CountingStorageProvider.maxConcurrentReads(),
+            greaterThanOrEqualTo(4)
+        );
+        // Split discovery is skipped when the query folds at planning time, so externalListingMode is null (not PAGED_*).
+        assertNull(coldProfile.externalListingMode());
+        assertEquals(0, coldProfile.externalListingRefillPages());
+        assertEquals(0L, CountingStorageProvider.listingPages());
+        for (Path p : files) {
+            long minPos = CountingStorageProvider.minReadPositionForPath(CountingStorageProvider.location(p));
+            assertTrue("cold footer stats must not read data pages for " + p + ": pos=" + minPos, minPos < 0L || minPos > 4096L);
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // Warm repeat must serve from cached stats/aggregate with no data-page reads and no Phase-2 split discovery.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        EsqlQueryProfile warmProfile;
+        try (EsqlQueryResponse warm = queryWithProfile(coordinator, q, null)) {
+            assertThat(getValuesList(warm), equalTo(expected));
+            warmProfile = warm.getExecutionInfo().queryProfile();
+        }
+        assertNull(warmProfile.externalListingMode());
+        assertThat(warmProfile.externalWarmAggregates(), greaterThanOrEqualTo(1));
+        assertEquals(0L, CountingStorageProvider.listingPages());
+        for (Path p : files) {
+            long minPos = CountingStorageProvider.minReadPositionForPath(CountingStorageProvider.location(p));
+            assertTrue("warm footer stats must not read data pages for " + p + ": pos=" + minPos, minPos < 0L || minPos > 4096L);
+        }
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    /**
+     * Guard test for paged Hive row queries past {@code partition_sample_size}: homogeneous partition
+     * values are derived from every file path via {@code valuedOver}, while a type mismatch past the
+     * sample reads {@code null} unless {@code partition_types} widens the column up front.
+     */
+    public void testPagedHiveRowQueryPartitionValuesPastSample() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. Homogeneous integer partitions past partition_sample_size return real values for every file.
+        Path homogeneousRoot = createTempDir();
+        for (int p = 1; p <= 6; p++) {
+            Path folder = homogeneousRoot.resolve("p=" + p);
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("part-0.csv"), "id,v\n" + p + ",row" + p + "\n", StandardCharsets.UTF_8);
+        }
+        String homogeneousDs = registerDataset(
+            "hive_rows_homogeneous_past_sample",
+            CountingStorageProvider.location(homogeneousRoot) + "/p=*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_detection", "hive", "partition_sample_size", 2)
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> homogeneousRows;
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + homogeneousDs + " | KEEP id, p | SORT id", pagedReducers())) {
+            homogeneousRows = getValuesList(response);
+        }
+        assertThat(
+            homogeneousRows,
+            equalTo(List.of(List.of(1, 1), List.of(2, 2), List.of(3, 3), List.of(4, 4), List.of(5, 5), List.of(6, 6)))
+        );
+        assertThat("homogeneous Hive row query must page Phase 2 past the sample", CountingStorageProvider.listingPages(), greaterThan(0L));
+        awaitRequestBreakerZero(coordinator);
+
+        // 2. Type mismatch past the sample (p=1 in sample, p=us later): inferred INTEGER reads p=us as null,
+        // whereas declared partition_types=p:keyword preserves both values.
+        Path mismatchRoot = createTempDir();
+        Path p1 = mismatchRoot.resolve("p=1");
+        Path pus = mismatchRoot.resolve("p=us");
+        Files.createDirectories(p1);
+        Files.createDirectories(pus);
+        Files.writeString(p1.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(pus.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String mismatchGlob = CountingStorageProvider.location(mismatchRoot) + "/p=*/*.csv";
+
+        String inferredDs = registerDataset(
+            "hive_rows_mismatch_inferred",
+            mismatchGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_detection", "hive", "partition_sample_size", 1)
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + inferredDs + " | KEEP id, p | SORT id", pagedReducers())) {
+            assertThat(getValuesList(response), equalTo(Arrays.asList(List.of(1, 1), Arrays.asList(2, null))));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        String declaredDs = registerDataset(
+            "hive_rows_mismatch_declared",
+            mismatchGlob,
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_detection",
+                "hive",
+                "partition_sample_size",
+                1,
+                "partition_types",
+                "p:keyword"
+            )
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + declaredDs + " | KEEP id, p | SORT id", pagedReducers())) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1, "1"), List.of(2, "us"))));
+        }
         awaitRequestBreakerZero(coordinator);
     }
 }

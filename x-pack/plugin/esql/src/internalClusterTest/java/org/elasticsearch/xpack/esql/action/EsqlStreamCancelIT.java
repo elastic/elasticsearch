@@ -17,6 +17,7 @@ import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.client.Cancellable;
 import org.elasticsearch.client.Request;
@@ -44,12 +45,14 @@ import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils.StreamOutcome;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.streaming.CancelStreamTaskService;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
 import org.junit.After;
 import org.junit.Before;
@@ -154,10 +157,6 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         }
         scriptWaits.drainPermits();
         terminate(executor);
-    }
-
-    private List<TaskInfo> streamTasks() {
-        return client().admin().cluster().prepareListTasks().setActions(EsqlStreamQueryAction.NAME).get().getTasks();
     }
 
     public void testTaskManagerCancelStopsTheWriter() throws Exception {
@@ -412,7 +411,35 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         }
     }
 
+    public void testCancelStreamAcknowledgesOnceTheWriterStoredTheFinalStatus() throws Exception {
+        RunningStream stream = startRunningStream(null);
+        CancelStreamTaskService service = cancelService(stream.streamId());
+        // Security is off in this cluster: no caller is authenticated, and the stream has no owner.
+        StreamSearchSecurity security = new StreamSearchSecurity(
+            new SecurityContext(Settings.EMPTY, client().threadPool().getThreadContext()),
+            client()
+        );
+        PlainActionFuture<AcknowledgedResponse> result = new PlainActionFuture<>();
+        service.cancelStream(stream.streamId(), security, result);
+        // the service reads the stored status before it cancels, and the blocked query does not look at the cancellation
+        assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
+        assertFalse("not acknowledged while the stream task runs", result.isDone());
+        scriptPermits.release(numberOfDocs());
+        assertTrue(safeGet(result).isAcknowledged());
+        assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.CANCELED));
+        assertTaskEnded(stream.task());
+        assertEndedByTheCancellation(stream.outcome(), stream.streamId());
+        // without a stream task, a cancel acknowledges the final status that is stored
+        PlainActionFuture<AcknowledgedResponse> again = new PlainActionFuture<>();
+        service.cancelStream(stream.streamId(), security, again);
+        assertTrue(safeGet(again).isAcknowledged());
+    }
+
     // ---- helpers ----
+
+    private List<TaskInfo> streamTasks() {
+        return client().admin().cluster().prepareListTasks().setActions(EsqlStreamQueryAction.NAME).get().getTasks();
+    }
 
     private static PlainActionFuture<Response> deleteAsync(RestClient restClient, StreamId streamId) {
         PlainActionFuture<Response> deleted = new PlainActionFuture<>();
@@ -494,7 +521,8 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
     }
 
     private EsqlStreamQueryRequestTask awaitBlockedStreamTask(StreamId streamId) throws Exception {
-        assertTrue("the query must reach the blocking field", scriptWaits.tryAcquire(30, TimeUnit.SECONDS));
+        // Each row signals before taking a permit. Only the first row of the second page has to wait.
+        assertTrue("the query must reach the second page", scriptWaits.tryAcquire(pageSize() + 1, 30, TimeUnit.SECONDS));
         EsqlStreamQueryRequestTask task = as(taskManagerOf(streamId).getTask(streamId.taskId().getId()), EsqlStreamQueryRequestTask.class);
         assertThat(task.streamId(), equalTo(streamId));
         return task;
@@ -517,14 +545,13 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertTaskEnded(task);
     }
 
+    private CancelStreamTaskService cancelService(StreamId streamId) {
+        return new CancelStreamTaskService(taskManagerOf(streamId), client(), internalCluster().getInstance(ProjectResolver.class));
+    }
+
     private boolean cancelWithService(RunningStream stream) throws Exception {
-        CancelStreamTaskService service = new CancelStreamTaskService(
-            taskManagerOf(stream.streamId()),
-            client(),
-            internalCluster().getInstance(ProjectResolver.class)
-        );
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service.cancel(stream.streamId(), result);
+        cancelService(stream.streamId()).cancelTask(stream.streamId(), result);
         // the service reads the stored status before it cancels, and the blocked query does not look at the cancellation
         assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
         scriptPermits.release(numberOfDocs());

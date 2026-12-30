@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -16,6 +18,8 @@ import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -25,9 +29,13 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.get.GetResult;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskAwareRequest;
@@ -37,9 +45,16 @@ import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
+import org.elasticsearch.xpack.core.security.SecurityContext;
+import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesAction;
+import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesRequest;
+import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesResponse;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
@@ -54,12 +69,19 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_PRIMARY_TERM;
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
+import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -75,6 +97,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     private MockTransportService transportService;
     private TaskManager taskManager;
     private CancelStreamTaskService service;
+    private StreamSearchSecurity security;
     /** The project each read of the stream index was made in, as the request carries it. */
     private final List<String> readInProjects = new CopyOnWriteArrayList<>();
     /** The metadata the stream index holds for every stream id, or null for none. */
@@ -98,11 +121,9 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         taskManager.setTaskCancellationService(new TaskCancellationService(transportService));
         transportService.start();
         transportService.acceptIncomingRequests();
-        service = new CancelStreamTaskService(
-            taskManager,
-            storeClient(TestProjectResolvers.DEFAULT_PROJECT_ONLY),
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
-        );
+        Client client = storeClient(TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        service = new CancelStreamTaskService(taskManager, client, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        security = new StreamSearchSecurity(new SecurityContext(Settings.EMPTY, threadPool.getThreadContext()), client);
     }
 
     @After
@@ -200,7 +221,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     public void testResponseHeadersOfTheThreadThatEndsTheTaskDoNotReachTheCaller() throws Exception {
         EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false);
         PlainActionFuture<Map<String, List<String>>> responseHeaders = new PlainActionFuture<>();
-        service.cancel(task.streamId(), responseHeaders.map(cancelled -> threadPool.getThreadContext().getResponseHeaders()));
+        service.cancelTask(task.streamId(), responseHeaders.map(cancelled -> threadPool.getThreadContext().getResponseHeaders()));
         endTaskOnAThreadWith(task, context -> context.addResponseHeader("Warning", "a warning of the POST"));
         assertThat(responseHeaders.actionGet(), equalTo(Map.of()));
     }
@@ -221,7 +242,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     public void testStoredStreamIsReadInTheProjectOfTheCaller() {
         EsqlStreamQueryRequestTask task = registerStreamTaskInProject("project-b");
-        storedStream = runningStreamWithoutTask().canceled(0, 0, 0);
+        storedStream = runningStream(task.streamId()).canceled(0, 0, 0);
         assertThat(cancelInProject("project-b", task.streamId()), is(false));
         assertThat(readInProjects, equalTo(List.of("project-b")));
         assertThat(task.isCancelled(), is(false));
@@ -240,18 +261,314 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(named.isCancelled(), is(true));
     }
 
+    // ---- stored stream eligibility, ownership and expiry ----
+
+    public void testCancelRequiresAttachedWriter() throws IOException {
+        EsqlStreamQueryRequestTask task = registerStreamTask(ownerHeaders(), false);
+        for (String user : List.of("owner", "operator")) {
+            var response = cancelAs(user, task.streamId());
+            assertFalse(task.isCancelled());
+            expectThrows(ResourceNotFoundException.class, response::actionGet);
+        }
+        assertThat(readInProjects, empty());
+        taskManager.unregister(task);
+    }
+
+    public void testOwnerCanCancelBeforeFirstWrite() throws IOException {
+        EsqlStreamQueryRequestTask task = registerWritingTask(ownerHeaders());
+        storedStream = null;
+        expectThrows(ResourceNotFoundException.class, cancelAs("other", task.streamId())::actionGet);
+        assertFalse(task.isCancelled());
+        assertThat(readInProjects, empty());
+        assertLiveCancellation("owner", task, runningStream(task.streamId(), task.originHeaders()));
+    }
+
+    public void testOperatorCanCancelExpiredLiveStream() throws IOException {
+        EsqlStreamQueryRequestTask task = registerWritingTask(ownerHeaders());
+        storedStream = runningStream(task.streamId(), task.originHeaders()).withExpiration(Instant.EPOCH);
+        assertLiveCancellation("operator", task, storedStream);
+    }
+
+    public void testCancelChecksStoredOwnerExpiryAndStatus() throws IOException {
+        StreamId id = unknownStreamId();
+        StreamMetadata running = runningStream(id, ownerHeaders());
+        StreamMetadata failed = running.failed(1, 2, 3, new IOException("query failed"));
+        storedStream = failed;
+        expectThrows(ResourceNotFoundException.class, cancelAs("other", id)::actionGet);
+        for (String user : List.of("owner", "operator")) {
+            int reads = readInProjects.size();
+            storedStream = null;
+            expectThrows(ResourceNotFoundException.class, cancelAs(user, id)::actionGet);
+            storedStream = failed.withExpiration(Instant.EPOCH);
+            expectThrows(ResourceNotFoundException.class, cancelAs(user, id)::actionGet);
+            // The writer may still be storing the final status after the task ends.
+            storedStream = running;
+            var conflict = expectThrows(ElasticsearchStatusException.class, cancelAs(user, id)::actionGet);
+            assertThat(conflict.status(), is(RestStatus.CONFLICT));
+            assertThat(conflict.getMessage(), equalTo("stream [" + id.encoded() + "] has no final status yet, try again"));
+            storedStream = failed;
+            assertThat(cancelAs(user, id).actionGet(), is(AcknowledgedResponse.TRUE));
+            assertThat("one metadata read per request", readInProjects, hasSize(reads + 4));
+        }
+    }
+
+    public void testCancelMasksStoredReadFailureOnlyWhenCheckingOwnership() throws IOException {
+        StreamId id = unknownStreamId();
+        readFailure = new IllegalStateException("stored metadata unavailable");
+        expectThrows(ResourceNotFoundException.class, cancelAs("owner", id)::actionGet);
+        assertSame(readFailure, expectThrows(IllegalStateException.class, cancelAs("operator", id)::actionGet));
+    }
+
+    public void testStoredStreamExpiresAfterItsExpirationNotAtIt() {
+        StreamId id = unknownStreamId();
+        Instant expiration = Instant.ofEpochMilli(randomLongBetween(1, Long.MAX_VALUE - 1));
+        storedStream = runningStream(id).withExpiration(expiration).failed(1, 2, 3, new IOException("query failed"));
+        AtomicLong now = new AtomicLong();
+        var resolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
+        var timedService = new CancelStreamTaskService(taskManager, storeClient(resolver), resolver, threadPool, now::get);
+        for (long notExpiredAt : List.of(0L, expiration.toEpochMilli() - 1, expiration.toEpochMilli())) {
+            now.set(notExpiredAt);
+            assertThat("at [" + notExpiredAt + "]", cancelStream(timedService, id).actionGet(), is(AcknowledgedResponse.TRUE));
+        }
+        for (long expiredAt : List.of(expiration.toEpochMilli() + 1, Long.MAX_VALUE)) {
+            now.set(expiredAt);
+            expectThrows(ResourceNotFoundException.class, cancelStream(timedService, id)::actionGet);
+        }
+    }
+
+    // ---- cancellation deadlines ----
+
+    public void testCancelDeadlineCoversTaskAndWriterTogether() {
+        assertDeadline(true);
+        assertDeadline(false);
+    }
+
+    private void assertDeadline(boolean taskEndsBeforeTimeout) {
+        DeterministicTaskQueue clock = new DeterministicTaskQueue();
+        EsqlStreamQueryRequestTask task = writingTask();
+        CancelStreamTaskService timedService = serviceWithScheduler(clock.getThreadPool());
+        PlainActionFuture<AcknowledgedResponse> response = new PlainActionFuture<>();
+        AtomicInteger completions = new AtomicInteger();
+        int reads = readInProjects.size();
+        timedService.cancelStream(task.streamId(), security, ActionListener.runBefore(response, completions::incrementAndGet));
+        assertTrue(task.isCancelled());
+        clock.runTasksUpToTimeInOrder(29_000);
+        if (taskEndsBeforeTimeout) {
+            taskManager.unregister(task);
+        }
+        assertTimesOutAtDeadline(clock, response);
+        if (taskEndsBeforeTimeout == false) {
+            taskManager.unregister(task);
+        }
+        storedStream = storedStream.canceled(1, 2, 3);
+        task.writerCompletion().onResponse(null);
+        clock.runAllTasks();
+        assertThat("no verification after timeout", readInProjects, hasSize(reads + 1));
+        assertThat(completions.get(), equalTo(1));
+        assertThat(cancelStream(timedService, task.streamId()).actionGet(), is(AcknowledgedResponse.TRUE));
+    }
+
+    public void testCancelTimesOutWaitingForWriterWhenMetadataIsFinal() {
+        DeterministicTaskQueue clock = new DeterministicTaskQueue();
+        EsqlStreamQueryRequestTask task = writingTask();
+        storedStream = storedStream.complete(false, 1, 2, 3);
+        var response = cancelStream(serviceWithScheduler(clock.getThreadPool()), task.streamId());
+        assertTimesOutAtDeadline(clock, response);
+        assertFalse(task.isCancelled());
+        taskManager.unregister(task);
+        task.writerCompletion().onResponse(null);
+        assertThat("no verification after timeout", readInProjects, hasSize(1));
+    }
+
+    public void testCancelReleasesDeadlineBeforeVerification() {
+        var clock = new DeterministicTaskQueue() {
+            Scheduler.ScheduledCancellable timer;
+
+            @Override
+            public ThreadPool getThreadPool() {
+                return new DeterministicThreadPool(Function.identity()) {
+                    @Override
+                    public ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+                        timer = super.schedule(command, delay, executor);
+                        return timer;
+                    }
+                };
+            }
+        };
+        EsqlStreamQueryRequestTask task = writingTask();
+        var response = cancelStream(serviceWithScheduler(clock.getThreadPool()), task.streamId());
+        taskManager.unregister(task);
+        assertFalse(clock.timer.isCancelled());
+        storedStream = storedStream.canceled(1, 2, 3);
+        onRead = () -> assertTrue(clock.timer.isCancelled());
+        task.writerCompletion().onResponse(null);
+        assertThat(response.actionGet(), is(AcknowledgedResponse.TRUE));
+        assertTrue(clock.timer.isCancelled());
+    }
+
+    public void testCancelDoesNotSignalIfDeadlineCannotBeScheduled() {
+        EsqlStreamQueryRequestTask task = writingTask();
+        // Reject just the scheduled timeout without shutting down the thread pool used by the task manager.
+        ThreadPool rejecting = new DeterministicTaskQueue().getThreadPool(runnable -> {
+            throw new EsRejectedExecutionException("deadline rejected");
+        });
+        var response = cancelStream(serviceWithScheduler(rejecting), task.streamId());
+        expectThrows(EsRejectedExecutionException.class, response::actionGet);
+        assertFalse(task.isCancelled());
+        taskManager.unregister(task);
+        task.writerCompletion().onResponse(null);
+    }
+
+    // ---- task and writer completion races ----
+
+    public void testConcurrentCancelsWaitForWriterEvenWhenTaskEndedDuringLookup() {
+        DeterministicTaskQueue clock = new DeterministicTaskQueue();
+        CancelStreamTaskService timedService = serviceWithScheduler(clock.getThreadPool());
+        EsqlStreamQueryRequestTask task = writingTask();
+        var first = cancelStream(timedService, task.streamId());
+        assertTrue(task.isCancelled());
+        onRead = () -> taskManager.unregister(task);
+        var second = cancelStream(timedService, task.streamId());
+        onRead = () -> {};
+        assertFalse(first.isDone());
+        assertFalse(second.isDone());
+        storedStream = storedStream.canceled(1, 2, 3);
+        task.writerCompletion().onResponse(null);
+        assertThat(first.actionGet(), is(AcknowledgedResponse.TRUE));
+        assertThat(second.actionGet(), is(AcknowledgedResponse.TRUE));
+        clock.runAllTasks();
+        assertThat(readInProjects, hasSize(4));
+    }
+
+    public void testNaturalCompletionDuringLookupIsNotOverwritten() {
+        DeterministicTaskQueue clock = new DeterministicTaskQueue();
+        EsqlStreamQueryRequestTask task = writingTask();
+        onRead = () -> taskManager.unregister(task);
+        var response = cancelStream(serviceWithScheduler(clock.getThreadPool()), task.streamId());
+        onRead = () -> {};
+        assertFalse(task.isCancelled());
+        assertFalse(response.isDone());
+        storedStream = storedStream.complete(false, 1, 2, 3);
+        task.writerCompletion().onResponse(null);
+        assertThat(response.actionGet(), is(AcknowledgedResponse.TRUE));
+        assertThat(readInProjects, hasSize(2));
+        clock.runAllTasks();
+    }
+
+    public void testCancelWaitsForWriterWithoutSignallingWhenMetadataIsFinal() {
+        EsqlStreamQueryRequestTask task = writingTask();
+        storedStream = storedStream.complete(false, 1, 2, 3);
+        var response = cancelStream(service, task.streamId());
+        assertFalse(response.isDone());
+        assertFalse(task.isCancelled());
+        assertThat(readInProjects, hasSize(1));
+        task.writerCompletion().onResponse(null);
+        assertTrue(response.isDone());
+        assertThat(response.actionGet(), is(AcknowledgedResponse.TRUE));
+        assertFalse(task.isCancelled());
+        assertThat(readInProjects, hasSize(2));
+        taskManager.unregister(task);
+    }
+
+    // ---- status reads and final verification ----
+
+    public void testSynchronousStatusCheckFailureReachesListener() {
+        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false);
+        var failure = new IllegalStateException("failed to start the status check");
+        // Fail before client execution: the client itself delivers execution failures to its listener.
+        var resolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
+        var failing = new CancelStreamTaskService(taskManager, storeClient(resolver), resolver) {
+            @Override
+            void isRunning(EsqlStreamQueryRequestTask streamTask, ActionListener<Boolean> listener) {
+                throw failure;
+            }
+        };
+        PlainActionFuture<Boolean> response = new PlainActionFuture<>();
+        failing.cancelTask(task.streamId(), response);
+        assertTrue(response.isDone());
+        assertSame(failure, expectThrows(IllegalStateException.class, response::actionGet));
+        assertFalse(task.isCancelled());
+        taskManager.unregister(task);
+    }
+
+    public void testCancelPropagatesReadFailuresBeforeAndAfterSignalling() {
+        EsqlStreamQueryRequestTask task = writingTask();
+        readFailure = new IllegalStateException("preflight failed");
+        var preflight = cancelStream(service, task.streamId());
+        assertSame(readFailure, expectThrows(IllegalStateException.class, preflight::actionGet));
+        assertFalse(task.isCancelled());
+
+        readFailure = null;
+        var retry = cancelStream(service, task.streamId());
+        assertTrue(task.isCancelled());
+        taskManager.unregister(task);
+        readFailure = new IllegalStateException("verification failed");
+        task.writerCompletion().onResponse(null);
+        assertSame(readFailure, expectThrows(IllegalStateException.class, retry::actionGet));
+        assertThat(readInProjects, hasSize(3));
+    }
+
+    public void testCancelRequiresStoredTerminalMetadataEvenWhenWriterFinished() {
+        for (RestStatus status : List.of(RestStatus.CONFLICT, RestStatus.NOT_FOUND)) {
+            DeterministicTaskQueue clock = new DeterministicTaskQueue();
+            EsqlStreamQueryRequestTask task = writingTask();
+            var response = cancelStream(serviceWithScheduler(clock.getThreadPool()), task.streamId());
+            taskManager.unregister(task);
+            assertFalse(response.isDone());
+            if (status == RestStatus.NOT_FOUND) {
+                storedStream = null;
+            }
+            task.writerCompletion().onResponse(null);
+            if (status == RestStatus.NOT_FOUND) {
+                expectThrows(ResourceNotFoundException.class, response::actionGet);
+            } else {
+                assertThat(expectThrows(ElasticsearchStatusException.class, response::actionGet).status(), is(status));
+            }
+            clock.runAllTasks();
+        }
+    }
+
+    public void testCancelVerifiesInCallerContextEvenWhenExpiryPassesWhileWaiting() {
+        EsqlStreamQueryRequestTask task = writingTask();
+        PlainActionFuture<Map<String, List<String>>> headers = new PlainActionFuture<>();
+        ThreadContext context = threadPool.getThreadContext();
+        try (ThreadContext.StoredContext ignored = context.stashContext()) {
+            context.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, "caller");
+            service.cancelStream(task.streamId(), security, headers.map(response -> context.getResponseHeaders()));
+        }
+        taskManager.unregister(task);
+        assertFalse(headers.isDone());
+        storedStream = storedStream.withExpiration(Instant.EPOCH).canceled(1, 2, 3);
+        try (ThreadContext.StoredContext ignored = context.stashContext()) {
+            context.addResponseHeader("Warning", "writer warning");
+            task.writerCompletion().onResponse(null);
+        }
+        assertThat(headers.actionGet(), equalTo(Map.of()));
+        assertThat(readInProjects, equalTo(List.of("caller", "caller")));
+        expectThrows(ResourceNotFoundException.class, cancelStream(service, task.streamId())::actionGet);
+    }
+
     // ---- helpers ----
 
     private Client storeClient(ProjectResolver resolver) {
         return new NoOpClient(threadPool, resolver) {
             @Override
-            @SuppressWarnings("unchecked") // the response type of a get is GetResponse
+            @SuppressWarnings("unchecked") // Each branch returns the response type of the checked action.
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
                 ActionType<Response> action,
                 Request request,
                 ActionListener<Response> listener
             ) {
+                // The security plugin is absent. Supply only its privilege response; use the real authentication for ownership.
+                if (action.equals(HasPrivilegesAction.INSTANCE)) {
+                    HasPrivilegesRequest privileges = (HasPrivilegesRequest) request;
+                    assertThat(privileges.clusterPrivileges(), arrayContaining("cancel_task"));
+                    String user = privileges.username();
+                    listener.onResponse((Response) new HasPrivilegesResponse(user, user.equals("operator"), Map.of(), List.of(), Map.of()));
+                    return;
+                }
                 assertThat(action, equalTo(TransportGetAction.TYPE));
+                assertEquals(ESQL_ORIGIN, threadPool.getThreadContext().getTransient(ThreadContext.ACTION_ORIGIN_TRANSIENT_NAME));
                 readInProjects.add(String.valueOf(threadPool.getThreadContext().getHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER)));
                 onRead.run();
                 if (readFailure != null) {
@@ -260,6 +577,9 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
                 }
                 GetRequest get = (GetRequest) request;
                 StreamMetadata stored = storedStream;
+                if (stored != null) {
+                    assertThat(get.id(), equalTo(stored.streamId()));
+                }
                 final GetResult result;
                 try {
                     result = stored == null
@@ -285,7 +605,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     private boolean cancel(StreamId streamId) {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service.cancel(streamId, result);
+        service.cancelTask(streamId, result);
         return result.actionGet();
     }
 
@@ -294,14 +614,21 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     }
 
     private static StreamMetadata runningStreamWithoutTask() {
-        StreamId streamId = unknownStreamId();
+        return runningStream(unknownStreamId());
+    }
+
+    private static StreamMetadata runningStream(StreamId streamId) {
+        return runningStream(streamId, Map.of());
+    }
+
+    private static StreamMetadata runningStream(StreamId streamId, Map<String, String> headers) {
         return StreamMetadata.started(
             streamId.encoded(),
             streamId.taskId(),
             Instant.now().plusSeconds(3600),
             ZoneOffset.UTC,
             List.of(new ColumnInfoImpl("a", "integer", null)),
-            Map.of(),
+            headers,
             List.of()
         );
     }
@@ -370,7 +697,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     private void assertCancelWaitsForTheTaskToEnd(EsqlStreamQueryRequestTask task) throws Exception {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service.cancel(task.streamId(), result);
+        service.cancelTask(task.streamId(), result);
         assertBusy(() -> assertThat(task.isCancelled(), is(true)));
         assertThat(result.isDone(), is(false));
         taskManager.unregister(task);
@@ -400,7 +727,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
             if (project != null) {
                 threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, project);
             }
-            multiProject.cancel(streamId, result);
+            multiProject.cancelTask(streamId, result);
         }
         return result.actionGet();
     }
@@ -421,5 +748,67 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
                 return false;
             }
         };
+    }
+
+    /** The simulated clock controls only the deadline. Task cancellation still runs against the real task manager. */
+    private CancelStreamTaskService serviceWithScheduler(ThreadPool scheduler) {
+        var resolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
+        return new CancelStreamTaskService(taskManager, storeClient(resolver), resolver, scheduler, System::currentTimeMillis);
+    }
+
+    private static Authentication authentication(String user) {
+        return Authentication.newRealmAuthentication(new User(user, "role"), new Authentication.RealmRef("realm", "file", "node"));
+    }
+
+    private static Map<String, String> ownerHeaders() throws IOException {
+        ThreadContext context = new ThreadContext(Settings.EMPTY);
+        authentication("owner").writeToContext(context);
+        return context.getHeaders();
+    }
+
+    private PlainActionFuture<AcknowledgedResponse> cancelStream(CancelStreamTaskService service, StreamId id) {
+        PlainActionFuture<AcknowledgedResponse> response = new PlainActionFuture<>();
+        service.cancelStream(id, security, response);
+        return response;
+    }
+
+    private PlainActionFuture<AcknowledgedResponse> cancelAs(String user, StreamId id) throws IOException {
+        ThreadContext context = threadPool.getThreadContext();
+        try (var ignored = context.stashContext()) {
+            authentication(user).writeToContext(context);
+            return cancelStream(service, id);
+        }
+    }
+
+    private EsqlStreamQueryRequestTask registerWritingTask(Map<String, String> headers) {
+        EsqlStreamQueryRequestTask task = registerStreamTask(headers, false);
+        task.onWriterCreated(new SubscribableListener<>());
+        return task;
+    }
+
+    private EsqlStreamQueryRequestTask writingTask() {
+        EsqlStreamQueryRequestTask task = registerWritingTask(Map.of());
+        storedStream = runningStream(task.streamId());
+        return task;
+    }
+
+    private void assertLiveCancellation(String user, EsqlStreamQueryRequestTask task, StreamMetadata metadata) throws IOException {
+        var response = cancelAs(user, task.streamId());
+        assertTrue(task.isCancelled());
+        assertThat(task.getReasonCancelled(), equalTo("cancelled by user"));
+        taskManager.unregister(task);
+        assertFalse(response.isDone());
+        storedStream = metadata.canceled(1, 2, 3);
+        task.writerCompletion().onResponse(null);
+        assertThat(response.actionGet(), is(AcknowledgedResponse.TRUE));
+        assertThat(readInProjects, hasSize(2));
+    }
+
+    private static void assertTimesOutAtDeadline(DeterministicTaskQueue clock, PlainActionFuture<AcknowledgedResponse> response) {
+        clock.runTasksUpToTimeInOrder(29_999);
+        assertFalse(response.isDone());
+        clock.runTasksUpToTimeInOrder(30_000);
+        assertTrue(response.isDone());
+        assertThat(expectThrows(ElasticsearchStatusException.class, response::actionGet).status(), is(RestStatus.REQUEST_TIMEOUT));
     }
 }

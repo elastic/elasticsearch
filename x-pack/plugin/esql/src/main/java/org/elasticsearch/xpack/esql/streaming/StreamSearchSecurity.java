@@ -21,7 +21,7 @@ import java.util.function.Consumer;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 
 /**
- * Checks that the current user may read or delete a stream, the counterpart of {@code AsyncSearchSecurity}.
+ * Checks that the current user may read, cancel or delete a stream, the counterpart of {@code AsyncSearchSecurity}.
  * <p>
  * The rule is the one async results use: the stored security headers of the creator are compared with the current authentication through
  * {@link AsyncSearchSecurity#currentUserHasAccessToTaskWithHeaders}. The {@code cancel_task} lookup is the one of
@@ -57,8 +57,8 @@ public class StreamSearchSecurity {
     }
 
     /**
-     * Tells whether the current user has the {@code cancel_task} cluster privilege, which allows deleting the streams of other users, as
-     * it allows deleting their async results. A request that is not authenticated, and a lookup that fails, count as "no privilege".
+     * The {@code cancel_task} cluster privilege overrides ownership for cancellation and deletion, never for GET. An unauthenticated
+     * request or a failed lookup counts as "no privilege".
      */
     public void currentUserHasCancelTaskPrivilege(Consumer<Boolean> consumer) {
         asyncSecurity.currentUserHasCancelTaskPrivilege(consumer);
@@ -81,9 +81,8 @@ public class StreamSearchSecurity {
     }
 
     /**
-     * The check of a delete, the same as {@link #getStreamAndCheckAuthentication(String, StreamMetadata, long)} without the expiry: it
-     * only decides who may ask. The delete still finds an expired stream not stored, as the deleter checks the expiry itself. It has a
-     * name of its own so that a read does not call it by mistake.
+     * Ownership check shared by cancellation and deletion. Unlike {@link #getStreamAndCheckAuthentication}, it only decides who may ask.
+     * The caller must still check expiry before acknowledging a stored result without a live task.
      */
     public StreamMetadata getStreamForDeleteAndCheckAuthentication(String id, @Nullable StreamMetadata metadata) throws IOException {
         return checkOwner(id, metadata);

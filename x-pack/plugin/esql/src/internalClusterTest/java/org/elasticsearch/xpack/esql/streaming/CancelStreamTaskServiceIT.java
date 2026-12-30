@@ -206,13 +206,13 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
 
     private boolean cancel(Client storeClient, StreamId streamId) {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service(storeClient).cancel(streamId, result);
+        service(storeClient).cancelTask(streamId, result);
         return result.actionGet();
     }
 
     private Exception cancelFailure(Client storeClient, StreamId streamId) {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service(storeClient).cancel(streamId, result);
+        service(storeClient).cancelTask(streamId, result);
         return expectThrows(Exception.class, result::actionGet);
     }
 

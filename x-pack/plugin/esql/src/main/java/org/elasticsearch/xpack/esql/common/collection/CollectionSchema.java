@@ -8,9 +8,12 @@
 package org.elasticsearch.xpack.esql.common.collection;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -40,6 +43,28 @@ public record CollectionSchema(List<Child> children) implements ChildTypes {
 
     public static CollectionSchema of(Child... children) {
         return new CollectionSchema(List.of(children));
+    }
+
+    /**
+     * The schema of the collections of {@code column}, built from its field alone, so an index and a dataset give it the same
+     * way, whatever the column is named. A child is in the order of {@link NestedAttribute#children}, with the type of its
+     * attribute; a path that more than one field has is {@link DataType#UNSUPPORTED}. An index's nested field is sent without
+     * its children, see {@link org.elasticsearch.xpack.esql.core.type.NestedEsField}, so the coordinator builds the schema.
+     */
+    public static CollectionSchema from(NestedAttribute<?> column) {
+        List<Child> children = new ArrayList<>();
+        column.children(Source.EMPTY).forEach((path, attribute) -> {
+            if (attribute.dataType() == DataType.NESTED) {
+                NestedAttribute<?> nested = NestedAttribute.of(attribute);
+                if (nested == null) {
+                    throw new IllegalStateException("the nested child [" + path + "] of [" + column.name() + "] has no field");
+                }
+                children.add(Child.nested(path, from(nested)));
+            } else {
+                children.add(Child.of(path, attribute.dataType()));
+            }
+        });
+        return new CollectionSchema(children);
     }
 
     @Override

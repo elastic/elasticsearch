@@ -26,6 +26,7 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.get.GetRequest;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
@@ -80,11 +81,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -337,42 +340,120 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     }
 
     public void testSweepsEveryStreamWithoutMetadataAndLeavesTheOthers() {
-        int count = between(3, 8);
-        List<String> withoutMetadata = new ArrayList<>();
-        List<String> live = new ArrayList<>();
-        for (int i = 0; i < count; i++) {
-            withoutMetadata.add(streamWithoutMetadata(between(1, 3)));
-            live.add(randomBoolean() ? completedStream(between(0, 2)) : createStream(streamId(randomNonNegativeLong())).id);
-        }
-        // its first page is gone too
-        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, pageId(withoutMetadata.getFirst(), 0))
-            .setRouting(withoutMetadata.getFirst())
-            .get();
-        withoutMetadata.add(streamWithoutMetadata(1));
-        String expired = expiredStream(1);
-        List<Long> stored = live.stream().map(this::storedDocuments).toList();
-        long expectedSwept = withoutMetadata.stream().filter(id -> storedDocuments(id) > 0).count();
+        for (IntSupplier maxBuckets : everyKindOfSweep()) {
+            int count = between(3, 8);
+            List<String> withoutMetadata = new ArrayList<>();
+            List<String> live = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                withoutMetadata.add(streamWithoutMetadata(between(1, 3)));
+                live.add(randomBoolean() ? completedStream(between(0, 2)) : createStream(streamId(randomNonNegativeLong())).id);
+            }
+            // its first page is gone too
+            storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, pageId(withoutMetadata.getFirst(), 0))
+                .setRouting(withoutMetadata.getFirst())
+                .get();
+            withoutMetadata.add(streamWithoutMetadata(1));
+            String expired = expiredStream(1);
+            List<Long> stored = live.stream().map(this::storedDocuments).toList();
+            long expectedSwept = withoutMetadata.stream().filter(id -> storedDocuments(id) > 0).count();
 
-        Result result = run(
-            new ExpiredStreamReaper(
-                "the test",
-                storeClient(),
-                () -> false,
-                System::currentTimeMillis,
-                bucketsOrNone(),
-                StreamMetrics.NOOP,
-                2,
-                between(1, 3),
-                100
-            )
+            Result result = run(
+                new ExpiredStreamReaper(
+                    "the test",
+                    storeClient(),
+                    () -> false,
+                    System::currentTimeMillis,
+                    maxBuckets,
+                    StreamMetrics.NOOP,
+                    2,
+                    between(1, 3),
+                    100
+                )
+            );
+
+            assertThat(result, equalTo(new Result(1, 1, 0, 0, (int) expectedSwept)));
+            assertThat(storedDocuments(expired), equalTo(0L));
+            for (String id : withoutMetadata) {
+                assertThat(storedDocuments(id), equalTo(0L));
+            }
+            assertThat(live.stream().map(this::storedDocuments).toList(), equalTo(stored));
+        }
+    }
+
+    /** Each stream has at least as many documents as a search asks for, so a search in order sees one stream at a time. */
+    public void testSweepSkipsTheRestOfEachStream() {
+        int size = between(1, 3);
+        List<String> live = List.of(
+            completedStream(between(size, 5)),
+            completedStream(between(size, 5)),
+            completedStream(between(size, 5))
         );
+        List<Long> stored = live.stream().map(this::storedDocuments).toList();
+        for (boolean aggregate : new boolean[] { true, false }) {
+            List<String> withoutMetadata = List.of(streamWithoutMetadata(between(size, 5)), streamWithoutMetadata(between(size, 5)));
+            AtomicInteger searches = new AtomicInteger();
+            Client client = beforeEachSweep(request -> searches.incrementAndGet());
 
-        assertThat(result, equalTo(new Result(1, 1, 0, 0, (int) expectedSwept)));
-        assertThat(storedDocuments(expired), equalTo(0L));
-        for (String id : withoutMetadata) {
-            assertThat(storedDocuments(id), equalTo(0L));
+            Result result = run(
+                new ExpiredStreamReaper(
+                    "the test",
+                    client,
+                    () -> false,
+                    System::currentTimeMillis,
+                    () -> aggregate ? maxBuckets() : 0,
+                    StreamMetrics.NOOP,
+                    2,
+                    size,
+                    ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+                )
+            );
+
+            assertThat(result, equalTo(new Result(0, 0, 0, 0, 2)));
+            int streams = live.size() + withoutMetadata.size();
+            assertThat("aggregate: " + aggregate, searches.get(), equalTo(aggregate ? streams / size + 1 : streams + 1));
+            for (String id : withoutMetadata) {
+                assertThat(storedDocuments(id), equalTo(0L));
+            }
+            assertThat(live.stream().map(this::storedDocuments).toList(), equalTo(stored));
         }
-        assertThat(live.stream().map(this::storedDocuments).toList(), equalTo(stored));
+    }
+
+    public void testSweepGoesOnWithASmallerSizeAfterACircuitBreaker() {
+        // one document each, so that both kinds of search see as many streams
+        String live = completedStream(0);
+        copyMetadata(live, 300);
+        for (boolean aggregate : new boolean[] { true, false }) {
+            List<String> withoutMetadata = List.of(streamWithoutMetadata(1), streamWithoutMetadata(1), streamWithoutMetadata(1));
+            List<Integer> sizes = new CopyOnWriteArrayList<>();
+            Client client = beforeEachSweep(request -> {
+                sizes.add(sweepSize(request));
+                if (sizes.size() == 2) {
+                    throw circuitBreakerOfAShard();
+                }
+            });
+
+            Result result = run(
+                new ExpiredStreamReaper(
+                    "the test",
+                    client,
+                    () -> false,
+                    System::currentTimeMillis,
+                    () -> aggregate ? maxBuckets() : 0,
+                    StreamMetrics.NOOP,
+                    2,
+                    150,
+                    ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+                )
+            );
+
+            assertThat(result, equalTo(new Result(0, 0, 0, 0, 3)));
+            // 304 streams: 150, the breaker, 100 and the last 54
+            assertThat("aggregate: " + aggregate, sizes, equalTo(List.of(150, 150, 100, 100)));
+            for (String id : withoutMetadata) {
+                assertThat(storedDocuments(id), equalTo(0L));
+            }
+            assertThat("the metadata of the live streams", allDocuments(), equalTo(301L));
+        }
     }
 
     public void testOnlyLiveStreamsAreLeft() {
@@ -577,9 +658,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                         int size = sweepSize((SearchRequest) request);
                         sizes.add(size);
                         if (size > mostThatWorks.get()) {
-                            Exception e = new CircuitBreakingException("simulated", CircuitBreaker.Durability.TRANSIENT);
-                            List<ShardSearchFailure> failures = List.of(new ShardSearchFailure(e));
-                            listener.onFailure(new SearchPhaseExecutionException("query", "simulated", failures));
+                            listener.onFailure(circuitBreakerOfAShard());
                             return;
                         }
                     }
@@ -1622,6 +1701,20 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         return id;
     }
 
+    /** Stores the metadata of a stream once more for each of {@code count} other streams, in one bulk. */
+    private void copyMetadata(String id, int count) {
+        Map<String, Object> metadata = new HashMap<>(
+            storeClient().prepareGet(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get().getSourceAsMap()
+        );
+        BulkRequest bulk = new BulkRequest();
+        for (int i = 0; i < count; i++) {
+            String copy = streamId(randomNonNegativeLong()).encoded();
+            metadata.put(EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD, copy);
+            bulk.add(new IndexRequest(EsqlStreamResultsIndexDescriptor.INDEX).id(copy).routing(copy).source(metadata));
+        }
+        assertNoFailures(storeClient().bulk(bulk).actionGet(SAFE_AWAIT_TIMEOUT));
+    }
+
     /** Stores page {@code from} of a stream once more, as page {@code to}. */
     private void copyPage(String id, int from, int to) {
         Map<String, Object> page = new HashMap<>(
@@ -1647,10 +1740,41 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             : ((CompositeAggregationBuilder) sweep.source().aggregations().getAggregatorFactories().iterator().next()).size();
     }
 
-    /** The limit of buckets, or none, so that the sweep searches in order. Or both in turn, as if the setting changed during the run. */
-    private static IntSupplier bucketsOrNone() {
+    /** Limits of buckets: the sweep aggregates, it searches in order, or both in turn, as if the setting changed during the run. */
+    private static List<IntSupplier> everyKindOfSweep() {
         AtomicInteger calls = new AtomicInteger();
-        return randomFrom(ExpiredStreamReaperIT::maxBuckets, () -> 0, () -> calls.getAndIncrement() % 2 == 0 ? maxBuckets() : 0);
+        return List.of(ExpiredStreamReaperIT::maxBuckets, () -> 0, () -> calls.getAndIncrement() % 2 == 0 ? maxBuckets() : 0);
+    }
+
+    private static IntSupplier bucketsOrNone() {
+        return randomFrom(everyKindOfSweep());
+    }
+
+    /** Calls {@code before} with each search of the sweep, which fails if that throws. */
+    private Client beforeEachSweep(Consumer<SearchRequest> before) {
+        return new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (isSweep(request)) {
+                    try {
+                        before.accept((SearchRequest) request);
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                        return;
+                    }
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+    }
+
+    private static SearchPhaseExecutionException circuitBreakerOfAShard() {
+        Exception e = new CircuitBreakingException("simulated", CircuitBreaker.Durability.TRANSIENT);
+        return new SearchPhaseExecutionException("query", "simulated", List.of(new ShardSearchFailure(e)));
     }
 
     /** Fails every search of this shard. */

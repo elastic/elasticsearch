@@ -141,7 +141,10 @@ public abstract class KeyedSpill implements Releasable {
 
     // ---- what the operator provides
 
-    /** The operator's own state size: what decides when headroom is acquired. Called once per page before the freeze. */
+    /**
+     * The operator's own state size: what decides when headroom is acquired, and whether a crossing is the operator's
+     * to spill. Asked before the freeze only: under pressure once per page until armed, and once per page once armed.
+     */
     protected abstract long ownBytes();
 
     /** A fresh operator of the same kind for one partition's rows, one level deeper, routing with another seed. */
@@ -195,8 +198,8 @@ public abstract class KeyedSpill implements Releasable {
     /**
      * Takes the reserve and asks for the writer once the scope says the operator may arm, see {@link QueryScope#mayArm},
      * creates the encoder once the writer landed, and returns whether the operator may freeze. Called once per page;
-     * until armed it costs one {@code mayArm} and the operator holds nothing it would not hold without spilling, so a
-     * trip fails the query as it does then.
+     * until armed it costs one {@code mayArm} without the operator's size, which is asked for only under pressure, and
+     * the operator holds nothing it would not hold without spilling, so a trip fails the query as it does then.
      */
     public final boolean acquireHeadroom() {
         if (ready) {
@@ -206,7 +209,9 @@ public abstract class KeyedSpill implements Releasable {
             return false;
         }
         if (reserved == false) {
-            if (scope.mayArm(ownBytes()) == false) {
+            // the pressure first, which a query far from its budget answers with a read of its peak, and only then the
+            // operator's own size, which may take more to work out
+            if (scope.mayArm(Long.MAX_VALUE) == false || ownBytes() < scope.minSpillBytes()) {
                 return false;
             }
             try {
@@ -259,9 +264,18 @@ public abstract class KeyedSpill implements Releasable {
         return ready;
     }
 
-    /** Whether the query would cross its budget with {@code estimate} more, and {@code own} is enough to be the one to spill. */
-    public final boolean shouldSpill(long own, long estimate) {
-        return scope.shouldSpill(own, estimate);
+    /**
+     * Whether the operator, armed, spills at this page: it holds the own-state minimum, and the query would cross its
+     * budget with what the page may add. That is bounded by the operator's state doubling, its keys and its output,
+     * the page's keys and at most a copy of the page, so twice the page; the page is sized only once the own size
+     * passed the minimum, in one pass over its blocks.
+     */
+    public final boolean shouldSpill(Page page) {
+        long own = ownBytes();
+        if (own < scope.minSpillBytes()) {
+            return false;
+        }
+        return scope.shouldSpill(own, own + 2 * page.ramBytesUsedByBlocks());
     }
 
     /**

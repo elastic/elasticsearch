@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
@@ -157,9 +158,11 @@ final class SpillRegimeHarness {
 
     /**
      * The headroom an operator acquires once it holds the own-state minimum: the run writer's two chunk buffers of
-     * 256 KB, each with its 8-byte trailer. Nothing else is held ahead of a freeze.
+     * 256 KB, each with its 8-byte trailer, and the routing reserve, see {@link KeyedSpill#ROUTING_RESERVE_BYTES}. The
+     * key encoder routing takes, a few hundred bytes, is within the local breakers' slack. Nothing else is held ahead
+     * of a freeze.
      */
-    static final long HEADROOM_BYTES = 2L * (256 * 1024 + 8);
+    static final long HEADROOM_BYTES = 2L * (256 * 1024 + 8) + KeyedSpill.ROUTING_RESERVE_BYTES;
 
     /**
      * Checks the peaks of {@link Peak} per regime against the operator's outside any driver context: a regime that

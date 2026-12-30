@@ -365,15 +365,12 @@ public class GroupedLimitOperator implements Operator, Accountable {
                     route(page);
                     return;
                 }
-                if (acquireHeadroom()) {
-                    long own = keys.ramBytesUsed() + counts.ramBytesUsed();
-                    if (shouldSpill(own, estimateFor(own, page))) {
-                        freeze("the query would cross its budget");
-                        rowsReceived += page.getPositionCount();
-                        handedOver = true;
-                        route(page);
-                        return;
-                    }
+                if (acquireHeadroom() && shouldSpill(page)) {
+                    freeze("the query would cross its budget");
+                    rowsReceived += page.getPositionCount();
+                    handedOver = true;
+                    route(page);
+                    return;
                 }
                 handedOver = true;
                 admitOrFreeze(page);
@@ -443,18 +440,6 @@ public class GroupedLimitOperator implements Operator, Accountable {
         }
 
         /**
-         * An upper bound of what the page may add to the operator's state: a doubling of the keys and the counts, the
-         * key bytes of the page, and the filtered output page, which is at most a copy of the input.
-         */
-        private long estimateFor(long own, Page page) {
-            long keyBytes = 0;
-            for (int channel : groupChannels) {
-                keyBytes += page.getBlock(channel).ramBytesUsed();
-            }
-            return own + keyBytes + page.ramBytesUsedByBlocks();
-        }
-
-        /**
          * Freezes the groups counted so far. The key hash may hold more, added by a page whose add tripped the breaker,
          * but none of their rows was counted, so they're left out and go to the runs like any key seen later.
          */
@@ -516,9 +501,10 @@ public class GroupedLimitOperator implements Operator, Accountable {
             return out;
         }
 
+        /** The keys and the counts: the state that grows with the input, each sized without a walk. */
         @Override
         protected long ownBytes() {
-            return GroupedLimitOperator.this.ramBytesUsed();
+            return keys.ramBytesUsed() + counts.ramBytesUsed();
         }
 
         @Override

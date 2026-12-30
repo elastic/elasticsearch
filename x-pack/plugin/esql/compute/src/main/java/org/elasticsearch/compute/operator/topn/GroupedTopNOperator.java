@@ -157,6 +157,11 @@ public class GroupedTopNOperator implements Operator, Accountable {
     private RowKeyHash keys;
     private GroupedQueue inputQueue;
     private TopNRow spare;
+    /**
+     * The rows the input path created: every row a queue holds, and the spare. Counted where a row is created, which
+     * the queues' slots bound, not per row offered; what a spilling operator's own size is extrapolated with.
+     */
+    private long rowsCreated;
 
     private ReleasableIterator<Page> output;
 
@@ -241,8 +246,6 @@ public class GroupedTopNOperator implements Operator, Accountable {
         this.sortedOutputResident = spills && outputOrdering == OutputOrdering.SORTED && DocVectorEncoder.anyDetached(encoders);
         spills &= sortedOutputResident == false;
         List<TopNEncoder> plannedEncoders = encoders;
-        // spilling, the rows and queues charge through a counter, so the own size needs no walk over the groups
-        breaker = spills ? new CountingBreaker(breaker) : breaker;
         RowKeyHash keys = null;
         GroupedQueue inputQueue = null;
         DocOriginTable originTable = null;
@@ -318,6 +321,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
     private void processRow(TopNOperator.RowFiller rowFiller, int position, long groupId) {
         if (spare == null) {
             spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+            rowsCreated++;
         } else {
             spare.clear();
         }
@@ -715,14 +719,11 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     route(page);
                     return;
                 }
-                if (acquireHeadroom()) {
-                    long own = ownBytes();
-                    if (shouldSpill(own, estimateFor(own, page))) {
-                        freeze("the query would cross its budget");
-                        handedOver = true;
-                        route(page);
-                        return;
-                    }
+                if (acquireHeadroom() && shouldSpill(page)) {
+                    freeze("the query would cross its budget");
+                    handedOver = true;
+                    route(page);
+                    return;
                 }
                 handedOver = true;
                 admitOrFreeze(page);
@@ -788,18 +789,6 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     page.releaseBlocks();
                 }
             }
-        }
-
-        /**
-         * An upper bound of what the page may add to the operator's state when its groups exist already: the key bytes
-         * and a row per position, at most a copy of the page. The queues of new groups are left to the breaker.
-         */
-        private long estimateFor(long own, Page page) {
-            long keyBytes = 0;
-            for (int channel : groupKeys) {
-                keyBytes += page.getBlock(channel).ramBytesUsed();
-            }
-            return own + keyBytes + page.ramBytesUsedByBlocks();
         }
 
         private void freeze(String reason) {
@@ -920,10 +909,30 @@ public class GroupedTopNOperator implements Operator, Accountable {
             return out;
         }
 
+        /** What the queues and their rows held at the last walk over them, and the rows created then. */
+        private long walkedQueueBytes;
+        private long rowsAtWalk;
+
+        /**
+         * The keys, exactly, and the queues with their rows: walked again once the rows created grew by an eighth since
+         * the last walk, and extrapolated from it by the rows created since. A walk visits every row, so walks cost
+         * under ten visits per row created over the operator's life, and they happen only once the scope says memory
+         * is under pressure, see {@link KeyedSpill#acquireHeadroom}: a query far from its budget never walks. Rows only
+         * come and grow before the freeze, which is as long as this is asked; a row that grew in place since the last
+         * walk is the part the extrapolation misses.
+         */
         @Override
         protected long ownBytes() {
-            CountingBreaker counting = (CountingBreaker) breaker;
-            return counting.counted + (keys == null ? 0 : keys.ramBytesUsed()) + (inputQueue == null ? 0 : inputQueue.slotBytes());
+            if (inputQueue == null) {
+                return keys == null ? 0 : keys.ramBytesUsed();
+            }
+            long rows = rowsCreated;
+            if (rowsAtWalk == 0 || rows - rowsAtWalk > rowsAtWalk / 8) {
+                walkedQueueBytes = inputQueue.ramBytesUsed();
+                rowsAtWalk = rows;
+            }
+            long sinceWalk = rowsAtWalk == 0 ? 0 : (rows - rowsAtWalk) * (walkedQueueBytes / rowsAtWalk);
+            return keys.ramBytesUsed() + walkedQueueBytes + sinceWalk;
         }
 
         @Override
@@ -1281,68 +1290,4 @@ public class GroupedTopNOperator implements Operator, Accountable {
     /** The coordinator's merge stays within the query's budget divided by this, see {@link SortedRunMerger.Options#fitting}. */
     private static final int MERGE_BUDGET_SHARE = 4;
 
-    /**
-     * Counts what a spilling operator's rows and queues charge, so that its own size is known per page without a walk
-     * over its groups: one addition per charge, which comes with a new row, a grown row or a new queue, not per row.
-     */
-    private static final class CountingBreaker implements CircuitBreaker {
-        private final CircuitBreaker delegate;
-        private long counted;
-
-        CountingBreaker(CircuitBreaker delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public void circuitBreak(String fieldName, long bytesNeeded) {
-            delegate.circuitBreak(fieldName, bytesNeeded);
-        }
-
-        @Override
-        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-            delegate.addEstimateBytesAndMaybeBreak(bytes, label);
-            counted += bytes;
-        }
-
-        @Override
-        public void addWithoutBreaking(long bytes) {
-            delegate.addWithoutBreaking(bytes);
-            counted += bytes;
-        }
-
-        @Override
-        public long getUsed() {
-            return delegate.getUsed();
-        }
-
-        @Override
-        public long getLimit() {
-            return delegate.getLimit();
-        }
-
-        @Override
-        public double getOverhead() {
-            return delegate.getOverhead();
-        }
-
-        @Override
-        public long getTrippedCount() {
-            return delegate.getTrippedCount();
-        }
-
-        @Override
-        public String getName() {
-            return delegate.getName();
-        }
-
-        @Override
-        public Durability getDurability() {
-            return delegate.getDurability();
-        }
-
-        @Override
-        public void setLimitAndOverhead(long limit, double overhead) {
-            delegate.setLimitAndOverhead(limit, overhead);
-        }
-    }
 }

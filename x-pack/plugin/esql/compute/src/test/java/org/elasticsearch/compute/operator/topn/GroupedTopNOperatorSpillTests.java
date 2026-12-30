@@ -549,6 +549,42 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * Under pressure the operator arms once its own size reaches the minimum, which it works out from walks over its
+     * queues spaced by the rows it created, extrapolated between them: the writer is asked for at the first page after
+     * the operator's size passed the minimum, give or take the share the extrapolation may miss.
+     */
+    public void testArmsAtTheOwnStateMinimum() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        long min = ByteSizeValue.ofKb(between(256, 2048)).getBytes();
+        DriverContext ctx = spillingDriverContext(BUDGET, min, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // half way to the budget: the pressure that arms an operator past the minimum
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        int limit = between(1, 4);
+        int rowsPerGroup = between(1, 2 * limit);
+        long next = 0;
+        try (GroupedTopNOperator op = factory(limit).get(ctx)) {
+            for (int p = 0; p < 10_000; p++) {
+                long before = op.ramBytesUsed();
+                int positions = between(100, 1000);
+                long[] sorts = new long[positions];
+                long[] groups = new long[positions];
+                for (int i = 0; i < positions; i++) {
+                    sorts[i] = randomLong();
+                    groups[i] = next++ / rowsPerGroup;
+                }
+                op.addInput(page(blockFactory, sorts, groups));
+                if (store.operationsAccepted() > 0) {
+                    assertThat("armed at page [" + p + "]", before, greaterThan(min * 7 / 8));
+                    return;
+                }
+                assertThat("not armed at page [" + p + "]", before, lessThan(min + min / 8));
+            }
+            fail("never armed");
+        }
+    }
+
+    /**
      * A store that refuses the run writer: the operator, past the query's budget, stays in memory with nothing routed,
      * gives back the reserve it took and asks the store no more, and the query goes on with the resident output.
      */

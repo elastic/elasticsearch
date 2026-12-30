@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.compute.operator.topn.GroupedTopNOperatorStatus;
 import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.compute.test.MockBlockFactory;
@@ -294,6 +295,34 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         assertClean();
     }
 
+    /**
+     * {@code SORT | LIMIT BY} spills on the data drivers and on the node-level reduce, which emit their rows in any
+     * order. The coordinator's stage emits them sorted and stays in memory, so a key set too large for it still fails
+     * there; its status says it held its rows although the query spills.
+     */
+    public void testGroupedTopNSpillsBelowTheCoordinator() throws Exception {
+        String query = "FROM "
+            + INDEX
+            + " | SORT sorted DESC | LIMIT 3 BY group | STATS rows = COUNT(*), groups = COUNT_DISTINCT(group), s = SUM(sorted)";
+        try (EsqlQueryResponse spilled = run(query, spilling()); EsqlQueryResponse expected = run(query, reference())) {
+            assertSameRows(spilled, expected, true);
+            assertThat(getValuesList(spilled).get(0).subList(0, 2), equalTo(List.of(3L * GROUPS, (long) GROUPS)));
+            String stages = spilledByStage(spilled).toString();
+            assertThat("the data drivers spilled " + stages, groupedTopNRowsSpilled(spilled, "data"), greaterThan(0L));
+            assertThat("the reduce stage spilled " + stages, groupedTopNRowsSpilled(spilled, "node_reduce"), greaterThan(0L));
+            assertThat("the final stage holds its rows " + stages, groupedTopNRowsSpilled(spilled, "final"), equalTo(0L));
+            List<GroupedTopNOperatorStatus> finals = groupedTopNStatuses(spilled, "final");
+            assertThat(finals, hasSize(1));
+            assertTrue("the final stage says it stayed in memory", finals.get(0).sortedOutputResident());
+            for (String stage : List.of("data", "node_reduce")) {
+                for (GroupedTopNOperatorStatus status : groupedTopNStatuses(spilled, stage)) {
+                    assertFalse("the " + stage + " stage spills when it must", status.sortedOutputResident());
+                }
+            }
+        }
+        assertClean();
+    }
+
     public void testNodeReduceOffMovesTheSpillToTheCoordinator() throws Exception {
         try (EsqlQueryResponse spilled = run(STATS_QUERY, with(spilling(), QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), false))) {
             assertThat(spilledBytes(spilled, "node_reduce"), equalTo(0L));
@@ -555,6 +584,9 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         if (status instanceof TopNOperatorStatus topN) {
             return topN.spill();
         }
+        if (status instanceof GroupedTopNOperatorStatus groupedTopN) {
+            return groupedTopN.spill();
+        }
         if (status instanceof HashAggregationOperator.Status aggregation) {
             SpillStatus sum = SpillStatus.NONE;
             for (Operator.Status.ExtraStatus extra : aggregation.extraFields()) {
@@ -590,6 +622,29 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
             if (driver.description().equals(stage)) {
                 sum += spilledBytes(driver.operators());
             }
+        }
+        return sum;
+    }
+
+    /** The grouped Top-N statuses of every driver of the stage, out of the response's profile. */
+    private static List<GroupedTopNOperatorStatus> groupedTopNStatuses(EsqlQueryResponse response, String stage) {
+        List<GroupedTopNOperatorStatus> statuses = new ArrayList<>();
+        for (DriverProfile driver : response.profile().drivers()) {
+            if (driver.description().equals(stage)) {
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof GroupedTopNOperatorStatus status) {
+                        statuses.add(status);
+                    }
+                }
+            }
+        }
+        return statuses;
+    }
+
+    private static long groupedTopNRowsSpilled(EsqlQueryResponse response, String stage) {
+        long sum = 0;
+        for (GroupedTopNOperatorStatus status : groupedTopNStatuses(response, stage)) {
+            sum += status.rowsSpilled();
         }
         return sum;
     }

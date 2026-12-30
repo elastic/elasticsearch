@@ -82,19 +82,27 @@ public record SpillStatus(long spilledBytes, long readBackBytes, int spillRuns, 
      * Reads what {@link #writeTo} wrote, or {@link #NONE} from a node that predates the record.
      */
     public static SpillStatus readFrom(StreamInput in) throws IOException {
-        if (in.getTransportVersion().supports(ESQL_SPILL_STATUS) == false) {
+        if (in.getTransportVersion().supports(ESQL_SPILL_STATUS) == false || in.readBoolean() == false) {
             return NONE;
         }
         return new SpillStatus(in.readVLong(), in.readVLong(), in.readVInt(), in.readVLong());
     }
 
+    /**
+     * Writes a presence flag and, when something spilled, the counters: a status of an operator that spilled nothing
+     * costs one byte, and nothing to a node that predates the record.
+     */
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         if (out.getTransportVersion().supports(ESQL_SPILL_STATUS)) {
-            out.writeVLong(spilledBytes);
-            out.writeVLong(readBackBytes);
-            out.writeVInt(spillRuns);
-            out.writeVLong(spillNanos);
+            boolean present = isNone() == false;
+            out.writeBoolean(present);
+            if (present) {
+                out.writeVLong(spilledBytes);
+                out.writeVLong(readBackBytes);
+                out.writeVInt(spillRuns);
+                out.writeVLong(spillNanos);
+            }
         }
     }
 

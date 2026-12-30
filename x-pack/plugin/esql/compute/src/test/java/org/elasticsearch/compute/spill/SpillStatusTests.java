@@ -7,10 +7,13 @@
 
 package org.elasticsearch.compute.spill;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -49,6 +52,30 @@ public class SpillStatusTests extends AbstractWireSerializingTestCase<SpillStatu
             default -> throw new IllegalArgumentException();
         }
         return new SpillStatus(spilledBytes, readBackBytes, spillRuns, spillNanos);
+    }
+
+    @Override
+    protected void assertEqualInstances(SpillStatus expectedInstance, SpillStatus newInstance) {
+        // a status that spilled nothing reads back as the shared NONE, which the default check refuses as the same
+        assertThat(newInstance, equalTo(expectedInstance));
+        assertThat(newInstance.hashCode(), equalTo(expectedInstance.hashCode()));
+    }
+
+    public void testWireSize() throws IOException {
+        TransportVersion current = TransportVersion.current();
+        assertThat(serializedSize(SpillStatus.NONE, current), equalTo(1));
+        assertThat(serializedSize(new SpillStatus(1, 1, 1, 1), current), equalTo(5));
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(SpillStatus.ESQL_SPILL_STATUS);
+        assertThat(serializedSize(randomSpillStatus(), old), equalTo(0));
+        assertThat(copyInstance(randomSpillStatus(), old), equalTo(SpillStatus.NONE));
+    }
+
+    private static int serializedSize(SpillStatus status, TransportVersion version) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setTransportVersion(version);
+            status.writeTo(out);
+            return Math.toIntExact(out.size());
+        }
     }
 
     public void testNoneWritesNothing() throws IOException {

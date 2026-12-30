@@ -23,13 +23,13 @@ public interface EsqlStreamListener {
 
     /**
      * The stream calls this method one time, before the first page.
-     * The stream sends pages and calls {@link #onComplete} only after the listener calls {@code subscription.request(n)}.
+     * The stream sends pages and calls {@link #onComplete} only after the listener calls {@link EsqlStreamSubscription#requestNext()}.
      * If this method throws an exception, the stream fails and calls {@link #onError}.
      */
     void onStart(StreamHeader header, EsqlStreamSubscription subscription);
 
     /**
-     * The stream calls this method one time for each page that the listener requests with {@code subscription.request(n)}.
+     * The stream calls this method one time for each page that the listener requests with {@link EsqlStreamSubscription#requestNext()}.
      * The stream does not send more pages than the listener requests.
      * The listener owns the page and must release it with {@link Page#releaseBlocks()}.
      */

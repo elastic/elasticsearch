@@ -25,7 +25,7 @@ import java.util.List;
 public interface EsqlStreamResponseListener {
 
     /**
-     * Called one time, before the first page. The stream sends no page until the listener calls {@link Stream#request}.
+     * Called one time, before the first page. The stream sends no page until the listener calls {@link Stream#requestNext}.
      * If this method throws an exception, the stream fails.
      */
     void onStarted(Header header, Stream stream);
@@ -89,10 +89,10 @@ public interface EsqlStreamResponseListener {
     interface Stream {
 
         /**
-         * Asks the stream for {@code n} more pages.
+         * Asks the stream for one more page.
          * The stream sends no page and no {@link EsqlStreamResponseListener#onComplete} without demand.
          */
-        void request(long n);
+        void requestNext();
 
         /** Stops the stream because the listener needs no more pages. The query is cancelled. */
         void cancel();

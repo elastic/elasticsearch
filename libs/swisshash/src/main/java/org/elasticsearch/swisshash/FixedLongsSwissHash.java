@@ -90,10 +90,12 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
     private final int prefetchThreshold;
 
     private long[][] keyPages;
+    private int allocatedKeyPages;
     private long keyPagesUsedBytes;
 
     private byte[][] nullBytePages;
     private long[][] nullLongPages;
+    private int allocatedNullPages;
     private long nullPagesUsedBytes;
     private boolean seenNull;
 
@@ -130,6 +132,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
             breaker.addEstimateBytesAndMaybeBreak(pageBytes, "FixedLongsSwissHash#keyPage");
             keyPagesUsedBytes += pageBytes;
             keyPages[0] = new long[pageLongs];
+            allocatedKeyPages = 1;
             smallCore = new SmallCore();
             success = true;
         } finally {
@@ -424,6 +427,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
         nullBytePages = null;
         nullLongPages = null;
+        allocatedNullPages = 0;
         seenNull = false;
         if (smallCore != null) {
             smallCore.clear();
@@ -468,12 +472,14 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
             keyPagesUsedBytes = 0;
         }
         keyPages = null;
+        allocatedKeyPages = 0;
         if (nullPagesUsedBytes != 0) {
             breaker.addWithoutBreaking(-nullPagesUsedBytes);
             nullPagesUsedBytes = 0;
         }
         nullBytePages = null;
         nullLongPages = null;
+        allocatedNullPages = 0;
         seenNull = false;
     }
 
@@ -635,12 +641,23 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         return bigCore.mergeWithKeys(partKeys, partNullBytes, partNullLongs, count, resultIds);
     }
 
+    /** Package-private for tests asserting incremental page allocation tracking. */
+    int allocatedKeyPages() {
+        return allocatedKeyPages;
+    }
+
+    /** Package-private for tests asserting incremental null page allocation tracking. */
+    int allocatedNullPages() {
+        return allocatedNullPages;
+    }
+
     private void ensureKeyCapacity(int minEntries) {
         if (minEntries <= 0) {
             return;
         }
         final int pagesNeeded = ((minEntries - 1) >>> ENTRIES_PER_PAGE_SHIFT) + 1;
-        if (pagesNeeded <= keyPages.length && keyPages[pagesNeeded - 1] != null) {
+        if (pagesNeeded <= allocatedKeyPages) {
+            assert keyPages[pagesNeeded - 1] != null;
             return;
         }
         if (pagesNeeded > keyPages.length) {
@@ -660,19 +677,19 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
             keyPagesUsedBytes += newOuterBytes - oldOuterBytes;
             breaker.addWithoutBreaking(-oldOuterBytes);
         }
-        for (int p = 0; p < pagesNeeded; p++) {
-            if (keyPages[p] == null) {
-                breaker.addEstimateBytesAndMaybeBreak(pageBytes, "FixedLongsSwissHash#keyPage");
-                final long[] page;
-                try {
-                    page = new long[pageLongs];
-                } catch (Throwable t) {
-                    breaker.addWithoutBreaking(-pageBytes);
-                    throw t;
-                }
-                keyPages[p] = page;
-                keyPagesUsedBytes += pageBytes;
+        for (int p = allocatedKeyPages; p < pagesNeeded; p++) {
+            assert keyPages[p] == null;
+            breaker.addEstimateBytesAndMaybeBreak(pageBytes, "FixedLongsSwissHash#keyPage");
+            final long[] page;
+            try {
+                page = new long[pageLongs];
+            } catch (Throwable t) {
+                breaker.addWithoutBreaking(-pageBytes);
+                throw t;
             }
+            keyPages[p] = page;
+            keyPagesUsedBytes += pageBytes;
+            allocatedKeyPages = p + 1;
         }
     }
 
@@ -690,10 +707,11 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
             return;
         }
         final int pagesNeeded = ((minEntries - 1) >>> ENTRIES_PER_PAGE_SHIFT) + 1;
+        if (pagesNeeded <= allocatedNullPages) {
+            assert (useLongNullMask ? nullLongPages[pagesNeeded - 1] : nullBytePages[pagesNeeded - 1]) != null;
+            return;
+        }
         if (useLongNullMask) {
-            if (nullLongPages != null && pagesNeeded <= nullLongPages.length && nullLongPages[pagesNeeded - 1] != null) {
-                return;
-            }
             if (nullLongPages == null) {
                 final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) pagesNeeded
                     * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
@@ -724,24 +742,21 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 nullPagesUsedBytes += newOuterBytes - oldOuterBytes;
                 breaker.addWithoutBreaking(-oldOuterBytes);
             }
-            for (int p = 0; p < pagesNeeded; p++) {
-                if (nullLongPages[p] == null) {
-                    breaker.addEstimateBytesAndMaybeBreak(nullPageBytes, "FixedLongsSwissHash#nullPage");
-                    final long[] page;
-                    try {
-                        page = new long[ENTRIES_PER_PAGE];
-                    } catch (Throwable t) {
-                        breaker.addWithoutBreaking(-nullPageBytes);
-                        throw t;
-                    }
-                    nullLongPages[p] = page;
-                    nullPagesUsedBytes += nullPageBytes;
+            for (int p = allocatedNullPages; p < pagesNeeded; p++) {
+                assert nullLongPages[p] == null;
+                breaker.addEstimateBytesAndMaybeBreak(nullPageBytes, "FixedLongsSwissHash#nullPage");
+                final long[] page;
+                try {
+                    page = new long[ENTRIES_PER_PAGE];
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-nullPageBytes);
+                    throw t;
                 }
+                nullLongPages[p] = page;
+                nullPagesUsedBytes += nullPageBytes;
+                allocatedNullPages = p + 1;
             }
         } else {
-            if (nullBytePages != null && pagesNeeded <= nullBytePages.length && nullBytePages[pagesNeeded - 1] != null) {
-                return;
-            }
             if (nullBytePages == null) {
                 final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) pagesNeeded
                     * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
@@ -772,19 +787,19 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 nullPagesUsedBytes += newOuterBytes - oldOuterBytes;
                 breaker.addWithoutBreaking(-oldOuterBytes);
             }
-            for (int p = 0; p < pagesNeeded; p++) {
-                if (nullBytePages[p] == null) {
-                    breaker.addEstimateBytesAndMaybeBreak(nullPageBytes, "FixedLongsSwissHash#nullPage");
-                    final byte[] page;
-                    try {
-                        page = new byte[ENTRIES_PER_PAGE];
-                    } catch (Throwable t) {
-                        breaker.addWithoutBreaking(-nullPageBytes);
-                        throw t;
-                    }
-                    nullBytePages[p] = page;
-                    nullPagesUsedBytes += nullPageBytes;
+            for (int p = allocatedNullPages; p < pagesNeeded; p++) {
+                assert nullBytePages[p] == null;
+                breaker.addEstimateBytesAndMaybeBreak(nullPageBytes, "FixedLongsSwissHash#nullPage");
+                final byte[] page;
+                try {
+                    page = new byte[ENTRIES_PER_PAGE];
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-nullPageBytes);
+                    throw t;
                 }
+                nullBytePages[p] = page;
+                nullPagesUsedBytes += nullPageBytes;
+                allocatedNullPages = p + 1;
             }
         }
     }

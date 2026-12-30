@@ -312,4 +312,29 @@ public class FixedLongsSwissHashTests extends ESTestCase {
             );
         }
     }
+
+    public void testAllocatedPageTrackingAdvancesAndResetsOnClear() {
+        for (boolean useLongNulls : new boolean[] { false, true }) {
+            final LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(16));
+            try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker, 2, useLongNulls)) {
+                assertThat(hash.allocatedKeyPages(), equalTo(1));
+                assertThat(hash.allocatedNullPages(), equalTo(0));
+                final int entries = FixedLongsSwissHash.ENTRIES_PER_PAGE * 3 + 5;
+                final int expectedPages = 4;
+                hash.ensureCapacity(entries);
+                assertThat(hash.allocatedKeyPages(), equalTo(expectedPages));
+                assertThat(hash.allocatedNullPages(), equalTo(0));
+                hash.add2(1L, 2L, 1L);
+                assertThat(hash.allocatedNullPages(), equalTo(1));
+                for (int i = 0; i < entries; i++) {
+                    hash.add2(i, i * 3L, 1L);
+                }
+                assertThat(hash.allocatedKeyPages(), equalTo(expectedPages));
+                assertThat(hash.allocatedNullPages(), equalTo(expectedPages));
+                hash.clear();
+                assertThat(hash.allocatedNullPages(), equalTo(0));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
 }

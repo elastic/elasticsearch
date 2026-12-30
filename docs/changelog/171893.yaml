@@ -1,4 +1,4 @@
-area: Machine Learning
+area: Inference
 issues: []
 pr: 171893
 summary: Add `max_tokens` task setting to OpenAI chat completion endpoints

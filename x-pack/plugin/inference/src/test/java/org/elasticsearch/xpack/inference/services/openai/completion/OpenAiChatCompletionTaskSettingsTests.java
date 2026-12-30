@@ -48,6 +48,30 @@ public class OpenAiChatCompletionTaskSettingsTests extends OpenAiTaskSettingsTes
         return new OpenAiChatCompletionTaskSettings(instance.user(), headers, maxTokens);
     }
 
+    @Override
+    protected OpenAiChatCompletionTaskSettings mutateInstance(OpenAiChatCompletionTaskSettings instance) throws IOException {
+        if (randomBoolean()) {
+            // change only max_tokens, so that equals/hashCode and serialization are exercised for it in isolation
+            Integer newMaxTokens = instance.maxTokens() == null ? randomIntBetween(1, 100_000) : instance.maxTokens() + 1;
+            return new OpenAiChatCompletionTaskSettings(instance.user(), instance.headers(), newMaxTokens);
+        }
+
+        // the inherited mutation goes through create(user, headers), which has no max_tokens, so carry it over
+        var mutated = super.mutateInstance(instance);
+        return new OpenAiChatCompletionTaskSettings(mutated.user(), mutated.headers(), instance.maxTokens());
+    }
+
+    /**
+     * The update action skips the update when the merged model equals the existing one, so {@code max_tokens} must take part in equals.
+     */
+    public void testEquals_DiffersWhenOnlyMaxTokensDiffers() {
+        var a = new OpenAiChatCompletionTaskSettings("user", null, 10);
+        assertNotEquals(a, new OpenAiChatCompletionTaskSettings("user", null, 11));
+        assertNotEquals(a, new OpenAiChatCompletionTaskSettings("user", null, null));
+        assertEquals(a, new OpenAiChatCompletionTaskSettings("user", null, 10));
+        assertEquals(a.hashCode(), new OpenAiChatCompletionTaskSettings("user", null, 10).hashCode());
+    }
+
     public void testFromMap_ParsesMaxTokens() {
         var settings = new OpenAiChatCompletionTaskSettings(new HashMap<>(Map.of(OpenAiServiceFields.MAX_TOKENS, 256)));
         assertThat(settings.maxTokens(), is(256));

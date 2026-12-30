@@ -45,13 +45,14 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -347,8 +348,10 @@ public final class CsvAssert {
         BiFunction<Type, Object, Object> valueTransformer
     ) {
         if (ignoreOrder) {
-            expected.values().sort(resultRowComparator(expected.columnTypes()));
-            actualValues.sort(resultRowComparator(expected.columnTypes()));
+            // Reorder both sides so each expected row lines up with the actual row it was matched to (see pairRowsWithExpected).
+            PairedRows paired = pairRowsWithExpected(expected, actualValues, ignoreValueOrder, valueTransformer);
+            expected = new TestResults(expected.columnNames(), expected.columnTypes(), paired.expected());
+            actualValues = paired.actual();
         }
         var expectedValues = expected.values();
         List<DataFailure> dataFailures = new ArrayList<>();
@@ -427,21 +430,21 @@ public final class CsvAssert {
             if (expectedList.size() != actualList.size()) {
                 return false;
             }
+            if (ignoreValueOrder) {
+                // Each expected element must pair with a distinct equal actual element: a perfect matching between the two, which,
+                // the sizes being equal, is multiset equality. A plain element-by-element "find any equal one" would miss that, e.g.
+                // accepting actual [a, b] for expected [a, a] by matching both expected a's to the one actual a.
+                int[] matched = maximumMatching(expectedList, actualList, (e, a) -> equals(e, a, true));
+                for (int m : matched) {
+                    if (m == -1) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             for (int i = 0; i < expectedList.size(); i++) {
-                if (ignoreValueOrder) {
-                    boolean found = false;
-                    for (int j = 0; j < actualList.size() && found == false; j++) {
-                        if (equals(expectedList.get(i), actualList.get(j), true)) {
-                            found = true;
-                        }
-                    }
-                    if (found == false) {
-                        return false;
-                    }
-                } else {
-                    if (equals(expectedList.get(i), actualList.get(i), ignoreValueOrder) == false) {
-                        return false;
-                    }
+                if (equals(expectedList.get(i), actualList.get(i), false) == false) {
+                    return false;
                 }
             }
             return true;
@@ -549,38 +552,150 @@ public final class CsvAssert {
         }).collect(Collectors.joining(System.lineSeparator()));
     }
 
-    private static Comparator<List<Object>> resultRowComparator(List<Type> types) {
-        return (x, y) -> {
-            for (int field = 0; field < x.size(); field++) {
-                Object left = x.get(field);
-                Object right = y.get(field);
-                if (left == null && right == null) {
-                    continue;
-                }
-                if (left == null) {
-                    return 1;
-                }
-                if (right == null) {
-                    return -1;
-                }
-                List<?> leftList = left instanceof List<?> l ? l : List.of(left);
-                List<?> rightList = right instanceof List<?> r ? r : List.of(right);
-                int len = Math.max(leftList.size(), rightList.size());
-                for (int i = 0; i < len; i++) {
-                    if (i >= leftList.size()) {
-                        return 1;
-                    }
-                    if (i >= rightList.size()) {
-                        return -1;
-                    }
-                    int result = types.get(field).comparator().compare(leftList.get(i), rightList.get(i));
-                    if (result != 0) {
-                        return result;
-                    }
-                }
+    /** The expected and actual rows reordered by {@link #pairRowsWithExpected} so {@link #assertData} lines matched rows up by index. */
+    private record PairedRows(List<List<Object>> expected, List<List<Object>> actual) {}
+
+    /**
+     * Pairs the actual rows with the expected rows for an {@code ignoreOrder:true} comparison and returns both sides reordered so that
+     * the row-by-row comparison in {@link #assertData} lines each expected row up with an actual row it accepts.
+     * <p>
+     * An expected row accepts an actual row when every cell does: an expected {@link CsvTestUtils.Range} accepts a value between its
+     * bounds, an expected {@link CsvTestUtils#ANY} accepts anything, and any other expected cell accepts an equal one. Because a range
+     * or a wildcard accepts more than one actual value, which actual row an expected row pairs with is an assignment problem, not a sort:
+     * sorting both sides and zipping them can pair the wrong rows when a cell's actual value sorts away from where its expected range or
+     * wildcard would, e.g. expected {@code [(1..10), (3)]} against actual {@code [(3), (9)]}, or expected {@code [(ANY, a), (b, b)]}
+     * against actual {@code [(a, a), (b, b)]}. So this finds a maximum matching between the two sides instead.
+     * <p>
+     * The matched pairs come first, each at the same index on both sides. Then come the expected rows no actual row was matched to: a
+     * spare actual row still left lines up with one of these so the comparison names a real difference, while an expected row past the
+     * spare ones has no actual row opposite it and is reported as missing at its own index, rather than being dropped and shifting the
+     * rows after it so the comparison blames the wrong actual row (e.g. for expected {@code [a, b, c]} against actual {@code [a, c]},
+     * {@code b} is reported missing, not compared against {@code c}). Any actual rows still over are appended, so the comparison reports
+     * them as extra data. The matching does not depend on {@code ignoreOrder} being sensible for the spec: a spec whose rows no
+     * assignment can pair up fails, just as it did when the rows were sorted.
+     */
+    private static PairedRows pairRowsWithExpected(
+        TestResults expected,
+        List<List<Object>> actualValues,
+        boolean ignoreValueOrder,
+        BiFunction<Type, Object, Object> valueTransformer
+    ) {
+        List<List<Object>> expectedRows = expected.values();
+        // matchedActual[i] is the actual row expected row i is matched to, or -1 if expected row i is unmatched.
+        int[] matchedActual = maximumMatching(
+            expectedRows,
+            actualValues,
+            (expectedRow, actualRow) -> rowAccepts(expected, expectedRow, actualRow, ignoreValueOrder, valueTransformer)
+        );
+        boolean[] actualMatched = new boolean[actualValues.size()];
+        for (int matched : matchedActual) {
+            if (matched != -1) {
+                actualMatched[matched] = true;
             }
-            return 0;
-        };
+        }
+
+        List<List<Object>> orderedExpected = new ArrayList<>(expectedRows.size());
+        List<List<Object>> orderedActual = new ArrayList<>(Math.max(expectedRows.size(), actualValues.size()));
+        // Matched pairs first, each at the same index on both sides, so the comparison lines them up.
+        for (int i = 0; i < expectedRows.size(); i++) {
+            if (matchedActual[i] != -1) {
+                orderedExpected.add(expectedRows.get(i));
+                orderedActual.add(actualValues.get(matchedActual[i]));
+            }
+        }
+        // Then the expected rows no actual row was matched to, so a spare actual row lines up with one or the row is reported missing.
+        for (int i = 0; i < expectedRows.size(); i++) {
+            if (matchedActual[i] == -1) {
+                orderedExpected.add(expectedRows.get(i));
+            }
+        }
+        // Finally any actual rows still over, so the comparison reports them as extra data.
+        for (int j = 0; j < actualValues.size(); j++) {
+            if (actualMatched[j] == false) {
+                orderedActual.add(actualValues.get(j));
+            }
+        }
+        return new PairedRows(orderedExpected, orderedActual);
+    }
+
+    /**
+     * A maximum bipartite matching between {@code left} and {@code right} under {@code matches}, as an array giving, per left index, the
+     * right index it is matched to, or -1 when it is left unmatched. A plain augmenting-path search (Kuhn's algorithm); the row and
+     * multivalue counts it runs on are small, so its {@code O(V*E)} cost needs no faster algorithm.
+     */
+    private static <L, R> int[] maximumMatching(List<L> left, List<R> right, BiPredicate<L, R> matches) {
+        // matchedLeft[j] is the left index right index j is matched to, or -1 if right index j is unmatched.
+        int[] matchedLeft = new int[right.size()];
+        Arrays.fill(matchedLeft, -1);
+        for (int i = 0; i < left.size(); i++) {
+            augment(i, left, right, matches, new boolean[right.size()], matchedLeft);
+        }
+        int[] matchedRight = new int[left.size()];
+        Arrays.fill(matchedRight, -1);
+        for (int j = 0; j < matchedLeft.length; j++) {
+            if (matchedLeft[j] != -1) {
+                matchedRight[matchedLeft[j]] = j;
+            }
+        }
+        return matchedRight;
+    }
+
+    /**
+     * Augments the matching along a path from left item {@code i}: finds a right item {@code i} matches that is either free or whose
+     * current left item can be re-matched elsewhere, the standard augmenting-path step of a maximum-bipartite-matching search.
+     *
+     * @return whether left item {@code i} could be matched
+     */
+    private static <L, R> boolean augment(
+        int i,
+        List<L> left,
+        List<R> right,
+        BiPredicate<L, R> matches,
+        boolean[] seen,
+        int[] matchedLeft
+    ) {
+        for (int j = 0; j < right.size(); j++) {
+            if (seen[j] || matches.test(left.get(i), right.get(j)) == false) {
+                continue;
+            }
+            seen[j] = true;
+            if (matchedLeft[j] == -1 || augment(matchedLeft[j], left, right, matches, seen, matchedLeft)) {
+                matchedLeft[j] = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the expected row accepts the actual row, cell by cell, by the same rules {@link #assertData} compares a paired row with:
+     * an {@link CsvTestUtils#ANY} cell accepts anything, a {@link CsvTestUtils.Range} accepts a value between its bounds, and any other
+     * cell accepts an equal one. Rows of different widths never pair, so a column-count difference is reported against a paired row.
+     */
+    private static boolean rowAccepts(
+        TestResults expected,
+        List<Object> expectedRow,
+        List<Object> actualRow,
+        boolean ignoreValueOrder,
+        BiFunction<Type, Object, Object> valueTransformer
+    ) {
+        if (expectedRow.size() != actualRow.size()) {
+            return false;
+        }
+        for (int column = 0; column < expectedRow.size(); column++) {
+            Type expectedType = expected.columnTypes().get(column);
+            Object expectedValue = convertExpectedValue(expectedType, expectedRow.get(column));
+            if (expectedValue == CsvTestUtils.ANY) {
+                continue;
+            }
+            Object actualValue = convertActualValue(expectedType, actualRow.get(column));
+            Object transformedExpected = valueTransformer.apply(expectedType, expectedValue);
+            Object transformedActual = valueTransformer.apply(expectedType, actualValue);
+            if (equals(transformedExpected, transformedActual, ignoreValueOrder) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static Object convertExpectedValue(Type expectedType, Object expectedValue) {

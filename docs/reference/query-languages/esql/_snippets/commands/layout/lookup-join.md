@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: preview =9.0, ga 9.1+
-serverless: ga
-```
-
 `LOOKUP JOIN` enables you to add data from another index, AKA a 'lookup'
 index, to your {{esql}} query results, simplifying data enrichment
 and analysis workflows.
@@ -28,8 +23,10 @@ FROM <source_index>
 :   Can be one of the following:
    * A single field name
    * A comma-separated list of field names, for example `<field1>, <field2>, <field3>`  {applies_to}`stack: ga 9.2`
-   * An expression with one or more predicates linked by `AND`, for example `<left_field1> >= <lookup_field1> AND <left_field2> == <lookup_field2>`. Each predicate compares a field from the left index with a field from the lookup index using [binary operators](/reference/query-languages/esql/functions-operators/operators.md#esql-binary-operators) (`==`, `>=`, `<=`, `>`, `<`, `!=`). Each field name in the join condition must exist in only one of the indexes. Use RENAME to resolve naming conflicts. {applies_to}`stack: preview 9.2` {applies_to}`serverless: preview`
-   * An expression that includes [full text functions](/reference/query-languages/esql/functions-operators/search-functions.md) and other Lucene-pushable functions, for example `MATCH(<lookup_field>, "search term") AND <left_field> == <lookup_field>`. These functions can be combined with binary operators and logical operators (`AND`, `OR`, `NOT`) to create complex join conditions. At least one condition that relates the lookup index fields to the left side of the join fields is still required. {applies_to}`stack: preview 9.3` {applies_to}`serverless: preview`
+   * An expression with one or more predicates linked by `AND`, for example `<left_field1> >= <lookup_field1> AND <left_field2> == <lookup_field2>`. Each predicate compares a field from the left index with a field from the lookup index using [binary operators](/reference/query-languages/esql/functions-operators/operators.md#esql-binary-operators) (`==`, `>=`, `<=`, `>`, `<`, `!=`). Each field name in the join condition must exist in only one of the indexes. Use RENAME to resolve naming conflicts. {applies_to}`stack: preview 9.2-9.5, ga 9.6+` {applies_to}`serverless: ga`
+   * An expression that includes [full text functions](/reference/query-languages/esql/functions-operators/search-functions.md) and other Lucene-pushable functions, for example `MATCH(<lookup_field>, "search term") AND <left_field> == <lookup_field>`. These functions can be combined with binary operators and logical operators (`AND`, `OR`, `NOT`) to create complex join conditions. At least one condition that relates the lookup index fields to the left side of the join fields is still required.
+     Any condition that is not a comparison between a left field and a lookup field can only reference fields from the lookup index.
+     For example, `MATCH(<lookup_field>, <left_field>)` fails with an `Unsupported join filter expression` error. {applies_to}`stack: preview 9.3-9.5, ga 9.6+` {applies_to}`serverless: ga`
 :   If using join on a single field or a field list, the fields used must exist in both your current query results and in the lookup index. If the fields contains multi-valued entries, those entries will not match anything (the added fields will contain `null` for those rows).
 
 
@@ -82,6 +79,44 @@ Show logs alongside the owning team or escalation information for faster triage:
 
 :::{include} ../../generated/x-pack-esql/commands/examples/docs-lookup-join.csv-spec/lookupJoinServiceId.md
 :::
+
+### Join on fields with different names
+
+```{applies_to}
+stack: preview 9.2-9.5, ga 9.6+
+serverless: ga
+```
+
+When the join key has a different name in each index, compare the two fields in the join condition instead of renaming one of them.
+In this example, `orders` stores the key in `product_id` and the `products` lookup index stores it in `id`:
+
+```esql
+FROM orders
+| LOOKUP JOIN products ON product_id == id
+| KEEP order_id, product_id, id, product_name
+```
+
+The order of the fields in the comparison doesn't matter.
+Both key fields are kept in the output.
+
+### Filter lookup matches with full-text search
+
+```{applies_to}
+stack: preview 9.3-9.5, ga 9.6+
+serverless: ga
+```
+
+Add a [full-text function](/reference/query-languages/esql/functions-operators/search-functions.md) to the join condition to only join lookup documents that match a search.
+The function must reference lookup index fields only.
+In this example, only products with `running` in their `description` are joined:
+
+```esql
+FROM orders
+| LOOKUP JOIN products ON product_id == id AND MATCH(description, "running")
+| KEEP order_id, product_name
+```
+
+Orders that don't match any product keep their row, with `null` in the lookup fields.
 
 ### Filter before LOOKUP JOIN
 

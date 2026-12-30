@@ -501,6 +501,43 @@ public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportAction
         assertTrue(metricsAction.canUseBatchIndexing(true, projectMetadata, groups));
     }
 
+    /**
+     * Requests with more than {@link OTLPMetricsTransportAction#MAX_METRICS_FOR_BATCH_INDEXING} distinct metric names take the
+     * doc-mode path; repeating a metric name, for example across data points with different attributes, doesn't count twice.
+     */
+    public void testBatchIndexingGateRejectsTooManyMetrics() throws Exception {
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        ProjectMetadata projectMetadata = timeSeriesProject(Settings.EMPTY, "metrics-generic.otel-default");
+        int limit = OTLPMetricsTransportAction.MAX_METRICS_FOR_BATCH_INDEXING;
+
+        List<DataPointGroupingContext.DataPointGroup> atLimit = collectGroups(requestWithMetrics(limit));
+        assertTrue(metricsAction.canUseBatchIndexing(true, projectMetadata, atLimit));
+
+        List<DataPointGroupingContext.DataPointGroup> overLimit = collectGroups(requestWithMetrics(limit + 1));
+        assertFalse(metricsAction.canUseBatchIndexing(true, projectMetadata, overLimit));
+    }
+
+    /**
+     * A request with {@code metricCount} distinct gauges, each with data points of two series, so every metric name occurs in
+     * two data-point groups.
+     */
+    private static ExportMetricsServiceRequest requestWithMetrics(int metricCount) {
+        List<Metric> metrics = new ArrayList<>();
+        for (int i = 0; i < metricCount; i++) {
+            metrics.add(
+                OtlpUtils.createGaugeMetric(
+                    "metric." + i,
+                    "",
+                    List.of(
+                        OtlpUtils.createDoubleDataPoint(1_000_000L, 0, List.of(keyValue("series", "a"))),
+                        OtlpUtils.createDoubleDataPoint(1_000_000L, 0, List.of(keyValue("series", "b")))
+                    )
+                )
+            );
+        }
+        return OtlpUtils.createMetricsRequest(metrics);
+    }
+
     public void testAttributeFanoutReturns413() {
         Settings settings = Settings.builder()
             .put(HttpTransportSettings.SETTING_HTTP_MAX_PROTOBUF_CONTENT_LENGTH.getKey(), "1kb")

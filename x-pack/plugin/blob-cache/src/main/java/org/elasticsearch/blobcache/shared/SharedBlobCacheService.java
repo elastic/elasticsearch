@@ -43,6 +43,7 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.monitor.fs.FsProbe;
@@ -985,8 +986,19 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @return the manifest, which holds metadata only
      */
     public CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
+        return captureManifest(null, cacheKeyPredicate);
+    }
+
+    /**
+     * Like {@link #captureManifest(Predicate)}, but only records the regions of the given indices,
+     * and the manifest remembers them: {@link #evictNotCoveredBy} then leaves the regions of every
+     * other index alone.
+     *
+     * @param indices the indices that the manifest is about, or {@code null} for every index
+     */
+    public CacheManifest<KeyType> captureManifest(@Nullable Set<Index> indices, Predicate<KeyType> cacheKeyPredicate) {
         if (cache instanceof LFUCache lfuCache) {
-            return lfuCache.captureManifest(cacheKeyPredicate);
+            return lfuCache.captureManifest(indices, cacheKeyPredicate);
         }
         throw new UnsupportedOperationException("capturing a manifest needs the LFU cache");
     }
@@ -996,6 +1008,11 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * hold populated ranges beyond the manifest's ranges, and regions with a different data timestamp, because fetching into an existing
      * region does not change its timestamp. Regions that hold the same or less than the manifest are kept, so the caller only has to
      * fetch what is missing. Like the other forced evictions it bypasses the {@link EvictionPolicy}.
+     * <p>
+     * Only the regions of the indices that the manifest is about are considered. The regions of any
+     * other index are not evicted here, whether or not the manifest describes them. Fetching the
+     * ranges that are missing afterwards can still evict them if the cache is full, so a caller
+     * that needs them to stay must make sure that there is room for both.
      *
      * @return the number of regions evicted
      */
@@ -2609,11 +2626,14 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             });
         }
 
-        CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
-            final CacheManifest.Builder<KeyType> builder = CacheManifest.builder();
+        CacheManifest<KeyType> captureManifest(@Nullable Set<Index> indices, Predicate<KeyType> cacheKeyPredicate) {
+            final CacheManifest.Builder<KeyType> builder = CacheManifest.<KeyType>builder().indices(indices);
             keyMapping.forEach((regionKey, entry) -> {
                 final CacheFileRegion<KeyType> region = entry.chunk;
-                if (cacheKeyPredicate.test(regionKey.file) && region.isEvicted() == false && region.volatileIO() != null) {
+                if ((indices == null || indices.contains(regionKey.file.shardId().getIndex()))
+                    && cacheKeyPredicate.test(regionKey.file)
+                    && region.isEvicted() == false
+                    && region.volatileIO() != null) {
                     builder.add(regionKey.file, regionKey.region, region.timestampMillis(), region.tracker.getCompletedRanges());
                 }
             });
@@ -2623,6 +2643,9 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
             final List<LFUCacheEntry> matchingEntries = new ArrayList<>();
             keyMapping.forEach((regionKey, entry) -> {
+                if (manifest.includes(regionKey.file) == false) {
+                    return;
+                }
                 final CacheManifest.RegionPopulationMetadata wanted = manifest.get(regionKey.file, regionKey.region);
                 if (wanted == null
                     || wanted.covers(entry.chunk.tracker.getCompletedRanges()) == false

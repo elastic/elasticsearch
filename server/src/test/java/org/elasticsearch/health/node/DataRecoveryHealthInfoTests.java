@@ -75,23 +75,23 @@ public class DataRecoveryHealthInfoTests extends AbstractWireSerializingTestCase
 
     public void testEmptySummaryIsValid() {
         ProjectSummary summary = new ProjectSummary(NONE, NONE, 0, 0, 0);
-        assertFalse(summary.hasRecoveryPoints());
+        assertFalse(summary.hasBackups());
     }
 
-    public void testSummaryWithRecoveryPointsIsValid() {
+    public void testSummaryWithBackupsIsValid() {
         ProjectSummary summary = new ProjectSummary(200L, 100L, 3, 3, 2);
-        assertTrue(summary.hasRecoveryPoints());
-        // the oldest and the newest start can be the same recovery point
-        assertTrue(new ProjectSummary(100L, 100L, 1, 0, 0).hasRecoveryPoints());
+        assertTrue(summary.hasBackups());
+        // the oldest and the newest start can be the same backup
+        assertTrue(new ProjectSummary(100L, 100L, 1, 0, 0).hasBackups());
     }
 
     public void testRejectsInconsistentSummaries() {
-        // no recovery points, but there is a start time or a count
+        // no backups, but there is a start time or a count
         assertInconsistent(100L, NONE, 0, 0, 0);
         assertInconsistent(NONE, 100L, 0, 0, 0);
         assertInconsistent(NONE, NONE, 0, 1, 0);
         assertInconsistent(NONE, NONE, 0, 0, 1);
-        // recovery points, but a missing start time
+        // backups, but a missing start time
         assertInconsistent(NONE, 100L, 1, 0, 0);
         assertInconsistent(100L, NONE, 1, 0, 0);
         // the oldest is after the newest
@@ -109,6 +109,6 @@ public class DataRecoveryHealthInfoTests extends AbstractWireSerializingTestCase
             IllegalArgumentException.class,
             () -> new ProjectSummary(newest, oldest, count, partial, incompleteSources)
         );
-        assertThat(e.getMessage(), containsString("inconsistent recovery point summary"));
+        assertThat(e.getMessage(), containsString("inconsistent backup summary"));
     }
 }

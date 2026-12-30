@@ -107,7 +107,10 @@ public class EqlSessionTests extends ESTestCase {
             false,
             null,
             preResolvedFieldCaps,
-            true
+            true,
+            true,
+            false,
+            null
         );
     }
 

@@ -508,7 +508,7 @@ public class CredentialTransitionsTests extends ESTestCase {
         );
 
         assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
-        assertThat(failure.get().getMessage(), containsString("Cannot update datafeed [df]"));
+        assertThat(failure.get().getMessage(), containsString("Cannot create datafeed [df]"));
         assertThat(failure.get().getMessage(), containsString("_alias:*"));
         assertThat(failure.get().getMessage(), containsString("nonexistent_project"));
         assertThat(failure.get().getCause(), equalTo(noMatchingProject));
@@ -924,11 +924,25 @@ public class CredentialTransitionsTests extends ESTestCase {
             Exception failure = assertPutFails(h, qualified);
 
             assertThat(failure, instanceOf(NoMatchingProjectException.class));
-            assertThat(failure.getMessage(), containsString("Cannot update datafeed [df]"));
+            assertThat(failure.getMessage(), containsString("Cannot create datafeed [df]"));
             assertThat(failure.getMessage(), containsString("missing-alias"));
             assertThat(failure.getCause(), sameInstance(h.probeFailure));
             assertThat(h.events, equalTo(List.of("probe")));
             verify(h.apiKeyService, never()).grantCloudAuthentication(any(), anyString(), any());
+        }
+    }
+
+    public void testExecuteUpdateWithQualifiedEsqlSourceWhenProbeFindsNoMatchingProjectShouldSayUpdate() {
+        assumeTrue("CPS feature flag must be enabled", CloudCredentialsExtension.ML_CROSS_PROJECT.isEnabled());
+        try (EsqlProbeHarness h = new EsqlProbeHarness(xContentRegistry())) {
+            h.stubUpdateInvokingMintHook(esqlDatafeed());
+            h.probeFailure = NoMatchingProjectTestMessages.explicitMissingQualifiedProject();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            h.executeUpdate(ActionListener.wrap(ignored -> fail("expected probe failure"), failure::set));
+
+            assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
+            assertThat(failure.get().getMessage(), containsString("Cannot update datafeed [df]"));
+            assertThat(failure.get().getCause(), sameInstance(h.probeFailure));
         }
     }
 

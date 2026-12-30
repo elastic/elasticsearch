@@ -13,6 +13,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.execution.payload.AbstractPayload;
+import org.elasticsearch.xpack.eql.execution.search.FetchedHits;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -45,6 +46,22 @@ class SamplePayload extends AbstractPayload {
                 }
             }
             values.add(new org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence(s.key().asList(), events));
+        }
+    }
+
+    SamplePayload(
+        List<Sample> samples,
+        boolean timedOut,
+        TimeValue timeTook,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
+        super(timedOut, timeTook, shardFailures, clusterShards);
+        values = new ArrayList<>(samples.size());
+        for (Sample s : samples) {
+            values.add(
+                new org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence(s.key().asList(), FetchedHits.referencedEvents(s.hits()))
+            );
         }
     }
 

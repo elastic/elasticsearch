@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.expression.function.Param;
 import org.elasticsearch.xpack.esql.expression.function.Signature;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTsidSampleToSource;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -46,6 +47,9 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * {@code p} when {@code TSID_HASH(_tsid, seed) < p}. So it is either in the sample with all its documents, or not at all,
  * and with the same seed, a larger sample contains every smaller one. Different seeds give independent samples, so each
  * query picks a random seed.
+ * <p>
+ * On the {@code _tsid} of an index, {@code TSID_HASH(_tsid, seed) < p} is pushed down to Lucene by
+ * {@link PushTsidSampleToSource}, which skips the documents of time series that aren't sampled.
  * <p>
  * This function is used internally by approximation, and is not exposed to users via the
  * {@link EsqlFunctionRegistry}.
@@ -103,7 +107,11 @@ public class TsidHash extends EsqlScalarFunction implements AnyNullIsNull {
      * the raw layout of old indices), different time series can share them.
      */
     @Evaluator
-    static double process(BytesRef tsid, long seed, @Fixed(includeInToString = false, scope = THREAD_LOCAL) MurmurHash3.Hash128 scratch) {
+    public static double process(
+        BytesRef tsid,
+        long seed,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) MurmurHash3.Hash128 scratch
+    ) {
         MurmurHash3.Hash128 hash = MurmurHash3.hash128(tsid.bytes, tsid.offset, tsid.length, seed, scratch);
         // Take the top 53 bits as a double between 0 (inclusive) and 1 (exclusive).
         return (hash.h1 >>> 11) * 0x1.0p-53;

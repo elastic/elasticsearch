@@ -11,7 +11,6 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.common.logging.AccumulatingMockAppender;
 import org.elasticsearch.common.logging.Loggers;
@@ -27,7 +26,6 @@ import org.junit.BeforeClass;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.common.logging.activity.QueryLogger.QUERY_LOGGER_ENABLED;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
@@ -136,21 +134,12 @@ public class CrossClusterLoggingIT extends AbstractCrossClusterTestCase {
         String query = "from logs-*,*:logs-* | stats sum (v)";
         EsqlQueryRequest source = syncEsqlQueryRequest(query);
 
-        AtomicReference<Throwable> startError = new AtomicReference<>();
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
         ActionFuture<ActionResponse.Empty> future = client(LOCAL_CLUSTER).execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(
-                source,
-                ActionListener.wrap(resultStream -> resultStream.publisher().subscribe(subscriber), startError::set),
-                false
-            )
+            new EsqlStreamQueryRequest(source, subscriber, false)
         );
         future.actionGet(TimeValue.timeValueSeconds(30));
-
-        if (startError.get() != null) {
-            throw new AssertionError("stream start failed", startError.get());
-        }
         subscriber.rethrowIfFailed();
 
         var event = appender.getLastEventAndReset();

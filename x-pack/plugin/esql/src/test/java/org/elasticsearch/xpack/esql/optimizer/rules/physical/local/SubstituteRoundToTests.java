@@ -256,10 +256,10 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
      * single date: a multivalued date has no bucket either.
      */
     public void testDateTruncMultiValuedDateTransformToQueryAndTags() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
+        PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan("""
             from test
             | stats count(*) by x = date_trunc(1 day, date)
-            """, MULTI_VALUED_STATS, makeAnalyzer("mapping-all-types.json"));
+            """, MULTI_VALUED_STATS);
         ExchangeExec exchange = validatePlanBeforeExchange(plan, DataType.DATETIME, List.of("count(*)"));
         List<EsQueryExec.QueryBuilderAndTags> queryBuilderAndTags = getBuilderAndTagsFromStats(exchange, DataType.DATETIME);
         assertThat(queryBuilderAndTags, hasSize(5));
@@ -278,11 +278,11 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
      * of each bucket. None of those dates is without a bucket.
      */
     public void testDateTruncMultiValuedDateTransformToQueryAndTagsWithWhereClauseOnSameField() {
-        PhysicalPlan plan = plannerOptimizer.plan("""
+        PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan("""
             from test
             | where date <= "2023-10-22" and date >= "2023-10-21"
             | stats count(*) by x = date_trunc(1 day, date)
-            """, MULTI_VALUED_STATS, makeAnalyzer("mapping-all-types.json"));
+            """, MULTI_VALUED_STATS);
         ExchangeExec exchange = validatePlanBeforeExchange(plan, DataType.DATETIME, List.of("count(*)"));
         List<EsQueryExec.QueryBuilderAndTags> queryBuilderAndTags = getBuilderAndTagsFromStats(exchange, DataType.DATETIME);
         assertThat(queryBuilderAndTags, hasSize(2));
@@ -299,10 +299,10 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
      */
     public void testDateTruncMultiValuedDateWithEsFilterNotPushed() {
         RangeQueryBuilder esFilter = rangeQuery("date").from("2023-10-21T00:00:00.000Z").to("2023-10-22T00:00:00.000Z");
-        PhysicalPlan plan = plannerOptimizer.plan("""
+        PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan("""
             from test
             | stats count(*) by x = date_trunc(1 day, date)
-            """, MULTI_VALUED_STATS, makeAnalyzer("mapping-all-types.json"), esFilter);
+            """, MULTI_VALUED_STATS, esFilter);
         assertThat(plan.anyMatch(EsStatsQueryExec.class::isInstance), is(false));
         EsQueryExec esQueryExec = as(plan.collectFirstChildren(EsQueryExec.class::isInstance).getFirst(), EsQueryExec.class);
         assertThat(esQueryExec.queryBuilderAndTags(), hasSize(5));
@@ -373,12 +373,12 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
     }
 
     public void testDateTruncTransformToQueryAndTagsWithKeyCount() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        PhysicalPlan countOnly = plannerOptimizer.plan("""
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        PhysicalPlan countOnly = planner.plan("""
             from test
             | eval x = date_trunc(1 day, date)
             | stats c = count(*) by x
-            """, searchStats, analyzer);
+            """, searchStats);
         EsStatsQueryExec countOnlyStats = (EsStatsQueryExec) countOnly.collectFirstChildren(EsStatsQueryExec.class::isInstance).getFirst();
 
         for (boolean keyCountFirst : new boolean[] { false, true }) {
@@ -426,7 +426,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | stats {} by x
                 """, aggregates);
 
-            PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats);
             assertThat(plan.anyMatch(EsStatsQueryExec.class::isInstance), is(false));
         }
     }
@@ -436,13 +436,13 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
      * exactly like the same interval in hours and a count of the documents.
      */
     public void testDateTruncDaysWithFieldCountTransformToQueryAndTags() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        PhysicalPlan hoursAndDocCount = plannerOptimizer.plan("""
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        PhysicalPlan hoursAndDocCount = planner.plan("""
             from test
             | where date >= "2023-10-20" and date < "2023-10-24"
             | eval x = date_trunc(48 hours, date)
             | stats c = count(*) by x
-            """, searchStats, analyzer);
+            """, searchStats);
         EsStatsQueryExec expected = (EsStatsQueryExec) hoursAndDocCount.collectFirstChildren(EsStatsQueryExec.class::isInstance).getFirst();
         EsStatsQueryExec.ByStat expectedStat = as(expected.stat(), EsStatsQueryExec.ByStat.class);
         assertThat(expectedStat.queryBuilderAndTags(), hasSize(2));
@@ -454,7 +454,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | eval x = date_trunc(2 days, date)
                 | stats c = {} by x
                 """, aggregate);
-            PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, analyzer);
+            PhysicalPlan plan = planner.plan(query, searchStats);
             List<PhysicalPlan> stats = plan.collectFirstChildren(EsStatsQueryExec.class::isInstance);
             assertThat(query, stats, hasSize(1));
             assertThat(query, as(stats.getFirst(), EsStatsQueryExec.class).stat(), equalTo(expectedStat));
@@ -480,7 +480,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
             | eval x = date_trunc(2 days, date)
             | stats c = count(date) by x
             """)) {
-            PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats);
             assertThat(query, plan.anyMatch(EsStatsQueryExec.class::isInstance), is(false));
         }
     }
@@ -494,7 +494,8 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | where c > 10
                 """, dateHistogram);
 
-            PhysicalPlan plan = plannerOptimizer.planFirstInlineSubPlan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+                .planFirstInlineSubPlan(query, searchStats);
             AggregateExec finalAgg = (AggregateExec) plan.collectFirstChildren(
                 p -> p instanceof AggregateExec agg && agg.getMode() == FINAL
             ).getFirst();
@@ -515,12 +516,12 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
 
     public void testInlineStatsWithFilterAndKeyCountTransformToQueryAndTags() {
         assumeTrue("Requires INLINE STATS", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
-        PhysicalPlan plan = plannerOptimizer.planFirstInlineSubPlan("""
+        PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).planFirstInlineSubPlan("""
             from test
             | eval x = date_trunc(1 day, date)
             | inline stats c = count(*), k = count(x) by x
             | where c > 10
-            """, searchStats, makeAnalyzer("mapping-all-types.json"));
+            """, searchStats);
         assertThat(plan.anyMatch(EsStatsQueryExec.class::isInstance), is(true));
     }
 
@@ -539,7 +540,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | limit 5
                 """, dateHistogram);
 
-            PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats);
 
             ProjectExec projectExec = as(plan, ProjectExec.class);
             TopNExec topNExec = as(projectExec.child(), TopNExec.class);
@@ -777,7 +778,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                        (where keyword : "keyword")
                 | stats count(*) by x = {}
                 """, dateHistogram);
-            PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats);
 
             LimitExec limit = as(plan, LimitExec.class);
             AggregateExec agg = as(limit.child(), AggregateExec.class);
@@ -950,7 +951,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
         @Nullable QueryBuilder esFilter
     ) {
         return validatePlanBeforeExchange(
-            plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"), esFilter),
+            plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats, esFilter),
             aggregateType,
             aggregation
         );
@@ -993,7 +994,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 from test
                 | stats count(*) by x = round_to(integer, %s)
                 """, pointArray(points));
-            PhysicalPlan plan = plannerOptimizer.plan(q, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(q, searchStats);
             int queryAndTags = statsQueryAndTags(plan);
             assertThat(queryAndTags, equalTo(points + 1)); // include null bucket
         }
@@ -1004,7 +1005,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | where date >= "2023-10-19"
                 | stats count(*) by x = round_to(integer, %s)
                 """, pointArray(points));
-            var plan = plannerOptimizer.plan(q, searchStats, makeAnalyzer("mapping-all-types.json"));
+            var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(q, searchStats);
             int queryAndTags = plainQueryAndTags(plan);
             assertThat(queryAndTags, equalTo(points + 1)); // include null bucket
         }
@@ -1015,7 +1016,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | where date >= "2023-10-19"
                 | stats count(*) by x = round_to(integer, %s)
                 """, pointArray(points));
-            var plan = plannerOptimizer.plan(q, searchStats, makeAnalyzer("mapping-all-types.json"));
+            var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(q, searchStats);
             int queryAndTags = plainQueryAndTags(plan);
             assertThat(queryAndTags, equalTo(1)); // no rewrite
         }
@@ -1027,7 +1028,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | where keyword LIKE "w*"
                 | stats count(*) by x = round_to(integer, %s)
                 """, pointArray(points));
-            var plan = plannerOptimizer.plan(q, searchStats, makeAnalyzer("mapping-all-types.json"));
+            var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(q, searchStats);
             int queryAndTags = plainQueryAndTags(plan);
             assertThat("points=" + points, queryAndTags, equalTo(points + 1)); // include null bucket
         }
@@ -1039,7 +1040,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | where keyword LIKE "*w*"
                 | stats count(*) by x = round_to(integer, %s)
                 """, pointArray(points));
-            PhysicalPlan plan = plannerOptimizer.plan(q, searchStats, makeAnalyzer("mapping-all-types.json"));
+            PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(q, searchStats);
             int queryAndTags = plainQueryAndTags(plan);
             assertThat("points=" + points, queryAndTags, equalTo(1)); // no rewrite
         }
@@ -1175,7 +1176,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
             | fork (stats x = count(*), y = max(long) by hd = date_trunc(1 day, date))
                    (stats x = count(*), y = min(long) by hd = date_trunc(2 day, date))
             """;
-        PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+        PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats);
 
         LimitExec limit = as(plan, LimitExec.class);
         MergeExec merge = as(limit.child(), MergeExec.class);
@@ -1229,7 +1230,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
             from test, (from test | stats cnt = count(*) by x = date_trunc(1 day, date))
             | keep x, cnt, date
             """;
-        PhysicalPlan plan = plannerOptimizer.plan(query, searchStats, makeAnalyzer("mapping-all-types.json"));
+        PhysicalPlan plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, searchStats);
 
         ProjectExec project = as(plan, ProjectExec.class);
         LimitExec limit = as(project.child(), LimitExec.class);
@@ -1300,7 +1301,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | STATS max(rate(network.total_bytes_in)) BY cluster, BUCKET(@timestamp, 1 hour)
                 | LIMIT 10
                 """;
-            PhysicalPlan plan = plannerOptimizerTimeSeries.plan(q, searchStats, timeSeriesAnalyzer);
+            PhysicalPlan plan = plannerOptimizerTimeSeries.plan(q, searchStats);
             int queryAndTags = plainQueryAndTags(plan);
             assertThat(queryAndTags, equalTo(4));
         }
@@ -1311,7 +1312,7 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
                 | STATS max(avg_over_time(network.bytes_in)) BY cluster, BUCKET(@timestamp, 1 hour)
                 | LIMIT 10
                 """;
-            PhysicalPlan plan = plannerOptimizerTimeSeries.plan(q, searchStats, timeSeriesAnalyzer);
+            PhysicalPlan plan = plannerOptimizerTimeSeries.plan(q, searchStats);
             int queryAndTags = plainQueryAndTags(plan);
             assertThat(queryAndTags, equalTo(1));
         }

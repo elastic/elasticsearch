@@ -44,10 +44,12 @@ import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.utils.MlRecoverableErrorClassifier;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -281,6 +283,33 @@ public class DatafeedRunner {
         for (Holder holder : runningDatafeedsOnThisNode.values()) {
             if (holder.isIsolated() == false) {
                 holder.vacateNode(reason);
+            }
+        }
+    }
+
+    /**
+     * Like {@link #vacateAllDatafeedsOnThisNode}, but only for the datafeed of the given job.
+     */
+    public void vacateDatafeedOfJob(String jobId, String reason) {
+        vacateDatafeedsOfJobs(Set.of(jobId), reason);
+    }
+
+    /**
+     * Like {@link #vacateAllDatafeedsOnThisNode}, but only for the datafeeds of the given jobs. Datafeeds that are already
+     * vacating are skipped, so callers can repeat it to catch a datafeed that finished starting after an earlier call.
+     */
+    public void vacateDatafeedsOfJobs(Collection<String> jobIds, String reason) {
+        if (jobIds.isEmpty()) {
+            return;
+        }
+        for (Holder holder : runningDatafeedsOnThisNode.values()) {
+            if (jobIds.contains(holder.getJobId()) && holder.isIsolated() == false) {
+                try {
+                    holder.vacateNode(reason);
+                } catch (Exception e) {
+                    // The task can already be finished by another path, which must not stop the other datafeeds.
+                    logger.debug(() -> "[" + holder.getJobId() + "] could not vacate datafeed", e);
+                }
             }
         }
     }

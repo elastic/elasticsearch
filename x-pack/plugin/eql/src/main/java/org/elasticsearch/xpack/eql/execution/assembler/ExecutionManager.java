@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.eql.execution.assembler;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.execution.sample.SampleIterator;
 import org.elasticsearch.xpack.eql.execution.search.Limit;
@@ -185,6 +186,7 @@ public class ExecutionManager {
 
         FieldExtractorRegistry extractorRegistry = new FieldExtractorRegistry();
         List<SampleCriterion> criteria = new ArrayList<>(plans.size() - 1);
+        boolean externalPit = cfg.externalPointInTime() != null;
 
         // build a criterion for each query
         for (int i = 0; i < plans.size(); i++) {
@@ -216,12 +218,12 @@ public class ExecutionManager {
                     keys,
                     cfg.fetchSize()
                 );
-                SampleQueryRequest finalQuery = new SampleQueryRequest(
-                    () -> wrapAsFilter(esQueryExec.source(session, false)),
-                    keyFields,
-                    keys,
-                    cfg.fetchSize()
-                );
+                SampleQueryRequest finalQuery = new SampleQueryRequest(() -> {
+                    SearchSourceBuilder source = wrapAsFilter(esQueryExec.source(session, false));
+                    // the matched documents are referenced by their _shard_doc; every hit scores the same, so sorting by it
+                    // keeps the documents terminate_after collects
+                    return externalPit ? source.sort(SortBuilders.pitTiebreaker()) : source;
+                }, keyFields, keys, cfg.fetchSize());
                 firstQuery.withCompositeAggregation();
                 midQuery.withCompositeAggregation();
 

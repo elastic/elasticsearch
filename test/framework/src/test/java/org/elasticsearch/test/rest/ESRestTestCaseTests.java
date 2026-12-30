@@ -149,6 +149,23 @@ public class ESRestTestCaseTests extends ESTestCase {
         assertTrue(subject.previousFailureSkipsRemaining());
     }
 
+    public void testTestClustersOnClasspathPasses() {
+        ESRestTestCase.checkTestClustersOrExternalCluster(true, null);
+        ESRestTestCase.checkTestClustersOrExternalCluster(true, "localhost:9200");
+    }
+
+    public void testExternalClusterWithoutTestClustersPasses() {
+        ESRestTestCase.checkTestClustersOrExternalCluster(false, "localhost:9200");
+    }
+
+    public void testMissingTestClustersWithoutExternalClusterFails() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> ESRestTestCase.checkTestClustersOrExternalCluster(false, null)
+        );
+        assertThat(e.getMessage(), containsString("test-clusters is not on the classpath and [tests.rest.cluster] is not set"));
+    }
+
     public void testResetClusterUnavailableClearsFlag() {
         ESRestTestCase.clusterUnavailable = true;
         ESRestTestCase.resetClusterUnavailable();

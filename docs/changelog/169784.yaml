@@ -1,0 +1,5 @@
+area: Engine
+issues: []
+pr: 169784
+summary: Use bulk collection in `LuceneChangesSnapshot`
+type: enhancement

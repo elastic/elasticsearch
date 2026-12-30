@@ -6,9 +6,11 @@
 
 package org.elasticsearch.xpack.eql.execution.sequence;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
@@ -17,6 +19,7 @@ import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.assembler.BoxedQueryRequest;
 import org.elasticsearch.xpack.eql.execution.assembler.SequenceCriterion;
 import org.elasticsearch.xpack.eql.execution.search.FetchStepQueryClient;
@@ -30,10 +33,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
 
 public class TumblingWindowFetchTests extends ESTestCase {
+
+    private static final ShardId SHARD = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
 
     public void testAMissingEventStageIsKeptWhenEveryPositiveHitWasFetched() {
         Payload payload = window(new boolean[] { false, true, false }, false, true).sequencesFromFetch(
@@ -132,6 +138,124 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertEquals(1, payload.shardFailures().size());
         assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
         assertFalse(kept.hasReferences());
+    }
+
+    public void testSequencesOnAnExternalPointInTimeReferenceTheMatchedDocuments() {
+        EventDocReference first = new EventDocReference(SHARD, 7);
+        EventDocReference last = new EventDocReference(new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 1), 9);
+        Sequence sequence = new Sequence(
+            new SequenceKey("k"),
+            3,
+            0,
+            new Ordinal(Timestamp.of("1"), null, 1L),
+            new HitReference("logs", "e", first)
+        );
+        sequence.putMatch(2, new Ordinal(Timestamp.of("3"), null, 2L), new HitReference("logs", "e", last));
+
+        Payload payload = window(externalPointInTimeClient(), new boolean[] { false, true, false }, false, true).sequencesFromReferences(
+            completed(sequence)
+        );
+
+        List<EqlSearchResponse.Event> events = ((EqlSearchResponse.Sequence) payload.values().get(0)).events();
+        assertEquals(3, events.size());
+        assertEquals(new EqlSearchResponse.Event("logs", "e", null, null, false, first), events.get(0));
+        assertTrue(events.get(1).missing());
+        assertEquals(new EqlSearchResponse.Event("logs", "e", null, null, false, last), events.get(2));
+    }
+
+    public void testDescendingSequencesOnAnExternalPointInTimeAreReversedLikeFetchedOnes() {
+        Sequence early = referencedSequence("early", "1", "2");
+        Sequence late = referencedSequence("late", "3", "4");
+
+        Payload payload = window(externalPointInTimeClient(), new boolean[] { false, false }, true, true).sequencesFromReferences(
+            completed(early, late)
+        );
+
+        List<Object> keys = new ArrayList<>();
+        for (Object value : payload.values()) {
+            keys.add(((EqlSearchResponse.Sequence) value).joinKeys().get(0));
+        }
+        assertEquals(List.of("late", "early"), keys);
+    }
+
+    public void testReferencesToTheSameIdOnTwoShardsAreTwoDocuments() {
+        HitReference onShard0 = new HitReference("logs", "e", new EventDocReference(SHARD, 7));
+        HitReference onShard1 = new HitReference(
+            "logs",
+            "e",
+            new EventDocReference(new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 1), 7)
+        );
+        assertNotEquals(onShard0, onShard1);
+        assertEquals(onShard0, new HitReference("logs", "e", new EventDocReference(SHARD, 7)));
+        assertTrue(onShard0.ramBytesUsed() > new HitReference("logs", "e").ramBytesUsed());
+    }
+
+    public void testFetchedSequencesTakeTheChargeOfTheFetchedHits() {
+        Releasable charge = () -> {};
+        QueryClient client = new FetchStepQueryClient() {
+            @Override
+            public Releasable takeFetchCharge() {
+                return charge;
+            }
+        };
+
+        Payload payload = window(client, new boolean[] { false, false }, false, true).sequencesFromFetch(
+            completed(sequence("k", "1", "2")),
+            List.of(List.of(new SearchHit(1, "k"), new SearchHit(2, "k-2")))
+        );
+
+        assertEquals(1, payload.values().size());
+        assertSame(charge, payload.takeFetchCharge());
+    }
+
+    public void testSequencesDroppedByAMissedFetchLeaveTheChargeToTheClient() {
+        AtomicBoolean taken = new AtomicBoolean();
+        QueryClient client = new FetchStepQueryClient() {
+            @Override
+            public Releasable takeFetchCharge() {
+                taken.set(true);
+                return () -> {};
+            }
+        };
+
+        Payload payload = window(client, new boolean[] { false, false }, false, false).sequencesFromFetch(
+            completed(sequence("kept", "1", "2"), sequence("lost", "3", "4")),
+            List.of(List.of(new SearchHit(1, "kept"), new SearchHit(2, "kept-2")), Arrays.asList(new SearchHit(3, "lost"), null))
+        );
+
+        assertEquals(0, payload.values().size());
+        assertNull(payload.takeFetchCharge());
+        assertFalse(taken.get());
+    }
+
+    private static QueryClient externalPointInTimeClient() {
+        return new FetchStepQueryClient() {
+            @Override
+            public boolean usesExternalPointInTime() {
+                return true;
+            }
+
+            @Override
+            public void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener) {
+                fail("an external point in time references the matched documents, so nothing is fetched");
+            }
+        };
+    }
+
+    private static Sequence referencedSequence(String key, String startTimestamp, String endTimestamp) {
+        Sequence sequence = new Sequence(
+            new SequenceKey(key),
+            2,
+            0,
+            new Ordinal(Timestamp.of(startTimestamp), null, 1L),
+            new HitReference("logs", key, new EventDocReference(SHARD, 1))
+        );
+        sequence.putMatch(
+            1,
+            new Ordinal(Timestamp.of(endTimestamp), null, 2L),
+            new HitReference("logs", key + "-2", new EventDocReference(SHARD, 2))
+        );
+        return sequence;
     }
 
     private static List<EqlClusterShards> remoteCounts() {

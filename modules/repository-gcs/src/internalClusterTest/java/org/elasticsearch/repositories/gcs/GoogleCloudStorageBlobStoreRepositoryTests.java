@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.api.gax.rpc.HeaderProvider;
@@ -425,7 +426,7 @@ public class GoogleCloudStorageBlobStoreRepositoryTests extends ESMockAPIBasedRe
     private static class GoogleCloudStorageBlobStoreHttpHandler extends GoogleCloudStorageHttpHandler implements BlobStoreHttpHandler {
 
         GoogleCloudStorageBlobStoreHttpHandler(final String bucket) {
-            super(bucket);
+            super(bucket, ListFieldsMode.REQUIRED);
         }
 
         @Override

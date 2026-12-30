@@ -17,6 +17,7 @@ import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -121,10 +122,16 @@ public class EsqlDataExtractor implements DataExtractor {
      */
     @Override
     public DataSummary getSummary() {
+        return getSummary(context.start(), context.end());
+    }
+
+    /** The same probe over [{@code startMs}, {@code endMs}) instead of the whole extraction range. */
+    DataSummary getSummary(long startMs, long endMs) {
         String summaryQuery = EsqlDataExtractorQueryUtils.summaryQuery(context.esqlQuery());
-        long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(summaryQuery, buildRequestFilter(), timeFieldParam())) {
-            long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
+        long probeStartMs = client.threadPool().relativeTimeInMillis();
+        QueryBuilder filter = EsqlDataExtractorQueryUtils.requestFilter(context.timeField(), startMs, endMs, context.extraFilters());
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(summaryQuery, filter, timeFieldParam())) {
+            long durationMs = client.threadPool().relativeTimeInMillis() - probeStartMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
             recordAndCheckClusters(response.response());
             DataSummary summary = parseSummaryResponse(response.response());
@@ -134,8 +141,8 @@ public class EsqlDataExtractor implements DataExtractor {
                     context.jobId(),
                     context.timeField(),
                     null,
-                    context.start(),
-                    context.end()
+                    startMs,
+                    endMs
                 );
             }
             return summary;
@@ -198,10 +205,7 @@ public class EsqlDataExtractor implements DataExtractor {
             EsqlResponse esqlResponse = response.response();
             recordAndCheckClusters(esqlResponse);
             List<? extends ColumnInfo> columns = esqlResponse.columns();
-            // Runtime extraction has no datafeed id for column-check messages.
-            Map<String, String> columnTypes = columns.stream()
-                .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
-            EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
+            checkRequiredColumns(columns, context);
             BytesStreamOutput out = new BytesStreamOutput();
             EsqlToJsonProcessor.TimeWindow timeWindow = new EsqlToJsonProcessor.TimeWindow(
                 context.jobId(),
@@ -220,6 +224,25 @@ public class EsqlDataExtractor implements DataExtractor {
                 data = Optional.of(out.bytes().streamInput());
             }
             return new EsqlResult(searchInterval, data, lastLinkedClusterStates, rowCount);
+        }
+    }
+
+    static void checkRequiredColumns(List<? extends ColumnInfo> columns, EsqlDataExtractorContext context) {
+        // Runtime extraction has no datafeed id for column-check messages.
+        Map<String, String> columnTypes = columns.stream()
+            .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
+        EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
+    }
+
+    /** Runs a query with the retry-once policy, checks the remote clusters and reads the response, which is closed on return. */
+    <T> T withResponse(String query, QueryBuilder filter, List<EsqlQueryParam> params, CheckedFunction<EsqlResponse, T, IOException> reader)
+        throws IOException {
+        long startMs = client.threadPool().relativeTimeInMillis();
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(query, filter, params)) {
+            // Search time ends when the query returns, so reading the rows is not counted.
+            timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(client.threadPool().relativeTimeInMillis() - startMs));
+            recordAndCheckClusters(response.response());
+            return reader.apply(response.response());
         }
     }
 

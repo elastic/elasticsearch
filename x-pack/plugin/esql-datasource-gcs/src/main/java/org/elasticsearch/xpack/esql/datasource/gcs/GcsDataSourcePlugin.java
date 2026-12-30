@@ -70,7 +70,8 @@ public class GcsDataSourcePlugin extends Plugin implements DataSourcePlugin {
             () -> new GcsStorageProvider((GcsConfiguration) null),
             GcsConfiguration::fromQueryConfig,
             GcsStorageProvider::new,
-            services.credentialPolicy()
+            services.credentialPolicy(),
+            GcsConfiguration.queryFieldNames()
         );
         StorageProviderFactory gcsFactory = StorageProviderFactory.withTestConnection(gcsBase, config -> {
             GcsConfiguration cfg = GcsConfiguration.fromQueryConfig(config).value();

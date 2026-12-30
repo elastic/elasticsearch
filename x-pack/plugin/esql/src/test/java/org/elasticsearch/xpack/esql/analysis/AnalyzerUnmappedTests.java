@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -51,12 +52,14 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.hamcrest.Matcher;
@@ -492,6 +495,146 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         assertThat(Expressions.names(aggregates.get(0).output()), equalTo(List.of("c", "does_not_exist")));
     }
 
+    // The field that a grouping alias reads is an input field, even when the alias has the same name, so it is loaded. An INLINE
+    // STATS has each of its groupings in its aggregates a second time, and that copy is the grouping.
+    public void testLoadModeInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoad("FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)"),
+            DataType.KEYWORD,
+            DataType.KEYWORD
+        );
+    }
+
+    public void testLoadAllModeInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoadAll("FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)"),
+            DataType.KEYWORD,
+            DataType.KEYWORD
+        );
+    }
+
+    public void testNullifyModeInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedNullify("FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)"),
+            DataType.NULL,
+            DataType.KEYWORD
+        );
+    }
+
+    // The grouping has another type than the field it reads.
+    public void testInlineStatsGroupingAliasOfAnotherTypeThanTheUnmappedFieldOfTheSameName() {
+        String query = "FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = LENGTH(does_not_exist) | SORT emp_no | KEEP c";
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(setUnmappedLoad(query), DataType.KEYWORD, DataType.INTEGER);
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(setUnmappedNullify(query), DataType.NULL, DataType.INTEGER);
+    }
+
+    // A grouping does not see the other groupings: a name in its definition is an input field, also when another grouping has that
+    // name. This is the same for STATS and INLINE STATS, and for the copies of the groupings that INLINE STATS has in its aggregates.
+    public void testGroupingAliasesNamedLikeTheUnmappedFieldsTheOtherReads() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            for (String groupings : List.of(
+                "a = TO_UPPER(does_not_exist), does_not_exist = TO_LOWER(a)",
+                "a = TO_UPPER(b), b = TO_UPPER(a)",
+                "does_not_exist = TO_UPPER(does_not_exist), does_not_exist = TO_LOWER(does_not_exist)"
+            )) {
+                for (String query : List.of(
+                    setUnmappedNullify("FROM test | " + command + " c = COUNT(*) BY " + groupings),
+                    setUnmappedLoad("FROM test | " + command + " c = COUNT(*) BY " + groupings)
+                )) {
+                    var aggregates = test().statement(query).collect(Aggregate.class);
+                    assertThat(query, aggregates, hasSize(1));
+                    Aggregate aggregate = aggregates.get(0);
+                    var relation = as(aggregate.child(), EsRelation.class);
+                    assertThat(query, aggregate.groupings(), hasSize(2));
+                    for (Expression grouping : aggregate.groupings()) {
+                        assertThat(query, grouping.references().size(), is(1));
+                        assertThat(query, relation.outputSet().containsAll(grouping.references()), is(true));
+                    }
+                    if (command.equals("INLINE STATS")) {
+                        assertThat(query, aggregate.aggregates().subList(1, 3), equalTo(aggregate.groupings()));
+                    }
+                }
+            }
+        }
+    }
+
+    // The definition of the grouping alias reads the input field, and an aggregate that has the name means the grouping, as it does
+    // for a mapped field. This is the same for STATS and INLINE STATS.
+    public void testAggregateOverGroupingAliasNamedLikeTheUnmappedFieldItReads() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            for (String aggregation : List.of(
+                "m = MAX(does_not_exist) BY does_not_exist = TO_UPPER(does_not_exist)",
+                "m = SUM(does_not_exist) BY does_not_exist = does_not_exist + 1",
+                "m = COUNT(*) WHERE does_not_exist IS NULL BY does_not_exist = TO_UPPER(does_not_exist)"
+            )) {
+                for (String query : List.of(
+                    setUnmappedNullify("FROM test | " + command + " " + aggregation),
+                    setUnmappedLoad(
+                        "FROM test | " + command + " " + aggregation.replace("does_not_exist + 1", "does_not_exist::INTEGER + 1")
+                    )
+                )) {
+                    var aggregates = test().statement(query).collect(Aggregate.class);
+                    assertThat(query, aggregates, hasSize(1));
+                    Aggregate aggregate = aggregates.get(0);
+                    var relation = as(aggregate.child(), EsRelation.class);
+                    var field = relation.output().stream().filter(a -> a.name().equals("does_not_exist")).findFirst().orElseThrow();
+                    var grouping = as(aggregate.groupings().get(0), Alias.class);
+                    assertThat(query, grouping.child().references().contains(field), is(true));
+                    var m = as(aggregate.aggregates().get(0), Alias.class);
+                    assertThat(query, m.name(), is("m"));
+                    assertThat(query, Expressions.names(m.child().references()), equalTo(List.of("does_not_exist")));
+                    assertThat(query, m.child().references().contains(grouping.toAttribute()), is(true));
+                }
+            }
+        }
+    }
+
+    // In a FORK branch the nullified field of the grouping reaches the other branch as NULL, while the grouping is a KEYWORD. This
+    // fails the same way for STATS and INLINE STATS.
+    public void testNullifyModeGroupingAliasReadsUnmappedFieldOfTheSameNameInFork() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            test().statementError(
+                setUnmappedNullify(
+                    "FROM test | FORK (" + command + " c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)) (WHERE true)"
+                ),
+                containsString("Column [does_not_exist] has conflicting data types in FORK branches: [NULL] and [KEYWORD]")
+            );
+        }
+    }
+
+    /**
+     * Asserts that the unmapped field that the grouping alias of the same name reads is added to the relation with
+     * {@code fieldType}, that the grouping and its copy in the aggregates read it, and that the INLINE STATS outputs the grouping,
+     * of {@code groupingType}, in place of the field.
+     */
+    private void assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(String query, DataType fieldType, DataType groupingType) {
+        var inlineStats = test().statement(query).collect(InlineStats.class);
+        assertThat(inlineStats, hasSize(1));
+        var aggregate = as(inlineStats.get(0).child(), Aggregate.class);
+        var relation = as(aggregate.child(), EsRelation.class);
+
+        List<Attribute> added = relation.output().stream().filter(a -> a.name().equals("does_not_exist")).toList();
+        assertThat(added, hasSize(1));
+        var field = as(added.get(0), FieldAttribute.class);
+        assertThat(field.dataType(), is(fieldType));
+
+        assertThat(aggregate.groupings(), hasSize(1));
+        var grouping = as(aggregate.groupings().get(0), Alias.class);
+        assertThat(grouping.name(), is("does_not_exist"));
+        assertThat(grouping.child().references().contains(field), is(true));
+        assertThat(Expressions.names(aggregate.output()), equalTo(List.of("c", "does_not_exist")));
+        assertThat(aggregate.aggregates().getLast(), equalTo(grouping));
+
+        List<String> expectedNames = new ArrayList<>(Expressions.names(relation.output()));
+        expectedNames.remove("does_not_exist");
+        expectedNames.addAll(List.of("c", "does_not_exist"));
+        List<Attribute> output = inlineStats.get(0).output();
+        assertThat(Expressions.names(output), equalTo(expectedNames));
+        assertThat(output.get(output.size() - 2).dataType(), is(DataType.LONG));
+        assertThat(output.getLast().dataType(), is(groupingType));
+        assertThat(output.getLast().id(), is(grouping.id()));
+    }
+
     public void testLoadModeAllowsForkWithMultipleBranches() {
         test().statement(setUnmappedLoad("FROM test | FORK (WHERE emp_no > 1) (WHERE emp_no < 100) (WHERE salary > 50000)"));
     }
@@ -642,6 +785,40 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
                    (WHERE message == "Connected to 10.1.0.3!" | KEEP message, unmapped_message)
             | KEEP message, unmapped_message
             """);
+    }
+
+    public void testForkSkipsInSubqueryUnmappedField() {
+        for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
+            );
+        }
+    }
+
+    public void testForkMaterializedUnmappedFieldNamesSkipsInSubquery() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+                        | EVAL unmapped_message = "from_eval")
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("unmapped_message")))
+            );
+        }
     }
 
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.
@@ -1742,6 +1919,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             DataType.DOC_DATA_TYPE,     // internal _doc type
             DataType.TSID_DATA_TYPE,    // internal _tsid type
             DataType.TIME_SERIES_METADATA_DATA_TYPE, // internal _timeseries type
+            DataType.NESTED,            // internal type of the parent of a nested object, which has no value
             DataType.SOURCE,            // internal _source type
             DataType.DATE_PERIOD,       // ESQL-internal, not an ES mapping type
             DataType.TIME_DURATION,     // ESQL-internal, not an ES mapping type

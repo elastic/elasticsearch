@@ -27,7 +27,7 @@ import java.util.Objects;
 /**
  * Coordinator-local physical leaf for the {@code EQL "<query>"} source command. At execution time the
  * source operator issues an {@code EqlSearchAction} against the target indices and converts the bounded
- * response into a single page under the fixed schema (see {@link EqlRelation}). It is never wrapped in a
+ * response into pages under the fixed schema (see {@link EqlRelation}). It is never wrapped in a
  * {@code FragmentExec}, so it stays on the coordinating node and is not shipped to data nodes.
  */
 public class EqlSourceExec extends LeafExec {

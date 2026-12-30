@@ -43,6 +43,15 @@ public final class Messages {
     public static final String DATAFEED_CONFIG_AGG_BAD_FORMAT = "Datafeed aggregations are not parsable";
     public static final String DATAFEED_CONFIG_ESQL_INCOMPATIBLE_WITH_FIELD = "{0} cannot be used in combination with esql_query";
     public static final String DATAFEED_CONFIG_FIELD_REQUIRES_ESQL_QUERY = "{0} can only be set when esql_query is configured";
+    public static final String DATAFEED_PROJECT_ROUTING_ACTION_FAILED = "Cannot {0} datafeed [{1}].";
+    public static final String DATAFEED_PROJECT_ROUTING_RUN_FAILED = "Datafeed [{0}] search failed at run time.";
+    public static final String DATAFEED_PROJECT_ROUTING_NO_PROJECT_MATCHES = "No project matches the search scope ({0}).";
+    public static final String DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT =
+        "Link the missing project in Elastic Cloud project settings. Or correct the project name in the query or the indices.";
+    public static final String DATAFEED_PROJECT_ROUTING_EXCLUDES_PROJECT =
+        "Link the missing project in Elastic Cloud project settings. Or change the project routing so that it includes the project. "
+            + "Or correct the project name in the query or the indices.";
+    public static final String DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING = "Correct the project routing that the search uses.";
     /** Arg {0} of the ES|QL datafeed messages below: the subject without and with the datafeed id. */
     public static final String DATAFEED_ESQL_SUBJECT = "ES|QL datafeed";
     public static final String DATAFEED_ESQL_SUBJECT_WITH_ID = "ES|QL datafeed [{0}]";
@@ -133,10 +142,8 @@ public final class Messages {
         "Cannot update datafeed [{0}] while a cluster upgrade is in progress ({1}); "
             + "wait for the cluster to finish upgrading and try again.";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
-        "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit of {2,number,#} rows. "
-            + "The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
-            + "To avoid this in later windows, recreate the datafeed with a different query. "
-            + "Add a WHERE filter to reduce the rows per chunk. "
+        "Within [{0}, {1}) at least one ES|QL datafeed query returned {2,number,#} rows, which is its row limit. "
+            + "Rows beyond the limit were not retrieved. Add a WHERE filter to reduce the rows per window. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
             + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =

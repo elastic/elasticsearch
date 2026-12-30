@@ -11,6 +11,7 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedSetDocValuesField;
@@ -61,6 +62,8 @@ import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.columnar.ColumnarFormat;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -71,6 +74,7 @@ import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.Fuzziness;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Tuple;
@@ -82,11 +86,13 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.cache.bitset.BitsetFilterCache;
+import org.elasticsearch.index.codec.PerFieldFormatSupplier;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.mapper.BatchMappingContext;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
@@ -113,6 +119,8 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.wildcard.Wildcard;
 import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.Builder;
+import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.WildcardFieldType;
+import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.WildcardFieldType.QueryNgram;
 import org.junit.After;
 import org.junit.AssumptionViolatedException;
 import org.junit.Before;
@@ -125,7 +133,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
@@ -1254,11 +1265,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             { "..foobar", "+eoo +ooa +oaa +aaq +aq_ +q__" },
             { "(maynotexist)?foobar", "+eoo +ooa +oaa +aaq +aq_ +q__" },
             { ".*/etc/passw.*", "+\\/es +esc +sc\\/ +c\\/o +\\/oa +oas +ass +ssw" },
-            { ".*etc/passwd", " +esc +sc\\/ +c\\/o +\\/oa +oas +ass +ssw +swc +wc_ +c__" },
+            { ".*etc/passwd", "+esc +sc\\/ +\\/oa +oas +ass +ssw +wc_ +c__" },
             { "(http|ftp)://foo.*", "+\\/\\/\\/ +\\/\\/e +\\/eo +eoo +((+gss +sso) eso)" },
-            {
-                "[Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]\\.[Ee][Xx][Ee]",
-                "+_oo +oow +owe +weq +eqs +qsg +sge +gek +ekk +kk\\/ +k\\/e +\\/ew +ewe +we_ +e__" },
+            { "[Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]\\.[Ee][Xx][Ee]", "+_oo +owe +eqs +sge +ekk +k\\/e +ewe +e__" },
             { "foo<1-100>bar", "+_eo +eoo +aaq +aq_ +q__" },
             { "(aaa.+&.+bbb)cat", "+cas +as_ +s__" },
             { ".a", "a__" } };
@@ -1351,7 +1360,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     public void testWildcardAcceleration() throws IOException, ParseException {
 
         // All these expressions should rewrite to MatchAll with no verification step required at all
-        String superfastPattern[] = { "*", "**", "*?" };
+        String superfastPattern[] = { "*", "**" };
         for (String pattern : superfastPattern) {
             Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery(pattern, null, MOCK_CONTEXT);
             assertTrue(
@@ -1379,7 +1388,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         }
 
         // TODO All these expressions have no acceleration at all and could be improved
-        String slowPatterns[] = { "??" };
+        // A ? needs a character, so the stored value must be checked even where a * follows or precedes it
+        String slowPatterns[] = { "??", "*?", "?*", "??*" };
         for (String pattern : slowPatterns) {
             Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery(pattern, null, MOCK_CONTEXT);
             wildcardFieldQuery = unwrapAnyConstantScore(wildcardFieldQuery);
@@ -1400,7 +1410,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             "field",
             pattern,
             false,
-            false,
+            BinaryDocValuesFormat.SEPARATE_COUNT,
             NoopCircuitBreaker.INSTANCE
         );
         Query ciQ = BinaryDvConfirmedQuery.fromWildcardQuery(
@@ -1408,7 +1418,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             "field",
             pattern,
             true,
-            false,
+            BinaryDocValuesFormat.SEPARATE_COUNT,
             NoopCircuitBreaker.INSTANCE
         );
         assertNotEquals(csQ, ciQ);
@@ -1420,19 +1430,19 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             "field",
             pattern,
             false,
-            false,
+            BinaryDocValuesFormat.SEPARATE_COUNT,
             NoopCircuitBreaker.INSTANCE
         );
         assertEquals(csQ, csQ2);
         assertEquals(csQ.hashCode(), csQ2.hashCode());
 
-        // Different arrayOrder should not be equal
+        // Different binary doc values format should not be equal
         Query arrayOrderQ = BinaryDvConfirmedQuery.fromWildcardQuery(
             Queries.ALL_DOCS_INSTANCE,
             "field",
             pattern,
             false,
-            true,
+            BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL,
             NoopCircuitBreaker.INSTANCE
         );
         assertNotEquals(csQ, arrayOrderQ);
@@ -1440,18 +1450,38 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     }
 
     public void testQueryCachingEqualityFromTerms() {
-        Query csQ = BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, new BytesRef("termA"));
-        Query ciQ = BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, new BytesRef("termB"));
+        Query csQ = BinaryDvConfirmedQuery.fromTerms(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            BinaryDocValuesFormat.SEPARATE_COUNT,
+            new BytesRef("termA")
+        );
+        Query ciQ = BinaryDvConfirmedQuery.fromTerms(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            BinaryDocValuesFormat.SEPARATE_COUNT,
+            new BytesRef("termB")
+        );
         assertNotEquals(csQ, ciQ);
         assertNotEquals(csQ.hashCode(), ciQ.hashCode());
 
         // Same query should be equal
-        Query csQ2 = BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, new BytesRef("termA"));
+        Query csQ2 = BinaryDvConfirmedQuery.fromTerms(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            BinaryDocValuesFormat.SEPARATE_COUNT,
+            new BytesRef("termA")
+        );
         assertEquals(csQ, csQ2);
         assertEquals(csQ.hashCode(), csQ2.hashCode());
 
-        // Different arrayOrder should not be equal
-        Query arrayOrderQ = BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", true, new BytesRef("termA"));
+        // Different binary doc values format should not be equal
+        Query arrayOrderQ = BinaryDvConfirmedQuery.fromTerms(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL,
+            new BytesRef("termA")
+        );
         assertNotEquals(csQ, arrayOrderQ);
         assertNotEquals(csQ.hashCode(), arrayOrderQ.hashCode());
     }
@@ -1475,7 +1505,102 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 totalQueries[0]++;
             }
         });
-        assertThat(totalQueries[0], equalTo(11));
+        // the value has more ngrams than a value is looked up by, plus the query that confirms them
+        assertThat(totalQueries[0], equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1));
+    }
+
+    public void testRegexpLiteralsAreLookedUpByFewNgrams() {
+        String literal = randomAlphaOfLength(randomIntBetween(40, 200));
+        Query query = wildcardFieldType.fieldType().regexpQuery(".*" + literal + ".*", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+        int[] terms = new int[] { 0 };
+        query.visit(new QueryVisitor() {
+            @Override
+            public void consumeTerms(Query query, Term... queryTerms) {
+                terms[0] += queryTerms.length;
+            }
+        });
+        assertThat(terms[0], equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE));
+    }
+
+    private static LinkedHashSet<QueryNgram> ngrams(int count, boolean constrained) {
+        LinkedHashSet<QueryNgram> ngrams = new LinkedHashSet<>();
+        for (int i = 0; i < count; i++) {
+            ngrams.add(new QueryNgram(constrained ? Set.of(String.format(Locale.ROOT, "%03d", i)) : Set.of(), false));
+        }
+        return ngrams;
+    }
+
+    public void testValuesWithFewNgramsAreLookedUpByAllOfThem() {
+        LinkedHashSet<QueryNgram> ngrams = ngrams(randomIntBetween(1, WildcardFieldMapper.MAX_NGRAMS_PER_VALUE), true);
+        assertThat(WildcardFieldType.selectNgrams(ngrams), equalTo(List.copyOf(ngrams)));
+    }
+
+    public void testValuesWithMoreNgramsAreLookedUpBySpreadNotByPrefix() {
+        int count = randomIntBetween(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1, 500);
+        List<QueryNgram> all = List.copyOf(ngrams(count, true));
+
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(new LinkedHashSet<>(all));
+
+        assertThat(selected.size(), equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE));
+        assertThat(selected.getFirst(), equalTo(all.getFirst()));
+        assertThat(selected.getLast(), equalTo(all.getLast()));
+        int previous = -1;
+        for (QueryNgram ngram : selected) {
+            int position = all.indexOf(ngram);
+            assertThat("the ngrams stay in the order of the value", position, greaterThan(previous));
+            previous = position;
+        }
+    }
+
+    public void testUnconstrainedNgramsAreNotChosenWhenOthersAreAvailable() {
+        // A set holds each unconstrained ngram once, so there are at most two: partial or not
+        LinkedHashSet<QueryNgram> mixed = new LinkedHashSet<>();
+        mixed.add(new QueryNgram(Set.of(), false));
+        List<QueryNgram> constrained = List.copyOf(ngrams(randomIntBetween(1, 100), true));
+        mixed.addAll(constrained);
+        mixed.add(new QueryNgram(Set.of(), true));
+
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(mixed);
+
+        assertThat(selected.isEmpty(), equalTo(false));
+        for (QueryNgram ngram : selected) {
+            assertThat(ngram.forms().isEmpty(), equalTo(false));
+        }
+        assertThat(selected.getFirst(), equalTo(constrained.getFirst()));
+        assertThat(selected.getLast(), equalTo(constrained.getLast()));
+    }
+
+    public void testOneUnconstrainedNgramIsKeptWhenNothingElseIsLeft() {
+        LinkedHashSet<QueryNgram> unconstrained = new LinkedHashSet<>();
+        unconstrained.add(new QueryNgram(Set.of(), false));
+        unconstrained.add(new QueryNgram(Set.of(), true));
+
+        assertThat(WildcardFieldType.selectNgrams(unconstrained), equalTo(List.of(unconstrained.getFirst())));
+        assertThat(WildcardFieldType.selectNgrams(new LinkedHashSet<>()), equalTo(List.of()));
+    }
+
+    public void testQueriesForTheSameValueAreEqual() {
+        String value = "http://" + randomAlphaOfLength(randomIntBetween(30, 200));
+        assertEquals(
+            wildcardFieldType.fieldType().termQuery(value, MOCK_CONTEXT),
+            wildcardFieldType.fieldType().termQuery(value, MOCK_CONTEXT)
+        );
+        assertEquals(
+            wildcardFieldType.fieldType().wildcardQuery("*" + value + "*", null, MOCK_CONTEXT),
+            wildcardFieldType.fieldType().wildcardQuery("*" + value + "*", null, MOCK_CONTEXT)
+        );
+    }
+
+    /** The index analysis folds characters together, so the tails use letters and digits, which are never folded into each other. */
+    public void testLongValuesWithTheSamePrefixAreLookedUpByDifferentNgrams() {
+        String prefix = "http://www.example.com/path/";
+        Query first = wildcardFieldType.fieldType().termQuery(prefix + "zyxwvutsrqzyxwvutsrq", MOCK_CONTEXT);
+        Query second = wildcardFieldType.fieldType().termQuery(prefix + "56789056789056789056", MOCK_CONTEXT);
+
+        assertNotEquals(
+            ((BinaryDvConfirmedQuery) first).getApproximationQuery(),
+            ((BinaryDvConfirmedQuery) second).getApproximationQuery()
+        );
     }
 
     @Override
@@ -1927,7 +2052,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
     private void addFields(LuceneDocument parseDoc, Document doc, String docContent) throws IOException {
         ArrayList<IndexableField> fields = new ArrayList<>();
-        wildcardFieldType.createFields(docContent, parseDoc, fields);
+        wildcardFieldType.createFields(docContent, parseDoc, fields, false);
 
         for (IndexableField indexableField : fields) {
             doc.add(indexableField);
@@ -2238,6 +2363,31 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         );
     }
 
+    public void testColumnarModeUsesColumnarDocValuesFormat() throws IOException {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService columnar = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "wildcard")));
+        DocValuesFormat columnarFormat = new PerFieldFormatSupplier(columnar, BigArrays.NON_RECYCLING_INSTANCE, null)
+            .getDocValuesFormatForField("field");
+        assertEquals(ColumnarFormat.NAME, columnarFormat.getName());
+
+        MapperService standard = createMapperService(fieldMapping(b -> b.field("type", "wildcard")));
+        DocValuesFormat standardFormat = new PerFieldFormatSupplier(standard, BigArrays.NON_RECYCLING_INSTANCE, null)
+            .getDocValuesFormatForField("field");
+        assertNotEquals(ColumnarFormat.NAME, standardFormat.getName());
+    }
+
+    public void testColumnarIndexBeforeWildcardPayloadKeepsCurrentDocValuesFormat() throws IOException {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService mapperService = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD),
+            columnarSettings,
+            fieldMapping(b -> b.field("type", "wildcard"))
+        );
+        DocValuesFormat format = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null)
+            .getDocValuesFormatForField("field");
+        assertNotEquals(ColumnarFormat.NAME, format.getName());
+    }
+
     private void withColumnBatch(
         MapperService mapperService,
         String field,
@@ -2283,6 +2433,75 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         final String value = "hello";
         final byte[] expectedNgram = ("\0" + value + "\0\0").getBytes(StandardCharsets.UTF_8);
+
+        withColumnBatch(ms, "field", columns -> {
+            boolean foundNgram = false;
+            List<String> payloadSlots = null;
+            boolean foundCounts = false;
+
+            for (Column col : columns.toColumnBatch().columns()) {
+                if (col instanceof BinaryColumn binCol) {
+                    ObjectTupleCursor<BytesRef> cursor = binCol.tuples();
+                    if (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        BytesRef val = cursor.value();
+                        if (Arrays.equals(Arrays.copyOfRange(val.bytes, val.offset, val.offset + val.length), expectedNgram)) {
+                            foundNgram = true;
+                        } else {
+                            payloadSlots = decodePayload(val);
+                        }
+                    }
+                } else if (col instanceof LongColumn && col.name().endsWith(".counts")) {
+                    foundCounts = true;
+                }
+            }
+
+            assertTrue(
+                "ngram terms column must carry \\0-wrapped bytes (" + new String(expectedNgram, StandardCharsets.UTF_8) + ")",
+                foundNgram
+            );
+            assertEquals("dv column must carry the value as a one-slot ColumNAR payload", List.of(value), payloadSlots);
+            assertFalse("a ColumNAR payload carries its own count, so no counts companion is written", foundCounts);
+        }, "{\"field\":\"" + value + "\"}");
+    }
+
+    public void testColumnBatchMultiValueArrayOrderShape() throws Exception {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService ms = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "wildcard")));
+
+        withColumnBatch(ms, "field", columns -> {
+            List<String> payloadSlots = null;
+            boolean foundCounts = false;
+
+            for (Column col : columns.toColumnBatch().columns()) {
+                if (col instanceof LongColumn && col.name().endsWith(".counts")) {
+                    foundCounts = true;
+                } else if (col instanceof BinaryColumn binCol && col.name().equals("field")) {
+                    ObjectTupleCursor<BytesRef> cursor = binCol.tuples();
+                    if (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        BytesRef val = cursor.value();
+                        // The ngram column holds \0-wrapped values; the payload does not.
+                        if (val.bytes[val.offset] != 0) {
+                            payloadSlots = decodePayload(val);
+                        }
+                    }
+                }
+            }
+
+            assertEquals("payload must keep both slots in document order", List.of("ab", "cd"), payloadSlots);
+            assertFalse("a ColumNAR payload carries its own count, so no counts companion is written", foundCounts);
+        }, "{\"field\":[\"ab\",\"cd\"]}");
+    }
+
+    public void testColumnBatchNgramWrappingShapeBeforeWildcardPayload() throws Exception {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService ms = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD),
+            columnarSettings,
+            fieldMapping(b -> b.field("type", "wildcard"))
+        );
+
+        final String value = "hello";
+        final byte[] expectedNgram = ("\0" + value + "\0\0").getBytes(StandardCharsets.UTF_8);
         final byte[] expectedDv = value.getBytes(StandardCharsets.UTF_8);
 
         withColumnBatch(ms, "field", columns -> {
@@ -2319,9 +2538,13 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         }, "{\"field\":\"" + value + "\"}");
     }
 
-    public void testColumnBatchMultiValueArrayOrderShape() throws Exception {
+    public void testColumnBatchMultiValueArrayOrderShapeBeforeWildcardPayload() throws Exception {
         Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService ms = createMapperService(columnarSettings, fieldMapping(b -> b.field("type", "wildcard")));
+        MapperService ms = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD),
+            columnarSettings,
+            fieldMapping(b -> b.field("type", "wildcard"))
+        );
 
         withColumnBatch(ms, "field", columns -> {
             long dvCount = -1;
@@ -2347,5 +2570,16 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             assertEquals("counts must be 2 for two non-null slots", 2L, dvCount);
             assertTrue("binary dv blob must use [len+1][val] multi-slot framing for two values", foundMultiSlotBlob);
         }, "{\"field\":[\"ab\",\"cd\"]}");
+    }
+
+    private static List<String> decodePayload(BytesRef payload) throws IOException {
+        StringBinaryPayload.Decoder decoder = new StringBinaryPayload.Decoder();
+        int slots = decoder.reset(payload);
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < slots; i++) {
+            BytesRef slot = decoder.next();
+            values.add(slot == null ? null : slot.utf8ToString());
+        }
+        return values;
     }
 }

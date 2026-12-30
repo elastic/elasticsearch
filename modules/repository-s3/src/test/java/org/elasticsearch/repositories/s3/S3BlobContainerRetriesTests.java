@@ -95,6 +95,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
@@ -823,13 +824,18 @@ public class S3BlobContainerRetriesTests extends AbstractBlobContainerRetriesTes
 
         shouldErrorOnDns = true;
         final AtomicInteger failures = new AtomicInteger();
+        // Only serve successful responses once the stream is open. Otherwise, opening the stream may accumulate enough failures to
+        // receive the complete content straight away, leaving nothing to retry while reading and breaking the read metrics assertions.
+        // Until then the stream can only be opened by sendIncompleteContent, which always sends fewer bytes than requested (none for a
+        // 1-byte range), so reading always needs at least one retry whatever the range size.
+        final AtomicBoolean streamOpened = new AtomicBoolean();
         @SuppressForbidden(reason = "use a http server")
         class FlakyReadHandler implements HttpHandler {
 
             @Override
             public void handle(HttpExchange exchange) throws IOException {
                 Streams.readFully(exchange.getRequestBody());
-                if (failures.get() > totalFailures && randomBoolean()) {
+                if (streamOpened.get() && failures.get() > totalFailures && randomBoolean()) {
                     final int rangeStart = getRangeStart(exchange);
                     assertThat(rangeStart, lessThan(bytes.length));
                     exchange.getResponseHeaders().add("Content-Type", bytesContentType());
@@ -884,6 +890,7 @@ public class S3BlobContainerRetriesTests extends AbstractBlobContainerRetriesTes
             assertMetricsForOpeningStream();
             recordingMeterRegistry.getRecorder().resetCalls();
             failures.set(0);
+            streamOpened.set(true);
 
             final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(inputStream));
             assertArrayEquals(Arrays.copyOfRange(bytes, position, Math.min(bytes.length, position + length)), bytesRead);
@@ -893,11 +900,13 @@ public class S3BlobContainerRetriesTests extends AbstractBlobContainerRetriesTes
 
         // Read the whole blob
         failures.set(0);
+        streamOpened.set(false);
         recordingMeterRegistry.getRecorder().resetCalls();
         try (InputStream inputStream = blobContainer.readBlob(OperationPurpose.INDICES, "read_blob_retries_forever")) {
             assertMetricsForOpeningStream();
             recordingMeterRegistry.getRecorder().resetCalls();
             failures.set(0);
+            streamOpened.set(true);
 
             final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(inputStream));
             assertArrayEquals(bytes, bytesRead);

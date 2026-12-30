@@ -58,7 +58,6 @@ import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
@@ -1061,8 +1060,7 @@ public class Reindexer {
             // The slice decision stays with the current write index even then, because bulk checks the slice of every document against
             // it before it rolls the data stream over. A request that fails that check is rejected without rolling over, so it would
             // fail the same way on every retry.
-            this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()
-                && destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata);
+            this.destinationSliceEnabled = destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata);
         }
 
         /**

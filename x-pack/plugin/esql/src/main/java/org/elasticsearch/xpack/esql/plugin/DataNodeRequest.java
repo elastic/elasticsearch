@@ -27,10 +27,12 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
@@ -73,6 +75,10 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
      * Data nodes keep reader contexts for the fetch phase, see {@link #readerContextKeepAlive()}.
      */
     static final TransportVersion ESQL_FETCH_CONTEXTS = TransportVersion.fromName("esql_fetch_contexts");
+    /**
+     * A shard can name the reader of the query's snapshot that it reads, see {@link QuerySnapshot}.
+     */
+    static final TransportVersion ESQL_QUERY_SNAPSHOT = TransportVersion.fromName("esql_query_snapshot");
 
     private static final Logger logger = LogManager.getLogger(DataNodeRequest.class);
 
@@ -90,13 +96,15 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     private final boolean singleNodeOptimizations;
     private final List<ExternalSplit> externalSplits;
     /**
-     * The cluster state version the coordinator planned from. A worker whose applied state is older and that cannot bind a
-     * dataset of the plan is behind the coordinator rather than missing the dataset, and waits for that state. {@code 0}
-     * means unknown (old coordinator).
+     * The cluster state version the coordinator planned from. A current worker executes the read the plan carries and does
+     * not consult it; an older worker that rebinds datasets from its own state uses it to tell a state it has not applied
+     * yet from a missing dataset, and waits. {@code 0} means unknown (old coordinator).
      */
     private final long requiredClusterStateVersion;
     @Nullable
     private final TimeValue readerContextKeepAlive;
+    @Nullable
+    private final DynamicSplitSourceRef dynamicSplitSourceRef;
 
     /**
      * Constructor with all parameters.
@@ -120,7 +128,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         boolean singleNodeOptimizations,
         List<ExternalSplit> externalSplits,
         long requiredClusterStateVersion,
-        @Nullable TimeValue readerContextKeepAlive
+        @Nullable TimeValue readerContextKeepAlive,
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
     ) {
         this.sessionId = sessionId;
         this.queryId = queryId;
@@ -137,6 +146,7 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         this.externalSplits = externalSplits != null ? List.copyOf(externalSplits) : List.of();
         this.requiredClusterStateVersion = requiredClusterStateVersion;
         this.readerContextKeepAlive = readerContextKeepAlive;
+        this.dynamicSplitSourceRef = dynamicSplitSourceRef;
     }
 
     /**
@@ -173,6 +183,7 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             singleNodeOptimizations,
             externalSplits,
             0L,
+            null,
             null
         );
     }
@@ -274,6 +285,9 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             this.queryId = TaskId.EMPTY_TASK_ID;
         }
         this.readerContextKeepAlive = in.getTransportVersion().supports(ESQL_FETCH_CONTEXTS) ? in.readOptionalTimeValue() : null;
+        this.dynamicSplitSourceRef = in.getTransportVersion().supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)
+            ? in.readOptionalWriteable(DynamicSplitSourceRef::readFrom)
+            : null;
     }
 
     @Override
@@ -318,6 +332,11 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         } else if (readerContextKeepAlive != null) {
             // the plan sends documents off the node, which only fetch contexts can serve
             throw new IllegalStateException("can't ask a node on [" + out.getTransportVersion() + "] for fetch contexts");
+        }
+        if (out.getTransportVersion().supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)) {
+            out.writeOptionalWriteable(dynamicSplitSourceRef);
+        } else if (dynamicSplitSourceRef != null) {
+            throw new IllegalStateException("can't ask a node on [" + out.getTransportVersion() + "] for dynamic external split pull");
         }
     }
 
@@ -431,11 +450,25 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     }
 
     /**
+     * Whether the data node reads every shard from the reader of the query's snapshot. The snapshot keeps those readers
+     * open until the query ends, so the fetch phase can read them again without contexts of its own. The coordinator
+     * names a reader for every shard of a request or for none.
+     */
+    boolean readsSnapshot() {
+        return shards.isEmpty() == false && shards.stream().allMatch(shard -> shard.readerId() != null);
+    }
+
+    /**
      * The keep-alive of each fetch context once the data node responded. Set only when the data node keeps them.
      */
     @Nullable
     TimeValue readerContextKeepAlive() {
         return readerContextKeepAlive;
+    }
+
+    @Nullable
+    DynamicSplitSourceRef dynamicSplitSourceRef() {
+        return dynamicSplitSourceRef;
     }
 
     @Override
@@ -450,6 +483,9 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         }
         if (readerContextKeepAlive != null) {
             desc += " readerContextKeepAlive=" + readerContextKeepAlive;
+        }
+        if (dynamicSplitSourceRef != null) {
+            desc += " dynamicSplitSourceRef=" + dynamicSplitSourceRef;
         }
         return desc;
     }
@@ -479,7 +515,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             && singleNodeOptimizations == request.singleNodeOptimizations
             && externalSplits.equals(request.externalSplits)
             && requiredClusterStateVersion == request.requiredClusterStateVersion
-            && Objects.equals(readerContextKeepAlive, request.readerContextKeepAlive);
+            && Objects.equals(readerContextKeepAlive, request.readerContextKeepAlive)
+            && Objects.equals(dynamicSplitSourceRef, request.dynamicSplitSourceRef);
     }
 
     @Override
@@ -499,7 +536,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             singleNodeOptimizations,
             externalSplits,
             requiredClusterStateVersion,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            dynamicSplitSourceRef
         );
     }
 
@@ -519,19 +557,39 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             singleNodeOptimizations,
             externalSplits,
             requiredClusterStateVersion,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            dynamicSplitSourceRef
         );
     }
 
-    public record Shard(ShardId shardId, SplitShardCountSummary splitShardCountSummary) implements Writeable {
+    /**
+     * @param readerId the reader of the query's snapshot to read the shard from, or {@code null} to read its latest version
+     */
+    public record Shard(ShardId shardId, SplitShardCountSummary splitShardCountSummary, @Nullable ShardSearchContextId readerId)
+        implements
+            Writeable {
+
+        Shard(ShardId shardId, SplitShardCountSummary splitShardCountSummary) {
+            this(shardId, splitShardCountSummary, null);
+        }
+
         Shard(StreamInput in) throws IOException {
-            this(new ShardId(in), new SplitShardCountSummary(in));
+            this(
+                new ShardId(in),
+                new SplitShardCountSummary(in),
+                in.getTransportVersion().supports(ESQL_QUERY_SNAPSHOT) ? in.readOptionalWriteable(ShardSearchContextId::new) : null
+            );
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             shardId.writeTo(out);
             splitShardCountSummary.writeTo(out);
+            if (out.getTransportVersion().supports(ESQL_QUERY_SNAPSHOT)) {
+                out.writeOptionalWriteable(readerId);
+            } else if (readerId != null) {
+                throw new IllegalStateException("can't ask a node on [" + out.getTransportVersion() + "] to read a snapshot");
+            }
         }
     }
 }

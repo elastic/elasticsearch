@@ -12,6 +12,8 @@ import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 
@@ -40,7 +42,16 @@ public interface QueryClient {
 
     default void close(ActionListener<Boolean> closed) {}
 
+    default boolean usesExternalPointInTime() {
+        return false;
+    }
+
     void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener);
+
+    @Nullable
+    default Releasable takeFetchCharge() {
+        return null;
+    }
 
     default void multiQuery(List<SearchRequest> searches, ActionListener<MultiSearchResponse> listener) {}
 

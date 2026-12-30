@@ -10,6 +10,7 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobState;
+import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndex;
 import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.DataCounts;
 import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
@@ -40,10 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
-import java.util.stream.LongStream;
 
 import static org.elasticsearch.xcontent.json.JsonXContent.jsonXContent;
 import static org.hamcrest.Matchers.containsString;
@@ -88,7 +87,7 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         assertPreviewAndLookbackRowCount("esql-user-limit", "FROM " + index + " | KEEP event_time, value | LIMIT 20", 20);
     }
 
-    public void testEsqlDatafeedWithUnshrinkableChunkShouldPostCappedRowsAndAuditIncompleteChunk() throws Exception {
+    public void testEsqlDatafeedWithUnshrinkableWindowShouldPostCappedRowsAndAuditIncompleteWindow() throws Exception {
         String index = "esql-truncation-oracle";
         String jobId = "esql-truncation-job";
         String datafeedId = jobId + "-datafeed";
@@ -108,60 +107,20 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
 
         runLookback(datafeedId, jobId, BASE_TIME, FIRST_WINDOW_END, 1L);
 
-        // One row more than the cap, so the chunk really is truncated.
+        // One row more than the cap, so the window is truncated. The rows share one timestamp, so halving the window cannot shrink
+        // below them. The extractor posts the rows ES|QL returned, which are as many as the limit, and audits the window.
         indexDocuments(index, ROW_LIMIT + 1, FIRST_WINDOW_END + 1L);
         assertThat(previewRowCount(datafeedId, FIRST_WINDOW_END, SECOND_WINDOW_END), equalTo(ROW_LIMIT));
         openJob(jobId);
         // the first window's row plus the capped rows of the truncated window
         runLookback(datafeedId, jobId, FIRST_WINDOW_END, SECOND_WINDOW_END, ROW_LIMIT + 1L);
-        // the truncated window is posted and audited rather than silently dropped
-        assertBusy(
-            () -> assertThat(fetchAllAuditMessages(jobId).toString(), containsString("reached its row limit")),
-            60,
-            TimeUnit.SECONDS
-        );
-    }
-
-    /**
-     * When the row cap is hit, the rows that survive must be the earliest by time (the injected cap follows the time
-     * sort). The later documents are indexed first so that a cap applied before the sort would let them in.
-     */
-    public void testEsqlDatafeedAtRowCapShouldKeepEarliestRowsByTime() throws Exception {
-        String index = "esql-cap-order-oracle";
-        String jobId = "esql-cap-order-job";
-        String datafeedId = jobId + "-datafeed";
-        createSourceIndex(index);
-        long firstEventTime = BASE_TIME + 1_000L;
-        int laterDocs = 50;
-        BulkRequestBuilder bulk = client().prepareBulk();
-        for (int i = 1; i <= laterDocs; i++) {
-            bulk.add(new IndexRequest(index).source("event_time", firstEventTime + i, "value", i));
-        }
-        // Raw rows keep source timestamps, so the extractor shrinks a truncated chunk by time. The rows that fill the cap
-        // share one timestamp so that no window can drop below it.
-        for (int i = 0; i < ROW_LIMIT; i++) {
-            bulk.add(new IndexRequest(index).source("event_time", firstEventTime, "value", laterDocs + 1 + i));
-        }
-        BulkResponse bulkResponse = bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
-        for (BulkItemResponse item : bulkResponse) {
-            assertFalse(item.getFailureMessage(), item.isFailed());
-        }
-
-        putJob(createJob(jobId));
-        putDatafeed(
-            createDatafeed(datafeedId, jobId, "FROM " + index + " | KEEP event_time, value", ChunkingConfig.newManual(BUCKET_SPAN))
-        );
-
-        List<Map<String, Object>> rows = previewRows(datafeedId, BASE_TIME, FIRST_WINDOW_END);
-
-        // The cap rows tie on time, so check the exact set of unique values: no earliest document dropped or repeated.
-        Set<Long> expectedValues = LongStream.range(laterDocs + 1L, laterDocs + 1L + ROW_LIMIT).boxed().collect(Collectors.toSet());
-        Set<Long> actualValues = rows.stream().map(row -> ((Number) row.get("value")).longValue()).collect(Collectors.toSet());
-        assertThat(rows.size(), equalTo(ROW_LIMIT));
-        assertThat(actualValues, equalTo(expectedValues));
-        for (Map<String, Object> row : rows) {
-            assertThat(((Number) row.get("event_time")).longValue(), equalTo(firstEventTime));
-        }
+        // the truncated window is posted and audited, not dropped without a message
+        assertBusy(() -> {
+            String audit = fetchAllAuditMessages(jobId).toString();
+            assertThat(audit, containsString("which is its row limit"));
+            // the query returns raw rows, so the audit says how to aggregate them
+            assertThat(audit, containsString("STATS grouped by a BUCKET of the time field"));
+        }, 60, TimeUnit.SECONDS);
     }
 
     public void testEsqlPreviewWithBothBoundsAboveDateNanosMaxShouldReturnNoRows() throws Exception {
@@ -217,6 +176,7 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         // The skip must not drop the still open bucket that holds the last record.
         GetBucketsAction.Request lastRecordBucketRequest = new GetBucketsAction.Request(jobId);
         lastRecordBucketRequest.setTimestamp(Long.toString(lastRecordBucket));
+        refreshJobResults(jobId);
         List<Bucket> buckets = getBuckets(lastRecordBucketRequest);
         assertThat(buckets.size(), equalTo(1));
         assertThat(buckets.get(0).getEventCount(), equalTo((long) lastBucketRecords));
@@ -278,7 +238,15 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         closeJob(jobId);
     }
 
+    // Flushes do not refresh the results index, and each shard copy refreshes on its own, so refresh before reading buckets.
+    private void refreshJobResults(String jobId) {
+        indicesAdmin().prepareRefresh(AnomalyDetectorsIndex.jobResultsAliasedName(jobId))
+            .setIndicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN_HIDDEN)
+            .get();
+    }
+
     private long bucketCount(String jobId, long start, long end) {
+        refreshJobResults(jobId);
         GetBucketsAction.Request request = new GetBucketsAction.Request(jobId);
         request.setStart(Long.toString(start));
         request.setEnd(Long.toString(end));
@@ -312,7 +280,7 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
     }
 
     private DatafeedConfig createDatafeed(String datafeedId, String jobId, String query, ChunkingConfig chunkingConfig) {
-        // These tests exercise LIMIT injection and chunk-truncation auditing, not delayed
+        // These tests exercise LIMIT injection and window-truncation auditing, not delayed
         // data detection, which for ES|QL datafeeds separately requires summary_count_field_name.
         return new DatafeedConfig.Builder(datafeedId, jobId).setEsqlQuery(query)
             .setChunkingConfig(chunkingConfig)

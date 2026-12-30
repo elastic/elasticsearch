@@ -33,7 +33,6 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvSingleValueOrNull;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -81,6 +80,7 @@ import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.LEFT;
 public abstract class AbstractInSubqueryJoin extends Join
     implements
         IndependentSubqueryJoin,
+        SubPlanJoin,
         SortPreserving,
         ExecutesOn.Coordinator,
         DocPreserving {
@@ -1171,55 +1171,17 @@ public abstract class AbstractInSubqueryJoin extends Join
     }
 
     /**
-     * Finds the first subquery join in the plan whose right side has not yet been replaced with results. Unlike InlineJoin, the right
-     * side is an independent subquery that doesn't use StubRelation, no replaceStub is needed, deep copy is not required.
+     * Unlike InlineJoin, the right side is an independent subquery that doesn't use StubRelation, so it runs as it is: no replaceStub
+     * is needed, deep copy is not required.
      */
-    public static LogicalPlanTuple firstSubPlan(LogicalPlan optimizedPlan, Set<LocalRelation> subPlansResults) {
-        Holder<LogicalPlan> subPlanHolder = new Holder<>();
-        optimizedPlan.forEachUp(AbstractInSubqueryJoin.class, sj -> {
-            if (subPlanHolder.get() == null) {
-                if (sj.right() instanceof LocalRelation lr && subPlansResults.contains(lr)) {
-                    return;
-                }
-                subPlanHolder.set(sj.right());
-            }
-        });
-        LogicalPlan subPlan = subPlanHolder.get();
-        if (subPlan == null) {
-            return null;
-        }
-        subPlan.setOptimized();
-        // Unlike InlineJoin there is no StubRelation deep copy here, so the node executed as the subplan is the very same instance held
-        // on the join's right side. It therefore doubles as the identity key that newMainPlan matches against, hence both tuple slots are
-        // the same.
-        return new LogicalPlanTuple(subPlan, subPlan);
-    }
-
-    /**
-     * @param hashJoinThreshold a negative value picks the threshold per join, see {@link #filterPathThreshold}
-     * @param maxIndexedValues  see {@link #filterPathThreshold}
-     */
-    public static LogicalPlan newMainPlan(
-        LogicalPlan optimizedPlan,
-        LogicalPlanTuple subPlans,
-        LocalRelation resultWrapper,
-        int hashJoinThreshold,
-        ToIntFunction<EsRelation> maxIndexedValues,
-        BlockFactory blockFactory,
-        AtomicReference<Page> pageHolder
-    ) {
-        LogicalPlan newPlan = optimizedPlan.transformUp(
-            AbstractInSubqueryJoin.class,
-            sj -> sj.right() == subPlans.originalSubPlan()
-                ? inlineData(sj, resultWrapper, filterPathThreshold(sj, hashJoinThreshold, maxIndexedValues), blockFactory, pageHolder)
-                : sj
+    @Override
+    public LogicalPlan withSubPlanResult(LocalRelation result, ResultContext context) {
+        return inlineData(
+            this,
+            result,
+            filterPathThreshold(this, context.inSubqueryHashJoinThreshold(), context.maxIndexedValues()),
+            context.blockFactory(),
+            context.pageHolder()
         );
-        newPlan.setOptimized();
-        return newPlan;
     }
-
-    /**
-     * Tuple holding the subplan to execute and the original plan node for identity matching.
-     */
-    public record LogicalPlanTuple(LogicalPlan subPlan, LogicalPlan originalSubPlan) {}
 }

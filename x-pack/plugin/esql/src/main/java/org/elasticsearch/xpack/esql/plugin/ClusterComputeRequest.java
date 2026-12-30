@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -40,6 +41,8 @@ final class ClusterComputeRequest extends AbstractTransportRequest implements In
     private final String sessionId;
     private final Configuration configuration;
     private final RemoteClusterPlan plan;
+    @Nullable
+    private final SnapshotReaders snapshot;
 
     private transient String[] indices;
 
@@ -50,12 +53,20 @@ final class ClusterComputeRequest extends AbstractTransportRequest implements In
      * @param sessionId     the sessionId in which the output pages will be placed in the exchange sink specified by this id
      * @param configuration the configuration for this compute
      * @param plan          the physical plan to be executed
+     * @param snapshot      the readers the query's snapshot holds on this cluster, or {@code null} to read its latest version
      */
-    ClusterComputeRequest(String clusterAlias, String sessionId, Configuration configuration, RemoteClusterPlan plan) {
+    ClusterComputeRequest(
+        String clusterAlias,
+        String sessionId,
+        Configuration configuration,
+        RemoteClusterPlan plan,
+        @Nullable SnapshotReaders snapshot
+    ) {
         this.clusterAlias = clusterAlias;
         this.sessionId = sessionId;
         this.configuration = configuration;
         this.plan = plan;
+        this.snapshot = snapshot;
         this.indices = plan.originalIndices().indices();
     }
 
@@ -78,6 +89,9 @@ final class ClusterComputeRequest extends AbstractTransportRequest implements In
             )
         );
         this.plan = RemoteClusterPlan.from(new PlanStreamInput(in, in.namedWriteableRegistry(), configuration, idMapper));
+        this.snapshot = in.getTransportVersion().supports(DataNodeRequest.ESQL_QUERY_SNAPSHOT)
+            ? in.readOptionalWriteable(SnapshotReaders::new)
+            : null;
         this.indices = plan.originalIndices().indices();
     }
 
@@ -88,6 +102,11 @@ final class ClusterComputeRequest extends AbstractTransportRequest implements In
         out.writeString(sessionId);
         configuration.writeTo(out);
         plan.writeTo(new PlanStreamOutput(out, configuration));
+        if (out.getTransportVersion().supports(DataNodeRequest.ESQL_QUERY_SNAPSHOT)) {
+            out.writeOptionalWriteable(snapshot);
+        } else if (snapshot != null) {
+            throw new IllegalStateException("can't ask a cluster on [" + out.getTransportVersion() + "] to read a snapshot");
+        }
     }
 
     @Override
@@ -136,6 +155,11 @@ final class ClusterComputeRequest extends AbstractTransportRequest implements In
         return plan;
     }
 
+    @Nullable
+    SnapshotReaders snapshot() {
+        return snapshot;
+    }
+
     @Override
     public String getDescription() {
         return "plan=" + plan;
@@ -155,11 +179,12 @@ final class ClusterComputeRequest extends AbstractTransportRequest implements In
             && sessionId.equals(request.sessionId)
             && configuration.equals(request.configuration)
             && plan.equals(request.plan)
+            && Objects.equals(snapshot, request.snapshot)
             && getParentTask().equals(request.getParentTask());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(sessionId, configuration, plan);
+        return Objects.hash(sessionId, configuration, plan, snapshot);
     }
 }

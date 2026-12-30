@@ -214,6 +214,44 @@ public class PackedValuesBlockHashVariableWidthTests extends ESTestCase {
     }
 
     /**
+     * The bulk path only charges for the values of its key columns once a page takes it. With many key columns and pages that
+     * hold nulls, which go through the encoders, it never does.
+     */
+    public void testManyKeysChargeOnlyOnBulkAdd() {
+        CircuitBreaker hashBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofGb(1));
+        BlockFactory hashFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(hashBreaker).build();
+        BlockFactory dataFactory = TestBlockFactory.getNonBreakingInstance();
+        int columns = 2_500;
+        List<BlockHash.GroupSpec> specs = new ArrayList<>(columns);
+        for (int g = 0; g < columns; g++) {
+            specs.add(new BlockHash.GroupSpec(g, ElementType.BYTES_REF));
+        }
+        Block[] withNulls = new Block[columns];
+        Block[] vectors = new Block[columns];
+        try {
+            for (int g = 0; g < columns; g++) {
+                withNulls[g] = g % 2 == 0
+                    ? dataFactory.newConstantNullBlock(2)
+                    : dataFactory.newConstantBytesRefBlockWith(new BytesRef("a"), 2);
+                vectors[g] = dataFactory.newConstantBytesRefBlockWith(new BytesRef("b"), 2);
+            }
+            try (PackedValuesBlockHash hash = new PackedValuesBlockHash(specs, hashFactory, NoopCircuitBreaker.INSTANCE, 32)) {
+                long created = hashBreaker.getUsed();
+                assertThat("charged on creation: " + created, created < ByteSizeValue.ofKb(256).getBytes(), is(true));
+                hash.add(new Page(withNulls), new NoopAddInput());
+                assertThat(hashBreaker.getUsed(), equalTo(created));
+                hash.add(new Page(vectors), new NoopAddInput());
+                assertThat(hashBreaker.getUsed() > created, is(true));
+                assertThat(hash.numKeys(), equalTo(2));
+            }
+        } finally {
+            Releasables.close(withNulls);
+            Releasables.close(vectors);
+        }
+        assertThat("breaker must be zero after close", hashBreaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * A single-valued page holding nulls, which the bulk path also takes. A null adds no bytes to the key, only
      * its bit in the null-tracking prefix, so both the group ids and the keys {@code getKeys} reads back from
      * those bytes must match the slow path.

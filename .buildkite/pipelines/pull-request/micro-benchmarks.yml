@@ -10,7 +10,7 @@ config:
     - ^benchmarks/src/main/java/org/elasticsearch/benchmark/_nightly/.*
 steps:
   - label: micro-benchmarks
-    command: .ci/scripts/run-gradle.sh :benchmarks:run --args 'org.elasticsearch.benchmark._nightly'
+    command: .ci/scripts/run-gradle.sh :benchmarks:run --args 'org.elasticsearch.benchmark._nightly -foe true'
     timeout_in_minutes: 300
     agents:
       provider: gcp

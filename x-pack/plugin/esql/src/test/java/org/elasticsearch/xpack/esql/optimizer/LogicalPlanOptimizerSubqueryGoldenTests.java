@@ -14,12 +14,12 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
@@ -28,8 +28,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Captures the analyzed and logically-optimized plans for subquery-in-{@code FROM} scenarios.
@@ -1389,10 +1389,10 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceResolution.ResolvedSource salariesSource(String path, DataType salaryType) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("name", DataType.KEYWORD),
-            referenceAttribute("salary", salaryType)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -1401,7 +1401,7 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -1436,10 +1436,10 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceMetadata schemaFor(String resource) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("salary", DataType.INTEGER),
-            referenceAttribute("dept", DataType.INTEGER)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("salary", DataType.INTEGER, false),
+            datasetColumn("dept", DataType.INTEGER, false)
         );
         return new ExternalSourceMetadata() {
             @Override
@@ -1448,7 +1448,7 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

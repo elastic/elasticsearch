@@ -8,8 +8,6 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.compute.data.Block;
-import org.elasticsearch.compute.data.BlockUtils;
-import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntBlock;
@@ -21,8 +19,8 @@ import org.elasticsearch.core.Releasables;
 
 /**
  * Evaluates a {@link NestedPredicate} for each parent of a page by reading the parent's child documents through
- * {@link NestedChildren}, running the body over each child, and ORing the results per parent. A parent stops being read once
- * a page of its children has matched it.
+ * {@link NestedChildren}, running the body over each child, and reducing the results per parent with {@link NestedAnyFold}, the
+ * reduction the dataset readers share. A parent stops being read once a page of its children has matched it.
  */
 final class NestedPredicateEvaluator implements ExpressionEvaluator {
     private final DriverContext context;
@@ -40,56 +38,20 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
     @Override
     public Block eval(Page page) {
         DocVector docs = docs(page);
-        boolean[] matched = new boolean[docs.getPositionCount()];
-        children.read(docs, position -> true, position -> matched[position] == false, loaded -> accept(loaded, matched));
-        BooleanBlock.Builder builder = context.blockFactory().newBooleanBlockBuilder(matched.length);
-        Block result = null;
-        try {
-            for (boolean bit : matched) {
-                builder.appendBoolean(bit);
-            }
-            result = builder.build();
-            return result;
-        } finally {
-            if (result == null) {
-                builder.close();
-            }
-        }
+        NestedAnyFold fold = new NestedAnyFold(context.blockFactory(), docs.getPositionCount());
+        children.read(docs, position -> true, fold::needsMoreElements, loaded -> accept(fold, loaded));
+        return fold.build();
     }
 
-    private void accept(Page loaded, boolean[] matched) {
+    private void accept(NestedAnyFold fold, Page loaded) {
         IntVector parents = loaded.<IntBlock>getBlock(0).asVector();
         if (parents == null) {
             throw new IllegalStateException("NESTED_ANY expected one parent position per child");
         }
-        if (fieldChannels.length == 0) {
-            Block constant = predicate.eval(new Page(1));
-            try {
-                boolean childMatched = Boolean.TRUE.equals(BlockUtils.toJavaObject(constant, 0));
-                for (int c = 0; c < parents.getPositionCount(); c++) {
-                    matched[parents.getInt(c)] |= childMatched;
-                }
-            } finally {
-                constant.close();
-            }
-            return;
-        }
         Page fields = loaded.projectBlocks(fieldChannels);
-        Block values = null;
         try {
-            values = predicate.eval(fields);
-            for (int c = 0; c < values.getPositionCount(); c++) {
-                // As for a WHERE, a null or multivalued result is like false
-                if (values.getValueCount(c) != 1) {
-                    continue;
-                }
-                boolean childMatched = Boolean.TRUE.equals(BlockUtils.toJavaObject(values, c));
-                matched[parents.getInt(c)] |= childMatched;
-            }
+            fold.add(predicate, fields, parents);
         } finally {
-            if (values != null) {
-                values.close();
-            }
             fields.releaseBlocks();
         }
     }

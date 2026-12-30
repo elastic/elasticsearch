@@ -48,8 +48,8 @@ class GeoTileArrowFormatter extends BlockArrowFormatter {
         }
     }
 
-    GeoTileArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    GeoTileArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
     }
 
     @Override
@@ -87,7 +87,7 @@ class GeoTileArrowFormatter extends BlockArrowFormatter {
             addEmptyValidity(bufs, bufWriters);
 
             long byteCount = (long) valueCount * component.width;
-            bufs.add(dummyArrowBuf(byteCount));
+            bufs.add(sizeHandle(byteCount));
             bufWriters.add(out -> {
                 if (b.areAllValuesNull()) {
                     // Fast path: all values are null, write zeroed child slots directly

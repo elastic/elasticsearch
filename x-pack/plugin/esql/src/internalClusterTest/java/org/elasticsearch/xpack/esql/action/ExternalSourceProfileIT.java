@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetReaderStatus;
@@ -142,7 +143,8 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
     /**
      * A {@code COUNT(*)} that can be answered from the source's row-count metadata must not scan any
      * files: split discovery is skipped (see {@code ComputeService.canSkipSplitDiscovery}), so the
-     * scan counters stay at zero and are omitted from the profile JSON.
+     * scan counters stay at zero and are omitted from the profile JSON. The time and CPU of split discovery are reported as 0,
+     * not omitted.
      */
     public void testMetadataOnlyCountStarScansNoFiles() throws Exception {
         Path parquetFile = writeParquetFile(300, 25);
@@ -161,6 +163,13 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
                 assertEquals("metadata-only COUNT(*) must plan no bytes", 0L, profile.bytesPlanned());
                 assertEquals("metadata-only COUNT(*) must scan no bytes", 0L, profile.bytesScanned());
                 assertEquals("metadata-only COUNT(*) must have no split discovery time", 0L, profile.splitDiscoveryNanos());
+                assertEquals("metadata-only COUNT(*) must have no split discovery CPU", 0L, profile.splitDiscoveryCpuNanos());
+                // a zero is reported as a zero, not left out: a consumer summing the CPU components cannot tell it from absent
+                Map<String, Object> rendered = XContentTestUtils.convertToMap(response);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> renderedProfile = (Map<String, Object>) rendered.get("profile");
+                XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_cpu_nanos"), 0L);
+                XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_nanos"), 0L);
             }
         } finally {
             Files.deleteIfExists(parquetFile);

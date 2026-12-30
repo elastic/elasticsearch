@@ -371,3 +371,77 @@ setup:
         body:
           query: 'FROM nest_root, obj_root | STATS c = COUNT(item.value)'
   - match: { values.0: [ 2 ] }
+
+---
+"a runtime field under a nested path is a column of the parent documents":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ runtime_fields_under_nested_path ]
+      reason: "A runtime field is defined at the root of the mapping, whatever its name"
+  - do:
+      indices.create:
+        index: rt_nest
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              item.calc:
+                type: long
+                script:
+                  source: "emit(doc['parent_value'].value)"
+            properties:
+              parent_value:
+                type: long
+              item:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+  - do:
+      indices.create:
+        index: child_nest
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              item:
+                type: nested
+                properties:
+                  calc:
+                    type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "rt_nest", "_id": "a" } }
+          - { "parent_value": 5, "item": [ { "qty": 1 }, { "qty": 2 } ] }
+          - { "index": { "_index": "child_nest", "_id": "b" } }
+          - { "item": [ { "calc": 3 } ] }
+  - match: { errors: false }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM rt_nest | KEEP parent_value, item.calc | LIMIT 10'
+  - match: { values: [[5, 5]] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM rt_nest | WHERE item.calc == 5 | KEEP parent_value | LIMIT 10'
+  - match: { values: [[5]] }
+  # The nested child of the same name stays hidden, so it reads null
+  - do:
+      esql.query:
+        body:
+          query: 'FROM rt_nest, child_nest METADATA _index | KEEP _index, item.calc | SORT _index | LIMIT 10'
+  - match: { values: [["child_nest", null], ["rt_nest", 5]] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM rt_nest, child_nest | WHERE item.calc IS NOT NULL | STATS n = COUNT(*) | LIMIT 10'
+  - match: { values: [[1]] }

@@ -15,9 +15,9 @@ import org.jline.reader.UserInterruptException;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.impl.DumbTerminal;
 import org.jline.terminal.impl.jna.JnaTerminalProvider;
+import org.jline.utils.NonBlockingInputStream;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -128,7 +128,24 @@ public class JLineTerminalTests extends SqlCliTestCase {
      * The terminal the CLI gets when its input does not come from a keyboard.
      */
     private Terminal dumbTerminal(String input) throws IOException {
-        ByteArrayInputStream in = new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8));
+        byte[] bytes = input.getBytes(StandardCharsets.UTF_8);
+        // Avoid NonBlockingInputStreamImpl's daemon reader thread, which can miss close()'s notify() and sleep 60s.
+        NonBlockingInputStream in = new NonBlockingInputStream() {
+            private int pos;
+
+            @Override
+            public int read(long timeout, boolean isPeek) throws IOException {
+                checkClosed();
+                if (pos >= bytes.length) {
+                    return EOF;
+                }
+                int b = bytes[pos] & 0xFF;
+                if (isPeek == false) {
+                    pos++;
+                }
+                return b;
+            }
+        };
         String type = randomBoolean() ? Terminal.TYPE_DUMB : Terminal.TYPE_DUMB_COLOR;
         return new DumbTerminal("test", type, in, new ByteArrayOutputStream(), StandardCharsets.UTF_8);
     }

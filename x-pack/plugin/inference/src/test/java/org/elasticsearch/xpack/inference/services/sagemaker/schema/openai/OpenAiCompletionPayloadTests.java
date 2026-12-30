@@ -68,7 +68,6 @@ public class OpenAiCompletionPayloadTests extends SageMakerSchemaPayloadTestCase
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false,
                 "user": "coolPerson"
             }""");
@@ -84,7 +83,6 @@ public class OpenAiCompletionPayloadTests extends SageMakerSchemaPayloadTestCase
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }""");
     }
@@ -99,7 +97,6 @@ public class OpenAiCompletionPayloadTests extends SageMakerSchemaPayloadTestCase
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -118,7 +115,6 @@ public class OpenAiCompletionPayloadTests extends SageMakerSchemaPayloadTestCase
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -218,7 +214,6 @@ public class OpenAiCompletionPayloadTests extends SageMakerSchemaPayloadTestCase
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true

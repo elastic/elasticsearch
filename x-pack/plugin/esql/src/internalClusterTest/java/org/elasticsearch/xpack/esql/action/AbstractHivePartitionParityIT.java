@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
@@ -16,8 +17,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -163,11 +166,21 @@ public abstract class AbstractHivePartitionParityIT extends AbstractExternalData
         request.acceptedPragmaRisks(true); // pragmas are rejected on non-snapshot builds without this
         request.profile(true);
         try (var response = run(request)) {
-            assertThat(
-                "external scan must run on >= 1 data node for [" + query + "]",
-                externalScanNodeNames(response).size(),
-                greaterThanOrEqualTo(1)
-            );
+            var scanNodes = externalScanNodeNames(response);
+            if (scanNodes.isEmpty()) {
+                // COUNT(*) BY partition columns is answered from the listing, so there is no scan.
+                // The fold still runs as the data-node plan. The coordinator's final driver does not count.
+                Set<String> dataNodes = new LinkedHashSet<>();
+                for (var driver : response.profile().drivers()) {
+                    if (driver.description().equals(ComputeService.DATA_DESCRIPTION)) {
+                        dataNodes.add(driver.nodeName());
+                    }
+                }
+                assertThat("folded query must still run on >= 2 data nodes for [" + query + "]", dataNodes.size(), greaterThanOrEqualTo(2));
+                assertEquals(0L, response.documentsFound());
+            } else {
+                assertThat("external scan must run on >= 1 data node for [" + query + "]", scanNodes.size(), greaterThanOrEqualTo(1));
+            }
             // Tag each cell name:type=value so the diff catches a column-TYPE regression (a partition column
             // surfacing as a different type than the file-resident twin), not just a value regression.
             List<String> tags = response.columns().stream().map(c -> c.name() + ":" + c.outputType()).toList();

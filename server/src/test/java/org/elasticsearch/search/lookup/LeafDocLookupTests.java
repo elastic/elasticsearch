@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -443,10 +444,10 @@ public class LeafDocLookupTests extends ESTestCase {
     }
 
     /**
-     * A reader that reports a positive {@link DocValuesScriptFieldFactory#maxDecodeBytes()} is accounted once when it
+     * A reader that reports a positive {@link DocValuesScriptFieldFactory#bytesToCharge()} is accounted once when it
      * is opened: cached access and the script-access path that shares the doc-access reader must not account again.
      * Factories are mocked, consistent with the rest of this test, because a real factory backed by binary doc values
-     * requires a full index fixture just to produce a fixed {@code maxDecodeBytes()} value.
+     * requires a full index fixture just to produce a fixed {@code bytesToCharge()} value.
      */
     public void testAccountsDecodeMemoryOncePerNewReader() {
         long decodeBytes = 512L * 1024L;
@@ -455,7 +456,7 @@ public class LeafDocLookupTests extends ESTestCase {
         when(fieldType.name()).thenReturn("field");
 
         DocValuesScriptFieldFactory factory = mock(DocValuesScriptFieldFactory.class);
-        when(factory.maxDecodeBytes()).thenReturn(decodeBytes);
+        when(factory.bytesToCharge()).thenReturn(decodeBytes);
         LeafFieldData leafFieldData = mock(LeafFieldData.class);
         doReturn(factory).when(leafFieldData).getScriptFieldFactory("field");
         IndexFieldData<?> fieldData = mock(IndexFieldData.class);
@@ -466,38 +467,39 @@ public class LeafDocLookupTests extends ESTestCase {
             field -> field.equals("field") ? fieldType : null,
             (ft, operation) -> fieldData,
             null,
-            (bytes, field, ctx) -> accounted.add(field + ":" + bytes)
+            (ctx, bytes, label) -> accounted.add(label + ":" + bytes)
         );
 
         lookup.get("field"); // opens the doc-access reader: accounted
         lookup.get("field"); // cached: not accounted again
         lookup.getScriptField("field"); // shares the already-accounted doc-access reader: not accounted again
-        assertEquals(List.of("field:" + decodeBytes), accounted);
+        assertEquals(List.of("script_doc_values:field:" + decodeBytes), accounted);
     }
 
-    /** Readers that report no decode-buffer estimate ({@code maxDecodeBytes() <= 0}) are not accounted. */
+    /** Readers that need no heap beyond their values ({@code bytesToCharge() == 0}) reserve nothing. */
     public void testDoesNotAccountReadersWithoutDecodeEstimate() {
         MappedFieldType fieldType = mock(MappedFieldType.class);
         when(fieldType.name()).thenReturn("field");
 
         DocValuesScriptFieldFactory factory = mock(DocValuesScriptFieldFactory.class);
-        when(factory.maxDecodeBytes()).thenReturn(randomBoolean() ? 0L : -1L);
+        when(factory.bytesToCharge()).thenReturn(0L);
         LeafFieldData leafFieldData = mock(LeafFieldData.class);
         doReturn(factory).when(leafFieldData).getScriptFieldFactory("field");
         IndexFieldData<?> fieldData = mock(IndexFieldData.class);
         doReturn(leafFieldData).when(fieldData).load(any());
 
-        List<String> accounted = new ArrayList<>();
+        // The real charger ignores a charge of no bytes, so what matters is that none is reserved.
+        AtomicLong reserved = new AtomicLong();
         LeafDocLookup lookup = new LeafDocLookup(
             field -> field.equals("field") ? fieldType : null,
             (ft, operation) -> fieldData,
             null,
-            (bytes, field, ctx) -> accounted.add(field + ":" + bytes)
+            (ctx, bytes, label) -> reserved.addAndGet(bytes)
         );
 
         lookup.get("field");
         lookup.getScriptField("field");
-        assertTrue("a reader without an estimate must not be accounted", accounted.isEmpty());
+        assertEquals("a reader that needs no heap must reserve none", 0L, reserved.get());
     }
 
     /** The read and enumeration methods reject the call with a client error; the mutators are unsupported. */

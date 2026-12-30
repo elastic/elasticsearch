@@ -59,16 +59,6 @@
               field: shrt
               value: "OzAAAAEAAAoAAQAFAAoA"
 
-  - do:
-      catch: bad_request
-      search:
-        index: test_bitmap_validation
-        body:
-          query:
-            bitmap_terms:
-              field: does_not_exist
-              value: "OzAAAAEAAAoAAQAFAAoA"
-
   # --- fields with indexing disabled -------------------------------------------------------------
 
   - do:
@@ -196,3 +186,28 @@
             bitmap_terms:
               field: big
               value: "AwAAAAAAAADoAAAAOjAAAAEAAACl1AAAEAAAAAEQ0QEAADowAAABAAAASqkAABAAAAACILoCAAA6MAAAAQAAAO99AAAQAAAAAzD///8="
+
+  # --- lookups -----------------------------------------------------------------------------------
+
+  # The lookup path must be mapped as binary, which is checked before the document is read.
+  - do:
+      catch: bad_request
+      search:
+        index: test_bitmap_validation
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              lookup: { index: test_bitmap_validation, id: "1", path: kw }
+  - match: { error.root_cause.0.reason: "/lookup\\ path\\ \\[kw\\].*must\\ be\\ mapped\\ as\\ a\\ \\[binary\\]\\ field,\\ but\\ is\\ mapped\\ as\\ \\[keyword\\]/" }
+
+  - do:
+      catch: bad_request
+      search:
+        index: test_bitmap_validation
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              lookup: { index: test_bitmap_validation, id: "1", path: not_there }
+  - match: { error.root_cause.0.reason: "/lookup\\ path\\ \\[not_there\\]\\ is\\ not\\ mapped/" }

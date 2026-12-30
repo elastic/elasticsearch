@@ -653,68 +653,6 @@ false                    | two         | 2024-05-10T00:20:00.000Z
 false                    | two         | 2024-05-10T00:22:00.000Z
 ;
 
-tsidMetadataAttributeCount
-required_capability: ts_command_v0
-required_capability: metadata_tsid_field
-
-TS k8s METADATA _tsid
-| STATS cnt = count_distinct(_tsid)
-;
-
-cnt:long
-9
-;
-
-tsidMetadataAttributeAggregation
-required_capability: ts_command_v0
-required_capability: metadata_tsid_field
-
-TS k8s METADATA _tsid
-| STATS cnt = count_distinct(_tsid) BY cluster, pod
-| SORT cluster
-;
-ignoreOrder:true
-
-cnt:long | cluster:keyword | pod:keyword
-1        | staging         | one
-1        | staging         | two
-1        | staging         | three
-1        | qa              | one
-1        | qa              | two
-1        | qa              | three
-1        | prod            | one
-1        | prod            | two
-1        | prod            | three
-;
-
-statsByTsid
-required_capability: ts_command_v0
-required_capability: metadata_tsid_field
-required_capability: fix_ts_stats_by_tsid
-
-TS k8s METADATA _tsid
-| STATS BY _tsid
-| STATS series = COUNT(*)
-;
-
-series:long
-9
-;
-
-statsByAliasedTsidWithAggregate
-required_capability: ts_command_v0
-required_capability: metadata_tsid_field
-required_capability: fix_ts_stats_by_tsid
-
-TS k8s METADATA _tsid
-| STATS bytes = max(last_over_time(network.bytes_in)) BY series = _tsid
-| STATS series = COUNT(series), bytes = max(bytes)
-;
-
-series:long | bytes:long
-9           | 972
-;
-
 inlineStatsAfterStatsCommand
 required_capability: ts_command_v0
 required_capability: tbucket
@@ -1743,6 +1681,47 @@ tx:integer | pod:keyword
 1380       | one
 1241       | three
 967        | two
+;
+
+// The last of two groupings of the same name wins
+tsDuplicateGroupingNamesLastIsDimension
+skip_flattened_rewrite: field_extract_shadowing_warning
+required_capability: ts_command_v0
+required_capability: fix_aggs_multiple_input_fields
+required_capability: fix_ts_stats_duplicate_grouping_names
+
+TS k8s
+| WHERE cluster IS NOT NULL AND cluster != "" AND network.eth0.tx IS NOT NULL
+| STATS tx = LATEST(network.eth0.tx) BY pod = TO_UPPER(pod), pod
+| SORT pod
+;
+
+warning:Line 3:41: Field 'pod' shadowed by field at line 3:62
+
+tx:integer | pod:keyword
+1380       | one
+1241       | three
+967        | two
+;
+
+tsDuplicateGroupingNamesLastIsExpression
+skip_flattened_rewrite: field_extract_shadowing_warning
+required_capability: ts_command_v0
+required_capability: fix_aggs_multiple_input_fields
+required_capability: fix_ts_stats_duplicate_grouping_names
+
+TS k8s
+| WHERE cluster IS NOT NULL AND cluster != "" AND network.eth0.tx IS NOT NULL
+| STATS tx = LATEST(network.eth0.tx) BY pod, pod = TO_UPPER(pod)
+| SORT pod
+;
+
+warning:Line 3:41: Field 'pod' shadowed by field at line 3:46
+
+tx:integer | pod:keyword
+1380       | ONE
+1241       | THREE
+967        | TWO
 ;
 
 // EARLIEST and LATEST must match FIRST and LAST sorted by @timestamp

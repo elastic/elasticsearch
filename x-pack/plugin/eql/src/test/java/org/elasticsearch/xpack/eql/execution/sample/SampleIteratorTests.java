@@ -7,7 +7,13 @@
 
 package org.elasticsearch.xpack.eql.execution.sample;
 
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.SearchSortValues;
+import org.elasticsearch.search.sort.ShardDocSortField;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
 
@@ -16,7 +22,6 @@ import java.util.List;
 
 import static java.util.Arrays.asList;
 import static java.util.Collections.emptyList;
-import static org.elasticsearch.xpack.eql.execution.sample.SampleIterator.matchSamples;
 
 public class SampleIteratorTests extends ESTestCase {
 
@@ -77,6 +82,44 @@ public class SampleIteratorTests extends ESTestCase {
             )
         );
 
+    }
+
+    public void testWithAnExternalPointInTimeAReferenceIdentifiesADocumentServedByTwoNodes() {
+        ShardId shard = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+        SearchHit beforeRelocation = referencedHit("a", shard, 0, "node_1", 7);
+        SearchHit afterRelocation = referencedHit("a", shard, 1, "node_2", 7);
+        SearchHit other = referencedHit("b", shard, 1, "node_2", 8);
+        List<List<SearchHit>> hits = asList(List.of(beforeRelocation), List.of(afterRelocation, other));
+
+        assertEquals(List.of(List.of(beforeRelocation, other)), SampleIterator.matchSamples(hits, 2, 2, true));
+        assertEquals(List.of(List.of(beforeRelocation, other)), SampleIterator.matchSamples(hits, 2, 1, true));
+        assertEquals(
+            List.of(List.of(beforeRelocation, afterRelocation), List.of(beforeRelocation, other)),
+            SampleIterator.matchSamples(hits, 2, 2, false)
+        );
+        assertEquals(List.of(), SampleIterator.matchSamples(asList(List.of(beforeRelocation), List.of(afterRelocation)), 2, 1, true));
+    }
+
+    public void testWithAnExternalPointInTimeTheSameIdOnTwoShardsIsTwoDocuments() {
+        SearchHit onShard0 = referencedHit("a", new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0), 0, "node_1", 7);
+        SearchHit onShard1 = referencedHit("a", new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 1), 1, "node_1", 7);
+        SearchHit third = referencedHit("c", new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0), 0, "node_1", 9);
+        List<List<SearchHit>> hits = asList(List.of(onShard0), List.of(onShard1), List.of(onShard0, third));
+
+        assertEquals(List.of(List.of(onShard0, onShard1, third)), SampleIterator.matchSamples(hits, 3, 1, true));
+    }
+
+    private static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey) {
+        return SampleIterator.matchSamples(hits, hitsCount, maxSamplesPerKey, false);
+    }
+
+    private SearchHit referencedHit(String id, ShardId shard, int shardRequestIndex, String node, int doc) {
+        SearchHit hit = new SearchHit(doc, id);
+        pooledHitsToRelease.add(hit);
+        hit.shard(new SearchShardTarget(node, shard, null));
+        long shardDoc = ShardDocSortField.encodeShardAndDoc(shardRequestIndex, doc);
+        hit.sortValues(new SearchSortValues(new Object[] { shardDoc }, new DocValueFormat[] { DocValueFormat.RAW }));
+        return hit;
     }
 
     private List<SearchHit> asSearchHitsList(Integer... docIds) {

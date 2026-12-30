@@ -1,7 +1,7 @@
 {
   "watcher.update_settings": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-watcher-update-settings",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-watcher-update-settings",
       "description": "Update Watcher index settings"
     },
     "stability": "stable",

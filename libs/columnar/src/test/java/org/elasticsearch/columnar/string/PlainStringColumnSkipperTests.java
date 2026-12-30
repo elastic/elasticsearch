@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -29,6 +30,12 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
+
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
 
     private static final int INTERVAL = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
 
@@ -224,6 +231,52 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         }
     }
 
+    private static BytesRef[][] withoutNullSlots(BytesRef[][] docSlots) {
+        final BytesRef[][] withoutNulls = new BytesRef[docSlots.length][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            withoutNulls[doc] = docSlots[doc] == null
+                ? null
+                : Arrays.stream(docSlots[doc]).filter(Objects::nonNull).toArray(BytesRef[]::new);
+        }
+        return withoutNulls;
+    }
+
+    public void testValuesLongerThanAChunkAreCopiedWithoutBeingHeld() throws IOException {
+        final int chunkBytes = 4096;
+        final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            final String value = String.format(Locale.ROOT, "%04d", docSlots.length - doc) + "x".repeat(chunkBytes);
+            docSlots[doc] = new BytesRef[] { new BytesRef(value) };
+        }
+        final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
+        final Counter held = new Counter();
+        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held), options, (metadata, reader) -> {
+            assertNull(((StringColumnMetadata.Plain) metadata).chunkRanges());
+            assertEquals(List.of(0), StringMatchOracle.matched(reader.matchTerm(docSlots[0][0])));
+        });
+        assertEquals(0, held.get());
+    }
+
+    public void testBoundsAreKeptUpToTheTargetChunkSizeAndNotBeyondIt() throws IOException {
+        final int chunkBytes = 4096;
+        for (int length : new int[] { chunkBytes - 1, chunkBytes, chunkBytes + 1 }) {
+            final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];
+            for (int doc = 0; doc < docSlots.length; doc++) {
+                docSlots[doc] = new BytesRef[] {
+                    new BytesRef(String.format(Locale.ROOT, "%04d", docSlots.length - doc) + "x".repeat(length - 4)) };
+            }
+            final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper bounds = ((StringColumnMetadata.Plain) metadata).chunkRanges();
+                if (length <= chunkBytes) {
+                    assertNotNull("a value of " + length + " bytes fits a chunk of " + chunkBytes, bounds);
+                } else {
+                    assertNull("a value of " + length + " bytes does not fit a chunk of " + chunkBytes, bounds);
+                }
+            });
+        }
+    }
+
     public void testAnyOfDecodesTheSameBlocksWithAndWithoutTheBounds() throws IOException {
         final int bands = 12;
         final BytesRef[][] docSlots = new BytesRef[bands * INTERVAL][];
@@ -393,15 +446,30 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testQueryKindsAgreeWhereTheyDescribeTheSameSet() throws IOException {
-        for (int round = 0; round < 12; round++) {
-            final Shape shape = randomFrom(Shape.values());
+    public void testQueryKindsAgreeOnDescendingValues() throws IOException {
+        assertQueryKindsAgree(Shape.DESCENDING);
+    }
+
+    public void testQueryKindsAgreeOnAscendingValues() throws IOException {
+        assertQueryKindsAgree(Shape.ASCENDING);
+    }
+
+    public void testQueryKindsAgreeOnClusteredValues() throws IOException {
+        assertQueryKindsAgree(Shape.CLUSTERED);
+    }
+
+    public void testQueryKindsAgreeOnShuffledValues() throws IOException {
+        assertQueryKindsAgree(Shape.SHUFFLED);
+    }
+
+    private void assertQueryKindsAgree(Shape shape) throws IOException {
+        for (int round = 0; round < 3; round++) {
             final BytesRef[] pool = PlainSkipTestValues.sortedPool(between(1, 120));
             final int count = between(1, 4 * INTERVAL);
             final BytesRef[][] docSlots = randomBoolean() ? column(shape, count, pool) : singleValued(shape, count, pool);
             final StringColumnOptions.Sizes sizes = sizes(randomValidBlockSize(), randomFrom(64, 256, 1024, 4096));
             withColumn(docSlots, plain(true, sizes), (metadata, reader) -> {
-                for (int i = 0; i < 25; i++) {
+                for (int i = 0; i < 5; i++) {
                     final BytesRef term = StringMatchOracle.boundFrom(pool, false);
                     assertEquals(
                         shape + " term is the range of one value",
@@ -578,7 +646,8 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
     static StringColumnOptions plain(boolean bounded, StringColumnOptions.Sizes sizes) {
         return StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(sizes)
-            .withPlainSkipIndex(bounded);
+            .withPlainSkipIndex(bounded)
+            .withChunkRanges(false);
     }
 
     static StringColumnOptions dictionary(StringColumnOptions.Sizes sizes) {

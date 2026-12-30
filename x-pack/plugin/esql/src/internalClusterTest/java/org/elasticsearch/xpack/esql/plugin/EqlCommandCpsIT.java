@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -72,7 +71,6 @@ public class EqlCommandCpsIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         assertAcked(
             prepareCreate(INDEX).setSettings(Settings.builder().put("index.number_of_shards", 1))
                 .setMapping("@timestamp", "type=date", "event.category", "type=keyword", "process.name", "type=keyword")
@@ -193,12 +191,14 @@ public class EqlCommandCpsIT extends AbstractEsqlIntegTestCase {
                             EQL_SEARCHES.add(captured);
                         } else if (TransportFieldCapabilitiesAction.NAME.equals(action)) {
                             EQL_FIELD_CAPS.add(captured);
-                        } else if (TransportOpenPointInTimeAction.TYPE.name().equals(action)) {
-                            EQL_PITS.add(captured);
-                        } else if (TransportSearchAction.TYPE.name().equals(action)
+                        } else if (TransportOpenPointInTimeAction.TYPE.name().equals(action)
                             && captured.indicesOptions().resolveCrossProjectIndexExpression()) {
-                                EQL_EVENT_SEARCHES.add(captured);
-                            }
+                                // the point in time of the query's own snapshot resolves qualified expressions, not EQL's
+                                EQL_PITS.add(captured);
+                            } else if (TransportSearchAction.TYPE.name().equals(action)
+                                && captured.indicesOptions().resolveCrossProjectIndexExpression()) {
+                                    EQL_EVENT_SEARCHES.add(captured);
+                                }
                     }
                     chain.proceed(task, action, request, listener);
                 }

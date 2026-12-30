@@ -10,9 +10,9 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
-import org.elasticsearch.test.cluster.FeatureFlag;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.qa.rest.ProfileLogger;
@@ -34,7 +34,7 @@ import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.runEsqlSync;
 public class MetadataSliceIT extends ESRestTestCase {
 
     @ClassRule
-    public static ElasticsearchCluster cluster = Clusters.testCluster(c -> c.feature(FeatureFlag.SLICE_INDEXING));
+    public static ElasticsearchCluster cluster = Clusters.testCluster();
 
     @Rule(order = Integer.MIN_VALUE)
     public ProfileLogger profileLogger = new ProfileLogger();
@@ -295,16 +295,46 @@ public class MetadataSliceIT extends ESRestTestCase {
         assertEquals(1, ((Number) values.get(1).get(0)).intValue());
     }
 
+    /**
+     * The {@code _id} of a slice-enabled index is the plain id, as search, get and mget return it, not the internal
+     * {@code id#slice} identity, in both the document and the columnar {@code _id} mode.
+     */
+    public void testIdIsPlainWithoutSlice() throws IOException {
+        for (boolean columnar : new boolean[] { false, true }) {
+            String index = "slice_test_id_" + columnar;
+            createSliceIndex(index, columnar);
+
+            indexDocWithSlice(index, "1", "s1");
+            indexDocWithSlice(index, "2", "s1");
+            indexDocWithSlice(index, "3", "s2");
+
+            refreshIndex(index);
+
+            RestEsqlTestCase.RequestObjectBuilder builder = RestEsqlTestCase.requestObjectBuilder()
+                .query("FROM " + index + " METADATA _id, _slice | WHERE _slice == \"s1\" | KEEP _id, _slice | SORT _id");
+            Map<String, Object> result = runEsqlSync(builder, new AssertWarnings.NoWarnings(), profileLogger);
+
+            @SuppressWarnings("unchecked")
+            List<List<?>> values = (List<List<?>>) result.get("values");
+            assertEquals("columnar=" + columnar, List.of(List.of("1", "s1"), List.of("2", "s1")), values);
+        }
+    }
+
     private void createSliceIndex(String index) throws IOException {
+        createSliceIndex(index, false);
+    }
+
+    private void createSliceIndex(String index, boolean columnarId) throws IOException {
         Request createIndex = new Request("PUT", "/" + index);
-        createIndex.setJsonEntity("""
+        createIndex.setJsonEntity(Strings.format("""
             {
               "settings": {
                 "index.slice.enabled": true,
+                "index.mapping.use_columnar_id_mode_by_default": %s,
                 "index.number_of_shards": 1
               }
             }
-            """);
+            """, columnarId));
         assertOK(client().performRequest(createIndex));
         ensureYellowAndNoInitializingShards(index, null);
     }

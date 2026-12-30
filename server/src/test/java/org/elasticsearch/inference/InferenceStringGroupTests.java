@@ -120,6 +120,43 @@ public class InferenceStringGroupTests extends AbstractBWCSerializationTestCase<
         }
     }
 
+    /**
+     * An entry that is not an object, such as a string, must be rejected wherever it is in the array. In particular it must not be
+     * skipped when it is followed by an object.
+     */
+    public void testParser_withNonObjectEntryInContent_throws() throws IOException {
+        var nonObjectEntry = randomFrom("\"some text\"", "1", "true", "null");
+        var object = "{\"type\": \"text\", \"value\": \"some text\"}";
+        var content = randomFrom(
+            List.of(nonObjectEntry),
+            List.of(nonObjectEntry, object),
+            List.of(object, nonObjectEntry),
+            List.of(object, nonObjectEntry, object)
+        );
+        var requestJson = Strings.format("""
+                {
+                    "content": [%s]
+                }
+            """, String.join(", ", content));
+        try (var parser = createParser(JsonXContent.jsonXContent, requestJson)) {
+            var exception = expectThrows(XContentParseException.class, () -> InferenceStringGroup.parse(parser));
+            assertThat(exception.getMessage(), containsString("[InferenceStringGroup] failed to parse field [content]"));
+            assertThat(exception.getCause().getMessage(), containsString("Expected an object with [type] and [value] but found"));
+        }
+    }
+
+    public void testParser_withStringContent_throws() throws IOException {
+        var requestJson = """
+                {
+                    "content": "some text"
+                }
+            """;
+        try (var parser = createParser(JsonXContent.jsonXContent, requestJson)) {
+            var exception = expectThrows(XContentParseException.class, () -> InferenceStringGroup.parse(parser));
+            assertThat(exception.getMessage(), containsString("content doesn't support values of type: VALUE_STRING"));
+        }
+    }
+
     public void testConstructor_withUnsupportedDataType_throws() {
         var unsupportedDataType = randomFrom(EnumSet.complementOf(EnumSet.copyOf(SUPPORTED_EMBEDDING_DATA_TYPES)));
         var unsupportedInput = InferenceStringTests.createRandomUsingDataTypes(EnumSet.of(unsupportedDataType));

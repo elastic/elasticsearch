@@ -80,9 +80,9 @@ public class VectorScorerFloat32OperationBenchmark {
         heapSegB = MemorySegment.ofArray(floatsB);
 
         arena = Arena.ofConfined();
-        nativeSegA = arena.allocate((long) floatsA.length * Float.BYTES);
+        nativeSegA = arena.allocate((long) floatsA.length * Float.BYTES, Float.BYTES);
         MemorySegment.copy(floatsA, 0, nativeSegA, LAYOUT_LE_FLOAT, 0L, floatsA.length);
-        nativeSegB = arena.allocate((long) floatsB.length * Float.BYTES);
+        nativeSegB = arena.allocate((long) floatsB.length * Float.BYTES, Float.BYTES);
         MemorySegment.copy(floatsB, 0, nativeSegB, LAYOUT_LE_FLOAT, 0L, floatsB.length);
 
         luceneImpl = switch (function) {

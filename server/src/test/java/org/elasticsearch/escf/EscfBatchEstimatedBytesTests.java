@@ -18,6 +18,8 @@ import org.elasticsearch.xcontent.XContentType;
 import java.io.IOException;
 import java.util.List;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 /**
  * {@link EscfBatch#estimatedBytes()} must count only what Lucene ends up holding: the raw value
  * bytes of each column (8 per LONG, the string payload, one bit per BOOL, the ARRAY child's
@@ -48,7 +50,7 @@ public class EscfBatchEstimatedBytesTests extends ESTestCase {
 
     public void testSliceCountsOnlyItsOwnValues() throws IOException {
         try (EscfBatch batch = encode(DOCS)) {
-            SourceBatch second = batch.slice(1, 2);
+            SourceBatch second = slice(batch, 1, 2);
             int longs = Long.BYTES;                           // i
             int strings = "cde".length();                     // s
             int bools = EscfBatchCodec.bitsetBytes(1);        // b

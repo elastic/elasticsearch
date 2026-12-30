@@ -179,6 +179,7 @@ public class SearchEngine extends Engine {
     private final AtomicBoolean immediateRetryScheduled = new AtomicBoolean();
     private final AtomicLong refreshImmediateRetryCount = new AtomicLong();
     private final RelocatedPITReaderTracker relocatedPITReaderTracker;
+    private final AtomicBoolean reshardWarmingEnabled = new AtomicBoolean();
 
     @SuppressWarnings("this-escape")
     public SearchEngine(
@@ -372,7 +373,7 @@ public class SearchEngine extends Engine {
 
                 @Override
                 public void afterRefresh(boolean didRefresh) {
-                    if (didRefresh) {
+                    if (didRefresh && reshardWarmingEnabled.get()) {
                         warmReaderCacheAfterResharding();
                     }
                 }
@@ -390,7 +391,6 @@ public class SearchEngine extends Engine {
                 prefetcherDynamicSettings,
                 prefetcherMetrics
             );
-            warmReaderCacheAfterResharding();
             success = true;
         } catch (Exception e) {
             throw new EngineCreationFailureException(config.getShardId(), "Failed to create a search engine", e);
@@ -481,6 +481,11 @@ public class SearchEngine extends Engine {
         return sharedCommitReaders.size();
     }
 
+    /// visible for testing
+    int getSegmentGenerationListenersCount() {
+        return segmentGenerationListeners.size();
+    }
+
     // Reserve bytes for a non-refresh reader (engine open, PIT relocation) using the no-break path so the caller's
     // open never fails on budget pressure. The returned Reservation must be paired with registerReaderHeapRelease
     // so the close listener decrements both the ledger and the breaker.
@@ -552,6 +557,11 @@ public class SearchEngine extends Engine {
 
     public long getTotalPrefetchedBytes() {
         return commitPrefetcher.getTotalPrefetchedBytes();
+    }
+
+    // visible for testing
+    public long getTotalPrefetchedMergeBlobBytes() {
+        return commitPrefetcher.getTotalPrefetchedMergeBlobBytes();
     }
 
     // visible for testing
@@ -669,19 +679,21 @@ public class SearchEngine extends Engine {
             listener.onResponse(null);
             return;
         }
-        long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
-        commitPrefetcher.maybePrefetchLatestCommit(
-            newCommitNotification,
-            timeSinceLastSearcherWasAcquiredInMillis,
-            listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
-                // We don't want to prevent the new commit notification to make progress
-                logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
-                l.onResponse(null);
-            })
-        );
-
-        // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
-        store.decRef();
+        try {
+            long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
+            commitPrefetcher.maybePrefetchLatestCommit(
+                newCommitNotification,
+                timeSinceLastSearcherWasAcquiredInMillis,
+                listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
+                    // We don't want to prevent the new commit notification to make progress
+                    logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
+                    l.onResponse(null);
+                })
+            );
+        } finally {
+            // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
+            store.decRef();
+        }
     }
 
     private void processCommitNotifications() {
@@ -1079,7 +1091,6 @@ public class SearchEngine extends Engine {
                 // is hooked into store closure, so we don't want to race with it!
                 closedShardService.onShardClose(shardId, getAcquiredPrimaryTermAndGenerations());
                 IOUtils.close(this::failSegmentGenerationListeners, readerManager, relocatedPITReaderTracker, store::decRef);
-                assert segmentGenerationListeners.isEmpty() : segmentGenerationListeners;
             } catch (Exception ex) {
                 logger.warn("failed to close reader", ex);
             } finally {
@@ -1290,6 +1301,22 @@ public class SearchEngine extends Engine {
     }
 
     /**
+     * Enables resharding unowned-document bitset warming on subsequent refreshes and triggers an initial warm for the
+     * current reader. Idempotent.
+     */
+    public void enableReshardReaderWarming() {
+        // Set the flag before warming so a concurrent refresh cannot slip through unwarmed.
+        if (reshardWarmingEnabled.compareAndSet(false, true)) {
+            warmReaderCacheAfterResharding();
+        }
+    }
+
+    // visible for testing
+    boolean isReshardWarmingEnabled() {
+        return reshardWarmingEnabled.get();
+    }
+
+    /**
      * Schedules warming of the current reader's resharding unowned-document bitsets when this shard is in an active split.
      */
     public void warmReaderCacheAfterResharding() {
@@ -1340,7 +1367,8 @@ public class SearchEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long chunkSize
+        long chunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         return null;
     }
@@ -1573,6 +1601,7 @@ public class SearchEngine extends Engine {
         } finally {
             engineReadLock.unlock();
         }
+        enableReshardReaderWarming();
     }
 
     /**

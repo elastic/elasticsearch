@@ -1,0 +1,307 @@
+# Renders the ES|QL settings page. Schema:
+# https://github.com/elastic/docs-builder/blob/main/docs/syntax/automated_settings.md
+
+product: Elasticsearch
+collection: ES|QL settings
+id: esql-settings
+page_description: |
+  These settings control [{{esql}}](/reference/query-languages/esql.md) queries on the cluster.
+groups:
+  - group: Query settings
+    id: esql-query-settings
+    description: |
+      To update a dynamic cluster setting, refer to [Elastic Stack settings](docs-content://deploy-manage/stack-settings.md).
+    example: |
+      ```console
+      PUT _cluster/settings
+      {
+        "persistent": {
+          "esql.query.result_truncation_default_size": 500
+        }
+      }
+      ```
+    settings:
+      - setting: esql.query.allow_partial_results
+        id: esql-query-allow-partial-results
+        description: |
+          Sets whether an {{esql}} query returns partial results when some shards fail. When `true`, the query continues on the remaining shards and the response sets `is_partial` to `true`. When `false`, any such failure fails the query. A per-request `allow_partial_results` query parameter on the [{{esql}} query API]({{es-apis}}operation/operation-esql-query) overrides this default. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: true
+        applies_to:
+          stack: ga 9.1
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_branch_count
+        id: esql-query-max-branch-count
+        description: |
+          Sets how many leaf branches an independently executed query may use. [View compaction](/reference/query-languages/esql/esql-views.md#query-compaction) also uses this value as the flatten budget for nested view unions. This is a dynamic cluster setting. Allowed values are `1` or greater.
+        datatype: integer
+        type: dynamic
+        default: 20
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_branch_count_per_merge
+        id: esql-query-max-branch-count-per-merge
+        description: |
+          Sets how many direct children one merge may have. This includes a [`FORK`](/reference/query-languages/esql/commands/fork.md), a dataset rewrite, and a top-level {{promql}} `or` chain. This is a dynamic cluster setting. Allowed values are `1` to `20`.
+        datatype: integer
+        type: dynamic
+        default: 8
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_branch_level
+        id: esql-query-max-branch-level
+        description: |
+          Sets how deeply branch points may nest in an independently executed query. This includes nested branch points created by views, `FROM` subqueries, and `FORK`. This is a dynamic cluster setting. Allowed values are `1` or greater.
+        datatype: integer
+        type: dynamic
+        default: 5
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_command_count
+        id: esql-query-max-command-count
+        description: |
+          Sets how many commands a statement may have, counting the main query together with the views and subqueries it inlines. Raising this setting above `500` only lets those extra bodies use the extra budget. A main pipeline with more than `500` commands is still rejected. This is a dynamic cluster setting. Allowed values are `500` or greater.
+        datatype: integer
+        type: dynamic
+        default: 500
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_fillnull_fields
+        id: esql-query-max-fillnull-fields
+        description: |
+          Sets how many columns all [`FILLNULL`](/reference/query-languages/esql/commands/fillnull.md) commands in a query may fill. Each `FORK` branch and view reference that runs a `FILLNULL` counts toward the query's total. An `IN` subquery has its own limit. A query that would exceed this limit is rejected rather than filling a subset. This is a dynamic cluster setting. Allowed values are `1` to `10000`.
+        datatype: integer
+        type: dynamic
+        default: 1000
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.metrics_info_max_time_range
+        id: esql-query-metrics-info-max-time-range
+        description: |
+          Sets how far back [`METRICS_INFO`](/reference/query-languages/esql/commands/metrics-info.md) and [`TS_INFO`](/reference/query-languages/esql/commands/ts-info.md) scan. This includes the {{promql}} HTTP API metadata and discovery endpoints built on those commands. The commands read the most recent part of the requested time range, up to this duration. This is a dynamic cluster setting. Allowed values are `-1` or greater. `-1` turns the limit off.
+        datatype: time value
+        type: dynamic
+        default: 1d
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.result_truncation_default_size
+        id: esql-query-result-truncation-default-size
+        description: |
+          Sets how many rows an {{esql}} query returns when it has no `LIMIT`. This includes a `TS` query that has no `STATS`, such as `TS metrics-*`. This is a dynamic cluster setting. Allowed values are `1` to `10000`.
+        datatype: integer
+        type: dynamic
+        default: 1000
+        applies_to:
+          stack: ga
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.result_truncation_max_size
+        id: esql-query-result-truncation-max-size
+        description: |
+          Sets the highest `LIMIT` an {{esql}} query can return. This includes a `TS` query that has no `STATS`, such as `TS metrics-*`. This is a dynamic cluster setting. Allowed values are `1` to `1000000`. Raising this setting raises the ceiling for an explicit `LIMIT`. It does not raise the cap for a query that omits `LIMIT`.
+        datatype: integer
+        type: dynamic
+        default: 10000
+        important: |
+          A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.
+        applies_to:
+          stack: ga
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.approximation
+        id: esql-query-settings-approximation
+        description: |
+          Sets the cluster default for [`SET approximation`](/reference/query-languages/esql/directives/set.md#esql-approximation) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. The cluster setting value is a string. `true` enables approximation with default sampling settings, and `false` disables it. A JSON object string sets custom sampling. `rows` is an integer of at least `10000`, and `confidence_level` is a double from `0.5` to `0.95`. For example, `{"rows":10000,"confidence_level":0.95}`. Enabling it cluster-wide requires an Enterprise license; without one the cluster default does not apply and queries run exactly. This is a dynamic cluster setting.
+        type: dynamic
+        default: false
+        example: |
+          ```console
+          PUT _cluster/settings
+          {
+            "persistent": {
+              "esql.query.settings.approximation": "{\"rows\":10000,\"confidence_level\":0.95}"
+            }
+          }
+          ```
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.column_metadata
+        id: esql-query-settings-column-metadata
+        description: |
+          Sets the cluster default for [`SET column_metadata`](/reference/query-languages/esql/directives/set.md#esql-column_metadata) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.time_zone
+        id: esql-query-settings-time-zone
+        description: |
+          Sets the cluster default for [`SET time_zone`](/reference/query-languages/esql/directives/set.md#esql-time_zone) when the query does not specify a timezone. A value in the query or the `_query` request body overrides this default. This is a dynamic cluster setting.
+        datatype: keyword
+        type: dynamic
+        default: UTC
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.unmapped_fields
+        id: esql-query-settings-unmapped-fields
+        description: |
+          Sets the cluster default for [`SET unmapped_fields`](/reference/query-languages/esql/directives/set.md#esql-unmapped_fields) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. Allowed values are those of the `SET` command. This is a dynamic cluster setting.
+        datatype: keyword
+        type: dynamic
+        default: DEFAULT
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.wildcards_match_datasets
+        id: esql-query-settings-wildcards-match-datasets
+        description: |
+          Sets the cluster default for [`SET wildcards_match_datasets`](/reference/query-languages/esql/directives/set.md#esql-wildcards_match_datasets) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. When `true`, a wildcard in `FROM` also matches registered datasets. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: preview 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.settings.wildcards_match_views
+        id: esql-query-settings-wildcards-match-views
+        description: |
+          Sets the cluster default for [`SET wildcards_match_views`](/reference/query-languages/esql/directives/set.md#esql-wildcards_match_views) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. When `true`, a wildcard in `FROM` also matches registered views. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: false
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.shard_routing_wait_timeout
+        id: esql-query-shard-routing-wait-timeout
+        description: |
+          Sets how long an {{esql}} query waits for newer shard routing after every currently eligible copy of a shard has failed as unavailable. The wait applies each time that happens for a shard, not to the query as a whole. If newer routing supplies a copy that also fails, the shard can wait again. This is a dynamic cluster setting. Allowed values are `0` or greater. `0` turns the wait off, and the shard is retried immediately on the current routing.
+        datatype: time value
+        type: dynamic
+        default: 30s
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.timeseries_result_truncation_default_size
+        id: esql-query-timeseries-result-truncation-default-size
+        description: |
+          Sets how many rows a `TS` query that uses `STATS`, or a `PROMQL` query, returns when it has no `LIMIT`. This includes a request to the [{{promql}} HTTP API](/reference/query-languages/promql/promql-http-api.md). A `TS` query without `STATS` uses [`esql.query.result_truncation_default_size`](#esql-query-result-truncation-default-size). This is a dynamic cluster setting. Allowed values are `1` to `10000000`.
+        datatype: integer
+        type: dynamic
+        default: 10000
+        note: |
+          :applies_to: stack: ga 9.2-9.3
+          The default is `1000000`.
+        applies_to:
+          stack: ga 9.2
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.timeseries_result_truncation_max_size
+        id: esql-query-timeseries-result-truncation-max-size
+        description: |
+          Sets the highest `LIMIT` a `TS` query that uses `STATS`, or a `PROMQL` query, can return. This includes a request to the [{{promql}} HTTP API](/reference/query-languages/promql/promql-http-api.md). A `TS` query without `STATS` uses [`esql.query.result_truncation_max_size`](#esql-query-result-truncation-max-size). This is a dynamic cluster setting. Allowed values are `1` to `1000000000`. Raising this setting raises the ceiling for an explicit `LIMIT`. It does not raise the cap for a query that omits `LIMIT`.
+        datatype: integer
+        type: dynamic
+        default: 10000000
+        important: |
+          A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.
+        applies_to:
+          stack: ga 9.2
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable

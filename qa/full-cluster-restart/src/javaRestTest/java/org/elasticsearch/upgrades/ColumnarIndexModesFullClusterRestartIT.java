@@ -27,14 +27,20 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Full cluster restart coverage for the strict columnar index modes, {@code columnar} and {@code logsdb_columnar}. The two are
@@ -45,6 +51,9 @@ import static org.hamcrest.Matchers.is;
  * data stream is rolled over. The new backing index is created by the upgraded cluster, so it is the one the ColumNAR codec
  * writes, while the old one keeps the format it was created with. Search, sort, aggregations and ES|QL are run over each backing
  * index and over the data stream as a whole, before and after force merges.
+ *
+ * <p>Every document holds nulls in a keyword array. The new backing index drops them, while the old one keeps them unless the old
+ * cluster already dropped nulls.
  */
 public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClusterRestartTestCase {
 
@@ -55,6 +64,9 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
     private static final Instant BASE_TIMESTAMP = Instant.parse("2024-01-01T00:00:00Z");
 
     private static String licenseType;
+
+    /** Whether the old cluster already dropped null array elements when it created the old backing index. */
+    private static boolean oldClusterDropsNulls;
 
     /**
      * The license of the cluster, which columnar indices react to: under basic they keep a stored source. It is picked when the cluster
@@ -171,6 +183,9 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
                 "the old cluster does not support columnar index modes",
                 clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_index_modes")).orElse(false)
             );
+            oldClusterDropsNulls = clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(
+                false
+            );
             putTemplate(dataStream, indexMode);
             assertOK(client().performRequest(new Request("PUT", "/_data_stream/" + dataStream)));
             for (int bulk = 0; bulk < OLD_CLUSTER_BULKS; bulk++) {
@@ -180,7 +195,7 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
             List<String> backingIndices = backingIndices(dataStream);
             assertThat(backingIndices, hasSize(1));
             assertThat(indexSetting(backingIndices.getFirst(), "index.mode"), equalTo(indexMode));
-            verify(dataStream, OLD_CLUSTER_BULKS * DOCS_PER_BULK);
+            verify(dataStream, OLD_CLUSTER_BULKS * DOCS_PER_BULK, oldClusterDropsNulls);
         } else {
             assumeTrue("the old cluster did not support columnar index modes", dataStreamExists(dataStream));
             int docs = OLD_CLUSTER_BULKS * DOCS_PER_BULK;
@@ -188,12 +203,12 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
             // the old backing index is read, written to and merged by the upgraded cluster
             String oldBackingIndex = backingIndices(dataStream).getFirst();
             ensureGreen(dataStream);
-            verify(oldBackingIndex, docs);
+            verify(oldBackingIndex, docs, oldClusterDropsNulls);
             assertThat(bulkIndex(dataStream, docs, DOCS_PER_BULK), equalTo(oldBackingIndex));
             docs += DOCS_PER_BULK;
-            verify(oldBackingIndex, docs);
+            verify(oldBackingIndex, docs, oldClusterDropsNulls);
             forceMerge(oldBackingIndex);
-            verify(oldBackingIndex, docs);
+            verify(oldBackingIndex, docs, oldClusterDropsNulls);
 
             // the new backing index is created by the upgraded cluster
             assertOK(client().performRequest(new Request("POST", "/" + dataStream + "/_rollover")));
@@ -208,14 +223,16 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
             int newIndexDocs = DOCS_PER_BULK;
             docs += DOCS_PER_BULK;
             ensureGreen(dataStream);
-            verify(newBackingIndex, newIndexDocs, docs - newIndexDocs);
-            verify(dataStream, docs);
+            verify(newBackingIndex, newIndexDocs, docs - newIndexDocs, true);
+            verify(dataStream, docs, oldClusterDropsNulls);
+            assertNullElements(dataStream, docs - newIndexDocs, true);
 
             // merge both backing indices, which still hold segments of different formats between them
             forceMerge(dataStream);
-            verify(oldBackingIndex, docs - newIndexDocs);
-            verify(newBackingIndex, newIndexDocs, docs - newIndexDocs);
-            verify(dataStream, docs);
+            verify(oldBackingIndex, docs - newIndexDocs, oldClusterDropsNulls);
+            verify(newBackingIndex, newIndexDocs, docs - newIndexDocs, true);
+            verify(dataStream, docs, oldClusterDropsNulls);
+            assertNullElements(dataStream, docs - newIndexDocs, true);
             assertWrittenByColumnarCodec(newBackingIndex);
         }
     }
@@ -239,6 +256,7 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
                     "host.name": { "type": "keyword" },
                     "method": { "type": "keyword" },
                     "tags": { "type": "keyword" },
+                    "labels": { "type": "keyword" },
                     "message": { "type": "text" },
                     "body": { "type": "match_only_text" },
                     "length": { "type": "long" }
@@ -269,17 +287,21 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
         return index;
     }
 
-    /** Document {@code i}, derived from {@code i} alone so that every expected count and value can be computed. */
+    /**
+     * Document {@code i}, derived from {@code i} alone so that every expected count and value can be computed. An even document holds
+     * a null between the values of {@code labels}, an odd one only a null.
+     */
     private static String doc(int i) {
         return Strings.format(
             """
-                {"@timestamp":"%s","host.name":"host%d","method":"m%d","tags":["tag-a%d","tag-b%d"],\
+                {"@timestamp":"%s","host.name":"host%d","method":"m%d","tags":["tag-a%d","tag-b%d"],"labels":%s,\
                 "message":"line%d alpha beta","body":"body%d gamma delta","length":%d}""",
             BASE_TIMESTAMP.plusSeconds(i),
             i % HOSTS,
             i % METHODS,
             i % 3,
             i % 7,
+            i % 2 == 0 ? "[\"a\",null,\"b\"]" : "[null]",
             i,
             i,
             i * 1000L
@@ -295,20 +317,56 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
     /**
      * Verifies a target holding documents {@code 0} to {@code expectedDocCount - 1}.
      */
-    private static void verify(String target, int expectedDocCount) throws IOException {
-        verify(target, expectedDocCount, 0);
+    private static void verify(String target, int expectedDocCount, boolean dropsNulls) throws IOException {
+        verify(target, expectedDocCount, 0, dropsNulls);
     }
 
     /**
-     * Verifies a target holding documents {@code firstDoc} to {@code firstDoc + expectedDocCount - 1}.
+     * Verifies a target holding documents {@code firstDoc} to {@code firstDoc + expectedDocCount - 1}, where the index holding
+     * {@code firstDoc} drops nulls if {@code dropsNulls}.
      */
-    private static void verify(String target, int expectedDocCount, int firstDoc) throws IOException {
+    private static void verify(String target, int expectedDocCount, int firstDoc, boolean dropsNulls) throws IOException {
         int lastDoc = firstDoc + expectedDocCount;
         assertCount(target, expectedDocCount);
         assertTermsAggregation(target, firstDoc, lastDoc);
         assertSortedSearch(target, firstDoc, lastDoc);
         assertTextSearch(target, firstDoc, lastDoc);
         assertEsql(target, firstDoc, lastDoc);
+        assertIds(target, firstDoc);
+        assertNullElements(target, firstDoc, dropsNulls);
+    }
+
+    /**
+     * Reads back the {@code labels} of the first even document from {@code firstDoc} and of the odd one after it, which hold a null
+     * between values and only a null.
+     */
+    private static void assertNullElements(String target, int firstDoc, boolean dropsNulls) throws IOException {
+        int valued = firstDoc + Math.floorMod(firstDoc, 2);
+        int nullOnly = valued + 1;
+        Map<String, Object> response = search(target, Strings.format("""
+            { "query": { "match": { "message": "line%d line%d" } } }""", valued, nullOnly));
+        assertThat(ObjectPath.evaluate(response, "hits.total.value"), equalTo(2));
+        List<Object> hits = ObjectPath.evaluate(response, "hits.hits");
+        for (Object hit : hits) {
+            Map<String, Object> source = ObjectPath.evaluate(hit, "_source");
+            String label = target + " " + source.get("message");
+            if (source.get("message").equals("line" + valued + " alpha beta")) {
+                assertThat(
+                    label,
+                    asStrings(source.get("labels")),
+                    dropsNulls ? containsInAnyOrder("a", "b") : containsInAnyOrder("a", null, "b")
+                );
+            } else {
+                assertThat(label, source.get("message"), equalTo("line" + nullOnly + " alpha beta"));
+                if (dropsNulls) {
+                    assertThat(label, source, not(hasKey("labels")));
+                } else {
+                    // A lone null may read back as a null rather than as an array holding one.
+                    assertThat(label, source, hasKey("labels"));
+                    assertThat(label, source.get("labels"), anyOf(nullValue(), equalTo(Collections.singletonList(null))));
+                }
+            }
+        }
     }
 
     private static void assertCount(String target, int expectedDocCount) throws IOException {
@@ -389,6 +447,41 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
     private static String hostName(Map<String, Object> source) throws IOException {
         Object flat = source.get("host.name");
         return flat != null ? (String) flat : ObjectPath.evaluate(source, "host.name");
+    }
+
+    /**
+     * Reads {@code _id} back through search, the ids query, get and ES|QL. A backing index created before {@code _id} moved to the
+     * ColumNAR codec keeps the layout it was written in, so this has to hold for both layouts.
+     */
+    private static void assertIds(String target, int firstDoc) throws IOException {
+        int size = 10;
+        Map<String, Object> response = search(target, "{\"size\": " + size + ", \"sort\": [ { \"@timestamp\": \"asc\" } ]}");
+        List<Object> hits = ObjectPath.evaluate(response, "hits.hits");
+        assertThat(hits, hasSize(size));
+        List<String> ids = new ArrayList<>();
+        for (Object hit : hits) {
+            String id = ObjectPath.evaluate(hit, "_id");
+            ids.add(id);
+            Map<String, Object> get = entityAsMap(
+                client().performRequest(new Request("GET", "/" + ObjectPath.evaluate(hit, "_index") + "/_doc/" + id))
+            );
+            assertThat(get.toString(), ObjectPath.evaluate(get, "found"), is(true));
+            assertThat(ObjectPath.evaluate(get, "_id"), equalTo(id));
+        }
+        assertThat(ids, hasSize(size));
+
+        // generated ids are url-safe base64, so they need no escaping
+        String quotedIds = ids.stream().map(id -> "\"" + id + "\"").collect(Collectors.joining(","));
+        Map<String, Object> byIds = search(target, Strings.format("""
+            { "size": %d, "query": { "ids": { "values": [ %s ] } } }""", size, quotedIds));
+        assertThat(ObjectPath.evaluate(byIds, "hits.total.value"), equalTo(size));
+
+        Map<String, Object> esql = esql("FROM " + target + " METADATA _id | SORT @timestamp | KEEP _id | LIMIT " + size);
+        List<String> esqlIds = new ArrayList<>();
+        for (Object row : ObjectPath.<List<Object>>evaluate(esql, "values")) {
+            esqlIds.add(ObjectPath.evaluate(row, "0"));
+        }
+        assertThat("first doc " + firstDoc, esqlIds, equalTo(ids));
     }
 
     private static void assertEsql(String target, int firstDoc, int lastDoc) throws IOException {

@@ -18,17 +18,16 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
-import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 
 import java.io.IOException;
 
 /**
  * Wrapper around {@link BinaryDocValues} to decode the typical multivalued encoding
  */
-public abstract class MultiValuedSortableBinaryDocValues extends SortableBinaryDocValues
-    implements
-        BlockLoader.OptionalDecodeMemoryUsageEstimator {
+public abstract class MultiValuedSortableBinaryDocValues extends SortableBinaryDocValues implements BytesChargeable {
 
     final ByteArrayStreamInput in = new ByteArrayStreamInput();
     final BytesRef scratch = new BytesRef();
@@ -129,13 +128,13 @@ public abstract class MultiValuedSortableBinaryDocValues extends SortableBinaryD
 
     /**
      * The most heap, in bytes, that one decode of the underlying doc values can allocate, {@code 0} if they never buffer more than a
-     * value's own bytes, or {@code -1} if they cannot provide an estimate (see {@link BlockLoader.OptionalDecodeMemoryUsageEstimator}).
+     * value's own bytes (see {@link BytesChargeable}).
      * Each instance owns its own decoder state, so a caller that holds many of these at once, for example one per field read by an
      * ES|QL query, can use this to account for it in a circuit breaker. It can be read before the first {@link #advanceExact}.
      */
     @Override
-    public long maxDecodeBytes() {
-        return values instanceof BlockLoader.OptionalDecodeMemoryUsageEstimator estimator ? estimator.maxDecodeBytes() : -1L;
+    public long bytesToCharge() {
+        return values instanceof BytesChargeable estimator ? estimator.bytesToCharge() : TrackingBinaryDocValues.ESTIMATED_SIZE;
     }
 
     @Override

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -19,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -254,21 +256,136 @@ public final class FormatNameResolver {
         return firstDot < 0 ? null : objectName.substring(firstDot).toLowerCase(Locale.ROOT);
     }
 
-    public static void rejectConflictingObjectFormat(StoragePath path, String datasetFormat, FormatReaderRegistry registry) {
-        if (path == null || registry == null) {
-            return;
+    /**
+     * Speculative format-conflict check for warm cached listings. Checks cancellation every 256
+     * entries and bounds its seen-suffix cache to 16 distinct entries; returns {@code true}
+     * conservatively on conflict, reader veto, or cache overflow so callers decline warm paging
+     * without failing the query.
+     */
+    public static boolean hasConflictingListedFormat(
+        FileList listing,
+        String datasetFormat,
+        FormatReaderRegistry registry,
+        @Nullable BooleanSupplier cancelled
+    ) {
+        if (listing == null || listing.isResolved() == false || registry == null) {
+            return false;
         }
-        String objectName = path.objectName();
-        if (objectName == null || objectName.isEmpty()) {
-            return;
+        Set<String> checked = new HashSet<>(16);
+        for (int i = 0, count = listing.fileCount(); i < count; i++) {
+            if ((i & 255) == 0 && cancelled != null && cancelled.getAsBoolean()) {
+                throw new TaskCancelledException("cancelled");
+            }
+            StoragePath path = listing.path(i);
+            String extension = extensionChainOf(path);
+            try {
+                if (extension == null) {
+                    if (conflictingFormatMessage(path, datasetFormat, registry) != null) {
+                        return true;
+                    }
+                } else if (checked.contains(extension) == false) {
+                    if (checked.size() >= 16 || conflictingFormatMessage(path, datasetFormat, registry) != null) {
+                        return true;
+                    }
+                    checked.add(extension);
+                }
+            } catch (IllegalArgumentException e) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Checks every comma-separated segment's full glob syntax and filename brace alternatives for an implied format
+     * that conflicts with {@code datasetFormat}. Returns {@code false} when a segment cannot be parsed or fully
+     * expanded for static checking (for example nested or oversized brace groups, invalid character classes, or
+     * unparseable paths), or when a brace alternation mixes compatible and conflicting alternatives (for example
+     * {@code *.{parquet,csv}} with explicit {@code parquet}), so callers that would skip listing fall back to the
+     * normal listing path.
+     */
+    static boolean rejectConflictingResourceFormats(String resource, String datasetFormat, FormatReaderRegistry registry) {
+        if (resource == null || resource.isEmpty() || registry == null) {
+            return true;
+        }
+        for (String segment : resourceSegments(resource)) {
+            if (isStaticallyValidSegmentGlob(segment) == false) {
+                return false;
+            }
+            String objectName = objectNameOfSegment(segment);
+            if (objectName.isEmpty()) {
+                continue;
+            }
+            List<String> candidates = GlobExpander.expandBracesKeepingWildcards(objectName);
+            String firstConflict = null;
+            boolean hasCompatible = false;
+            for (String candidate : candidates) {
+                if (candidate.indexOf('{') >= 0 || candidate.indexOf('}') >= 0) {
+                    return false;
+                }
+                String message = conflictingFormatMessage(candidate, datasetFormat, registry);
+                if (message != null) {
+                    if (firstConflict == null) {
+                        firstConflict = message;
+                    }
+                } else {
+                    hasCompatible = true;
+                }
+            }
+            if (firstConflict != null) {
+                if (hasCompatible && candidates.size() > 1) {
+                    return false;
+                }
+                throw new IllegalArgumentException(firstConflict);
+            }
+        }
+        return true;
+    }
+
+    private static boolean isStaticallyValidSegmentGlob(String segment) {
+        StoragePath sp;
+        try {
+            sp = StoragePath.of(segment);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        String path = sp.path();
+        if (path == null || path.isEmpty()) {
+            return true;
+        }
+        try {
+            GlobExpander.compileGlobMatcher(path);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    public static void rejectConflictingObjectFormat(StoragePath path, String datasetFormat, FormatReaderRegistry registry) {
+        String message = conflictingFormatMessage(path, datasetFormat, registry);
+        if (message != null) {
+            throw new IllegalArgumentException(message);
+        }
+    }
+
+    @Nullable
+    private static String conflictingFormatMessage(StoragePath path, String datasetFormat, FormatReaderRegistry registry) {
+        if (path == null || registry == null) {
+            return null;
+        }
+        return conflictingFormatMessage(path.objectName(), datasetFormat, registry);
+    }
+
+    @Nullable
+    private static String conflictingFormatMessage(@Nullable String objectName, String datasetFormat, FormatReaderRegistry registry) {
+        if (registry == null || objectName == null || objectName.isEmpty()) {
+            return null;
         }
         try {
             String inferred = resolveFormatName(null, objectName, registry);
-            if (inferred.equalsIgnoreCase(datasetFormat) == false) {
-                throw new IllegalArgumentException(listedFormatConflictMessage(objectName, inferred, datasetFormat));
-            }
+            return inferred.equalsIgnoreCase(datasetFormat) ? null : listedFormatConflictMessage(objectName, inferred, datasetFormat);
         } catch (FormatReaderRegistry.UnreadableObjectException e) {
-            // Unrecognized extension under a declared format is allowed.
+            return null;
         }
     }
 
@@ -297,7 +414,7 @@ public final class FormatNameResolver {
     }
 
     @Nullable
-    static String explicitFormatName(Map<String, Object> config) {
+    public static String explicitFormatName(@Nullable Map<String, Object> config) {
         if (config == null) {
             return null;
         }

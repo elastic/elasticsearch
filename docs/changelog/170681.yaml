@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170681
+summary: Devirtualize `LongBytesRefBlockHash` vectors
+type: enhancement

@@ -28,6 +28,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -64,6 +68,123 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertNotNull(response.get("field4"));
         assertNull(response.get("field2"));
         assertNull(response.get("field2.field3"));
+    }
+
+    public void testExcludeNestedFieldsKeepsARuntimeFieldNamedUnderANestedField() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" } },
+              "properties" : {
+                "id" : { "type" : "keyword" },
+                "items" : { "type" : "nested", "properties" : { "qty" : { "type" : "long" } } }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("id", "items.calc"));
+        assertThat(response.get("items.calc").isRuntimeField(), is(true));
+    }
+
+    public void testExcludeNestedFieldsKeepsTheObjectAboveANestedObjectOfARuntimeField() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "a.items.calc" : { "type" : "long" } },
+              "properties" : {
+                "a" : { "properties" : {
+                  "items" : { "type" : "nested", "properties" : { "qty" : { "type" : "long" } } } } }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("a", "a.items.calc"));
+        assertThat(response.get("a").type(), equalTo("object"));
+    }
+
+    public void testExcludeNestedFieldsLeavesOutTheObjectsInsideANestedObjectAboveARuntimeField() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.obj.calc" : { "type" : "long" }, "items.other.calc" : { "type" : "long" } },
+              "properties" : {
+                "items" : { "type" : "nested", "properties" : { "obj" : { "properties" : { "qty" : { "type" : "long" } } } } }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("items.obj.calc", "items.other.calc"));
+    }
+
+    public void testRuntimeFieldNamedUnderANestedFieldIsReportedAndFlaggedWithoutTheFilter() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" } },
+              "properties" : { "items" : { "type" : "nested", "properties" : { "qty" : { "type" : "long" } } } }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("items", "items.qty", "items.calc"));
+        assertThat(response.get("items.calc").isRuntimeField(), is(true));
+        assertThat(response.get("items.qty").isRuntimeField(), is(false));
+        assertThat(response.get("items").isRuntimeField(), is(false));
+    }
+
+    public void testRuntimeFieldIsFlaggedAndMappedFieldIsNot() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "calc" : { "type" : "long" }, "id" : { "type" : "keyword" } },
+              "properties" : { "id" : { "type" : "long" }, "name" : { "type" : "keyword" } }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
+
+        assertThat(response.get("calc").isRuntimeField(), is(true));
+        assertThat(response.get("id").isRuntimeField(), is(true));
+        assertThat(response.get("name").isRuntimeField(), is(false));
+    }
+
+    public void testAliasesAndPassthroughFieldsAreNotFlaggedAsRuntimeFields() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" }, "shadowed" : { "type" : "keyword" } },
+              "properties" : {
+                "items" : { "type" : "nested", "properties" : {
+                  "qty" : { "type" : "long" },
+                  "calc" : { "type" : "long" },
+                  "qty_alias" : { "type" : "alias", "path" : "items.qty" } } },
+                "shadowed" : { "type" : "keyword" },
+                "alias_to_shadowed" : { "type" : "alias", "path" : "shadowed" },
+                "pt" : { "type" : "passthrough", "priority" : 10, "properties" : { "x" : { "type" : "keyword" } } }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
+
+        assertThat(response.get("items.calc").isRuntimeField(), is(true));
+        assertThat(response.get("shadowed").isRuntimeField(), is(true));
+        for (String mapped : List.of("items.qty", "items.qty_alias", "alias_to_shadowed", "pt.x", "x")) {
+            assertThat(mapped, response.get(mapped).isRuntimeField(), is(false));
+        }
+    }
+
+    private Map<String, IndexFieldCapabilities> retrieve(MapperService mapperService, String... filters) {
+        return FieldCapabilitiesFetcher.retrieveFieldCaps(
+            createSearchExecutionContext(mapperService),
+            s -> true,
+            filters,
+            Strings.EMPTY_ARRAY,
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
     }
 
     public void testMetadataFilters() throws IOException {
@@ -303,6 +424,67 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertNull(response.get("field2"));
         assertNotNull(response.get("field3"));
         assertNull(response.get("_index"));
+    }
+
+    public void testFieldTypeFilteringWithParents() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "parent" : {
+                  "properties" : {
+                    "field1" : { "type" : "keyword" },
+                    "field2" : { "type" : "long" },
+                    "inner" : {
+                      "type" : "nested",
+                      "properties" : { "leaf" : { "type" : "keyword" } }
+                    }
+                  }
+                }
+              }
+            } }
+            """);
+        SearchExecutionContext sec = createSearchExecutionContext(mapperService);
+
+        Map<String, IndexFieldCapabilities> response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.field1"));
+        assertNotNull(response.get("parent.inner.leaf"));
+        assertNull(response.get("parent.inner"));
+        assertNull(response.get("parent.field2"));
+        assertNull("Parent object should be excluded when not explicitly requested in types", response.get("parent"));
+
+        response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword", "object" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.field1"));
+        assertNotNull("Parent object should be included when object is requested in types", response.get("parent"));
+        assertNull(response.get("parent.inner"));
+
+        response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword", "nested" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.inner.leaf"));
+        assertNotNull(response.get("parent.inner"));
+        assertNull(response.get("parent"));
     }
 
     public void testPassthroughFieldDoesNotAddIntermediateParentAsObject() throws IOException {
@@ -575,6 +757,24 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertNotEquals(
             FieldCapabilitiesFetcher.mappingDedupHash(singleValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(singleValued)),
             FieldCapabilitiesFetcher.mappingDedupHash(multiValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(multiValued))
+        );
+    }
+
+    /**
+     * A node before {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD} reports no runtime field flags for the same mapping, so
+     * the coordinator must not share its caps with this node's indices.
+     */
+    public void testMappingDedupHashDiffersFromNodesBeforeRuntimeFieldFlag() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : { "runtime" : { "items.calc" : { "type" : "long" } }, "properties" : { "id" : { "type" : "keyword" } } } }
+            """);
+        MappingMetadata mapping = new MappingMetadata(mapperService.documentMapper());
+        String beforeRuntimeFieldFlag = mapping.getSha256() + IndexMode.STANDARD + FieldCapabilitiesFetcher.analyzerNamesDigest(Set.of())
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(mapperService.getIndexSettings().getSettings());
+
+        assertThat(
+            FieldCapabilitiesFetcher.mappingDedupHash(mapping, IndexMode.STANDARD, createSearchExecutionContext(mapperService)),
+            not(equalTo(beforeRuntimeFieldFlag))
         );
     }
 

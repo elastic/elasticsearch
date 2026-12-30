@@ -289,10 +289,15 @@ PUT /_query/dataset/access_logs
   "data_source": "prod_s3_logs",
   "resource": "s3://logs-bucket/access/*/*.parquet",
   "settings": {
+    "partition_detection": "template",
     "partition_path": "{year}"
   }
 }
 ```
+
+Set `"partition_detection": "template"` explicitly. Leaving `partition_detection` at its default of
+`auto` can still infer partition columns from `partition_path` without walking those folders to narrow
+the listing.
 
 Here the placeholder belongs in `partition_path`, and the corresponding `resource` segment is a plain `*`.
 Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would read only a directory named
@@ -300,8 +305,143 @@ Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would r
 `{second}` in `partition_path` is a path placeholder for a folder level. It isn't the `epoch_second` unit of
 [`partition_spec`](esql-data-federation-partition-spec.md).
 
+#### Composite path segments
+
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+When [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
+is set to `template`, a single path segment in `partition_path` can combine literal text and one or more
+placeholders, such as `dt={year}-{month}-{day}`, `dt={year}-{month}-{day}-{hour}`, `{year}-{month}-{day}/{hour}`,
+`{year}{month}{day}`, or `y={year}/m={month}/d={day}/h={hour}/m={minute}`:
+
+- Registration rejects composite segments unless `partition_detection` is `template` (`auto` is rejected).
+- A single segment accepts at most 8 placeholders, and column names must be unique across the whole template.
+  Literal parts cannot contain glob metacharacters (`*`, `?`, `[`, `]`, `{`, `}`).
+- Adjacent placeholders with no literal separator between them (for example `{year}{month}{day}`) are allowed
+  only for fixed-width temporal names: `year` (4 digits) and `month`, `day`, `hour`, `minute` (2 digits).
+  Separated temporal placeholders accept variable-width digits (for example `dt=2026-9-5`).
+- Non-temporal separated placeholders match lazily from left to right up to the next literal separator (for
+  example, `{a}-{b}` binds `a="us"` and `b="east-1"` on `us-east-1`). Segments are matched raw before
+  percent-decoding, so an encoded separator such as `%2D` does not split a placeholder.
+- When all listed files share the same directory depth, a folder whose name does not match a composite segment
+  (for example `dt=bad`) reads `null` for that segment's partition columns and emits one warning per query,
+  keeping partition columns for matching folders. Files at mixed directory depths fall back to no detected
+  partition columns rather than mixing levels.
+- Datasets stored before composite segments were supported:
+  - With `auto`, a composite template keeps Hive detection. Switching to `template` replaces Hive columns such
+    as `dt` with the template's columns.
+  - With `template`, a segment such as `dt={year}-{month}-{day}` used to be a literal folder name. It now parses
+    into partition columns.
+
 For Hive `key=value` folders, write `key=*` in the resource rather than a bare `*`. Refer to
 [Write the resource for a partitioned dataset](#write-the-resource-for-a-partitioned-dataset).
+
+#### Common partition path templates
+
+Each layout below sets `"partition_detection": "template"` and uses one `*` segment per placeholder in
+`resource`. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Declare column types with
+[`partition_types`](esql-data-federation-dataset-settings.md#partition-types) (for example, `keyword` for
+identifiers whose leading zeros must be preserved); on Stack 9.6, omit `partition_types` from the examples
+below so types are inferred. Add an optional
+[`partition_spec`](esql-data-federation-partition-spec.md) when you want filters on a file timestamp column
+to skip folders.
+
+| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` |
+|---|---|---|---|---|
+| **Slash date** | `2026/08/29/` | `s3://logs/*/*/*/*.parquet` | `{year}/{month}/{day}` | `year:integer, month:integer, day:integer` |
+| **Slash date and hour** | `2026/08/29/14/` | `s3://logs/*/*/*/*/*.parquet` | `{year}/{month}/{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Prefixed positional** | `012345678901/service/us-east-1/2026/08/29/` | `s3://logs/*/service/*/*/*/*/*.parquet` | `{account}/service/{region}/{year}/{month}/{day}` | `account:keyword, region:keyword, year:integer, month:integer, day:integer` |
+| **Multi-attribute positional** | `prod/us-east-1/2026/08/29/` | `s3://logs/*/*/*/*/*/*.parquet` | `{env}/{region}/{year}/{month}/{day}` | `env:keyword, region:keyword, year:integer, month:integer, day:integer` |
+
+**Slash date with `partition_types` and optional `partition_spec`:**
+
+```console
+PUT /_query/dataset/daily_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}",
+    "partition_types": "year:integer, month:integer, day:integer",
+    "partition_spec": "year=year(@timestamp), month=month(@timestamp), day=day(@timestamp)"
+  }
+}
+```
+
+**Slash date and hour:**
+
+```console
+PUT /_query/dataset/hourly_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}/{hour}",
+    "partition_types": "year:integer, month:integer, day:integer, hour:integer"
+  }
+}
+```
+
+**Prefixed positional layout with a literal directory segment (`service`) and `account:keyword`:**
+
+```console
+PUT /_query/dataset/service_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/service/*/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{account}/service/{region}/{year}/{month}/{day}",
+    "partition_types": "account:keyword, region:keyword, year:integer, month:integer, day:integer"
+  }
+}
+```
+
+Declaring `account:keyword` preserves leading zeros (for example, `012345678901`) instead of inferring the
+segment as a number. Keep literal segments such as `service` identical in both `resource` and
+`partition_path`.
+
+#### Composite partition path templates
+
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+Each layout below uses [composite path segments](#composite-path-segments) and requires
+`"partition_detection": "template"`. Keep literal prefixes identical in both `resource` and `partition_path`
+(for example, replace `dt=` with `date=` or `ds=` in both if your folders use another prefix).
+
+| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` |
+|---|---|---|---|---|
+| **ISO date** | `2026-08-29/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}-{month}-{day}` | `year:integer, month:integer, day:integer` |
+| **ISO date + hour** | `2026-08-29/14/` | `s3://logs-bucket/logs/*/*/*.parquet` | `{year}-{month}-{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **ISO dash datetime** | `2026-08-29-14/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}-{month}-{day}-{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Compact date** | `20260829/` | `s3://logs-bucket/logs/*/*.parquet` | `{year}{month}{day}` | `year:integer, month:integer, day:integer` |
+| **Keyed ISO date** | `dt=2026-08-29/` | `s3://logs-bucket/logs/dt=*/*.parquet` | `dt={year}-{month}-{day}` | `year:integer, month:integer, day:integer` |
+| **Keyed ISO datetime** | `dt=2026-08-29/hour=14/` | `s3://logs-bucket/logs/dt=*/hour=*/*.parquet` | `dt={year}-{month}-{day}/hour={hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Mixed keyed + slash date** | `env=prod/2026/08/29/` | `s3://logs-bucket/logs/env=*/*/*/*/*.parquet` | `env={env}/{year}/{month}/{day}` | `env:keyword, year:integer, month:integer, day:integer` |
+
+**Keyed ISO date with `partition_types` and optional `partition_spec`:**
+
+```console
+PUT /_query/dataset/keyed_iso_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs-bucket/logs/dt=*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "dt={year}-{month}-{day}",
+    "partition_types": "year:integer, month:integer, day:integer",
+    "partition_spec": "year=year(@timestamp), month=month(@timestamp), day=day(@timestamp)"
+  }
+}
+```
 
 ### Exclude non-data objects
 ```{applies_to}

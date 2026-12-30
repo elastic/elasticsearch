@@ -14,6 +14,7 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchShardTask;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
@@ -115,6 +116,29 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         }
     }
 
+    /** A kNN query turns off unmapped fields on the search context, and then looking up a field that is not mapped fails. */
+    public void testIndexWithoutTimestampField() throws IOException {
+        assertAcked(
+            indicesAdmin().prepareCreate(INDEX)
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
+        );
+        SearchRequest request = new SearchRequest().allowPartialSearchResults(true)
+            .source(new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).size(10));
+        withSearchContext(request, context -> {
+            context.getSearchExecutionContext().setAllowUnmappedFields(false);
+            return context.rewrittenQuery();
+        });
+    }
+
+    /** A descending sort needs the start of each segment, where the newest documents are. */
+    public void testDescendingSort() throws IOException {
+        createIndex(true);
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery())
+            .sort("@timestamp", SortOrder.DESC)
+            .size(10);
+        assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source)));
+    }
+
     private static SearchSourceBuilder source() {
         return new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).sort("@timestamp", SortOrder.ASC).size(10);
     }
@@ -139,6 +163,16 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
     }
 
     private boolean usesMatchTail(SearchRequest searchRequest) throws IOException {
+        return withSearchContext(searchRequest, context -> {
+            // The query phase rewrites the query, which is when the search marks the sort
+            context.rewrittenQuery();
+            SortField primarySort = context.sort().sort.getSort()[0];
+            return primarySort.getComparatorSource() instanceof LongValuesComparatorSource source && source.isMatchTailQuery();
+        });
+    }
+
+    private <T> T withSearchContext(SearchRequest searchRequest, CheckedFunction<SearchContext, T, IOException> function)
+        throws IOException {
         SearchService service = getInstanceFromNode(SearchService.class);
         IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(INDEX));
         IndexShard indexShard = indexService.getShard(0);
@@ -158,10 +192,7 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         try (
             SearchContext context = service.createContext(reader, request, mock(SearchShardTask.class), ResultsType.NONE, randomBoolean())
         ) {
-            // The query phase rewrites the query, which is when the search marks the sort
-            context.rewrittenQuery();
-            SortField primarySort = context.sort().sort.getSort()[0];
-            return primarySort.getComparatorSource() instanceof LongValuesComparatorSource source && source.isMatchTailQuery();
+            return function.apply(context);
         } finally {
             service.freeReaderContext(reader.id());
         }

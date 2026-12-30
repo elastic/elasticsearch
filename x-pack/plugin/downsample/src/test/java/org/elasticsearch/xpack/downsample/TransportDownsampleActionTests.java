@@ -47,6 +47,8 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndexDescriptorUtils;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.persistent.PersistentTasksService;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
@@ -69,6 +71,7 @@ import org.mockito.stubbing.Answer;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -81,6 +84,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -90,6 +94,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class TransportDownsampleActionTests extends ESTestCase {
@@ -131,11 +136,14 @@ public class TransportDownsampleActionTests extends ESTestCase {
           }
         }""";
 
+    private static final String SYSTEM_INDEX_PATTERN = ".test-system-*";
+
     private TransportDownsampleAction action;
 
     private AutoCloseable mocks;
     private String sourceIndex;
     private String targetIndex;
+    private String sourceIndexUuid;
     private int primaryShards;
     private int replicaShards;
     private ProjectId projectId;
@@ -158,11 +166,21 @@ public class TransportDownsampleActionTests extends ESTestCase {
             IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
             persistentTaskService,
             downsampleMetrics,
+            new SystemIndices(
+                List.of(
+                    new SystemIndices.Feature(
+                        "test-feature",
+                        "a feature that owns a system index",
+                        List.of(SystemIndexDescriptorUtils.createUnmanaged(SYSTEM_INDEX_PATTERN, "a system index"))
+                    )
+                )
+            ),
             taskQueue,
             System::currentTimeMillis
         );
         indicesAdminClient = client.admin().indices();
         sourceIndex = "source-index";
+        sourceIndexUuid = randomUUID();
         targetIndex = "downsample-index";
         primaryShards = randomIntBetween(1, 5);
         replicaShards = randomIntBetween(0, 3);
@@ -409,6 +427,36 @@ public class TransportDownsampleActionTests extends ESTestCase {
         );
     }
 
+    public void testDownsamplingFailsWhenTargetIsSystemName() {
+        String systemTarget = ".test-system-" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        var projectMetadata = ProjectMetadata.builder(projectId)
+            .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))
+            .build();
+        var clusterState = ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(projectMetadata)
+            .blocks(ClusterBlocks.builder().addIndexBlock(projectId, sourceIndex, IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+        when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+
+        PlainActionFuture<AcknowledgedResponse> listener = new PlainActionFuture<>();
+        action.masterOperation(
+            task,
+            new DownsampleAction.Request(
+                ESTestCase.TEST_REQUEST_TIMEOUT,
+                sourceIndex,
+                systemTarget,
+                TimeValue.ONE_HOUR,
+                new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod())
+            ),
+            clusterState,
+            listener
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, listener::actionGet);
+        assertThat(e.getMessage(), containsString("Downsampling into [" + systemTarget + "] is not allowed"));
+        // Nothing has been done for the request: no index is created and no mapping is read.
+        verifyNoInteractions(taskQueue, indicesAdminClient);
+    }
+
     public void testDownsamplingFailsWhenReusingTargetWithDifferentConfiguration() {
         final DownsampleConfig.SamplingMethod recordedMethod = randomFrom(DownsampleConfig.SamplingMethod.values());
         final DateHistogramInterval recordedInterval = new DateHistogramInterval("1h");
@@ -454,6 +502,53 @@ public class TransportDownsampleActionTests extends ESTestCase {
         return method == DownsampleConfig.SamplingMethod.AGGREGATE
             ? DownsampleConfig.SamplingMethod.LAST_VALUE
             : DownsampleConfig.SamplingMethod.AGGREGATE;
+    }
+
+    public void testDownsamplingFailsWhenCompletedTargetHasNoProvenance() throws InterruptedException {
+        var projectMetadata = ProjectMetadata.builder(projectId)
+            .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))
+            .put(
+                IndexMetadata.builder(targetIndex)
+                    .settings(
+                        indexSettings(IndexVersion.current(), randomUUID(), primaryShards, replicaShards).put(
+                            IndexMetadata.INDEX_DOWNSAMPLE_STATUS_KEY,
+                            IndexMetadata.DownsampleTaskStatus.SUCCESS
+                        )
+                    )
+            )
+            .build();
+
+        var clusterState = ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(projectMetadata)
+            .blocks(ClusterBlocks.builder().addIndexBlock(projectId, sourceIndex, IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+
+        when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+        CountDownLatch completedRequest = new CountDownLatch(1);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicReference<AcknowledgedResponse> response = new AtomicReference<>();
+        ActionListener<AcknowledgedResponse> listener = ActionListener.wrap(r -> {
+            response.set(r);
+            completedRequest.countDown();
+        }, e -> {
+            failure.set(e);
+            completedRequest.countDown();
+        });
+        action.masterOperation(
+            task,
+            new DownsampleAction.Request(
+                ESTestCase.TEST_REQUEST_TIMEOUT,
+                sourceIndex,
+                targetIndex,
+                TimeValue.ONE_HOUR,
+                new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod())
+            ),
+            clusterState,
+            listener
+        );
+        assertTrue("the request did not complete", completedRequest.await(30, TimeUnit.SECONDS));
+        assertThat("a target without provenance must not be acknowledged as a completed downsampling", response.get(), nullValue());
+        assertThat(failure.get(), notNullValue());
     }
 
     public void testDownsamplingWhenTargetIndexGetsDeleted() {
@@ -614,10 +709,12 @@ public class TransportDownsampleActionTests extends ESTestCase {
     private IndexMetadata.Builder createSourceIndexMetadata(String sourceIndex, int primaryShards, int replicaShards) {
         return IndexMetadata.builder(sourceIndex)
             .settings(
-                indexSettings(IndexVersion.current(), randomUUID(), primaryShards, replicaShards).put(
-                    IndexSettings.MODE.getKey(),
-                    IndexMode.TIME_SERIES.getName()
-                )
+                indexSettings(
+                    IndexVersion.current(),
+                    sourceIndex.equals(this.sourceIndex) ? sourceIndexUuid : randomUUID(),
+                    primaryShards,
+                    replicaShards
+                ).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
                     .put("index.routing_path", "dimensions")
                     .put(IndexMetadata.SETTING_BLOCKS_WRITE, true)
                     .put("index.time_series.start_time", "2021-01-01T00:00:00Z")
@@ -634,6 +731,9 @@ public class TransportDownsampleActionTests extends ESTestCase {
                 )
                     .put("index.routing_path", "dimensions")
                     .put(IndexMetadata.INDEX_DOWNSAMPLE_STATUS.getKey(), IndexMetadata.DownsampleTaskStatus.STARTED)
+                    // A genuine downsample target always records its source, see the provenance check in the downsample action.
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, sourceIndex)
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY, sourceIndexUuid)
                     .put(IndexMetadata.SETTING_BLOCKS_WRITE, true)
             );
 

@@ -173,6 +173,32 @@ public class InSubqueryFilterPushdownIT extends AbstractEsqlIntegTestCase {
         assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
     }
 
+    /**
+     * The same subquery is inside a {@code NOT IN} and in a later {@code IN}, and runs once for both. The later {@code IN} must
+     * still decide between a filter and a hash join only once the {@code NOT IN} has its result. Here that result is empty, so the
+     * {@code NOT IN} is removed, and the {@code IN} reads {@code events} directly, whose {@code index.max_terms_count} is below the two
+     * values. Deciding before would have pushed a {@code terms} query that the shard rejects.
+     */
+    public void testRepeatedKeysWithEmptyAntiJoinAndTermsLimit() {
+        updateClusterSettings(Settings.builder().putNull(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey()));
+        createEvents("events", 1, "type=keyword");
+        createEvents("keys", null, "type=keyword");
+        var request = EsqlQueryRequest.syncEsqlQueryRequest("""
+            FROM events
+            | WHERE session NOT IN (FROM keys | WHERE marker >= 10
+                                              | WHERE session IN (FROM keys | WHERE marker < 2 | KEEP session) | KEEP session)
+            | WHERE session IN (FROM keys | WHERE marker < 2 | KEEP session)
+            | STATS n = COUNT(*)
+            """);
+        request.profile(true);
+        try (var response = run(request)) {
+            assertEquals(List.of(List.of(2L)), getValuesList(response));
+            // The later IN took the result of the inner one, so its own phase, subplan-2, did not run
+            List<String> phases = response.profile().drivers().stream().map(DriverProfile::phase).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "subplan-1", "main")));
+        }
+    }
+
     public void testValuesWithinMaxTermsCountArePushedToLucene() {
         createEvents("events", MANY_VALUES, "type=keyword");
 

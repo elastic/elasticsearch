@@ -156,12 +156,94 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     // -- logical optimization --
 
     /**
-     * A filter on a subquery column stays above the join: it must still reject the left rows that found no match. Pushing a copy
-     * into the subquery as well, as for {@code LOOKUP JOIN}, would never settle: the subquery's own rules move the copy below its
-     * projections, so the next pass would push it again.
+     * A filter on a subquery column rejects the left rows that found no match, which have {@code null} in every subquery column. So
+     * the join becomes an {@code INNER} join and the filter moves into the subquery, where it reads the subquery's field and can be
+     * pushed down to Lucene.
      */
-    public void testFilterOnSubqueryColumnStaysAboveJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE language_name == \"English\"", STAGES);
+    public void testFilterOnSubqueryColumnTurnsJoinIntoInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name == "English"
+            """, STAGES);
+    }
+
+    /**
+     * A filter that keeps the left rows without a match stays above the join, which stays a {@code LEFT OUTER} join. As for
+     * {@code LOOKUP JOIN}, no copy goes into the subquery: a copy would drop French, and the employees who speak French would then
+     * have {@code null} in {@code language_name} and pass the filter.
+     */
+    public void testNullAcceptingFilterOnSubqueryColumnStaysAboveJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name IS NULL OR language_name == "English"
+            """, STAGES);
+    }
+
+    /**
+     * Once one filter turns the join into an {@code INNER} join, every filter on subquery columns moves into the subquery, even one
+     * that would keep the rows without a match. A filter on columns of both sides stays above the join.
+     */
+    public void testAllSubqueryFiltersMoveOnceJoinIsInner() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name != "German"
+              AND (language_name IS NULL OR language_name < "S")
+              AND first_name != language_name
+            """, STAGES);
+    }
+
+    /**
+     * Above the join, the subquery's {@code _score} is a reference that no search there adds to, so a filter on it moves into the
+     * subquery like any other. Inside, it reads the subquery's {@code _score} again and runs after the subquery's search, as above
+     * the join.
+     */
+    public void testFilterOnSubqueryScoreMovesIntoSubquery() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (
+                FROM languages METADATA _score
+                | WHERE MATCH(language_name, "French")
+                | KEEP language_code, language_name, _score
+              ) ON language_code
+            | WHERE _score > 0
+            """, STAGES);
+    }
+
+    /**
+     * Kept a {@code LEFT OUTER} join, the join would leave the {@code SORT} before it unbounded: the {@code WHERE} between the join
+     * and the {@code LIMIT} keeps the {@code LIMIT} from being copied below the join, so the query would fail. Turned into an
+     * {@code INNER} join, the join lets the {@code SORT} move above it, as for a join written as {@code INNER}, and the {@code LIMIT}
+     * bounds it.
+     */
+    public void testSortBeforeJoinMovesAboveItOnceJoinIsInner() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | SORT emp_no
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name == "English"
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * Moved into a {@code ROW} subquery, the filter folds against the row's constants and disappears. The {@code INNER} join that
+     * replaced the {@code LEFT OUTER} one still drops the left rows without a match, as the filter did.
+     */
+    public void testFilterMovedIntoRowSubqueryFolds() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (ROW language_code = 1, language_name = "English") ON language_code
+            | WHERE language_name == "English"
+            """, STAGES);
     }
 
     public void testFilterOnLeftColumnIsPushedBelowJoin() {
@@ -303,10 +385,9 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
 
     /**
      * The optimizer replaces the left key with the field it is an alias of, {@code languages}, which is also the name of a subquery
-     * column. The join keeps the subquery's {@code languages}, as for any name but the key's, so the key moves to a column of its own
-     * in the hash join, whose own output would keep the key.
+     * column. The join can match on the left {@code languages} and return the subquery's {@code languages} without copying the key.
      */
-    public void testLeftKeyNamedLikeSubqueryColumnGetsItsOwnColumn() {
+    public void testSubqueryColumnShadowsLeftKeyAfterAliasResolution() {
         runGoldenTest("""
             FROM employees
             | EVAL language_code = languages
@@ -429,6 +510,19 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
+     * Each row of an {@code INNER} join carries the values of the subquery row it matched, so a filter on a subquery column moves
+     * into the subquery, even one that would keep rows with {@code null} in that column.
+     */
+    public void testFilterOnSubqueryColumnIsPushedIntoInnerJoinSubquery() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE language_name IS NULL OR language_name == "English"
+            """, STAGES);
+    }
+
+    /**
      * Pushed below the join, a full-text function on a left column reaches the data nodes.
      */
     public void testFullTextFunctionOnLeftColumnIsPushedBelowInnerJoin() {
@@ -479,6 +573,204 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | INNER JOIN (FROM languages) ON language_code
             | KEEP emp_no, language_name
             | LIMIT 10
+            """, STAGES);
+    }
+
+    // -- full-text functions on subquery columns --
+
+    /**
+     * A conversion that changes how the values match searches the converted values, row by row, as it does for a field of a
+     * {@code LOOKUP JOIN}. The search stays in a filter above the join instead of being pushed down to Lucene.
+     */
+    public void testFullTextFunctionOnConvertedSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * Even when the join drops unmatched rows, the runtime search belongs to the main query: moving it into the subquery would
+     * lose its contribution to the main query's {@code _score}.
+     */
+    public void testFullTextFunctionOnConvertedSubqueryColumnStaysAboveInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French") AND language_name != "German"
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * The search on the converted subquery column stays above the join and adds to the main query's {@code _score} there, so the
+     * {@code _score} filter stays above the join with it to see that score.
+     */
+    public void testScoreFilterStaysAboveJoinWithSearchOnSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+            """, STAGES);
+    }
+
+    /**
+     * A column that {@code FILLNULL} fills holds computed values, which are searched row by row as well.
+     */
+    public void testFullTextFunctionOnFilledSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | WHERE MATCH(language_name, "French")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * {@code HIGHLIGHT} only analyzes the values of each row, so it accepts a subquery column, as it accepts a field of a
+     * {@code LOOKUP JOIN}.
+     */
+    public void testHighlightOnSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | HIGHLIGHT MATCH(language_name, "French") ON language_name
+            """, STAGES);
+    }
+
+    /**
+     * After a {@code UNION ALL}, the column of the last branch decides, as for a field of a {@code LOOKUP JOIN}. Here it is a field
+     * of {@code languages}, so the search is of that field. The {@code LIMIT} keeps the search above the merge.
+     */
+    public void testFullTextFunctionAfterUnionAllOnFieldOfLastBranch() {
+        runGoldenTest("""
+            FROM
+              (FROM employees | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, STAGES);
+    }
+
+    /**
+     * Each branch of the {@code FORK} outputs a copy of the subquery column, which is searched row by row, as a copy of a field of a
+     * {@code LOOKUP JOIN} is.
+     */
+    public void testFullTextFunctionAfterForkOnEvalCopyOfSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "French")
+            """, STAGES);
+    }
+
+    /**
+     * Each branch of the {@code FORK} outputs the subquery column as {@code FILLNULL} filled it, which is searched row by row.
+     */
+    public void testFullTextFunctionAfterForkOnFilledSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
+            """, STAGES);
+    }
+
+    // -- remote clusters --
+
+    /**
+     * A left side that reads a remote cluster, even alongside local indices, keeps the join on the coordinator, so the subquery's
+     * result never leaves the coordinating cluster. The left side's rows come to the coordinator through an exchange, with only the
+     * columns read after the join.
+     */
+    public void testJoinWithRemoteLeftSideRunsOnCoordinator() {
+        runGoldenTest("""
+            FROM employees,remote:employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | STATS c = COUNT(*) BY language_name
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * The subquery runs on the coordinating cluster, which reads the remote index, so a subquery that reads a remote cluster doesn't
+     * change where the join runs: next to the left side's rows, on the data nodes.
+     */
+    public void testJoinWithRemoteSubqueryRunsOnDataNodes() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM remote:languages) ON language_code
+            | STATS c = COUNT(*) BY language_name
+            """, STAGES);
+    }
+
+    /**
+     * Once the first join is a hash join, its subquery is still a query of its own, so the remote index it reads doesn't keep the
+     * second join on the coordinator.
+     */
+    public void testJoinAfterJoinWithRemoteSubqueryRunsOnDataNodes() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM remote:languages | RENAME language_name AS remote_name) ON language_code
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | STATS c = COUNT(*) BY language_name, remote_name
+            """, STAGES);
+    }
+
+    /**
+     * An {@code IN} subquery runs on its own too, so the remote index it reads doesn't keep the join on the coordinator.
+     */
+    public void testJoinAfterRemoteInSubqueryRunsOnDataNodes() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | WHERE language_code IN (FROM remote:languages | KEEP language_code)
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | STATS c = COUNT(*) BY language_name
+            """, STAGES);
+    }
+
+    /**
+     * A join nested in the subquery runs within the subquery's own query, so its remote left side keeps it on the coordinator, while
+     * the outer join, whose left side is local, runs on the data nodes.
+     */
+    public void testJoinInSubqueryWithRemoteLeftSideRunsOnCoordinator() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (
+                FROM remote:languages
+                | INNER JOIN (FROM languages | RENAME language_name AS local_name) ON language_code
+              ) ON language_code
+            | STATS c = COUNT(*) BY language_name, local_name
+            """, STAGES);
+    }
+
+    /**
+     * The join runs on the data nodes when its left side is local, so a remote {@code ENRICH} and a {@code LOOKUP JOIN} can follow
+     * it. The {@code STATS} in the subquery runs within the subquery's own query, so it doesn't block them either.
+     */
+    public void testRemoteCommandsAfterJoinWithRemoteSubquery() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM remote:languages | STATS c = COUNT(*) BY language_code) ON language_code
+            | ENRICH _remote:languages_remote ON language_code
+            | LOOKUP JOIN languages_lookup ON language_code
+            | KEEP emp_no, c, language_name
             """, STAGES);
     }
 }

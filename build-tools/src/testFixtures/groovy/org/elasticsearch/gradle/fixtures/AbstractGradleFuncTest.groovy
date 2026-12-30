@@ -49,7 +49,6 @@ abstract class AbstractGradleFuncTest extends Specification {
     File versionPropertiesFile
 
     protected boolean configurationCacheCompatible = true
-    protected boolean buildApiRestrictionsDisabled = false
 
     /**
      * Opt out of configuration-cache compatibility checking for this test class.
@@ -141,8 +140,7 @@ abstract class AbstractGradleFuncTest extends Specification {
         return new NormalizeOutputGradleRunner(
             new BuildConfigurationAwareGradleRunner(
                     new InternalAwareGradleRunner(runner),
-                    configurationCacheCompatible,
-                    buildApiRestrictionsDisabled)
+                    configurationCacheCompatible)
         ).withArguments(arguments.collect { it.toString() } + "--full-stacktrace")
     }
 

@@ -27,12 +27,6 @@ import java.util.function.Function;
  */
 class RangeArrowFormatter extends BlockArrowFormatter {
 
-    private static final ScalarArrowFormatters.AsInt64 DATE_BOUND_FORMATTER = new ScalarArrowFormatters.AsInt64(
-        DataType.DATETIME,
-        Types.MinorType.TIMESTAMPMILLI
-    );
-    private static final ScalarArrowFormatters.AsFloat64 DOUBLE_BOUND_FORMATTER = new ScalarArrowFormatters.AsFloat64(DataType.DOUBLE);
-
     @FunctionalInterface
     private interface BoundVectorConverter {
         void convert(Block boundBlock, boolean flattened, List<ArrowFieldNode> nodes, List<ArrowBuf> bufs, List<BufWriter> bufWriters);
@@ -44,36 +38,41 @@ class RangeArrowFormatter extends BlockArrowFormatter {
     private final BoundVectorConverter boundConverter;
 
     private RangeArrowFormatter(
+        ArrowResponseState state,
         DataType esqlType,
         Types.MinorType childType,
         Function<Block, Block> fromBlock,
         Function<Block, Block> toBlock,
         BoundVectorConverter boundConverter
     ) {
-        super(esqlType, Types.MinorType.STRUCT);
+        super(state, esqlType, Types.MinorType.STRUCT);
         this.childType = childType;
         this.fromBlock = fromBlock;
         this.toBlock = toBlock;
         this.boundConverter = boundConverter;
     }
 
-    static RangeArrowFormatter dateRange(DataType esqlType) {
+    static RangeArrowFormatter dateRange(ArrowResponseState state, DataType esqlType) {
+        var boundFormatter = new ScalarArrowFormatters.AsInt64(state, DataType.DATETIME, Types.MinorType.TIMESTAMPMILLI);
         return new RangeArrowFormatter(
+            state,
             esqlType,
             Types.MinorType.TIMESTAMPMILLI,
             block -> ((LongRangeBlock) block).getFromBlock(),
             block -> ((LongRangeBlock) block).getToBlock(),
-            DATE_BOUND_FORMATTER::convertValueVector
+            boundFormatter::convertValueVector
         );
     }
 
-    static RangeArrowFormatter doubleRange(DataType esqlType) {
+    static RangeArrowFormatter doubleRange(ArrowResponseState state, DataType esqlType) {
+        var boundFormatter = new ScalarArrowFormatters.AsFloat64(state, DataType.DOUBLE);
         return new RangeArrowFormatter(
+            state,
             esqlType,
             Types.MinorType.FLOAT8,
             block -> ((DoubleRangeBlock) block).getDoubleFromBlock(),
             block -> ((DoubleRangeBlock) block).getDoubleToBlock(),
-            DOUBLE_BOUND_FORMATTER::convertValueVector
+            boundFormatter::convertValueVector
         );
     }
 

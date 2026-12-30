@@ -3240,3 +3240,51 @@ result:double | step:datetime            | cluster:keyword
 1709.0        | 2024-05-10T00:20:00.000Z | qa
 1141.0        | 2024-05-10T00:20:00.000Z | staging
 ;
+
+
+// The value and the labels of an absent are constants of its branch; the commands after the union read every branch's.
+or_constant_absent_first_branch_evaluated
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_absent
+required_capability: fix_folding_at_left_join_and_union
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(absent(no_such_metric{cluster="x"}) or max by (cluster) (last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL doubled = result * 2, tag = CONCAT(cluster, "!")
+| KEEP doubled, tag
+| SORT tag;
+
+doubled:double | tag:keyword
+818.0          | prod!
+1816.0         | qa!
+944.0          | staging!
+2.0            | x!
+;
+// A union column only a later branch has takes that branch's id: cluster is the constant label of the second branch's absent.
+or_constant_label_second_branch_filtered
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_absent
+required_capability: fix_folding_at_left_join_and_union
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(vector(1) or absent(no_such_metric{cluster="x"}))
+| WHERE step == "2024-05-10T00:10:00.000Z" AND cluster IS NULL
+| KEEP result, cluster;
+
+result:double | cluster:keyword
+1.0           | null
+;
+// The first branch of an or holds a constant value; a filter above the union reads every branch's values, not that constant.
+or_constant_first_branch_filtered
+required_capability: promql_command_v0
+required_capability: fix_folding_at_left_join_and_union
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(vector(1) or sum by (cluster) (last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z" AND result == 1.0
+| KEEP result, cluster;
+
+result:double | cluster:keyword
+1.0           | null
+;

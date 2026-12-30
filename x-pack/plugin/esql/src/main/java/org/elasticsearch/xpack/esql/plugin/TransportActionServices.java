@@ -12,6 +12,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.iplocation.api.IpLocationService;
@@ -38,5 +39,6 @@ public record TransportActionServices(
     BlockFactoryProvider blockFactoryProvider,
     PlannerSettings.Holder plannerSettings,
     CrossProjectModeDecider crossProjectModeDecider,
-    BatchIndexingEnabled batchIndexingEnabled
+    BatchIndexingEnabled batchIndexingEnabled,
+    NamedWriteableRegistry namedWriteableRegistry
 ) {}

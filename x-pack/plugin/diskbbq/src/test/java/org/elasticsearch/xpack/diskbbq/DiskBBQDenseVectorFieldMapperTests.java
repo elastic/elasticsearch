@@ -13,10 +13,12 @@ import org.elasticsearch.Build;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.PerFieldMapperCodec;
+import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
@@ -32,6 +34,7 @@ import java.util.List;
 import static org.elasticsearch.common.util.concurrent.EsExecutors.NODE_PROCESSORS_SETTING;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.startsWith;
 
 public class DiskBBQDenseVectorFieldMapperTests extends MapperServiceTestCase {
 
@@ -41,31 +44,105 @@ public class DiskBBQDenseVectorFieldMapperTests extends MapperServiceTestCase {
         return List.of(new TrialLicenseStateDiskBBQPlugin(statelessSettings));
     }
 
+    /**
+     * Snapshot builds with experimental features enabled keep iterating on the next format, so that it can evolve after the
+     * ES970 format is released.
+     */
+    public void testKnnBBQIVFVectorsFormatUsesNextFormatWithExperimentalFeatures() throws IOException {
+        assumeTrue("the next format is only used in snapshot builds", Build.current().isSnapshot());
+        final boolean enabled = randomBoolean();
+        assertEquals(
+            "ESNextDiskBBQVectorsFormat(vectorPerCluster=384, mergeExec=" + enabled + ", sliceField=null)",
+            bbqDiskFormat(enabled, true, "float").toString()
+        );
+    }
+
     public void testKnnBBQIVFVectorsFormat() throws IOException {
         final boolean enabled = randomBoolean();
+        assertEquals(
+            "ES970DiskBBQVectorsFormat(vectorPerCluster=384, mergeExec=" + enabled + ", sliceField=null)",
+            bbqDiskFormat(enabled, false, "float").toString()
+        );
+    }
+
+    public void testKnnBBQIVFVectorsFormatForByteVectors() throws IOException {
+        final boolean enabled = randomBoolean();
+        assertEquals(
+            "ES970DiskBBQVectorsFormat(vectorPerCluster=384, mergeExec=" + enabled + ", sliceField=null)",
+            bbqDiskFormat(enabled, false, "byte").toString()
+        );
+    }
+
+    /**
+     * An ASH mapping is written with the ASH format of the ES970 format, or of the next format in snapshot builds, as ASH needs both its
+     * feature flag and experimental features, and is rejected without the latter. Skipped without the feature flag, where an ASH mapping
+     * is rejected too, see {@code testAshAvailability} in the server tests.
+     */
+    public void testKnnBBQIVFVectorsFormatForAsh() throws IOException {
+        assumeTrue("ash requires its feature flag", DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled());
+        final boolean enabled = randomBoolean();
+
+        String withExperimentalFeatures = bbqDiskFormat(enabled, true, "float", "ash").toString();
+        String expectedPrefix = Build.current().isSnapshot() ? "ESNextDiskASHVectorsFormat(" : "ES970DiskASHVectorsFormat(";
+        assertThat(withExperimentalFeatures, startsWith(expectedPrefix));
+        assertThat(withExperimentalFeatures, containsString("mergeExec=" + enabled));
+
+        // without experimental features the ASH mapping is rejected rather than written with an OSQ format
+        MapperParsingException e = expectThrows(MapperParsingException.class, () -> bbqDiskFormat(enabled, false, "float", "ash"));
+        assertThat(e.getMessage(), containsString("quantization_type 'ash' requires"));
+    }
+
+    public void testAshIsRejectedWithoutTheFeatureFlag() {
+        assumeFalse(
+            "ash is accepted with its feature flag",
+            DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()
+        );
+        for (boolean experimentalFeatures : new boolean[] { true, false }) {
+            MapperParsingException e = expectThrows(
+                MapperParsingException.class,
+                () -> bbqDiskFormat(randomBoolean(), experimentalFeatures, "float", "ash")
+            );
+            assertThat(e.getMessage(), containsString("quantization_type"));
+        }
+    }
+
+    private KnnVectorsFormat bbqDiskFormat(boolean intraMergeParallelism, boolean experimentalFeatures, String elementType)
+        throws IOException {
+        return bbqDiskFormat(intraMergeParallelism, experimentalFeatures, elementType, null);
+    }
+
+    private KnnVectorsFormat bbqDiskFormat(
+        boolean intraMergeParallelism,
+        boolean experimentalFeatures,
+        String elementType,
+        @Nullable String quantizationType
+    ) throws IOException {
         final Settings settings = IndexSettingsModule.newIndexSettings(
             "foo",
-            Settings.builder().put(IndexSettings.INTRA_MERGE_PARALLELISM_ENABLED_SETTING.getKey(), enabled).build()
+            Settings.builder()
+                .put(IndexSettings.INTRA_MERGE_PARALLELISM_ENABLED_SETTING.getKey(), intraMergeParallelism)
+                .put(IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey(), experimentalFeatures)
+                .build()
         ).getSettings();
         final int dims = randomIntBetween(64, 4096);
         MapperService mapperService = createMapperService(getVersion(), settings, () -> true, fieldMapping(b -> {
             b.field("type", "dense_vector");
+            b.field("element_type", elementType);
             b.field("dims", dims);
             b.field("index", true);
             b.field("similarity", "dot_product");
             b.startObject("index_options");
             b.field("type", "bbq_disk");
+            if (quantizationType != null) {
+                b.field("quantization_type", quantizationType);
+            }
             b.endObject();
         }));
         try (var tp = new TestThreadPool(getTestName(), Settings.builder().put(NODE_PROCESSORS_SETTING.getKey(), 10).build())) {
             CodecService codecService = new CodecService(mapperService, BigArrays.NON_RECYCLING_INSTANCE, tp);
             Codec codec = codecService.codec("default");
             assertThat(codec, instanceOf(PerFieldMapperCodec.class));
-            KnnVectorsFormat knnVectorsFormat = ((PerFieldMapperCodec) codec).getKnnVectorsFormatForField("field");
-            String expectedString = Build.current().isSnapshot()
-                ? "ESNextDiskBBQVectorsFormat(vectorPerCluster=384, mergeExec=" + enabled + ", sliceField=null)"
-                : "ES950DiskBBQVectorsFormat(vectorPerCluster=384, mergeExec=" + enabled + ")";
-            assertEquals(expectedString, knnVectorsFormat.toString());
+            return ((PerFieldMapperCodec) codec).getKnnVectorsFormatForField("field");
         }
     }
 
@@ -111,22 +188,14 @@ public class DiskBBQDenseVectorFieldMapperTests extends MapperServiceTestCase {
         assertEquals(DenseVectorFieldMapper.VectorIndexType.BBQ_DISK, mapper.fieldType().getIndexOptions().getType());
     }
 
-    public void testSliceSettingControlsSliceFieldForDiskBBQESNextFormat() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        assumeTrue("ESNext DiskBBQ format is only used in snapshots", Build.current().isSnapshot());
+    public void testSliceSettingControlsSliceFieldForDiskBBQES970Format() throws Exception {
         final Settings enabledSettings = IndexSettingsModule.newIndexSettings(
             "foo",
-            Settings.builder()
-                .put(IndexSettings.SLICE_ENABLED.getKey(), true)
-                .put(IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey(), true)
-                .build()
+            Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build()
         ).getSettings();
         final Settings disabledSettings = IndexSettingsModule.newIndexSettings(
             "foo",
-            Settings.builder()
-                .put(IndexSettings.SLICE_ENABLED.getKey(), false)
-                .put(IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey(), true)
-                .build()
+            Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), false).build()
         ).getSettings();
         MapperService enabledMapperService = createMapperService(getVersion(), enabledSettings, () -> true, fieldMapping(b -> {
             b.field("type", "dense_vector");

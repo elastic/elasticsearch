@@ -35,10 +35,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.enrich.ResolvedEnrichPolicy;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -587,6 +589,11 @@ public class TestAnalyzer {
 
     /** A resolved source over {@code schema} and {@code fileSet}, reporting {@code path} as its location. */
     private static ExternalSourceResolution.ResolvedSource source(String path, List<Attribute> schema, FileList fileSet) {
+        return sourceOfFields(path, ExternalSchema.fieldsOf(schema), fileSet);
+    }
+
+    /** A resolved source over {@code columns}, which may hold lists and structs, reporting {@code path} as its location. */
+    private static ExternalSourceResolution.ResolvedSource sourceOfFields(String path, List<DatasetField> columns, FileList fileSet) {
         var metadata = new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -594,8 +601,8 @@ public class TestAnalyzer {
             }
 
             @Override
-            public List<Attribute> schema() {
-                return schema;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override
@@ -620,11 +627,22 @@ public class TestAnalyzer {
     }
 
     /**
+     * As {@link #externalSourceUnresolved(ProjectMetadata, String, List)}, for a source whose columns are given as
+     * {@link DatasetField}s, so that they can be lists and structs.
+     */
+    public TestAnalyzer externalSourceUnresolvedFields(ProjectMetadata projectMetadata, String resource, List<DatasetField> columns) {
+        return externalSourceResolution(
+            EsqlTestUtils.externalResolutionFor(projectMetadata, Map.of(resource, sourceOfFields(resource, columns, FileList.UNRESOLVED)))
+        );
+    }
+
+    /**
      * Adds the standard set of inference resolutions used by many analyzer tests.
      */
     public TestAnalyzer addAnalysisTestsInferenceResolution() {
         addInferenceResolution("reranking-inference-id", TaskType.RERANK);
         addInferenceResolution("completion-inference-id", TaskType.COMPLETION);
+        addInferenceResolution("decision-inference-id", TaskType.DECISION);
         addInferenceResolution("text-embedding-inference-id", TaskType.TEXT_EMBEDDING);
         addInferenceResolution("embedding-inference-id", TaskType.EMBEDDING);
         addInferenceResolution("chat-completion-inference-id", TaskType.CHAT_COMPLETION);

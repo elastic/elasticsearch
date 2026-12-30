@@ -35,6 +35,7 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.BitsIterator;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.search.dfs.AggregatedDfs;
@@ -235,6 +236,11 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
         /** Reserves {@code bytes} more for {@code ctx} under {@code label}. May trip the breaker, in which case nothing is reserved. */
         void charge(LeafReaderContext ctx, long bytes, String label);
+
+        /** Reserves {@code source.bytesToCharge()} more for {@code ctx} under {@code label}. */
+        default void charge(LeafReaderContext ctx, BytesChargeable source, String label) {
+            charge(ctx, source.bytesToCharge(), label);
+        }
     }
 
     /**

@@ -14,6 +14,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.util.IOFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
@@ -28,6 +29,18 @@ public record TrackingBinaryDocValues(CircuitBreaker breaker, BinaryDocValues do
      * around from 1.5kb. This is an intentional overestimate.
      */
     public static final long ESTIMATED_SIZE = ByteSizeValue.ofKb(3).getBytes();
+
+    /**
+     * The estimate for a binary doc-values reader that cannot report its own, as a
+     * {@link BytesChargeable}.
+     */
+    public static final BytesChargeable ESTIMATE = () -> ESTIMATED_SIZE;
+
+    /**
+     * The breaker label under which queries that scan binary doc-values reserve the heap their
+     * reader decodes into.
+     */
+    public static final String DECODE_BREAKER_LABEL = "binary_doc_values_decode";
 
     public static TrackingBinaryDocValues get(CircuitBreaker breaker, LeafReaderContext context, String fieldName) throws IOException {
         return get(breaker, context, ctx -> ctx.reader().getBinaryDocValues(fieldName));

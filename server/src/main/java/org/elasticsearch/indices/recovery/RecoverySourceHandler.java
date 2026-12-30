@@ -109,6 +109,7 @@ public class RecoverySourceHandler {
     // Request containing source and target node information
     private final StartRecoveryRequest request;
     private final int chunkSizeInBytes;
+    private final long maxPreloadedSourceBytes;
     private final RecoveryTargetHandler recoveryTarget;
     private final int maxConcurrentFileChunks;
     private final int maxConcurrentOperations;
@@ -130,7 +131,8 @@ public class RecoverySourceHandler {
         int maxConcurrentOperations,
         int maxConcurrentSnapshotFileDownloads,
         boolean useSnapshots,
-        RecoveryPlannerService recoveryPlannerService
+        RecoveryPlannerService recoveryPlannerService,
+        long maxPreloadedSourceBytes
     ) {
         this.shard = shard;
         this.recoveryTarget = recoveryTarget;
@@ -139,6 +141,7 @@ public class RecoverySourceHandler {
         this.request = request;
         this.logger = Loggers.getLogger(getClass(), request.shardId(), "recover to " + request.targetNode().getName());
         this.chunkSizeInBytes = fileChunkSizeInBytes;
+        this.maxPreloadedSourceBytes = maxPreloadedSourceBytes;
         this.maxConcurrentFileChunks = maxConcurrentFileChunks;
         this.maxConcurrentOperations = maxConcurrentOperations;
         this.maxConcurrentSnapshotFileDownloads = maxConcurrentSnapshotFileDownloads;
@@ -325,7 +328,8 @@ public class RecoverySourceHandler {
                         false,
                         false,
                         true,
-                        chunkSizeInBytes
+                        chunkSizeInBytes,
+                        maxPreloadedSourceBytes
                     );
                     resources.add(phase2Snapshot);
                     retentionLock.close();

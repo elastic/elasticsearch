@@ -31,6 +31,7 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -1023,14 +1024,10 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
-    public void testStrictColumnarModesRejectEnabledFalseInsideNested() {
+    public void testStrictColumnarModesDropEnabledFalseInsideNested() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Columnar's per-prefix flattening facets (enabled:false, heterogeneous dynamic) are captured on the root
-            // object only. Inside a nested scope that capture would be lost, so they are rejected rather than silently
-            // mishandled - the single nested level stays plain (flat leaves, no per-prefix facets), which is simpler to
-            // reason about. enabled:false is accepted at the root (see testStrictColumnarModesAllowEnabledFalse).
-            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("comments");
                 {
                     b.field("type", "nested");
@@ -1048,8 +1045,19 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                     b.endObject();
                 }
                 b.endObject();
-            })));
-            assertThat(e.getMessage(), containsString("the value of [enabled] is [false]"));
+            }));
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    "meta",
+                    indexMode
+                )
+            );
+            assertNotNull(mapperService.fieldType("comments.meta.host"));
+            String src = mapperService.documentMapper().mappingSource().string();
+            assertFalse(src, src.contains("\"enabled\":false"));
         }
     }
 
@@ -1496,7 +1504,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         );
     }
 
-    public void testStrictColumnarModesAllowEnabledFalse() throws Exception {
+    public void testStrictColumnarModesDropEnabledFalse() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             MapperService mapperService = createMapperService(settings, mapping(b -> {
@@ -1509,15 +1517,42 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 }
                 b.endObject();
             }));
-            // The disabled object is flattened away — no ObjectMapper in the tree
-            assertNull(mapperService.mappingLookup().objectMappers().get("attributes"));
-            // No children are flattened — the entire subtree is disabled.
-            assertNull("children of an enabled:false object must not appear as indexed fields", mapperService.fieldType("attributes.host"));
-            // The enabled:false prefix is captured in prefixProperties
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    "attributes",
+                    indexMode
+                )
+            );
+            // The setting is ignored, so the children are indexed and the mapping no longer mentions it.
+            assertNotNull(mapperService.fieldType("attributes.host"));
+            String src = mapperService.documentMapper().mappingSource().string();
+            assertFalse(src, src.contains("\"enabled\":false"));
+            RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
+            assertNull(root.getPrefixProperties().get("attributes"));
+        }
+    }
+
+    /** Indices created before {@code enabled: false} was ignored keep treating the object as a disabled prefix. */
+    public void testStrictColumnarOlderIndexKeepsEnabledFalse() throws Exception {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(olderVersion, settings, mapping(b -> {
+                b.startObject("attributes");
+                {
+                    b.field("enabled", false);
+                    b.startObject("properties");
+                    b.startObject("host").field("type", "keyword").endObject();
+                    b.endObject();
+                }
+                b.endObject();
+            }));
+            assertNull(mapperService.fieldType("attributes.host"));
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
             assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
-            // No dynamic facet for the disabled prefix
-            assertNull(root.getPrefixProperties().get("attributes").dynamic());
         }
     }
 

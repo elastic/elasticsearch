@@ -61,6 +61,9 @@ import static org.hamcrest.Matchers.sameInstance;
 public class DocumentParserTests extends MapperServiceTestCase {
 
     /** The last index version whose strict columnar indices accept {@code dynamic: false}. */
+    private static final IndexVersion BEFORE_COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT = IndexVersionUtils.getPreviousVersion(
+        IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT
+    );
     private static final IndexVersion BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE = IndexVersionUtils.getPreviousVersion(
         IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE
     );
@@ -1099,13 +1102,21 @@ public class DocumentParserTests extends MapperServiceTestCase {
 
     private DocumentMapper createColumnarMapperWithFullFieldLimit(IndexMode indexMode, Boolean ignoreDynamicBeyondLimit)
         throws IOException {
+        return createColumnarMapperWithFullFieldLimit(IndexVersion.current(), indexMode, ignoreDynamicBeyondLimit);
+    }
+
+    private DocumentMapper createColumnarMapperWithFullFieldLimit(
+        IndexVersion indexVersion,
+        IndexMode indexMode,
+        Boolean ignoreDynamicBeyondLimit
+    ) throws IOException {
         Settings.Builder settings = Settings.builder()
             .put(IndexSettings.MODE.getKey(), indexMode.getName())
             .put("index.mapping.total_fields.limit", 2);
         if (ignoreDynamicBeyondLimit != null) {
             settings.put("index.mapping.total_fields.ignore_dynamic_beyond_limit", ignoreDynamicBeyondLimit);
         }
-        return createMapperService(settings.build(), mapping(b -> {
+        return createMapperService(indexVersion, settings.build(), mapping(b -> {
             b.startObject("@timestamp").field("type", "date").endObject();
             b.startObject("known").field("type", "keyword").endObject();
         })).documentMapper();
@@ -1120,9 +1131,9 @@ public class DocumentParserTests extends MapperServiceTestCase {
             .toList();
     }
 
-    public void testColumnarDynamicFieldBeyondLimitIsIgnored() throws Exception {
+    public void testColumnarDynamicFieldBeyondLimitIsIgnoredOnOldVersion() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
-            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(indexMode, true);
+            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(BEFORE_COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT, indexMode, true);
             ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)));
             assertFalse("mapped field must still be indexed", doc.rootDoc().getFields("known").isEmpty());
             assertTrue("field beyond the limit must not be indexed", doc.rootDoc().getFields("beyond_limit").isEmpty());
@@ -1132,9 +1143,9 @@ public class DocumentParserTests extends MapperServiceTestCase {
         }
     }
 
-    public void testColumnarDynamicObjectsAndArraysBeyondLimitAreIgnored() throws Exception {
+    public void testColumnarDynamicObjectsAndArraysBeyondLimitAreIgnoredOnOldVersion() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
-            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(indexMode, true);
+            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(BEFORE_COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT, indexMode, true);
             ParsedDocument doc = mapper.parse(columnarSource(b -> {
                 b.field("known", "value");
                 b.startObject("obj").field("a", 1).field("b", 2).endObject();
@@ -1148,8 +1159,12 @@ public class DocumentParserTests extends MapperServiceTestCase {
         }
     }
 
-    public void testLogsdbColumnarIgnoresDynamicFieldBeyondLimitByDefault() throws Exception {
-        DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(IndexMode.LOGSDB_COLUMNAR, null);
+    public void testLogsdbColumnarIgnoresDynamicFieldBeyondLimitByDefaultOnOldVersion() throws Exception {
+        DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(
+            BEFORE_COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT,
+            IndexMode.LOGSDB_COLUMNAR,
+            null
+        );
         ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)));
         assertTrue(doc.rootDoc().getFields("beyond_limit").isEmpty());
         assertThat(ignoredFieldNames(doc), containsInAnyOrder("beyond_limit"));
@@ -1159,9 +1174,21 @@ public class DocumentParserTests extends MapperServiceTestCase {
         List<DocumentMapper> mappers = List.of(
             createColumnarMapperWithFullFieldLimit(IndexMode.COLUMNAR, null),
             createColumnarMapperWithFullFieldLimit(IndexMode.COLUMNAR, false),
+            createColumnarMapperWithFullFieldLimit(IndexMode.LOGSDB_COLUMNAR, null),
             createColumnarMapperWithFullFieldLimit(IndexMode.LOGSDB_COLUMNAR, false)
         );
         for (DocumentMapper mapper : mappers) {
+            DocumentParsingException e = expectThrows(
+                DocumentParsingException.class,
+                () -> mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)))
+            );
+            assertThat(e.getMessage(), containsString("Limit of total fields [2] has been exceeded"));
+        }
+    }
+
+    public void testColumnarDynamicFieldBeyondLimitIsRejectedWhenIgnoreSettingIsTrue() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(indexMode, true);
             DocumentParsingException e = expectThrows(
                 DocumentParsingException.class,
                 () -> mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)))
@@ -1274,7 +1301,7 @@ public class DocumentParserTests extends MapperServiceTestCase {
         }
     }
 
-    public void testColumnarEnabledFalseDropsDottedNotation() throws Exception {
+    public void testColumnarEnabledFalseNeverDropsDottedNotation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             DocumentMapper mapper = createMapperService(settings, mapping(b -> {
@@ -1288,15 +1315,19 @@ public class DocumentParserTests extends MapperServiceTestCase {
 
             // dotted-notation field under the disabled prefix must be dropped entirely
             ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("attributes.host", "myhost")));
-            assertTrue(doc.rootDoc().getFields("attributes.host").isEmpty());
-            assertNull(
-                "enabled:false prefix must drop the field (not store to _ignored_source)",
-                doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME)
+            assertFalse(doc.rootDoc().getFields("attributes.host").isEmpty());
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [attributes] in [%s] index mode and is ignored; the setting is removed"
+                        + " from the mapping",
+                    indexMode.getName().toLowerCase(Locale.ROOT)
+                )
             );
         }
     }
 
-    public void testColumnarEnabledFalseDropsObjectNotation() throws Exception {
+    public void testColumnarEnabledFalseNeverDropsObjectNotation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             DocumentMapper mapper = createMapperService(settings, mapping(b -> {
@@ -1312,16 +1343,20 @@ public class DocumentParserTests extends MapperServiceTestCase {
             ParsedDocument doc = mapper.parse(
                 columnarSource(b -> b.startObject("attributes").field("host", "myhost").field("region", "us-east").endObject())
             );
-            assertTrue(doc.rootDoc().getFields("attributes.host").isEmpty());
-            assertTrue(doc.rootDoc().getFields("attributes.region").isEmpty());
-            assertNull(
-                "enabled:false prefix must drop the subtree (not store to _ignored_source)",
-                doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME)
+            assertFalse(doc.rootDoc().getFields("attributes.host").isEmpty());
+            assertFalse(doc.rootDoc().getFields("attributes.region").isEmpty());
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [attributes] in [%s] index mode and is ignored; the setting is removed"
+                        + " from the mapping",
+                    indexMode.getName().toLowerCase(Locale.ROOT)
+                )
             );
         }
     }
 
-    public void testColumnarEnabledFalseDropsAllSubfields() throws Exception {
+    public void testColumnarEnabledFalseNeverDropsAnySubfields() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             // Even with a declared host:keyword child, no leaf mapper is created and no field is indexed.
@@ -1339,9 +1374,17 @@ public class DocumentParserTests extends MapperServiceTestCase {
 
             // Declared field under enabled:false must also be dropped — the entire subtree is disabled.
             ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("attributes.host", "myhost")));
-            assertTrue(
-                "all fields under enabled:false must be dropped, even explicitly mapped ones",
+            assertFalse(
+                "all fields under enabled:false aren't dropped, even explicitly mapped ones",
                 doc.rootDoc().getFields("attributes.host").isEmpty()
+            );
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [attributes] in [%s] index mode and is ignored; the setting is removed"
+                        + " from the mapping",
+                    indexMode.getName().toLowerCase(Locale.ROOT)
+                )
             );
         }
     }

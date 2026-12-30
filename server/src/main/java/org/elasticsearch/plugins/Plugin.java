@@ -9,6 +9,7 @@
 
 package org.elasticsearch.plugins;
 
+import org.elasticsearch.action.search.OnlinePrewarmingService;
 import org.elasticsearch.bootstrap.BootstrapCheck;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycleSettings;
@@ -234,6 +235,17 @@ public abstract class Plugin implements Closeable {
 
         /** The usage service for tracking cluster and endpoint usage statistics */
         UsageService usageService();
+
+        /**
+         * The node-level online prewarming service hook.
+         * <p>
+         * Plugins may capture this handle during {@link #createComponents(PluginServices)}, but
+         * must defer invoking its methods until node startup (for example via a
+         * {@link LifecycleComponent}) because the underlying delegate is installed later during
+         * node construction, after component creation completes. Invoking it before node
+         * construction installs the delegate fails with an {@link AssertionError}.
+         */
+        OnlinePrewarmingService onlinePrewarmingService();
     }
 
     /**

@@ -17,14 +17,21 @@ import org.elasticsearch.common.logging.AccumulatingMockAppender;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
+import org.elasticsearch.indices.SystemIndexDescriptor;
+import org.elasticsearch.indices.SystemIndexDescriptorUtils;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.async.DeleteAsyncResultRequest;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
 import org.elasticsearch.xpack.core.async.TransportDeleteAsyncResultAction;
+import org.elasticsearch.xpack.ql.index.MappingException;
 import org.elasticsearch.xpack.sql.analysis.analyzer.VerificationException;
 import org.elasticsearch.xpack.sql.logging.SqlCaptureContext;
 import org.elasticsearch.xpack.sql.plugin.SqlAsyncGetResultsAction;
@@ -36,11 +43,14 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_FILTER;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_IS_SYSTEM;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_PARAMS;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageFailure;
@@ -48,6 +58,7 @@ import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageSuccess;
 import static org.elasticsearch.test.ActivityLoggingUtils.getMessageData;
 import static org.elasticsearch.test.ActivityLoggingUtils.getMessageField;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
@@ -85,6 +96,11 @@ public class SqlLoggingIT extends AbstractSqlBlockingIntegTestCase {
         ActivityLoggingUtils.disableLoggers();
     }
 
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), TestSystemIndexPlugin.class);
+    }
+
     public void testSqlLogging() {
         prepareIndex();
 
@@ -103,6 +119,56 @@ public class SqlLoggingIT extends AbstractSqlBlockingIntegTestCase {
         var sqlMessage = getMessageData(appender.events.get(1));
         assertMessageSuccess(sqlMessage, SqlCaptureContext.TYPE, query);
         assertThat(sqlMessage.get(QUERY_FIELD_RESULT_COUNT), equalTo("2"));
+        assertThat(sqlMessage.get(QUERY_FIELD_INDICES), equalTo("test"));
+    }
+
+    /**
+     * The indices are logged as the query names them: a multi-index pattern is split into its expressions, wildcards are kept as
+     * written, and a query that reads no index logs none.
+     */
+    public void testSqlLoggingIndices() {
+        prepareIndex();
+
+        String patternQuery = "SELECT data FROM \"test,tes*\" ORDER BY count";
+        assertThat(new SqlQueryRequestBuilder(client()).query(patternQuery).get().size(), equalTo(2L));
+        Map<String, String> message = sqlMessage();
+        assertMessageSuccess(message, SqlCaptureContext.TYPE, patternQuery);
+        assertThat(message.get(QUERY_FIELD_INDICES), equalTo("test,tes*"));
+
+        for (String noIndexQuery : List.of("SELECT 1", "SHOW TABLES")) {
+            appender.reset();
+            new SqlQueryRequestBuilder(client()).query(noIndexQuery).get();
+            message = sqlMessage();
+            assertMessageSuccess(message, SqlCaptureContext.TYPE, noIndexQuery);
+            assertThat(message.get(QUERY_FIELD_INDICES), equalTo(""));
+        }
+    }
+
+    /**
+     * A query that only reads system indices is not logged, unless logging of system searches is enabled.
+     */
+    public void testSqlLoggingSystemIndex() {
+        assertAcked(indicesAdmin().prepareCreate(TestSystemIndexPlugin.INDEX_NAME).setMapping("host", "type=keyword").get());
+        client().prepareBulk()
+            .add(new IndexRequest(TestSystemIndexPlugin.INDEX_NAME).id("1").source("host", "192.168.0.1"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        ensureYellow(TestSystemIndexPlugin.INDEX_NAME);
+
+        String query = "SELECT host FROM \"" + TestSystemIndexPlugin.INDEX_NAME + "\"";
+        assertThat(new SqlQueryRequestBuilder(client()).query(query).get().size(), equalTo(1L));
+        assertThat(appender.events, empty());
+
+        ActivityLoggingUtils.enableLoggingSystem();
+        try {
+            assertThat(new SqlQueryRequestBuilder(client()).query(query).get().size(), equalTo(1L));
+            Map<String, String> message = sqlMessage();
+            assertMessageSuccess(message, SqlCaptureContext.TYPE, query);
+            assertThat(message.get(QUERY_FIELD_INDICES), equalTo(TestSystemIndexPlugin.INDEX_NAME));
+            assertThat(message.get(QUERY_FIELD_IS_SYSTEM), equalTo("true"));
+        } finally {
+            ActivityLoggingUtils.disableLoggingSystem();
+        }
     }
 
     public void testSqlLoggingFilter() {
@@ -158,6 +224,26 @@ public class SqlLoggingIT extends AbstractSqlBlockingIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, SqlCaptureContext.TYPE, query, VerificationException.class, "Unknown index [test]");
         assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo("0"));
+        // The index the query asked for is logged even though it could not be resolved
+        assertThat(message.get(QUERY_FIELD_INDICES), equalTo("test"));
+    }
+
+    /**
+     * A query over several tables is rejected, and logs all the tables it asked for.
+     */
+    public void testSqlMultipleTablesFailureLogging() {
+        String query = "SELECT * FROM test, test2";
+        expectThrows(MappingException.class, () -> new SqlQueryRequestBuilder(client()).query(query).get());
+        assertThat(appender.events.size(), equalTo(1));
+        var message = getMessageData(appender.getLastEventAndReset());
+        assertMessageFailure(
+            message,
+            SqlCaptureContext.TYPE,
+            query,
+            MappingException.class,
+            "Queries with multiple indices are not supported"
+        );
+        assertThat(message.get(QUERY_FIELD_INDICES), equalTo("test,test2"));
     }
 
     /**
@@ -205,6 +291,15 @@ public class SqlLoggingIT extends AbstractSqlBlockingIntegTestCase {
         assertThat(deleteResponse.isAcknowledged(), equalTo(true));
     }
 
+    /** The log message of the SQL query; the searches it runs are logged as well, as events of their own. */
+    private static Map<String, String> sqlMessage() {
+        return appender.events.stream()
+            .map(ActivityLoggingUtils::getMessageData)
+            .filter(m -> SqlCaptureContext.TYPE.equals(m.get(ES_QUERY_FIELDS_PREFIX + "type")))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("expected SQL log event not found"));
+    }
+
     private void prepareIndex() {
         assertAcked(indicesAdmin().prepareCreate("test").setMapping("host", "type=keyword").get());
         client().prepareBulk()
@@ -213,5 +308,26 @@ public class SqlLoggingIT extends AbstractSqlBlockingIntegTestCase {
             .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             .get();
         ensureYellow("test");
+    }
+
+    /** Registers a system index, for queries that should be filtered out of the log as system searches. */
+    public static class TestSystemIndexPlugin extends Plugin implements SystemIndexPlugin {
+
+        static final String INDEX_NAME = ".sql-logging-system-index";
+
+        @Override
+        public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
+            return List.of(SystemIndexDescriptorUtils.createUnmanaged(INDEX_NAME + "*", "System index for " + getTestClass().getName()));
+        }
+
+        @Override
+        public String getFeatureName() {
+            return SqlLoggingIT.class.getSimpleName();
+        }
+
+        @Override
+        public String getFeatureDescription() {
+            return "test plugin for logging of SQL queries on system indices";
+        }
     }
 }

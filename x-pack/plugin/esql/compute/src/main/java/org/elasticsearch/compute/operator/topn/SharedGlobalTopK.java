@@ -13,7 +13,9 @@ import org.elasticsearch.compute.operator.SideChannel;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.elasticsearch.compute.operator.topn.TopNOperator.SMALL_NULL;
 
@@ -60,7 +62,9 @@ public final class SharedGlobalTopK extends SideChannel {
     private final TopNQueue globalQueue;
     private final SharedMinCompetitive minCompetitive;
     private final CircuitBreaker breaker;
+    private final AtomicLong mergedKeyCount = new AtomicLong();
 
+    private TopNRow spare;
     private int publishCount;
 
     private SharedGlobalTopK(CircuitBreaker breaker, int topCount, SharedMinCompetitive minCompetitive, Supplier supplier) {
@@ -91,25 +95,70 @@ public final class SharedGlobalTopK extends SideChannel {
         if (newKeys.isEmpty()) {
             return false;
         }
-        synchronized (lock) {
-            for (BytesRef key : newKeys) {
-                TopNRow copy = new TopNRow(breaker, key.length, 0);
-                boolean success = false;
-                try {
-                    copy.keys.append(key);
-                    TopNRow leftover = globalQueue.addRow(copy);
-                    success = true;
-                    if (leftover != null) {
-                        leftover.close();
-                    }
-                } finally {
-                    if (success == false) {
-                        copy.close();
+        mergedKeyCount.addAndGet(newKeys.size());
+        SharedMinCompetitive.BoundSnapshot boundSnap = minCompetitive.retainBound();
+        try {
+            byte[] bound = boundSnap != null ? boundSnap.bytes : null;
+            if (bound != null) {
+                boolean anyCompetitive = false;
+                for (int i = 0; i < newKeys.size(); i++) {
+                    if (compareUnsigned(newKeys.get(i), bound) < 0) {
+                        anyCompetitive = true;
+                        break;
                     }
                 }
+                if (anyCompetitive == false) {
+                    return false;
+                }
             }
-            return publishIfFull();
+            synchronized (lock) {
+                boolean inserted = false;
+                for (int i = 0; i < newKeys.size(); i++) {
+                    BytesRef key = newKeys.get(i);
+                    if (bound != null && compareUnsigned(key, bound) >= 0) {
+                        continue;
+                    }
+                    if (globalQueue.size() == globalQueue.topCount && compareUnsigned(key, globalQueue.top().keys.bytesRefView()) >= 0) {
+                        continue;
+                    }
+                    if (spare == null) {
+                        spare = new TopNRow(breaker, key.length, 0);
+                    } else {
+                        spare.clear();
+                    }
+                    spare.keys.append(key);
+                    if (globalQueue.size() < globalQueue.topCount) {
+                        globalQueue.add(spare);
+                        spare = null;
+                    } else {
+                        TopNRow evicted = globalQueue.top();
+                        globalQueue.updateTop(spare);
+                        spare = evicted;
+                    }
+                    inserted = true;
+                }
+                return inserted && publishIfFull();
+            }
+        } finally {
+            if (boundSnap != null) {
+                minCompetitive.releaseBound(boundSnap);
+            }
         }
+    }
+
+    private static int compareUnsigned(BytesRef candidate, byte[] bound) {
+        return Arrays.compareUnsigned(candidate.bytes, candidate.offset, candidate.offset + candidate.length, bound, 0, bound.length);
+    }
+
+    private static int compareUnsigned(BytesRef candidate, BytesRef other) {
+        return Arrays.compareUnsigned(
+            candidate.bytes,
+            candidate.offset,
+            candidate.offset + candidate.length,
+            other.bytes,
+            other.offset,
+            other.offset + other.length
+        );
     }
 
     /**
@@ -149,8 +198,19 @@ public final class SharedGlobalTopK extends SideChannel {
         return publishCount;
     }
 
+    long mergedKeyCount() {
+        return mergedKeyCount.get();
+    }
+
+    Object lockForTesting() {
+        return lock;
+    }
+
     @Override
     protected void closeSideChannel() {
-        Releasables.closeExpectNoException((Releasable) globalQueue, minCompetitive);
+        synchronized (lock) {
+            Releasables.closeExpectNoException(spare, (Releasable) globalQueue, minCompetitive);
+            spare = null;
+        }
     }
 }

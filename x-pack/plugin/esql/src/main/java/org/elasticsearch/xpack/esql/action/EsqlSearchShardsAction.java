@@ -49,7 +49,6 @@ public class EsqlSearchShardsAction extends HandledTransportAction<SearchShardsR
             transportService,
             actionFilters,
             SearchShardsRequest::new,
-            // TODO replace DIRECT_EXECUTOR_SERVICE when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
             transportService.getThreadPool().executor(ThreadPool.Names.SEARCH_COORDINATION)
         );
         this.clusterService = clusterService;
@@ -59,6 +58,7 @@ public class EsqlSearchShardsAction extends HandledTransportAction<SearchShardsR
 
     @Override
     protected void doExecute(Task task, SearchShardsRequest request, ActionListener<SearchShardsResponse> listener) {
+        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION);
         if (ReplicaSelectionStats.allNodesReportLoad(clusterService.state())) {
             searchShardsAction.searchShards(
                 task,

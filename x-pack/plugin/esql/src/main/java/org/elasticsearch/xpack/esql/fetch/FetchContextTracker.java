@@ -19,7 +19,6 @@ import org.elasticsearch.compute.data.DocOrigin;
 import org.elasticsearch.compute.data.DocOrigins;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.ShardSearchContextId;
@@ -53,7 +52,7 @@ import java.util.function.Supplier;
  * The fetch phase reads the local cluster only, so the tracker frees the contexts of local nodes only. It is thread-safe:
  * the exchange and the fetch operator call it from their own threads.
  */
-public final class FetchContextTracker implements Releasable {
+public final class FetchContextTracker implements QueryFetchContexts {
     private static final Logger logger = LogManager.getLogger(FetchContextTracker.class);
 
     private final SearchTransportService searchTransportService;
@@ -111,9 +110,18 @@ public final class FetchContextTracker implements Releasable {
     }
 
     /**
+     * A node frees a context itself with the last fetch request that reads it, see {@link #freedByTheirNode}.
+     */
+    @Override
+    public boolean freeAfterFetch() {
+        return true;
+    }
+
+    /**
      * The cut ended, and its rows read only the contexts in {@code read}. Frees the others, before the fetch loads the
      * documents of the rows.
      */
+    @Override
     public void cutEnded(Set<ShardSearchContextId> read) {
         List<DocOrigin> unread = new ArrayList<>();
         synchronized (this) {
@@ -137,6 +145,7 @@ public final class FetchContextTracker implements Releasable {
      * Their nodes freed the contexts {@code ids} themselves, once they answered the fetch request that read them for the last
      * time. The tracker forgets them, so it doesn't free them again.
      */
+    @Override
     public void freedByTheirNode(Collection<ShardSearchContextId> ids) {
         if (ids.isEmpty()) {
             return;

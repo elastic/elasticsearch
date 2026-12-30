@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -60,6 +61,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -193,7 +195,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(fieldAttr(c.name(), DataType.LONG), fieldAttr(name.name(), DataType.KEYWORD))
+                List.of(datasetColumn(c.name(), DataType.LONG, true), datasetColumn(name.name(), DataType.KEYWORD, true))
             )
         );
         FilterExec filterExec = new FilterExec(SRC, source, new And(SRC, likeC, likeName));
@@ -216,9 +218,17 @@ public class PushFiltersToSourceTests extends ESTestCase {
         ExternalSourceExec source = parquetSourceWithSplits(List.of(c)).withSchemaMap(
             Map.of(
                 StoragePath.of("file:///data/s.parquet"),
-                new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(fieldAttr(c.name(), DataType.KEYWORD))), null, null),
+                new SchemaReconciliation.FileSchemaInfo(
+                    new ExternalSchema(List.of(datasetColumn(c.name(), DataType.KEYWORD, true))),
+                    null,
+                    null
+                ),
                 StoragePath.of("file:///data/n.parquet"),
-                new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(fieldAttr(c.name(), DataType.LONG))), null, null)
+                new SchemaReconciliation.FileSchemaInfo(
+                    new ExternalSchema(List.of(datasetColumn(c.name(), DataType.LONG, true))),
+                    null,
+                    null
+                )
             )
         );
         FilterExec filterExec = new FilterExec(SRC, source, like);
@@ -335,7 +345,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
             Map.of(),
             Map.of(),
             null,
-            List.of(fieldAttr(column, type))
+            List.of(datasetColumn(column, type, true))
         );
     }
 
@@ -561,6 +571,59 @@ public class PushFiltersToSourceTests extends ESTestCase {
         return registry;
     }
 
+    public void testMultivaluedColumnNamesTranslatedToPhysicalOnPushdownSupport() {
+        FieldAttribute logicalTags = fieldAttr("my_tags", DataType.KEYWORD);
+        FieldAttribute id = fieldAttr("id");
+        Map<String, Object> sourceMetadata = SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), List.of("my_tags"));
+        ExternalSourceExec source = new ExternalSourceExec(
+            SRC,
+            "file:///test.parquet",
+            "parquet",
+            List.of(id, logicalTags),
+            Map.of(),
+            sourceMetadata,
+            null,
+            null
+        ).withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("my_tags", "raw_tags"), Map.of(), Set.of()));
+
+        Equals eqTags = new Equals(SRC, logicalTags, new Literal(SRC, new BytesRef("x"), DataType.KEYWORD));
+        Equals eqId = new Equals(SRC, id, intLiteral(1));
+        FilterExec filter = new FilterExec(SRC, source, new And(SRC, eqId, eqTags));
+
+        List<Set<String>> capturedMvCols = new ArrayList<>();
+        FormatReader mvAwareReader = new DroppingStubReader() {
+            @Override
+            public FilterPushdownSupport filterPushdownSupport() {
+                return new FilterPushdownSupport() {
+                    @Override
+                    public PushdownResult pushFilters(List<Expression> filters) {
+                        return new PushdownResult("opaque", filters, List.of());
+                    }
+
+                    @Override
+                    public FilterPushdownSupport withMultivaluedColumns(Set<String> mvCols) {
+                        capturedMvCols.add(mvCols);
+                        return new FilterPushdownSupport() {
+                            @Override
+                            public PushdownResult pushFilters(List<Expression> filters) {
+                                List<Expression> rem = filters.stream()
+                                    .filter(e -> e.references().stream().anyMatch(a -> mvCols.contains(a.name())))
+                                    .toList();
+                                return new PushdownResult("opaque", filters, rem);
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        FormatReaderRegistry reg = new FormatReaderRegistry(null);
+        reg.registerLazy("parquet", (s, bf) -> mvAwareReader, null, null);
+        PhysicalPlan result = applyRule(filter, reg);
+        assertEquals(List.of(Set.of("raw_tags")), capturedMvCols);
+        assertTrue("RECHECK MV conjunct must keep FilterExec", result instanceof FilterExec);
+        assertEquals(eqTags, ((FilterExec) result).condition());
+    }
+
     private static FieldAttribute fieldAttr(String name) {
         return fieldAttr(name, DataType.INTEGER);
     }
@@ -608,7 +671,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
             null,
             FoldContext.small(),
             null,
-            new ExternalOptimizerContext(registry)
+            new ExternalOptimizerContext(registry, false)
         );
         return new PushFiltersToSource().apply(filterExec, ctx);
     }

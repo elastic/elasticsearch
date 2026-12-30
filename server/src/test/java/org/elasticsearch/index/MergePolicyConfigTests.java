@@ -17,21 +17,35 @@ import org.apache.lucene.index.LogByteSizeMergePolicy;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
+import org.apache.lucene.index.SegmentInfo;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.tests.index.BaseMergePolicyTestCase;
+import org.apache.lucene.tests.util.TestUtil;
+import org.apache.lucene.util.StringHelper;
+import org.apache.lucene.util.Version;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.index.engine.ShuffleForcedMergePolicy;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.hamcrest.Matchers;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.index.IndexSettingsTests.newIndexMeta;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class MergePolicyConfigTests extends ESTestCase {
     protected final ShardId shardId = new ShardId("index", "_na_", 1);
@@ -434,5 +448,215 @@ public class MergePolicyConfigTests extends ESTestCase {
             LogByteSizeMergePolicy timePolicy = (LogByteSizeMergePolicy) new MergePolicyConfig(logger, indexSettings).getMergePolicy(true);
             assertEquals(maxMergedSegmentSize.getMbFrac(), timePolicy.getMaxMergeMB(), 0.0d);
         }
+    }
+
+    public void testTimeBasedForcedDeletesMergesHonorsMaxMergeSizeAndCalibration() throws IOException {
+        // 6 segments * 500 MB on disk with 20% deletes => 400 MB live each.
+        SegmentInfos infos = makeSegmentInfos(
+            new SegmentSpec("_0", 100, 20, 500L << 20),
+            new SegmentSpec("_1", 100, 20, 500L << 20),
+            new SegmentSpec("_2", 100, 20, 500L << 20),
+            new SegmentSpec("_3", 100, 20, 500L << 20),
+            new SegmentSpec("_4", 100, 20, 500L << 20),
+            new SegmentSpec("_5", 100, 20, 500L << 20)
+        );
+        var context = new BaseMergePolicyTestCase.MockMergeContext(SegmentCommitInfo::getDelCount);
+
+        IndexSettings settings = indexSettings(
+            Settings.builder()
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), 10)
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MAX_MERGED_SEGMENT_SETTING.getKey(), "900mb")
+                .build()
+        );
+        MergePolicy rawPolicy = settings.getMergePolicy(true);
+        assertThat(rawPolicy, instanceOf(LogByteSizeMergePolicy.class));
+        LogByteSizeMergePolicy policy = (LogByteSizeMergePolicy) rawPolicy;
+
+        // calibrateSizeByDeletes = true (default): 400 MB + 400 MB <= 900 MB => 3 pairs.
+        assertTrue(policy.getCalibrateSizeByDeletes());
+        assertMergeGroups(policy.findForcedDeletesMerges(infos, context), List.of("_0", "_1"), List.of("_2", "_3"), List.of("_4", "_5"));
+
+        // calibrateSizeByDeletes = false: 500 MB + 500 MB > 900 MB => 6 singletons.
+        policy.setCalibrateSizeByDeletes(false);
+        assertMergeGroups(
+            policy.findForcedDeletesMerges(infos, context),
+            List.of("_0"),
+            List.of("_1"),
+            List.of("_2"),
+            List.of("_3"),
+            List.of("_4"),
+            List.of("_5")
+        );
+
+        // Dynamic max_merged_segment = 1500mb: 3 * 400 MB = 1200 MB <= 1500 MB => 2 triples.
+        policy.setCalibrateSizeByDeletes(true);
+        settings.updateIndexMetadata(
+            newIndexMeta(
+                "index",
+                Settings.builder()
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), 10)
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MAX_MERGED_SEGMENT_SETTING.getKey(), "1500mb")
+                    .build()
+            )
+        );
+        assertMergeGroups(policy.findForcedDeletesMerges(infos, context), List.of("_0", "_1", "_2"), List.of("_3", "_4", "_5"));
+
+        // Regression control: when max_merged_segment = 3000mb, all 6 * 400 MB = 2400 MB merge into 1 OneMerge.
+        settings.updateIndexMetadata(
+            newIndexMeta(
+                "index",
+                Settings.builder()
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), 10)
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MAX_MERGED_SEGMENT_SETTING.getKey(), "3000mb")
+                    .build()
+            )
+        );
+        assertMergeGroups(policy.findForcedDeletesMerges(infos, context), List.of("_0", "_1", "_2", "_3", "_4", "_5"));
+
+        // Dynamic merge_factor = 2 under generous byte/doc budgets splits into 3 pairs; verify membership via ShuffleForcedMergePolicy.
+        settings.updateIndexMetadata(
+            newIndexMeta(
+                "index",
+                Settings.builder()
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), 2)
+                    .put(MergePolicyConfig.INDEX_MERGE_POLICY_MAX_MERGED_SEGMENT_SETTING.getKey(), "3000mb")
+                    .build()
+            )
+        );
+        MergePolicy shuffledPolicy = new ShuffleForcedMergePolicy(settings.getMergePolicy(true));
+        assertMergeGroupSets(
+            shuffledPolicy.findForcedDeletesMerges(infos, context),
+            Set.of("_0", "_1"),
+            Set.of("_2", "_3"),
+            Set.of("_4", "_5")
+        );
+    }
+
+    public void testTimeBasedForcedDeletesMergesOversizedSegmentGetsSingleton() throws IOException {
+        // Live sizes: [300 MB, 1500 MB, 1500 MB, 300 MB] (80% live of [375 MB, 1875 MB, 1875 MB, 375 MB]).
+        SegmentInfos infos = makeSegmentInfos(
+            new SegmentSpec("_0", 100, 20, 375L << 20),
+            new SegmentSpec("_1", 100, 20, 1875L << 20),
+            new SegmentSpec("_2", 100, 20, 1875L << 20),
+            new SegmentSpec("_3", 100, 20, 375L << 20)
+        );
+        var context = new BaseMergePolicyTestCase.MockMergeContext(SegmentCommitInfo::getDelCount);
+
+        IndexSettings settings = indexSettings(
+            Settings.builder()
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), 10)
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MAX_MERGED_SEGMENT_SETTING.getKey(), "1000mb")
+                .build()
+        );
+        MergePolicy policy = settings.getMergePolicy(true);
+        assertMergeGroups(policy.findForcedDeletesMerges(infos, context), List.of("_0"), List.of("_1"), List.of("_2"), List.of("_3"));
+    }
+
+    public void testTimeBasedForcedDeletesMergesMaxMergeDocsAndBoundaries() throws IOException {
+        var context = new BaseMergePolicyTestCase.MockMergeContext(SegmentCommitInfo::getDelCount);
+
+        // maxMergeDocs grouping, zero-delete boundary, oversized docs singleton, and 100% deleted segment.
+        IndexSettings settings = indexSettings(
+            Settings.builder()
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MERGE_FACTOR_SETTING.getKey(), 10)
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_MAX_MERGED_SEGMENT_SETTING.getKey(), "5000mb")
+                .build()
+        );
+        LogByteSizeMergePolicy policy = (LogByteSizeMergePolicy) settings.getMergePolicy(true);
+        policy.setMaxMergeDocs(100);
+
+        // _0: 60 live docs, _1: 40 live docs (sum 100) | _2: 50 live docs (110 > 100 -> new group) |
+        // _3: 0 deletes (flushes [_2]) | _4: 100% deleted (0 live docs) + _5: 120 live docs (>100 -> flushes [_4]) |
+        // _6: 10 live docs (exceeds 100 when combined with _5 -> flushes [_5], starts [_6])
+        SegmentInfos infos = makeSegmentInfos(
+            new SegmentSpec("_0", 80, 20, 100L << 20),
+            new SegmentSpec("_1", 50, 10, 100L << 20),
+            new SegmentSpec("_2", 60, 10, 100L << 20),
+            new SegmentSpec("_3", 50, 0, 100L << 20),
+            new SegmentSpec("_4", 50, 50, 100L << 20),
+            new SegmentSpec("_5", 130, 10, 100L << 20),
+            new SegmentSpec("_6", 20, 10, 100L << 20)
+        );
+        assertMergeGroups(
+            policy.findForcedDeletesMerges(infos, context),
+            List.of("_0", "_1"),
+            List.of("_2"),
+            List.of("_4"),
+            List.of("_5"),
+            List.of("_6")
+        );
+
+        // Uncalibrated sizes (1L << 61) + (1L << 61) + (1L << 62) would overflow long if summed;
+        // subtraction against Long.MAX_VALUE keeps [_0, _1] together and splits [_2].
+        policy.setCalibrateSizeByDeletes(false);
+        policy.setMaxMergeDocs(Integer.MAX_VALUE);
+        policy.setMaxMergeMB(Double.MAX_VALUE);
+        SegmentInfos hugeInfos = makeSegmentInfos(
+            new SegmentSpec("_0", 100, 10, 1L << 61),
+            new SegmentSpec("_1", 100, 10, 1L << 61),
+            new SegmentSpec("_2", 100, 10, 1L << 62)
+        );
+        assertMergeGroups(policy.findForcedDeletesMerges(hugeInfos, context), List.of("_0", "_1"), List.of("_2"));
+    }
+
+    @SafeVarargs
+    private static void assertMergeGroups(MergePolicy.MergeSpecification spec, List<String>... expectedGroups) {
+        assertNotNull(spec);
+        assertEquals(expectedGroups.length, spec.merges.size());
+        for (int i = 0; i < expectedGroups.length; i++) {
+            List<String> actual = spec.merges.get(i).segments.stream().map(sci -> sci.info.name).toList();
+            assertEquals("mismatch at merge group " + i, expectedGroups[i], actual);
+        }
+    }
+
+    @SafeVarargs
+    private static void assertMergeGroupSets(MergePolicy.MergeSpecification spec, Set<String>... expectedGroups) {
+        assertNotNull(spec);
+        assertEquals(expectedGroups.length, spec.merges.size());
+        for (int i = 0; i < expectedGroups.length; i++) {
+            Set<String> actual = spec.merges.get(i).segments.stream().map(sci -> sci.info.name).collect(Collectors.toSet());
+            assertEquals("mismatch at merge group " + i, expectedGroups[i], actual);
+        }
+    }
+
+    private record SegmentSpec(String name, int maxDoc, int delCount, long sizeBytes) {}
+
+    private static final Directory FAKE_SIZE_DIRECTORY = new FilterDirectory(new ByteBuffersDirectory()) {
+        @Override
+        public long fileLength(String name) {
+            if (name.endsWith(".fake") == false) {
+                return 0L;
+            }
+            return Long.parseLong(name.substring(name.lastIndexOf('_') + 1, name.indexOf('.')));
+        }
+    };
+
+    private static SegmentInfos makeSegmentInfos(SegmentSpec... specs) {
+        SegmentInfos infos = new SegmentInfos(Version.LATEST.major);
+        for (SegmentSpec spec : specs) {
+            SegmentInfo info = new SegmentInfo(
+                FAKE_SIZE_DIRECTORY,
+                Version.LATEST,
+                Version.LATEST,
+                spec.name(),
+                spec.maxDoc(),
+                false,
+                false,
+                TestUtil.getDefaultCodec(),
+                Collections.emptyMap(),
+                StringHelper.randomId(),
+                Collections.emptyMap(),
+                null
+            );
+            info.setFiles(Collections.singleton(spec.name() + "_" + spec.sizeBytes() + ".fake"));
+            infos.add(new SegmentCommitInfo(info, spec.delCount(), 0, 0L, 0L, 0L, StringHelper.randomId()));
+        }
+        return infos;
     }
 }

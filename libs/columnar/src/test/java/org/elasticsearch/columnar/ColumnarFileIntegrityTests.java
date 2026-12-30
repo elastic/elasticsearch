@@ -42,6 +42,7 @@ import java.util.Set;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
+import static org.elasticsearch.columnar.ColumnarTestUtils.formatFor;
 import static org.hamcrest.Matchers.containsString;
 
 /** Every file the format writes is checksummed: one flipped byte in any of them is reported, never read as data. */
@@ -123,16 +124,18 @@ public class ColumnarFileIntegrityTests extends ESTestCase {
         throw new AssertionError("no metadata file among " + List.of(dir.listAll()));
     }
 
-    /** Plain values of many lengths, several slots a document and nulls, so every file holds more than its header. */
+    /** Plain values of many lengths and several slots a document, so every file holds more than its header. */
     private static void write(Directory dir) throws IOException {
         final FieldType type = columnarBinaryFieldType();
-        final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING)).setUseCompoundFile(false);
+        final boolean nulls = randomBoolean();
+        final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(formatFor(field -> ColumnarFieldType.STRING, nulls)))
+            .setUseCompoundFile(false);
         iwc.getMergePolicy().setNoCFSRatio(0.0);
         try (IndexWriter writer = new IndexWriter(dir, iwc)) {
             for (int d = 0; d < 3000; d++) {
                 final List<BytesRef> slots = new ArrayList<>();
                 for (int s = between(1, 3); s > 0; s--) {
-                    slots.add(randomInt(9) == 0 ? null : new BytesRef("value-" + d + "-" + randomAlphaOfLength(between(0, 30))));
+                    slots.add(nulls && randomInt(9) == 0 ? null : new BytesRef("value-" + d + "-" + randomAlphaOfLength(between(0, 30))));
                 }
                 final Document doc = new Document();
                 doc.add(new Field("field", BytesRef.deepCopyOf(new StringBinaryPayload.Builder().encode(slots)), type));

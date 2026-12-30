@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170874
+summary: Wire multi-node paged reducer dispatch
+type: enhancement

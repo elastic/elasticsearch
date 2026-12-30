@@ -43,7 +43,6 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
@@ -612,7 +611,6 @@ public class MetadataRolloverServiceTests extends ESTestCase {
      * Rollover keeps the write index's {@code index.slice.enabled}, whatever the template resolves to.
      */
     public void testRolloverDataStreamKeepsSliceEnabledOfWriteIndex() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         for (boolean writeIndexSliceEnabled : new boolean[] { true, false }) {
             // the template leaves the setting out, agrees with the write index, or disagrees with it
             for (Boolean templateSliceEnabled : new Boolean[] { null, true, false }) {

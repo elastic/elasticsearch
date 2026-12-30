@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -56,18 +57,16 @@ public class PlanToXContentTests extends ESTestCase {
      * A dataset's storage location is hidden from users who are not allowed to see it, and the ASCII plan shows only the object name.
      * The JSON plan is part of the same PROFILE and EXPLAIN responses, so it must show no more than that.
      */
-    public void testExternalRelationDoesNotRevealTheStorageLocation() {
+    public void testExternalRelationDoesNotRevealTheStorageLocation() throws IOException {
         List<Attribute> output = externalOutput();
-        ExternalRelation relation = new ExternalRelation(
-            Source.EMPTY,
-            EXTERNAL_PATH,
-            new SimpleSourceMetadata(output, "parquet", EXTERNAL_PATH),
-            output,
-            FileList.UNRESOLVED,
-            Map.of(),
-            null
-        );
-        assertNoStorageLocation(relation.toString(), relation.toJsonString());
+        var metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "parquet", EXTERNAL_PATH);
+        var inline = new ExternalRelation(Source.EMPTY, EXTERNAL_PATH, metadata, output, FileList.UNRESOLVED, Map.of());
+        assertNoStorageLocation(inline.toString(), inline.toJsonString());
+
+        var dataset = new ExternalRelation(Source.EMPTY, EXTERNAL_PATH, metadata, output, FileList.UNRESOLVED, Map.of(), "employees");
+        String json = dataset.toJsonString();
+        assertNoStorageLocation(dataset.toString(), json);
+        assertThat(map(parse(json).get("properties")).get("datasetName"), equalTo("employees"));
     }
 
     public void testExternalSourceExecDoesNotRevealTheStorageLocation() {

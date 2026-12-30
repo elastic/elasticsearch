@@ -120,6 +120,13 @@ public final class EscfBatchBuilder implements Releasable {
      * The partition entry is cleared; calling this twice for the same key is an error.
      */
     public EscfBatch buildPartition(int partitionKey) {
+        return buildPartition(partitionKey, () -> {});
+    }
+
+    /**
+     * Like {@link #buildPartition(int)}, and the batch runs {@code afterClose} once it released the column buffers.
+     */
+    public EscfBatch buildPartition(int partitionKey, Releasable afterClose) {
         final Partition partition = partitionKey < partitions.length ? partitions[partitionKey] : null;
         if (partition == null) {
             throw new IllegalStateException("no committed rows for partition [" + partitionKey + "] (already built or never written)");
@@ -133,7 +140,7 @@ public final class EscfBatchBuilder implements Releasable {
         // Clear the partition so close() skips it; a second call throws above.
         partitions[partitionKey] = null;
         // Each column owns its recycler-backed buffers; the batch releases them all on close.
-        return new EscfBatch(schema, partition.docCount, columns, Releasables.wrap(columns));
+        return new EscfBatch(schema, partition.docCount, columns, Releasables.wrap(Releasables.wrap(columns), afterClose));
     }
 
     /** Returns the number of rows committed to {@code partitionKey}, or 0 if none. */
@@ -206,7 +213,7 @@ public final class EscfBatchBuilder implements Releasable {
                 if (rowBuffer.isFloatArray(col)) {
                     builder.addFloatArray(type, (byte[]) rowBuffer.scratchVar(col));
                 } else {
-                    builder.addArray(type, (byte[]) rowBuffer.scratchVar(col));
+                    builder.addArray(type, (byte[]) rowBuffer.scratchVar(col), rowBuffer.scratchLexicalForms(col));
                 }
             }
             case SourceValueType.KEY_VALUE -> builder.addKeyValue((byte[]) rowBuffer.scratchVar(col));

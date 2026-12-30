@@ -24,12 +24,12 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
-import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -52,6 +52,7 @@ import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.xpack.core.async.TransportDeleteAsyncResultAction;
 import org.elasticsearch.xpack.core.eql.EqlAsyncActionNames;
 import org.elasticsearch.xpack.core.esql.EsqlAsyncActionNames;
+import org.elasticsearch.xpack.core.esql.EsqlStreamActionNames;
 import org.elasticsearch.xpack.core.search.action.GetAsyncSearchAction;
 import org.elasticsearch.xpack.core.search.action.GetAsyncStatusAction;
 import org.elasticsearch.xpack.core.search.action.SubmitAsyncSearchAction;
@@ -150,7 +151,8 @@ public class RBACEngine implements AuthorizationEngine {
         TransportClearScrollAction.NAME,
         "indices:data/read/sql/close_cursor",
         SearchTransportService.CLEAR_SCROLL_CONTEXTS_ACTION_NAME,
-        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME
+        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME,
+        SearchTransportService.RENEW_CONTEXTS_ACTION_NAME
     );
 
     private final Settings settings;
@@ -307,6 +309,7 @@ public class RBACEngine implements AuthorizationEngine {
             case "indices:data/read/sql/translate":
             case "indices:data/read/esql":
             case "indices:data/read/esql/stream":
+            case "indices:data/read/esql/stream/internal_query":
             case "indices:data/read/esql/compute":
                 if (request instanceof BulkShardRequest) {
                     return false;
@@ -398,15 +401,30 @@ public class RBACEngine implements AuthorizationEngine {
                     // the same as the user that submitted the original request so no additional checks are needed here.
                     return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
                 }
+            } else if (EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME.equals(action)) {
+                // The stream delete action has no owner check yet, so no caller may use it. Adding the check has to enable it here.
+                return SubscribableListener.newSucceeded(IndexAuthorizationResult.DENIED);
+            } else if (isStreamRelatedAction(action)) {
+                // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
+                // other ES|QL actions; that it owns the stream is checked by the transport action.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
+            } else if (action.equals(TransportRenewPointInTimeAction.TYPE.name())) {
+                // The id holds concrete indices, which a user whose privileges come through an alias can't name. So the caller needs the
+                // privilege on some index. Without any, no one can keep the readers of another user open.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
             } else if (action.equals(TransportClosePointInTimeAction.TYPE.name())) {
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
             } else {
                 assert false
-                    : "only scroll and async-search related requests are known indices api that don't "
+                    : "only scroll, async-search and ES|QL stream related requests are known indices api that don't "
                         + "support retrieving the indices they relate to";
                 return SubscribableListener.newFailed(
                     new IllegalStateException(
-                        "only scroll and async-search related requests are known indices "
+                        "only scroll, async-search and ES|QL stream related requests are known indices "
                             + "api that don't support retrieving the indices they relate to"
                     )
                 );
@@ -503,9 +521,6 @@ public class RBACEngine implements AuthorizationEngine {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
-        } else if (transportRequest instanceof RenewPointInTimeRequest) {
-            // like a search on the point in time
-            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }
@@ -1170,6 +1185,10 @@ public class RBACEngine implements AuthorizationEngine {
             || action.equals(EsqlAsyncActionNames.ESQL_ASYNC_GET_RESULT_ACTION_NAME)
             || action.equals(EsqlAsyncActionNames.ESQL_ASYNC_STOP_ACTION_NAME)
             || action.equals(SqlAsyncActionNames.SQL_ASYNC_GET_RESULT_ACTION_NAME);
+    }
+
+    private static boolean isStreamRelatedAction(String action) {
+        return action.equals(EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
     }
 
     static final class AuthorizedIndices implements AuthorizationEngine.AuthorizedIndices {

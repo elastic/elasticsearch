@@ -95,12 +95,14 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationS
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
+import org.elasticsearch.xpack.stateless.cache.WarmingType;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionStrategy;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.MergeBlobInjector;
+import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
@@ -137,6 +139,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -398,11 +401,12 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
 
         @Override
         protected void warmCacheForShardOpen(
-            Type type,
+            WarmingType type,
             IndexShard indexShard,
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory blobStoreCacheDirectory,
             boolean preWarmForIdLookup,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> listener
         ) {
             listener.onResponse(null);
@@ -415,6 +419,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             BlobStoreCacheDirectory blobStoreCacheDirectory,
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> listener
         ) {
             listener.onResponse(null);
@@ -511,7 +516,9 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             .put(RecoverySettings.INDICES_RECOVERY_USE_SNAPSHOTS_SETTING.getKey(), false)
             .put(ObjectStoreService.BUCKET_SETTING.getKey(), getFsRepoSanitizedBucketName())
             .put(StoreHeartbeatService.MAX_MISSED_HEARTBEATS.getKey(), DEFAULT_TEST_MAX_MISSED_HEARTBEATS)
-            .put(StatelessCommitService.STATELESS_COMMIT_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true);
+            .put(StatelessCommitService.STATELESS_COMMIT_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            // Tests expect the blobs of deleted indices to be deleted promptly
+            .put(StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING.getKey(), TimeValue.ZERO);
         // Defines a default object store type, which can be overridden by test suites
         if (addMockFsRepository() && randomBoolean()) {
             builder.put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK);
@@ -530,9 +537,6 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             builder.put(HollowShardsService.SETTING_HOLLOW_INGESTION_TTL.getKey(), TimeValue.ZERO);
         }
         builder.put(StatelessPrimaryRelocationSourceService.TRANSFER_HOLLOW_COMMIT_METADATA_SETTING.getKey(), randomBoolean());
-        if (randomBoolean()) {
-            builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), randomBoolean());
-        }
         // Chosen for every node so that the tests cover both ways of ordering the fetches of the offline warming.
         builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), randomBoolean());
         if (randomBoolean()) {
@@ -542,11 +546,6 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             );
         }
         builder.put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), randomBoolean());
-        // Sometimes explicitly set the setting to its default value, which doubles as a test for the setting being registered.
-        if (randomBoolean()) {
-            var cacheBoostPreference = StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING;
-            builder.put(cacheBoostPreference.getKey(), cacheBoostPreference.getDefault(Settings.EMPTY));
-        }
         builder.put(recoveryThrottlingSettings);
         return builder;
     }
@@ -1272,12 +1271,20 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     }
 
     protected static IndexShard findIndexShard(Index index, int shardId, String nodeName) {
+        return findShard(index, shardId, nodeName, ShardRouting.Role.INDEX_ONLY);
+    }
+
+    protected static IndexShard findSearchShard(Index index, int shardId, String nodeName) {
+        return findShard(index, shardId, nodeName, ShardRouting.Role.SEARCH_ONLY);
+    }
+
+    private static IndexShard findShard(Index index, int shardId, String nodeName, ShardRouting.Role expectedRole) {
         IndicesService indicesService = internalCluster().getInstance(IndicesService.class, nodeName);
         IndexService indexService = indicesService.indexService(index);
         if (indexService != null) {
             IndexShard shard = indexService.getShardOrNull(shardId);
             if (shard != null) {
-                assertThat("Unexpected shard role", shard.routingEntry().role(), equalTo(ShardRouting.Role.INDEX_ONLY));
+                assertThat("Unexpected shard role", shard.routingEntry().role(), equalTo(expectedRole));
                 return shard;
             }
         }
@@ -1470,6 +1477,12 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
 
     protected static long getTotalLongCounterValue(String name, TestTelemetryPlugin telemetryPlugin) {
         return telemetryPlugin.getLongCounterMeasurement(name).stream().mapToLong(Measurement::getLong).sum();
+    }
+
+    protected static Measurement getSingleLongCounterMeasurement(String name, TestTelemetryPlugin telemetryPlugin) {
+        final List<Measurement> measurements = telemetryPlugin.getLongCounterMeasurement(name);
+        assertThat("Metric [" + name + "] should be recorded once", measurements, hasSize(1));
+        return measurements.getFirst();
     }
 
     protected static long getTotalLongUpDownCounterValue(String name, TestTelemetryPlugin telemetryPlugin) {

@@ -31,6 +31,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -289,20 +291,28 @@ public class Enrich extends UnaryPlan
         if (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR) {
             failures.add(fail(this, remoteEnrichBlockedBy(plan)));
         }
-        for (LogicalPlan child : plan.children()) {
+        // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
+        // join itself blocks this ENRICH when it runs on the coordinator, as it does when its left side reads a remote cluster.
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
             checkForRemoteEnrichBlockers(child, failures);
         }
     }
 
-    public static String remoteEnrichAfterEqlError(LogicalPlan plan) {
+    /**
+     * The error for a remote ENRICH whose rows come from a source that always runs on the coordinator - an EQL source or a
+     * dataset / EXTERNAL source - or {@code null} if no such source feeds it. Such an ENRICH is rejected wherever its policy
+     * lives, so the analyzer reports this error in place of a policy resolution failure. The policy resolution can fail just
+     * because the source does not register the local cluster, e.g. when only an IN subquery over a remote index registers one.
+     */
+    public static String remoteEnrichAfterCoordinatorSourceError(LogicalPlan plan) {
         if (plan instanceof AbstractInSubqueryJoin subqueryJoin) {
-            return remoteEnrichAfterEqlError(subqueryJoin.left());
+            return remoteEnrichAfterCoordinatorSourceError(subqueryJoin.left());
         }
-        if (plan instanceof EqlRelation) {
+        if (plan instanceof EqlRelation || plan instanceof ExternalRelation) {
             return remoteEnrichBlockedBy(plan);
         }
         for (LogicalPlan child : plan.children()) {
-            String error = remoteEnrichAfterEqlError(child);
+            String error = remoteEnrichAfterCoordinatorSourceError(child);
             if (error != null) {
                 return error;
             }
@@ -318,6 +328,8 @@ public class Enrich extends UnaryPlan
             reason = "; federated data sources execute entirely on the coordinating node and are incompatible with remote ENRICH";
         } else if (blocker instanceof EqlRelation) {
             reason = "; the EQL source command returns its events to the coordinating node and is incompatible with remote ENRICH";
+        } else if (blocker instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
+            reason = "; this JOIN on a subquery runs on the coordinating cluster; move ENRICH before the join or use [_coordinator:]";
         }
         return "ENRICH with remote policy can't be executed after [" + blocker.source().text() + "]" + blocker.source().source() + reason;
     }

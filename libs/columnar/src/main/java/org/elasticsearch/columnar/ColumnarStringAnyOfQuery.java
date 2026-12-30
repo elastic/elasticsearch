@@ -25,7 +25,9 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnSource;
 
@@ -46,7 +48,12 @@ import java.util.TreeSet;
  * {@code PLAIN} column. Non-source values are read one document at a time: a single-valued field's
  * blob is the value itself, and otherwise the slots are decoded from the binary payload.
  */
-public final class ColumnarStringAnyOfQuery extends Query {
+public final class ColumnarStringAnyOfQuery extends Query implements Accountable {
+
+    /** A {@code TreeMap.Entry}: key, value, left, right, parent and the colour flag. */
+    private static final long TREE_ENTRY_BYTES = RamUsageEstimator.alignObjectSize(
+        RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + 5L * RamUsageEstimator.NUM_BYTES_OBJECT_REF + 1
+    );
 
     private final String field;
     private final NavigableSet<BytesRef> terms;
@@ -54,6 +61,7 @@ public final class ColumnarStringAnyOfQuery extends Query {
     private final Set<BytesRef> membership;
     private final boolean singleValued;
     private final ScanBudget budget;
+    private final long ramBytesUsed;
 
     /**
      * The terms in any order, sorted here. Taking a {@link Collection} rather than an ordered type is what
@@ -69,6 +77,26 @@ public final class ColumnarStringAnyOfQuery extends Query {
         this.membership = Set.copyOf(this.terms);
         this.singleValued = singleValued;
         this.budget = Objects.requireNonNull(budget);
+        this.ramBytesUsed = estimateRamBytesUsed();
+    }
+
+    /** Held for the life of the query: two sets over the same terms, each term copied once. */
+    private long estimateRamBytesUsed() {
+        long bytes = RamUsageEstimator.shallowSizeOfInstance(ColumnarStringAnyOfQuery.class) + RamUsageEstimator.sizeOf(field);
+        bytes += RamUsageEstimator.shallowSizeOfInstance(TreeSet.class);
+        for (final BytesRef term : terms) {
+            bytes += RamUsageEstimator.shallowSizeOfInstance(BytesRef.class) + RamUsageEstimator.sizeOf(term.bytes);
+            bytes += TREE_ENTRY_BYTES;
+        }
+        final long membershipSlots = (long) membership.size() * 2;
+        return bytes + RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + membershipSlots * RamUsageEstimator.NUM_BYTES_OBJECT_REF
+        );
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        return ramBytesUsed;
     }
 
     @Override

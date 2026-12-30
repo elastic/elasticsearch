@@ -77,8 +77,11 @@ public class GeoPointFieldBlockLoaderTests extends BlockLoaderTestCase {
             return exactValuesFromSource(values, nullValue, false);
         }
 
-        // synthetic source and doc_values are present
+        // synthetic source and doc_values are present. Strict columnar keeps the order of the source array.
         if (hasDocValues(fieldMapping, true)) {
+            if (params.indexMode().isStrictColumnar()) {
+                return quantizedValuesInSourceOrder(values, nullValue);
+            }
             return bytesRefWkbValues(values, nullValue, false);
         }
 
@@ -118,6 +121,23 @@ public class GeoPointFieldBlockLoaderTests extends BlockLoaderTestCase {
             .map(v -> convert(v, nullValue, needsMultifieldAdjustment))
             .filter(Objects::nonNull)
             .sorted(Comparator.comparingLong(GeoPoint::getEncoded))
+            .map(p -> toWKB(normalize(p)))
+            .toList();
+        return maybeFoldList(resultList);
+    }
+
+    /**
+     * Like {@link #bytesRefWkbValues}, but in the order of the source array, as synthetic source returns it in strict columnar modes.
+     */
+    @SuppressWarnings("unchecked")
+    private Object quantizedValuesInSourceOrder(Object values, GeoPoint nullValue) {
+        if (values instanceof List<?> == false) {
+            return toWKB(normalize(convert(values, nullValue, false)));
+        }
+
+        var resultList = ((List<Object>) values).stream()
+            .map(v -> convert(v, nullValue, false))
+            .filter(Objects::nonNull)
             .map(p -> toWKB(normalize(p)))
             .toList();
         return maybeFoldList(resultList);

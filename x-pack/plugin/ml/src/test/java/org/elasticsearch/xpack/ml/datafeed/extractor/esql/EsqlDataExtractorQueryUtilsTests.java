@@ -30,6 +30,10 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
         );
     }
 
+    public void testWindowQueryAppendsLimitWithoutSort() {
+        assertThat(EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x"), equalTo("FROM x\n| LIMIT 10000"));
+    }
+
     public void testOrderedQueryShouldAlwaysAppendTimeSortThenCap() {
         for (String query : new String[] {
             "FROM logs-* | KEEP @timestamp, bytes",

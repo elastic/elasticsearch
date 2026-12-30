@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -19,6 +18,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.List;
@@ -118,7 +118,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getViews(), arrayContaining("v"));
         assertThat(
             context.getRollupCounters().orElseThrow(),
-            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY))
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY, 0))
         );
     }
 
@@ -139,7 +139,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertFalse(context.isSuccess());
         assertThat(
             context.getRollupCounters().orElseThrow(),
-            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 90, 8, SearchLoadMetrics.EMPTY))
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 90, 8, SearchLoadMetrics.EMPTY, 0))
         );
     }
 
@@ -155,6 +155,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
             cpuNanos,
             8,
             SearchLoadMetrics.EMPTY,
+            0,
             List.of(),
             List.of(),
             Map.of(),

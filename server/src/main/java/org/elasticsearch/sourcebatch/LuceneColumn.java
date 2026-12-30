@@ -17,13 +17,16 @@ import org.apache.lucene.util.FixedBitSet;
 import java.util.List;
 
 /**
- * A {@link SliceableColumn} that can also produce Lucene fields for both the columnar
+ * A column that carries its own window over backing data and can produce Lucene fields for both the columnar
  * ({@code IndexWriter.addBatch}) and row-oriented ({@code IndexWriter.addDocument}) indexing paths.
  */
-public interface LuceneColumn extends SliceableColumn {
+public interface LuceneColumn {
 
-    @Override
-    LuceneColumn slice(int from, int count);
+    /**
+     * Returns a {@link Slicer} that cuts consecutive windows off this column, front to back. The windows share this column's backing
+     * data, no copying occurs. The engine uses this to index a batch as several sub-batches.
+     */
+    Slicer<? extends LuceneColumn> slicer();
 
     /**
      * Returns a copy of this column that emits only documents whose bit is set in {@code filter}.
@@ -71,6 +74,15 @@ public interface LuceneColumn extends SliceableColumn {
      * Lucene field(s) for that row via {@link RowFieldCursor#appendCurrentFields}.
      */
     RowFieldCursor rowFieldCursor();
+
+    /**
+     * Like {@link #rowFieldCursor()}, but each field that it emits stays valid after the cursor moves on, so that a caller can keep the
+     * fields of several rows at once, as the children of one nested block. The default is for a column whose cursor already emits a new
+     * field per value; a column that reuses one mutable field per cursor overrides it.
+     */
+    default RowFieldCursor independentRowFieldCursor() {
+        return rowFieldCursor();
+    }
 
     /**
      * A forward-only cursor over one column's fields for the row/soft-update indexing path.

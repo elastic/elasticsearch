@@ -14,9 +14,9 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 
 import java.util.LinkedHashMap;
@@ -50,7 +50,7 @@ public final class ColumnStatsAccumulator {
      * Builds an accumulator covering the page-block positions {@code 0..projectedAttrs.length}.
      * State for each index is sized for the corresponding attribute's data type.
      */
-    public static ColumnStatsAccumulator forProjectedAttributes(Attribute[] projectedAttrs) {
+    public static ColumnStatsAccumulator forProjectedAttributes(DatasetField[] projectedAttrs) {
         if (projectedAttrs == null || projectedAttrs.length == 0) {
             return new ColumnStatsAccumulator(new ColumnState[0], new String[0]);
         }
@@ -73,11 +73,11 @@ public final class ColumnStatsAccumulator {
      * a Block via {@link #acceptBlockAt(int, Block)} and feeding a single value via {@link #acceptValueAt}
      * update the same per-column state, so a mixed call sequence is well-defined.
      */
-    public static ColumnStatsAccumulator forSchema(List<Attribute> fileSchema) {
+    public static ColumnStatsAccumulator forSchema(List<DatasetField> fileSchema) {
         if (fileSchema == null || fileSchema.isEmpty()) {
             return new ColumnStatsAccumulator(new ColumnState[0], new String[0]);
         }
-        return forProjectedAttributes(fileSchema.toArray(new Attribute[0]));
+        return forProjectedAttributes(fileSchema.toArray(new DatasetField[0]));
     }
 
     private ColumnStatsAccumulator(ColumnState[] states, String[] columnNames) {

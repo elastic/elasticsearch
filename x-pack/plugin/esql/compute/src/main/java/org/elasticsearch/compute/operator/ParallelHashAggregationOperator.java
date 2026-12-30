@@ -273,10 +273,23 @@ public final class ParallelHashAggregationOperator implements Operator {
                 // a received partition is being written out; the driver waits on it through admitReceived's blocked result
                 return false;
             }
-            if (partitions.writesBacklogged() && in.size() >= inputCapacity) {
-                // the workers are parked on a backlogged write and the input is full: wait for either to move
-                blocked = anyOf(in.waitForWriting(), partitions.nextWriteDone(), "waiting for a spilled generation's write");
-                return false;
+            if (in.size() >= inputCapacity) {
+                if (partitions.writesBacklogged()) {
+                    // the workers are parked on a backlogged write and the input is full: wait for either to move
+                    blocked = anyOf(in.waitForWriting(), partitions.nextWriteDone(), "waiting for a spilled generation's write");
+                    return false;
+                }
+                // the workers are behind the source: what waits for them stays the count the budget was sized for, where
+                // a registry that has not spilled queues on. A task that finds its worker locked gives up, and the one
+                // holding the lock looks at the input again once it lets go, so the page that filled it is not stranded
+                for (Worker worker : workers) {
+                    scheduleWorker(worker);
+                }
+                IsBlockedResult full = in.waitForWriting();
+                if (full.listener().isDone() == false) {
+                    blocked = full;
+                    return false;
+                }
             }
         }
         return true;
@@ -629,6 +642,11 @@ public final class ParallelHashAggregationOperator implements Operator {
                     continue;
                 }
                 if (in.noMoreInputs() == false) {
+                    // the driver of a spilling registry waits on a full input rather than adding to it: a page it added
+                    // while this thread was on its way out must not be left to a task that found the worker locked
+                    if (partitions.spilling() && in.size() > 0) {
+                        continue;
+                    }
                     return;
                 }
             }

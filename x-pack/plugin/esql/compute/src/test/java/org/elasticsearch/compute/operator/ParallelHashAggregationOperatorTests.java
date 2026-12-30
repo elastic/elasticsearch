@@ -727,6 +727,39 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * Once the registry spills, the pages waiting for the workers stay the count the budget was sized for: a source
+     * that makes pages faster than the workers take them waits for room, where a registry that has not spilled queues
+     * on. One worker serializes its generations on its own thread here, close to the floor and over an input of nine
+     * budgets, while the driver makes the next pages: without the wait the queue outgrew the breaker in one run of ten.
+     */
+    public void testASourceAheadOfTheWorkersWaitsOnceSpilling() {
+        int rowsPerPage = 64;
+        long pageBytes = rowsPerPage * 4 * 124;
+        long threshold = HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD;
+        long floor = pageBytes;
+        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes, threshold) == false) {
+            floor += pageBytes;
+        }
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            var config = new HashAggregationOperator.ParallelConfig(
+                four.executor("four"),
+                4,
+                ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                1024,
+                threshold
+            );
+            long budget = floor + floor / 16;
+            assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, 400 * rowsPerPage, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * Under its floor the aggregation still spills, and where it cannot go on the query fails as any query the breaker
      * refuses does: with the breaker's exception, not with a writer's or a reader's word about an earlier failure, and
      * with nothing left in the breaker or in the store. Budgets of a few pages against 12mb of keys, whose generations'
@@ -1072,9 +1105,19 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         int rowsPerPage,
         int rows
     ) {
+        assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, rows, codecExecutor());
+    }
+
+    private void assertWideKeysSpillWithinTheBreaker(
+        long budget,
+        HashAggregationOperator.ParallelConfig config,
+        int rowsPerPage,
+        int rows,
+        Executor codec
+    ) {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
         BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
-        DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, newStore(), codecExecutor());
+        DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, newStore(), codec);
         int keyColumns = 4;
         HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, keyColumns);
         List<Page> results = new ArrayList<>();

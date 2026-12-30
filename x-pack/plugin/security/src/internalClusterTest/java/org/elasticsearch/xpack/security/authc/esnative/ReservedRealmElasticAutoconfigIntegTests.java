@@ -48,6 +48,16 @@ public class ReservedRealmElasticAutoconfigIntegTests extends SecuritySingleNode
         return settingsBuilder.build();
     }
 
+    /**
+     * These tests set a cluster-wide read-only block, which can leave a security migration persistent task behind in cluster state
+     * if the task completes while the block is in place. A leftover task prevents migrations from being submitted for the security
+     * index created by the next test. Restarting the node reassigns the leftover task, which lets it complete and be removed.
+     */
+    @Override
+    protected boolean resetNodeAfterTest() {
+        return true;
+    }
+
     @Override
     protected boolean addMockHttpTransport() {
         return false; // enable HTTP

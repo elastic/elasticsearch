@@ -937,26 +937,21 @@ public class TopNOperator implements Operator, Accountable {
 
         private void admit(RowFiller rowFiller, int position, SpillableTopNRow row) {
             rowFiller.writeValues(position, row);
-            if (lane.ready() && lane.appendsBlocked().listener().isDone() && spillValues(row)) {
+            if (lane.ready() && lane.appendsBlocked().listener().isDone()) {
+                spillValues(row);
                 return;
             }
             residentRows++;
         }
 
         /**
-         * Hands the row's values to the lane; false, with the row untouched, when the root view refuses to hold them in
-         * flight.
+         * Hands the row's values to the lane.
          */
-        private boolean spillValues(SpillableTopNRow row) {
-            try {
-                lane.append(row, row.values);
-            } catch (CircuitBreakingException e) {
-                return false;
-            }
+        private void spillValues(SpillableTopNRow row) {
+            lane.append(row, row.values);
             liveValueBytes += row.valueLength;
             rowsSpilled++;
             spilledRows++;
-            return true;
         }
 
         private void evicted(TopNRow row) {
@@ -972,8 +967,8 @@ public class TopNOperator implements Operator, Accountable {
         /**
          * Sends the values of the rows that are resident after the switch to the lane; the heap is walked only while it
          * holds some. A plain row is replaced in its slot by a row that can point into a segment, which takes a few
-         * bytes more; the walk stops at a row the breaker refuses those to, or the root view its values, and the rows
-         * from there on stay resident for the next page.
+         * bytes more. Neither those nor the values on their way are checked against the breaker's limit, so the walk
+         * frees what the heap's values hold whatever room is left, which after a trip is none.
          */
         private void spillResident() {
             if (residentRows == 0) {
@@ -988,16 +983,10 @@ public class TopNOperator implements Operator, Accountable {
                     }
                     spillable = already;
                 } else {
-                    try {
-                        spillable = new SpillableTopNRow(row);
-                    } catch (CircuitBreakingException e) {
-                        return;
-                    }
+                    spillable = new SpillableTopNRow(row);
                     inputQueue.replaceSlot(i, spillable);
                 }
-                if (spillValues(spillable) == false) {
-                    return;
-                }
+                spillValues(spillable);
                 residentRows--;
             }
             assert residentRows == 0 : residentRows;

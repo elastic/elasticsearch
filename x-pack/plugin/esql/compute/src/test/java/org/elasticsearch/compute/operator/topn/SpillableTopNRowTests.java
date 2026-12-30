@@ -81,19 +81,17 @@ public class SpillableTopNRowTests extends ESTestCase {
     }
 
     /**
-     * The breaker refuses the pointer's bytes: nothing was taken, and the resident row is whole and still the one to close.
+     * A resident row is taken over on its way out of memory, so the pointer's bytes pass a breaker that has no room
+     * for them: a refusal would keep the row's values, far more, where they are.
      */
-    public void testARefusedTakeOverLeavesTheResidentRow() {
+    public void testATakeOverIsNotRefused() {
         long residentBytes = new TopNRow(NoopCircuitBreaker.INSTANCE, 16, 64).ramBytesUsed();
-        CircuitBreaker breaker = new LimitedBreaker(
-            CircuitBreaker.REQUEST,
-            ByteSizeValue.ofBytes(residentBytes + SpillableTopNRow.EXTRA_SHALLOW_SIZE - 1)
-        );
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofBytes(residentBytes));
         TopNRow resident = new TopNRow(breaker, 16, 64);
         assertThat(breaker.getUsed(), equalTo(residentBytes));
-        expectThrows(CircuitBreakingException.class, () -> new SpillableTopNRow(resident));
-        assertThat(breaker.getUsed(), equalTo(residentBytes));
-        resident.close();
+        SpillableTopNRow row = new SpillableTopNRow(resident);
+        assertThat(breaker.getUsed(), equalTo(residentBytes + SpillableTopNRow.EXTRA_SHALLOW_SIZE));
+        row.close();
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 

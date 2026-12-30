@@ -11,7 +11,6 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -334,11 +333,13 @@ final class TopNValueStore implements Releasable {
         /**
          * Queues the row's values, held in {@code source}, whose charge moves to the query's root view here and goes
          * back from the codec's thread once the bytes are in the stream; the builder's accounting ends now, its array
-         * living on until then. The row's segment and length are set now, its offset once the codec reports it, before
-         * the append counts as done, and the row holds no builder from here on; a row evicted and appended again
-         * meanwhile keeps the later append's pointer, the earlier completion landing on nothing. The driver holds an
-         * action while appends are in flight, so that it never completes with a record still on the codec's thread.
-         * Fails, with the row untouched, when the root view refuses the charge or the driver has finished.
+         * living on until then. The charge moves without a limit check, the builder's going first: the bytes are the
+         * same ones, and a check would refuse them to an operator that hands its values over because the breaker has
+         * just tripped, which could then free nothing. The row's segment and length are set now, its offset once the
+         * codec reports it, before the append counts as done, and the row holds no builder from here on; a row evicted
+         * and appended again meanwhile keeps the later append's pointer, the earlier completion landing on nothing. The
+         * driver holds an action while appends are in flight, so that it never completes with a record still on the
+         * codec's thread. Fails, with the row untouched, when the driver has finished.
          */
         void append(SpillableTopNRow row, BreakingBytesRefBuilder source) {
             assert writer != null : "lane is not ready";
@@ -352,14 +353,6 @@ final class TopNValueStore implements Releasable {
                     // refused once the driver finished: nothing below has happened yet
                     driverContext.addAsyncAction();
                 }
-                try {
-                    scope.rootView().addEstimateBytesAndMaybeBreak(charge, "top-n value in flight");
-                } catch (CircuitBreakingException e) {
-                    if (bytesInFlight == 0) {
-                        driverContext.removeAsyncAction();
-                    }
-                    throw e;
-                }
                 bytesInFlight += length;
                 generation = ++row.appendGeneration;
             }
@@ -367,6 +360,7 @@ final class TopNValueStore implements Releasable {
                 queuedBytes += length;
             }
             source.close();
+            scope.rootView().addWithoutBreaking(charge);
             row.values = null;
             row.valueSegment = segment.id;
             row.valueOffset = -1;

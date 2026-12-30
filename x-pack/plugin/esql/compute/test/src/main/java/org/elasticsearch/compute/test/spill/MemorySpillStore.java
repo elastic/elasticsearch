@@ -487,37 +487,26 @@ public final class MemorySpillStore implements SpillStore {
                     outcome = Outcome.failure(new IllegalStateException("chunk appended without a live reference"));
                 } else {
                     ReleasableBytesReference mine = chunk.retain();
-                    boolean charged = false;
-                    try {
-                        scope.breaker.addEstimateBytesAndMaybeBreak(length, "memory spill append");
-                        charged = true;
-                    } catch (CircuitBreakingException e) {
+                    // the mark of a reference held, so that one never released shows up; without a limit check, as the
+                    // chunk is its writer's memory already and a backend takes no more of the breaker to write it out
+                    scope.breaker.addWithoutBreaking(length);
+                    outstanding = true;
+                    beforeCallback = () -> {
                         mine.close();
-                        state = WriterState.FAILED;
-                        outcome = Outcome.failure(e);
-                    }
-                    if (charged) {
-                        outstanding = true;
-                        beforeCallback = () -> {
-                            mine.close();
-                            scope.breaker.addWithoutBreaking(-length);
-                            synchronized (this) {
-                                outstanding = false;
-                            }
-                        };
-                        long inUse = bytesInUse.get();
-                        if (inUse + length > limitBytes) {
-                            state = WriterState.FAILED;
-                            outcome = Outcome.failure(new SpillLimitExceededException(limitSetting, limitBytes, inUse, length));
-                        } else {
-                            buffer.write(BytesReference.toBytes(chunk), 0, length);
-                            appended += length;
-                            scope.addBytes(length);
-                            outcome = Outcome.success(null);
+                        scope.breaker.addWithoutBreaking(-length);
+                        synchronized (this) {
+                            outstanding = false;
                         }
+                    };
+                    long inUse = bytesInUse.get();
+                    if (inUse + length > limitBytes) {
+                        state = WriterState.FAILED;
+                        outcome = Outcome.failure(new SpillLimitExceededException(limitSetting, limitBytes, inUse, length));
                     } else {
-                        outcome = Outcome.failure(new IllegalStateException("unreachable"));
-                        assert false : "charged must be true or the breaker threw";
+                        buffer.write(BytesReference.toBytes(chunk), 0, length);
+                        appended += length;
+                        scope.addBytes(length);
+                        outcome = Outcome.success(null);
                     }
                 }
             }

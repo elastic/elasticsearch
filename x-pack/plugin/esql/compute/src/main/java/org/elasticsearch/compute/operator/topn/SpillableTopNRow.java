@@ -52,12 +52,14 @@ final class SpillableTopNRow extends TopNRow {
     }
 
     /**
-     * Replaces {@code resident} in its heap, see {@link TopNRow#TopNRow(TopNRow)}. When the breaker refuses the few
-     * bytes more, nothing was taken and {@code resident} stays as it is.
+     * Replaces {@code resident} in its heap, see {@link TopNRow#TopNRow(TopNRow)}. The few bytes more are charged
+     * without a limit check: the row is taken over for its values to leave for a segment, which gives back far more,
+     * and a breaker that has just tripped would refuse them and with them the way out.
      */
     SpillableTopNRow(TopNRow resident) {
         super(resident);
-        chargeExtra();
+        breaker.addWithoutBreaking(EXTRA_SHALLOW_SIZE);
+        extraCharged = true;
     }
 
     private void chargeExtra() {

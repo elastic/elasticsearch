@@ -14,10 +14,12 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -734,6 +736,71 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
     }
 
     // ---- the runs
+
+    /**
+     * Rows of one width fill the node, so the row that trips finds less room than the values of any row take: the
+     * heap's values can leave only if their bytes are moved, not charged a second time on the way. The driver allocates
+     * as the planner's does for a Top-N, through a local breaker over the query's, here with no reserve of its own so
+     * that what is free at the trip is known to be under one row's values.
+     */
+    public void testABreakerTripSwitchesAnArmedRunOfRowsOfOneWidth() throws Exception {
+        int rows = 2_200;
+        long[] keys = new long[rows];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = i;
+        }
+        BytesRef[] values = randomValues(rows, 4 * 1024, 4 * 1024);
+        List<Page> expected = runResident(keys, values, rows, true, 50, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            // the run is armed past 5.5 MB, half the budget, and the policy does not switch before 11 MB less a page;
+            // the node is full at 8.1 MB, with some 1,600 of the rows and the run's writer
+            BlockFactory node = blockFactory(ByteSizeValue.ofKb(8 * 1024 + 100));
+            QueryScope scope = QueryScope.create(
+                "rows-of-one-width",
+                node,
+                ByteSizeValue.ofMb(11).getBytes(),
+                0,
+                store,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                ignored -> {}
+            );
+            QueryScope.Lease lease = scope.tryAcquire();
+            LocalCircuitBreaker.SizeSettings noReserve = new LocalCircuitBreaker.SizeSettings(0, 0);
+            LocalCircuitBreaker local = new LocalCircuitBreaker(node.breaker(), 0, 0);
+            try {
+                DriverContext ctx = new DriverContext(node.bigArrays(), node.newChildFactory(local), noReserve, "top-n", scope);
+                TopNOperator op = factory(rows, true, 50, null).get(ctx);
+                // the input is built apart from the node breaker, which is to account the operator's own state alone
+                List<Page> input = input(blockFactory(), keys, values, 50);
+                List<Page> actual = new TestDriverRunner().builder(ctx).input(input).run(op);
+                try {
+                    assertThat("a row tripped the breaker", node.breaker().getTrippedCount(), equalTo(1L));
+                    assertThat("every row went to the lane", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo((long) rows));
+                    assertRows(expected, actual);
+                } finally {
+                    Releasables.close(actual);
+                }
+            } finally {
+                local.close();
+                PlainActionFuture<Void> closed = new PlainActionFuture<>();
+                scope.addCloseListener(closed);
+                lease.close();
+                closed.get(30, TimeUnit.SECONDS);
+            }
+        } finally {
+            Releasables.close(expected);
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
 
     /**
      * As {@link #runAndCompare(long[], BytesRef[], int, boolean, int, TopNOperator.ParallelWorkerConfig, Matcher)}, for

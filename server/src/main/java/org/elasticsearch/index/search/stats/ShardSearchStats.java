@@ -148,7 +148,7 @@ public final class ShardSearchStats implements SearchOperationListener {
         long nowInNanos = System.nanoTime();
         // the CPU time of the phase is not measured, so it counts as all of it
         if (chargedByPool == false) {
-            totalStats.addSearchLoad(tookInNanos, tookInNanos, nowInNanos);
+            accumulateSearchLoad(tookInNanos, tookInNanos, nowInNanos);
         }
         forEachGroup(searchContext, statsHolder -> statsHolder.addSearchLoad(tookInNanos, tookInNanos, nowInNanos));
     }
@@ -233,11 +233,8 @@ public final class ShardSearchStats implements SearchOperationListener {
      */
     public TaskLoadAttribution.Target windowTarget(int window) {
         return (nanos, cpuNanos, finishNanos) -> {
-            totalStats.addSearchLoad(nanos, cpuNanos, finishNanos);
-            Windows windows = this.windows;
-            if (windows != null) {
-                windows.addToWindow(window, nanos, cpuNanos, finishNanos);
-            }
+            totalStats.searchLoadNanos.add(nanos);
+            windows.addToWindow(window, nanos, cpuNanos, finishNanos);
         };
     }
 
@@ -389,9 +386,11 @@ public final class ShardSearchStats implements SearchOperationListener {
      * @param windowWeights what the search read from each window, indexed by window, or {@code null} if unknown
      */
     public void accumulateSearchLoad(long tookInNanos, long cpuInNanos, long nowInNanos, @Nullable long[] windowWeights) {
-        totalStats.addSearchLoad(tookInNanos, cpuInNanos, nowInNanos);
         Windows windows = this.windows;
-        if (windows != null) {
+        if (windows == null) {
+            totalStats.addSearchLoad(tookInNanos, cpuInNanos, nowInNanos);
+        } else {
+            totalStats.searchLoadNanos.add(tookInNanos);
             windows.addSearchLoad(tookInNanos, cpuInNanos, nowInNanos, windowWeights);
         }
     }
@@ -476,14 +475,11 @@ public final class ShardSearchStats implements SearchOperationListener {
         private final ExponentiallyWeightedMovingRate[] cpu;
         private final ExponentiallyWeightedMovingRate[] waiting;
         /**
-         * {@code null} until a search reads the shard: until then, its load goes to the totals only.
+         * {@code null} until a search reads the shard.
          */
         @Nullable
         private volatile SegmentWindows segmentWindows;
 
-        /**
-         * @param startNanos the start of the totals' rates, so the rates of the windows are comparable with them
-         */
         Windows(SearchLoadWindows loadWindows, double lambdaInInverseNanos, long startNanos) {
             this.loadWindows = loadWindows;
             int count = loadWindows.count();
@@ -565,13 +561,15 @@ public final class ShardSearchStats implements SearchOperationListener {
         }
 
         /**
-         * Splits {@code nanos} by {@code weights}, or else by the bytes of the segments in each window.
+         * Splits {@code nanos} by {@code weights}, or else by the bytes of the segments in each window, or gives it to window 0 if
+         * neither says where it went.
          */
         private void split(@Nullable long[] weights, long nanos, long cpuNanos, Share consumer) {
             SegmentWindows noted = segmentWindows;
             long[] by = hasWeight(weights) || noted == null ? weights : noted.bytes;
             if (hasWeight(by) == false) {
-                // nothing says where the load went: it stays in the totals
+                // nothing says where the load went
+                consumer.accept(0, nanos, cpuNanos);
                 return;
             }
             ShardSearchStats.split(by.length, i -> by[i], nanos, cpuNanos, consumer);
@@ -638,6 +636,17 @@ public final class ShardSearchStats implements SearchOperationListener {
         }
 
         SearchStats.Stats stats(long now, List<SearchStats.WindowStats> windows) {
+            double load = recentSearchLoad.getRate(now);
+            double cpu = recentSearchCpu.getRate(now);
+            if (windows.isEmpty() == false) {
+                // the load of a shard with windows is the load of its windows
+                load = 0.0;
+                cpu = 0.0;
+                for (SearchStats.WindowStats window : windows) {
+                    load += window.recentSearchLoad();
+                    cpu += window.recentSearchCpu();
+                }
+            }
             return new SearchStats.Stats(
                 queryMetric.count(),
                 TimeUnit.NANOSECONDS.toMillis(queryMetric.sum()),
@@ -653,9 +662,9 @@ public final class ShardSearchStats implements SearchOperationListener {
                 suggestMetric.count(),
                 TimeUnit.NANOSECONDS.toMillis(suggestMetric.sum()),
                 suggestCurrent.count(),
-                recentSearchLoad.getRate(now),
+                load,
                 recentSearchWaiting.getRate(now),
-                recentSearchCpu.getRate(now),
+                cpu,
                 0.0,
                 0.0,
                 0.0,

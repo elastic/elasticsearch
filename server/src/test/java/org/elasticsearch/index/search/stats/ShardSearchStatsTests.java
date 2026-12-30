@@ -61,7 +61,8 @@ public class ShardSearchStatsTests extends ESTestCase {
     }
 
     /**
-     * What a search says it read from each window splits its load even before any segment is noted.
+     * What a search says it read from each window splits its load even before any segment is noted. Load with nothing to split by
+     * goes to window 0.
      */
     public void testWhatASearchReadSplitsItsLoadWithoutNotedSegments() {
         ShardSearchStats stats = withWindows(3, new AtomicInteger());
@@ -70,9 +71,9 @@ public class ShardSearchStatsTests extends ESTestCase {
         stats.accumulateSearchLoad(1_000_000, 0, now);
 
         List<SearchStats.WindowStats> windows = stats.stats().getTotal().getWindows();
-        // the second charge has nothing to split by, so it stays in the totals
+        // the second charge has nothing to split by, so it goes to window 0
         assertThat(windows.get(2).recentSearchLoad(), closeTo(3 * windows.get(1).recentSearchLoad(), 1e-12));
-        assertThat(windows.get(0).recentSearchLoad(), equalTo(0.0));
+        assertThat(windows.get(0).recentSearchLoad(), greaterThan(0.0));
         assertThat(windows.get(1).recentSearchLoad(), greaterThan(0.0));
     }
 
@@ -109,9 +110,9 @@ public class ShardSearchStatsTests extends ESTestCase {
     }
 
     /**
-     * A reader without segments has no window to charge: its load goes to the totals only.
+     * Load that nothing places in a window, like that of a reader without segments, goes to window 0.
      */
-    public void testAReaderWithoutSegmentsChargesNoWindow() throws IOException {
+    public void testLoadNothingPlacesGoesToWindowZero() throws IOException {
         try (Directory dir = newDirectory()) {
             new IndexWriter(dir, new IndexWriterConfig()).close();
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
@@ -121,11 +122,12 @@ public class ShardSearchStatsTests extends ESTestCase {
                 stats.accumulateSearchLoad(1_000_000, 400_000, now);
 
                 SearchStats.Stats total = stats.stats().getTotal();
-                assertThat(total.getSearchLoadRate(), greaterThan(0.0));
-                for (SearchStats.WindowStats window : total.getWindows()) {
-                    assertThat(window.recentSearchLoad(), equalTo(0.0));
-                    assertThat(window.recentSearchCpu(), equalTo(0.0));
-                }
+                List<SearchStats.WindowStats> windows = total.getWindows();
+                assertThat(windows.get(0).recentSearchLoad(), greaterThan(0.0));
+                assertThat(windows.get(0).recentSearchLoad(), closeTo(total.getSearchLoadRate(), 1e-12));
+                assertThat(windows.get(0).recentSearchCpu(), closeTo(total.getSearchCpuRate(), 1e-12));
+                assertThat(windows.get(1).recentSearchLoad(), equalTo(0.0));
+                assertThat(windows.get(2).recentSearchLoad(), equalTo(0.0));
             }
         }
     }
@@ -298,16 +300,17 @@ public class ShardSearchStatsTests extends ESTestCase {
     }
 
     /**
-     * Before a search read the shard, its windows aren't known, so its load goes to the totals only.
+     * Before a search read the shard, its windows aren't known, so its load goes to window 0.
      */
-    public void testLoadBeforeAnySearchGoesToTheTotalsOnly() {
+    public void testLoadBeforeAnySearchGoesToWindowZero() {
         ShardSearchStats stats = withWindows(3, new AtomicInteger());
         stats.accumulateSearchLoad(1_000_000, 0, System.nanoTime());
         SearchStats.Stats total = stats.stats().getTotal();
+        List<SearchStats.WindowStats> windows = total.getWindows();
         assertThat(total.getSearchLoadRate(), greaterThan(0.0));
-        for (SearchStats.WindowStats window : total.getWindows()) {
-            assertThat(window, equalTo(new SearchStats.WindowStats(window.name(), 0, 0, 0)));
-        }
+        assertThat(windows.get(0).recentSearchLoad(), closeTo(total.getSearchLoadRate(), 1e-12));
+        assertThat(windows.get(1), equalTo(new SearchStats.WindowStats("1", 0, 0, 0)));
+        assertThat(windows.get(2), equalTo(new SearchStats.WindowStats("2", 0, 0, 0)));
     }
 
     /**

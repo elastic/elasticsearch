@@ -12,8 +12,9 @@ package org.elasticsearch.index.search.stats;
 import org.apache.lucene.index.LeafReaderContext;
 
 /**
- * Splits the search load of the shards of an index between a fixed set of windows by the segment a search reads. The shard stats
- * report the load, CPU and waiting of each window next to the totals.
+ * Splits the search load of the shards of an index between a fixed set of windows by the segment a search reads. The load and CPU
+ * of a shard are the sum of those of its windows, and its stats report the load, CPU and waiting of each. Load that nothing places
+ * in a window goes to window 0, so that should be the window of the newest data.
  */
 public interface SearchLoadWindows {
 

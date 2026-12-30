@@ -2004,6 +2004,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         AtomicReference<DataNodeRequest> capturedRequest = new AtomicReference<>();
         AtomicReference<String> capturedParentNodeId = new AtomicReference<>();
         AtomicReference<ExchangeService> coordExchangeRef = new AtomicReference<>();
+        // Stub the data action only to capture outgoing requests and close the mock exchange sink without running a real external reader.
         TransportInterceptor captureDataRequests = new TransportInterceptor() {
             @Override
             public <T extends TransportRequest> TransportRequestHandler<T> interceptHandler(
@@ -2078,7 +2079,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
                 coordinator,
                 handler,
                 threadPool,
-                new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn),
+                List.of(new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn)),
                 EsqlTestUtils.TEST_CFG,
                 "sess-sno-local"
             );
@@ -2093,7 +2094,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
                 coordinator,
                 handler,
                 threadPool,
-                new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn),
+                List.of(new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn)),
                 pragmaOffCfg,
                 "sess-sno-local-off"
             );
@@ -2107,13 +2108,117 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
                 coordinator,
                 handler,
                 threadPool,
-                new DataNodeComputeHandler.ExternalWorkerTarget(remoteWorker.getLocalNode(), remoteConn),
+                List.of(new DataNodeComputeHandler.ExternalWorkerTarget(remoteWorker.getLocalNode(), remoteConn)),
                 EsqlTestUtils.TEST_CFG,
                 "sess-sno-remote"
             );
             assertNotNull(capturedRequest.get());
             assertFalse(capturedRequest.get().singleNodeOptimizations());
             assertTrue(capturedRequest.get().runNodeLevelReduction());
+        } finally {
+            IOUtils.close(clusterService, coordinator, remoteWorker);
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * Verifies that when an {@code ExternalSplitWalk} hops from the coordinator-local worker to a remote
+     * worker after a pre-page failure, the local attempt gets {@code singleNodeOptimizations=true} and the
+     * remote retry gets a fresh request with {@code singleNodeOptimizations=false} and
+     * {@code runNodeLevelReduction=true}.
+     */
+    public void testExternalWalkHopFromLocalToRemoteClearsSingleNodeOpts() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        List<DataNodeRequest> capturedRequests = new ArrayList<>();
+        AtomicReference<ExchangeService> coordExchangeRef = new AtomicReference<>();
+        AtomicReference<MockTransportService> coordinatorRef = new AtomicReference<>();
+        // Stub the data action only to capture per-attempt requests and fail the local attempt before any page is emitted.
+        TransportInterceptor captureAndFailLocal = new TransportInterceptor() {
+            @Override
+            public <T extends TransportRequest> TransportRequestHandler<T> interceptHandler(
+                String action,
+                Executor executor,
+                boolean forceExecution,
+                TransportRequestHandler<T> actualHandler
+            ) {
+                if (ComputeService.DATA_ACTION_NAME.equals(action)) {
+                    return (req, ch, t) -> {
+                        DataNodeRequest dataReq = (DataNodeRequest) req;
+                        synchronized (capturedRequests) {
+                            capturedRequests.add(dataReq);
+                        }
+                        var disconnect = new ConnectTransportException(coordinatorRef.get().getLocalNode(), "simulated local disconnect");
+                        var sinkHandler = coordExchangeRef.get().getSinkHandlerIfOpen(dataReq.sessionId());
+                        if (sinkHandler != null) {
+                            sinkHandler.createExchangeSink(() -> {}).finish();
+                            coordExchangeRef.get().finishSinkHandler(dataReq.sessionId(), disconnect);
+                        }
+                        ch.sendResponse(disconnect);
+                    };
+                }
+                return actualHandler;
+            }
+        };
+        MockTransportService coordinator = startExternalTransport("coord-hop", threadPool, captureAndFailLocal);
+        coordinatorRef.set(coordinator);
+        MockTransportService remoteWorker = startExternalTransport("remote-hop", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, remoteWorker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), remoteWorker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            coordExchangeRef.set(coordExchange);
+            ExchangeService remoteExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            coordExchange.registerTransportHandler(coordinator);
+            remoteExchange.registerTransportHandler(remoteWorker);
+
+            Transport.Connection localConn = coordinator.getConnection(coordinator.getLocalNode());
+            Transport.Connection remoteConn = coordinator.getConnection(remoteWorker.getLocalNode());
+            remoteWorker.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> {
+                    synchronized (capturedRequests) {
+                        capturedRequests.add(req);
+                    }
+                    var sinkHandler = remoteExchange.getSinkHandlerIfOpen(req.sessionId());
+                    if (sinkHandler != null) {
+                        sinkHandler.createExchangeSink(() -> {}).finish();
+                        remoteExchange.finishSinkHandler(req.sessionId(), null);
+                    }
+                    ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
+                }
+            );
+
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory
+            );
+            runSingleAttemptExternalWalk(
+                coordinator,
+                computeService.dataNodeComputeHandler(),
+                threadPool,
+                List.of(
+                    new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn),
+                    new DataNodeComputeHandler.ExternalWorkerTarget(remoteWorker.getLocalNode(), remoteConn)
+                ),
+                EsqlTestUtils.TEST_CFG,
+                "sess-sno-hop"
+            );
+            synchronized (capturedRequests) {
+                assertEquals("capturedRequests=" + capturedRequests, 2, capturedRequests.size());
+                assertTrue(capturedRequests.get(0).singleNodeOptimizations());
+                assertFalse(capturedRequests.get(0).runNodeLevelReduction());
+                assertFalse(capturedRequests.get(1).singleNodeOptimizations());
+                assertTrue(capturedRequests.get(1).runNodeLevelReduction());
+            }
         } finally {
             IOUtils.close(clusterService, coordinator, remoteWorker);
             terminate(threadPool);
@@ -2197,7 +2302,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         MockTransportService coordinator,
         DataNodeComputeHandler handler,
         TestThreadPool threadPool,
-        DataNodeComputeHandler.ExternalWorkerTarget workerTarget,
+        List<DataNodeComputeHandler.ExternalWorkerTarget> workerRoute,
         Configuration cfg,
         String sessionId
     ) throws Exception {
@@ -2207,7 +2312,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         parentTask.addListener(localExchangeSource::finish);
         DataNodeComputeHandler.ExternalWalkSeed seed = new DataNodeComputeHandler.ExternalWalkSeed(
             List.of(testExternalSplit()),
-            List.of(workerTarget),
+            workerRoute,
             0,
             null
         );
@@ -2225,17 +2330,17 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             null
         );
         CountDownLatch walkDone = new CountDownLatch(1);
-        try {
-            try (
-                var computeListener = new ComputeListener(
-                    () -> {},
-                    ActionListener.wrap(ignored -> walkDone.countDown(), e -> walkDone.countDown()),
-                    ignored -> {}
-                )
-            ) {
+        AtomicReference<Exception> walkFailure = new AtomicReference<>();
+        // Match ExchangeSourceLinkKeepAlive in production so a finished attempt sink cannot close the source before a hop.
+        try (var keepAlive = exchangeSource.addEmptySink()) {
+            try (var computeListener = new ComputeListener(() -> {}, ActionListener.wrap(ignored -> walkDone.countDown(), e -> {
+                walkFailure.set(e);
+                walkDone.countDown();
+            }), ignored -> {})) {
                 handler.new ExternalSplitWalk(dispatch, 0, seed, parentTask, computeListener, new AtomicReference<>(), null).start();
             }
             assertTrue("external walk must complete", walkDone.await(10, TimeUnit.SECONDS));
+            assertNull("external walk must succeed", walkFailure.get());
         } finally {
             localExchangeSource.finish();
             coordinator.getTaskManager().unregister(parentTask);

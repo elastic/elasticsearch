@@ -1795,9 +1795,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 final AtomicBoolean sent;
                 final DataNodeRequest request;
                 try {
-                    final boolean sameNodeAsCoordinator = transportService.getLocalNode()
-                        .getId()
-                        .equals(worker.connection().getNode().getId());
+                    final boolean sameNodeAsCoordinator = worker.node().getId().equals(transportService.getLocalNode().getId());
                     request = externalRequest(
                         childSessionId,
                         queryId,

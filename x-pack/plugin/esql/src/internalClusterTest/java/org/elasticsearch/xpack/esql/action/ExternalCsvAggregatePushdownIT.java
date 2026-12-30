@@ -788,6 +788,20 @@ public class ExternalCsvAggregatePushdownIT extends AbstractExternalDataSourceIT
             }
             return received;
         };
+        BiFunction<EsqlQueryResponse.Profile, String, Long> finalRowsReceived = (profile, driverDescription) -> {
+            long rows = 0;
+            for (DriverProfile driver : profile.drivers()) {
+                if (driver.description().contains(driverDescription) == false) {
+                    continue;
+                }
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof HashAggregationOperator.Status status) {
+                        rows += status.rowsReceived();
+                    }
+                }
+            }
+            return rows;
+        };
 
         int dataNodeCount = 0;
         String dataNode = null;
@@ -797,6 +811,7 @@ public class ExternalCsvAggregatePushdownIT extends AbstractExternalDataSourceIT
             }
             dataNodeCount++;
         }
+        // Equal-sized files >= max(8, 2 * dataNodeCount) ensure weighted round-robin gives the coordinator local splits.
         int numFiles = Math.max(8, dataNodeCount * 2);
         int rowsPerFile = 1500;
         Path dir = createTempDir().resolve("single_node_part_csv");
@@ -816,84 +831,56 @@ public class ExternalCsvAggregatePushdownIT extends AbstractExternalDataSourceIT
         String dataset = registerDataset("csv_single_node_part", glob, Map.of());
         String query = "FROM " + dataset + " | STATS c = COUNT(*) BY long_key, int_key | LIMIT " + expected.size();
 
-        var localRequest = syncEsqlQueryRequest(query).profile(true);
-        localRequest.acceptedPragmaRisks(true);
-        localRequest.pragmas(
-            new QueryPragmas(
-                Settings.builder()
-                    .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), 512)
-                    .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 1)
-                    .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
-                    .put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1)
-                    .build()
-            )
-        );
+        var localRequest = singleNodeAggRequest(query, true);
         try (var resp = client(dataNode).execute(EsqlQueryAction.INSTANCE, localRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
             assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), greaterThan(0));
-            Map<List<Object>, Long> actual = new HashMap<>();
-            for (List<Object> row : getValuesList(resp)) {
-                assertNull(
-                    actual.put(
-                        List.of(((Number) row.get(1)).longValue(), ((Number) row.get(2)).intValue()),
-                        ((Number) row.get(0)).longValue()
-                    )
-                );
+            if (dataNodeCount > 1) {
+                assertThat(finalRowsReceived.apply(resp.profile(), "final"), greaterThan(0L));
             }
-            assertThat(actual, equalTo(expected));
+            assertCounts(resp, expected);
         }
 
-        var pragmaOffRequest = syncEsqlQueryRequest(query).profile(true);
-        pragmaOffRequest.acceptedPragmaRisks(true);
-        pragmaOffRequest.pragmas(
-            new QueryPragmas(
-                Settings.builder()
-                    .put(QueryPragmas.SINGLE_NODE_OPTIMIZATIONS.getKey(), false)
-                    .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), 512)
-                    .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 1)
-                    .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
-                    .put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1)
-                    .build()
-            )
-        );
+        var pragmaOffRequest = singleNodeAggRequest(query, false);
         try (var resp = client(dataNode).execute(EsqlQueryAction.INSTANCE, pragmaOffRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
             assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), equalTo(0));
-            Map<List<Object>, Long> actual = new HashMap<>();
-            for (List<Object> row : getValuesList(resp)) {
-                assertNull(
-                    actual.put(
-                        List.of(((Number) row.get(1)).longValue(), ((Number) row.get(2)).intValue()),
-                        ((Number) row.get(0)).longValue()
-                    )
-                );
-            }
-            assertThat(actual, equalTo(expected));
+            assertCounts(resp, expected);
         }
 
+        // Stop the temporary coordinating-only node so later tests in this SUITE-scoped cluster are unaffected.
         String coordOnlyNode = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
-        var remoteRequest = syncEsqlQueryRequest(query).profile(true);
-        remoteRequest.acceptedPragmaRisks(true);
-        remoteRequest.pragmas(
-            new QueryPragmas(
-                Settings.builder()
-                    .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), 512)
-                    .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 1)
-                    .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
-                    .put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1)
-                    .build()
-            )
-        );
-        try (var resp = client(coordOnlyNode).execute(EsqlQueryAction.INSTANCE, remoteRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
-            assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), equalTo(0));
-            Map<List<Object>, Long> actual = new HashMap<>();
-            for (List<Object> row : getValuesList(resp)) {
-                assertNull(
-                    actual.put(
-                        List.of(((Number) row.get(1)).longValue(), ((Number) row.get(2)).intValue()),
-                        ((Number) row.get(0)).longValue()
-                    )
-                );
+        try {
+            var remoteRequest = singleNodeAggRequest(query, true);
+            try (var resp = client(coordOnlyNode).execute(EsqlQueryAction.INSTANCE, remoteRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
+                assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), equalTo(0));
+                assertCounts(resp, expected);
             }
-            assertThat(actual, equalTo(expected));
+        } finally {
+            internalCluster().stopNode(coordOnlyNode);
         }
+    }
+
+    private static EsqlQueryRequest singleNodeAggRequest(String query, boolean singleNodeOptimizations) {
+        Settings.Builder pragmas = Settings.builder()
+            .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), 512)
+            .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 1)
+            .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
+            .put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1);
+        if (singleNodeOptimizations == false) {
+            pragmas.put(QueryPragmas.SINGLE_NODE_OPTIMIZATIONS.getKey(), false);
+        }
+        var request = syncEsqlQueryRequest(query).profile(true);
+        request.acceptedPragmaRisks(true);
+        request.pragmas(new QueryPragmas(pragmas.build()));
+        return request;
+    }
+
+    private static void assertCounts(EsqlQueryResponse resp, Map<List<Object>, Long> expected) {
+        Map<List<Object>, Long> actual = new HashMap<>();
+        for (List<Object> row : getValuesList(resp)) {
+            assertNull(
+                actual.put(List.of(((Number) row.get(1)).longValue(), ((Number) row.get(2)).intValue()), ((Number) row.get(0)).longValue())
+            );
+        }
+        assertThat(actual, equalTo(expected));
     }
 }

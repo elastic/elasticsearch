@@ -142,6 +142,18 @@ public class PromqlPlanCountValuesTests extends AbstractPromqlPlanOptimizerTests
         }
     }
 
+    /** A filter comparison leaves its value a column of the series it keeps, which the count groups by. */
+    public void testFilterComparisonChild() {
+        assumeTrue("comparisons below the top level require the label container functions", containerFunctions());
+        for (String promql : List.of(
+            "count_values(\"v\", network.bytes_in > 5)",
+            "count_values(\"v\", 5 < sum by (pod) (network.bytes_in))"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=1h " + promql);
+            assertThat(promql, outputNames(plan), hasItem("v"));
+        }
+    }
+
     public void testRelabelOverCountValuesAddsLabel() {
         LogicalPlan plan = countValuesPlan("label_replace(count_values(\"v\", network.bytes_in), \"w\", \"$1\", \"v\", \"(.*)\")");
         assertEquals(List.of("step", "v", "w"), outputNames(plan));

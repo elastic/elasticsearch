@@ -26,9 +26,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 /**
  * Serialization round-trip tests for {@link EscfBatch}: an in-memory batch's bytes, when parsed back
- * via the byte constructor, reconstruct identical sources, and {@link EscfBatch#slice} reconstructs
+ * via the byte constructor, reconstruct identical sources, and {@link EscfBatch#slicer} reconstructs
  * the corresponding sub-range.
  */
 public class EscfBatchSerializationTests extends ESTestCase {
@@ -58,7 +60,7 @@ public class EscfBatchSerializationTests extends ESTestCase {
 
     public void testSlice() throws IOException {
         try (EscfBatch batch = encode(DOCS)) {
-            SourceBatch sliced = batch.slice(1, 4);
+            SourceBatch sliced = slice(batch, 1, 4);
             assertEquals(3, sliced.docCount());
             for (int i = 0; i < 3; i++) {
                 assertEquals("sliced row " + i, asMap(DOCS[i + 1]), reconstruct(sliced, i));
@@ -96,7 +98,7 @@ public class EscfBatchSerializationTests extends ESTestCase {
                 assertEquals(bytes, parsed.data());
             }
             // a slice re-serializes the sidecar at its new base
-            try (EscfBatch reparsed = EscfBatch.parse(inMemory.slice(1, 3).data(), () -> {})) {
+            try (EscfBatch reparsed = EscfBatch.parse(slice(inMemory, 1, 3).data(), () -> {})) {
                 assertEquals(List.of("3.14", "1e3"), spellings(reparsed, "d"));
                 assertEquals(List.of("2.5", "1.0e2"), spellings(reparsed, "arr"));
             }

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/clamp_min.svg
-:alt: Embedded
+:alt: Syntax diagram for the CLAMP_MIN function
 :class: text-center
 :::
+
+```esql
+CLAMP_MIN(field, min)
+```
 
 
 :::{include} ../parameters/clamp_min.md

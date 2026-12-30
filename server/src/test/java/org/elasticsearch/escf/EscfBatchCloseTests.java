@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -91,7 +92,7 @@ public class EscfBatchCloseTests extends ESTestCase {
     public void testClosingSliceKeepsBatchOpen() throws IOException {
         try (MockBytesRefRecycler recycler = new MockBytesRefRecycler()) {
             EscfBatch batch = encode(recycler, between(1, 20));
-            batch.slice(0, batch.docCount()).close();
+            slice(batch, 0, batch.docCount()).close();
             assertNotNull(batch.rowCursor().advanceTo(batch.docCount() - 1));
             assertNotNull(batch.data());
             batch.close();
@@ -109,7 +110,7 @@ public class EscfBatchCloseTests extends ESTestCase {
         assertTrips(message, batch::rowSizesInBytes);
         assertTrips(message, () -> batch.meteredRowSizes(METERING_MODEL));
         assertTrips(message, batch::estimatedBytes);
-        assertTrips(message, () -> batch.slice(0, batch.docCount()));
+        assertTrips(message, batch::slicer);
         assertTrips(message, () -> row.isAbsent(0));
     }
 
@@ -119,7 +120,7 @@ public class EscfBatchCloseTests extends ESTestCase {
 
     private static EscfBatch randomSlice(EscfBatch batch) {
         int from = between(0, batch.docCount() - 1);
-        return (EscfBatch) batch.slice(from, between(from + 1, batch.docCount()));
+        return (EscfBatch) slice(batch, from, between(from + 1, batch.docCount()));
     }
 
     private static EscfBatch encode(MockBytesRefRecycler recycler, int docCount) throws IOException {

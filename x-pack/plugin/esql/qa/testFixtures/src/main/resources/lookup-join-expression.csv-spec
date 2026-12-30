@@ -1382,3 +1382,134 @@ FROM partial_mapping_sample_data
 2024-10-23T12:27:28.948Z | 3                 | 4
 2024-10-23T13:33:34.937Z | 2                 | 4
 ;
+
+// An IP range stored as two ip fields in the lookup index. 172.21.3.15 does not match net-3-high (172.21.3.100 to 172.21.3.200),
+// although it would fall inside that range if compared as a string, so the comparison is done on IP values. open-end has no ip_end,
+// so it never matches.
+lookupJoinIpBetweenStartAndEnd
+required_capability: join_lookup_v12
+required_capability: lookup_join_on_boolean_expression
+
+FROM sample_data
+| LOOKUP JOIN range_bounds_lookup ON client_ip >= ip_start AND client_ip <= ip_end
+| KEEP @timestamp, client_ip, range_name
+| SORT @timestamp, range_name
+;
+
+@timestamp:date          | client_ip:ip | range_name:keyword
+2023-10-23T12:15:03.360Z | 172.21.2.162 | net-2
+2023-10-23T12:27:28.948Z | 172.21.2.113 | net-2
+2023-10-23T12:27:28.948Z | 172.21.2.113 | net-2-low
+2023-10-23T13:33:34.937Z | 172.21.0.5   | net-0
+2023-10-23T13:51:54.732Z | 172.21.3.15  | host-3-15
+2023-10-23T13:52:55.015Z | 172.21.3.15  | host-3-15
+2023-10-23T13:53:55.832Z | 172.21.3.15  | host-3-15
+2023-10-23T13:55:01.543Z | 172.21.3.15  | host-3-15
+;
+
+// With < on the end bound, host-3-15, whose start and end are both 172.21.3.15, no longer matches.
+lookupJoinIpRangeExclusiveEnd
+required_capability: join_lookup_v12
+required_capability: lookup_join_on_boolean_expression
+
+FROM sample_data
+| LOOKUP JOIN range_bounds_lookup ON client_ip >= ip_start AND client_ip < ip_end
+| KEEP @timestamp, client_ip, range_name
+| SORT @timestamp, range_name
+;
+
+@timestamp:date          | client_ip:ip | range_name:keyword
+2023-10-23T12:15:03.360Z | 172.21.2.162 | net-2
+2023-10-23T12:27:28.948Z | 172.21.2.113 | net-2
+2023-10-23T12:27:28.948Z | 172.21.2.113 | net-2-low
+2023-10-23T13:33:34.937Z | 172.21.0.5   | net-0
+2023-10-23T13:51:54.732Z | 172.21.3.15  | null
+2023-10-23T13:52:55.015Z | 172.21.3.15  | null
+2023-10-23T13:53:55.832Z | 172.21.3.15  | null
+2023-10-23T13:55:01.543Z | 172.21.3.15  | null
+;
+
+// 2001:db8::1:0 is just past the end of net-v6 (2001:db8:: to 2001:db8::ffff), and no range covers 10.0.0.1.
+lookupJoinIpv6BetweenStartAndEnd
+required_capability: join_lookup_v12
+required_capability: lookup_join_on_boolean_expression
+
+ROW ip = ["2001:db8::1", "2001:db8::1:0", "10.0.0.1"]
+| MV_EXPAND ip
+| EVAL client_ip = TO_IP(ip)
+| LOOKUP JOIN range_bounds_lookup ON client_ip >= ip_start AND client_ip <= ip_end
+| KEEP client_ip, range_name
+| SORT client_ip
+;
+
+client_ip:ip  | range_name:keyword
+10.0.0.1      | null
+2001:db8::1   | net-v6
+2001:db8::1:0 | null
+;
+
+// A date range stored as two date fields in the lookup index. The bounds are inclusive, so the last event also matches last-event,
+// whose start and end are both its timestamp.
+lookupJoinDateBetweenStartAndEnd
+required_capability: join_lookup_v12
+required_capability: lookup_join_on_boolean_expression
+
+FROM sample_data
+| LOOKUP JOIN range_bounds_lookup ON @timestamp >= date_start AND @timestamp <= date_end
+| KEEP @timestamp, range_name
+| SORT @timestamp, range_name
+;
+
+@timestamp:date          | range_name:keyword
+2023-10-23T12:15:03.360Z | hour-12
+2023-10-23T12:27:28.948Z | hour-12
+2023-10-23T13:33:34.937Z | hour-13
+2023-10-23T13:51:54.732Z | hour-13
+2023-10-23T13:52:55.015Z | hour-13
+2023-10-23T13:53:55.832Z | hour-13
+2023-10-23T13:55:01.543Z | hour-13
+2023-10-23T13:55:01.543Z | last-event
+;
+
+// With > and <, last-event, whose start and end are both the last event's timestamp, no longer matches.
+lookupJoinDateRangeExclusiveBounds
+required_capability: join_lookup_v12
+required_capability: lookup_join_on_boolean_expression
+
+FROM sample_data
+| LOOKUP JOIN range_bounds_lookup ON @timestamp > date_start AND @timestamp < date_end
+| KEEP @timestamp, range_name
+| SORT @timestamp, range_name
+;
+
+@timestamp:date          | range_name:keyword
+2023-10-23T12:15:03.360Z | hour-12
+2023-10-23T12:27:28.948Z | hour-12
+2023-10-23T13:33:34.937Z | hour-13
+2023-10-23T13:51:54.732Z | hour-13
+2023-10-23T13:52:55.015Z | hour-13
+2023-10-23T13:53:55.832Z | hour-13
+2023-10-23T13:55:01.543Z | hour-13
+;
+
+// date_nanos bounds keep nanosecond precision: the last event is 1ns past the end of nanos-13h and 1ns before the start of
+// nanos-after, so it only matches nanos-exact.
+lookupJoinDateNanosBetweenStartAndEnd
+required_capability: join_lookup_v12
+required_capability: lookup_join_on_boolean_expression
+
+FROM sample_data_ts_nanos
+| LOOKUP JOIN range_bounds_lookup ON @timestamp >= nanos_start AND @timestamp <= nanos_end
+| KEEP @timestamp, range_name
+| SORT @timestamp, range_name
+;
+
+@timestamp:date_nanos          | range_name:keyword
+2023-10-23T12:15:03.360123456Z | null
+2023-10-23T12:27:28.948123456Z | null
+2023-10-23T13:33:34.937123456Z | nanos-13h
+2023-10-23T13:51:54.732123456Z | nanos-13h
+2023-10-23T13:52:55.015123456Z | nanos-13h
+2023-10-23T13:53:55.832123456Z | nanos-13h
+2023-10-23T13:55:01.543123456Z | nanos-exact
+;

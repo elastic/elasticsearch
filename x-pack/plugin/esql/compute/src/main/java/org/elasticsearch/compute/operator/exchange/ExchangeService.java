@@ -29,6 +29,7 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -919,7 +920,15 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                             sinkHandler.addCompletionListener(ActionListener.running(() -> ActionListener.respondAndRelease(l, response)));
                         });
                 }
-                sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
+                final CpuTracker cpuTracker = sinkHandler.cpuTracker();
+                if (cpuTracker == null) {
+                    sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
+                } else {
+                    // A batch exchange: its owner bills this tracker. The listener is wrapped too, because a driver thread can complete
+                    // it later, and writing the page is part of the work.
+                    final ActionListener<ExchangeResponse> metered = cpuTracker.meteredCpu(listener);
+                    cpuTracker.meteredCpu(() -> sinkHandler.fetchPageAsync(request.sourcesFinished(), metered));
+                }
             }
         }
     }
@@ -1034,6 +1043,20 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
+     * As {@link #newRemoteSink(Task, String, TransportService, Transport.Connection)}, and the CPU time of reading the pages and of the
+     * callbacks of every fetch is counted in {@code cpuTracker}.
+     */
+    RemoteSink newRemoteSink(
+        Task parentTask,
+        String exchangeId,
+        TransportService transportService,
+        Transport.Connection conn,
+        CpuTracker cpuTracker
+    ) {
+        return new TransportRemoteSink(transportService, blockFactory, conn, parentTask, exchangeId, executor, cpuTracker);
+    }
+
+    /**
      * Creates a new {@link RemoteSink} that fetches pages from an exchange sink located on the remote node.
      *
      * @param parentTask       the parent task that initialized the ESQL request
@@ -1059,6 +1082,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         final Task parentTask;
         final String exchangeId;
         final Executor responseExecutor;
+        /** Counts the CPU time of reading pages and of the callbacks of the fetches, or {@code null} when nobody bills it. */
+        @Nullable
+        final CpuTracker cpuTracker;
 
         final AtomicLong estimatedPageSizeInBytes = new AtomicLong(0L);
         final AtomicReference<SubscribableListener<Void>> completionListenerRef = new AtomicReference<>(null);
@@ -1071,6 +1097,19 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             String exchangeId,
             Executor responseExecutor
         ) {
+            this(transportService, blockFactory, connection, parentTask, exchangeId, responseExecutor, null);
+        }
+
+        TransportRemoteSink(
+            TransportService transportService,
+            BlockFactory blockFactory,
+            Transport.Connection connection,
+            Task parentTask,
+            String exchangeId,
+            Executor responseExecutor,
+            @Nullable CpuTracker cpuTracker
+        ) {
+            this.cpuTracker = cpuTracker;
             this.transportService = transportService;
             this.blockFactory = blockFactory;
             this.connection = connection;
@@ -1080,7 +1119,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         }
 
         @Override
-        public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> listener) {
+        public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> unmetered) {
+            final ActionListener<ExchangeResponse> listener = cpuTracker == null ? unmetered : cpuTracker.meteredCpu(unmetered);
             if (allSourcesFinished) {
                 close(listener.map(unused -> new ExchangeResponse(null, true)));
                 return;
@@ -1119,17 +1159,11 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 parentTask,
                 TransportRequestOptions.EMPTY,
                 new ActionListenerResponseHandler<>(listener, in -> {
-                    try (BlockStreamInput bsi = new BlockStreamInput(in, blockFactory)) {
-                        final ExchangeResponse resp = new ExchangeResponse(bsi);
-                        final long responseBytes = resp.ramBytesUsedByPage();
-                        estimatedPageSizeInBytes.getAndUpdate(curr -> Math.max(responseBytes, curr / 2));
-                        // Old remotes send ESQL warnings as transport response headers on every exchange
-                        // page fetch. Strip them here — warnings are delivered through the structured
-                        // DriverCompletionInfo.warnings path, and leaving them in the thread context would
-                        // cause duplicates when ResponseHeadersCollector merges them back later.
-                        transportService.getThreadPool().getThreadContext().takeResponseHeaders("Warning");
-                        return resp;
+                    if (cpuTracker == null) {
+                        return readResponse(in);
                     }
+                    // Runs on a transport worker.
+                    return cpuTracker.meteredCpu(() -> readResponse(in));
                 }, responseExecutor) {
                     /** The bytes of the response that have arrived. Its pieces arrive one after another on a transport worker. */
                     private long arrivedBytes;
@@ -1150,6 +1184,20 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     }
                 }
             );
+        }
+
+        private ExchangeResponse readResponse(StreamInput in) throws IOException {
+            try (BlockStreamInput bsi = new BlockStreamInput(in, blockFactory)) {
+                final ExchangeResponse resp = new ExchangeResponse(bsi);
+                final long responseBytes = resp.ramBytesUsedByPage();
+                estimatedPageSizeInBytes.getAndUpdate(curr -> Math.max(responseBytes, curr / 2));
+                // Old remotes send ESQL warnings as transport response headers on every exchange
+                // page fetch. Strip them here — warnings are delivered through the structured
+                // DriverCompletionInfo.warnings path, and leaving them in the thread context would
+                // cause duplicates when ResponseHeadersCollector merges them back later.
+                transportService.getThreadPool().getThreadContext().takeResponseHeaders("Warning");
+                return resp;
+            }
         }
 
         @Override

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/byte_length.svg
-:alt: Embedded
+:alt: Syntax diagram for the BYTE_LENGTH function
 :class: text-center
 :::
+
+```esql
+BYTE_LENGTH(string)
+```
 
 
 :::{include} ../parameters/byte_length.md

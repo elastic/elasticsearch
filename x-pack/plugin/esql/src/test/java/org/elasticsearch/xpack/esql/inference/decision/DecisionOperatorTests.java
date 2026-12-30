@@ -198,6 +198,42 @@ public class DecisionOperatorTests extends InferenceOperatorTestCase<DecisionRes
         }
     }
 
+    public void testRowsWithOnlyNullOrBlankInputsAreNotSent() {
+        Queue<String> sent = new ConcurrentLinkedQueue<>();
+        InferenceService service = mockedInferenceService(inputs -> {
+            sent.addAll(inputs);
+            return false;
+        }, new RuntimeException("unexpected"), null);
+
+        DriverContext driverContext = driverContext();
+        BytesRefBlock first;
+        BytesRefBlock second;
+        try (
+            var firstBuilder = driverContext.blockFactory().newBytesRefBlockBuilder(4);
+            var secondBuilder = driverContext.blockFactory().newBytesRefBlockBuilder(4)
+        ) {
+            firstBuilder.appendBytesRef(new BytesRef("")).appendNull().appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef(" "));
+            secondBuilder.appendBytesRef(new BytesRef("  ")).appendNull().appendNull().appendBytesRef(new BytesRef("b"));
+            first = firstBuilder.build();
+            second = secondBuilder.build();
+        }
+        List<Page> results = new TestDriverRunner().builder(driverContext)
+            .input(new Page(first, second))
+            .run(factory(service, List.of(0, 1)));
+        try {
+            assertThat(results.stream().mapToInt(Page::getPositionCount).sum(), equalTo(4));
+            List<Map<String, Object>> objects = sent.stream()
+                .map(json -> XContentHelper.convertToMap(XContentType.JSON.xContent(), json, true))
+                .toList();
+            Map<String, Object> onlyFirst = new LinkedHashMap<>();
+            onlyFirst.put("f0", "a");
+            onlyFirst.put("f1", null);
+            assertThat(objects, containsInAnyOrder(onlyFirst, Map.of("f0", " ", "f1", "b")));
+        } finally {
+            results.forEach(Page::releaseBlocks);
+        }
+    }
+
     public void testMultivaluedAndNullInputFieldsInTheJson() {
         Queue<String> sent = new ConcurrentLinkedQueue<>();
         InferenceService service = mockedInferenceService(inputs -> {

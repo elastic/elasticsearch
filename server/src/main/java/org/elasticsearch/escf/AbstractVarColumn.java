@@ -19,6 +19,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.Text;
@@ -204,7 +205,9 @@ abstract class AbstractVarColumn extends EscfColumn {
     }
 
     @Override
-    final EscfColumn sliceInternal(int from, int count) {
+    final EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         // data is kept full/shared; the slice is expressed by adjusting dataOffsets.offset.
         return newSlice(count, windowValidity(validity, from, count), data, sliceOffsets(offsets, from, count));
     }

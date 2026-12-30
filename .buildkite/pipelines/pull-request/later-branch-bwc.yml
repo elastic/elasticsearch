@@ -25,7 +25,7 @@ steps:
         matrix:
           setup:
             LATER_BRANCH: $LATER_BRANCHES
-            PART: ["1", "2", "3", "4", "5", "6"]
+            PART: $BWC_PARTS
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

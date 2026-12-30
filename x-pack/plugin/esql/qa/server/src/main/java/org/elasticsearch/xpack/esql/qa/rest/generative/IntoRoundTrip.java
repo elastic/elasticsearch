@@ -168,6 +168,9 @@ final class IntoRoundTrip {
         Refusal.ofField("failed to parse field \\[([^\\]]+)] of type \\[long]", IntoRoundTrip::hasUnsignedLongOutOfLongRange),
         // Dynamic mapping types a fraction as float, which cannot take a double that is out of its range.
         new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", IntoRoundTrip::hasDoubleOutOfFloatRange),
+        // A double column of enough values is dynamically mapped as a dense_vector, which cannot take a vector of only zeros when it
+        // compares by cosine similarity.
+        new Refusal("similarity does not support vectors with zero magnitude", IntoRoundTrip::hasZeroMagnitudeDoubles),
         // A flattened value is written as an object, and dynamic mapping types each of its keys by the first row that has it. A later
         // row can hold an object under a key that was mapped as a value, or the other way around.
         new Refusal(
@@ -619,6 +622,26 @@ final class IntoRoundTrip {
         }
         return attempt.mayBeCut()
             || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
+    }
+
+    /** Whether a double column holds a multi-value of only zeros, or may hold one in a row that a limit cut. */
+    private static boolean hasZeroMagnitudeDoubles(Attempt attempt) {
+        List<Column> schema = attempt.ref().outputSchema();
+        List<Integer> doubles = IntStream.range(0, schema.size())
+            .filter(i -> attempt.written().contains(schema.get(i)) && dataType(schema.get(i)) == DataType.DOUBLE)
+            .boxed()
+            .toList();
+        if (doubles.isEmpty()) {
+            return false;
+        }
+        return attempt.mayBeCut()
+            || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> isOnlyZeros(row.get(i))));
+    }
+
+    private static boolean isOnlyZeros(Object value) {
+        return value instanceof List<?> values
+            && values.isEmpty() == false
+            && values.stream().allMatch(v -> v instanceof Number number && number.doubleValue() == 0.0);
     }
 
     private static boolean outOfFloatRange(Object value) {

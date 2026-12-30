@@ -219,6 +219,33 @@ public class IntoRoundTripTests extends ESTestCase {
         );
     }
 
+    public void testAllZeroDoublesExplainAZeroMagnitudeVectorRefusal() {
+        String error = "[0:0] failed to parse: The [cosine] similarity does not support vectors with zero magnitude. "
+            + "Preview of invalid vector: [0.0, 0.0, 0.0, 0.0, 0.0, ...]";
+        List<Column> schema = List.of(column("d", "double"));
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(0.0, 0.0, 0.0))), IndexMode.VECTORDB_COLUMNAR)),
+            equalTo(true)
+        );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(0.0, 1.5, 0.0))), IndexMode.VECTORDB_COLUMNAR)),
+            equalTo(false)
+        );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(0.0)), IndexMode.VECTORDB_COLUMNAR)),
+            equalTo(false)
+        );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(1.5, 2.5))), IndexMode.VECTORDB_COLUMNAR, true)),
+            equalTo(true)
+        );
+        List<Column> keyword = List.of(column("k", "keyword"));
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(keyword, List.of(row("a")), IndexMode.VECTORDB_COLUMNAR, true)),
+            equalTo(false)
+        );
+    }
+
     public void testAFlattenedColumnExplainsAParseFailure() {
         String error = "failed to parse field [attributes.host] of type [text]";
         List<Column> flattened = List.of(column("attributes", "flattened"));

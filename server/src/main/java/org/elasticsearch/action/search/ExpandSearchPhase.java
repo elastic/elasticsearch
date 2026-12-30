@@ -11,8 +11,6 @@ package org.elasticsearch.action.search;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.core.Nullable;
@@ -41,8 +39,6 @@ import java.util.Map;
 class ExpandSearchPhase extends SearchPhase {
 
     static final String NAME = "expand";
-
-    private static final String BREAKER_LABEL = ChildMemoryCircuitBreaker.CATEGORY_FETCH + "[collapse]";
 
     private final AbstractSearchAsyncAction<?> context;
     private final SearchResponseSections searchResponseSections;
@@ -90,6 +86,9 @@ class ExpandSearchPhase extends SearchPhase {
         if (collapseBuilder.getMaxConcurrentGroupRequests() > 0) {
             multiRequest.maxConcurrentSearchRequests(collapseBuilder.getMaxConcurrentGroupRequests());
         }
+        // The group searches carry the query of this search, and so the values that its lookups resolved. They charge their requests
+        // while they are sent if this search does.
+        final boolean chargeQueryRequestsWhileSent = context.getTask().chargeQueryRequestsWhileSent();
         for (SearchHit hit : searchHits.getHits()) {
             BoolQueryBuilder groupQuery = new BoolQueryBuilder();
             Object collapseValue = hit.field(collapseBuilder.getField()).getValue();
@@ -109,6 +108,9 @@ class ExpandSearchPhase extends SearchPhase {
                     .runtimeMappings(searchRequest.source().runtimeMappings())
                     .pointInTimeBuilder(searchRequest.source().pointInTimeBuilder());
                 SearchRequest groupRequest = new SearchRequest(searchRequest);
+                if (chargeQueryRequestsWhileSent) {
+                    groupRequest.setChargeQueryRequestsWhileSent();
+                }
                 if (searchRequest.pointInTimeBuilder() != null) {
                     // if the original request has a point in time, we propagate it to the inner search request
                     // and clear the indices and preference from the inner search request
@@ -164,27 +166,14 @@ class ExpandSearchPhase extends SearchPhase {
 
     /**
      * The inner search releases its charge with its response, but the outer hits keep its hits alive, so the charge
-     * moves to them. Hits that the inner search did not charge, like a single shard searched in one round trip, are
-     * estimated here instead. The inner multi-search has already admitted them and releases them only after this phase,
-     * so they are added without breaking.
+     * moves to them. An inner search is never a scroll, since collapse can't scroll, and other searches charge their
+     * hits. So a response without a charge has no hits.
      */
     @Nullable
-    private Releasable chargeInnerHits(SearchResponse response) {
+    private static Releasable chargeInnerHits(SearchResponse response) {
         Releasable charge = response.transferCoordinatorFetchCharge();
-        if (charge != null) {
-            return charge;
-        }
-        long estimated = 0L;
-        for (SearchHit hit : response.getHits().getHits()) {
-            estimated += hit.ramBytesUsed();
-        }
-        if (estimated == 0L) {
-            return null;
-        }
-        final long bytes = estimated;
-        final CircuitBreaker breaker = context.circuitBreaker();
-        breaker.addWithoutBreaking(bytes, BREAKER_LABEL);
-        return Releasables.assertOnce(() -> breaker.addWithoutBreaking(-bytes, BREAKER_LABEL));
+        assert charge != null || response.getHits().getHits().length == 0 : "the inner search returned hits it did not charge";
+        return charge;
     }
 
     private void phaseFailure(Exception ex) {

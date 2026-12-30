@@ -1,0 +1,5 @@
+area: Infra/Metrics
+issues: []
+pr: 171548
+summary: Record es.query metrics from the query sinks
+type: enhancement

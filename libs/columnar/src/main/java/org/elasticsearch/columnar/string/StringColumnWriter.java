@@ -27,6 +27,7 @@ import org.elasticsearch.columnar.numeric.NumericColumnWriter;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
@@ -102,7 +103,8 @@ public final class StringColumnWriter {
      * @param outputs                   values to its data, per-document tables to its addressing, per-block
      *                                  and per-chunk tables to its navigation
      * @param skipIndex                 where a dictionary column without escapes writes the ordinal bounds of
-     *                                  its intervals
+     *                                  its intervals, and a plain column the bounds of its chunks
+     * @param blockWindowSize           documents in a block window, a power of two; see {@link BlockWindows}
      */
     public static StringColumnMetadata write(
         int maxDoc,
@@ -114,8 +116,10 @@ public final class StringColumnWriter {
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
-        IndexOutput skipIndex
+        IndexOutput skipIndex,
+        int blockWindowSize
     ) throws IOException {
+        final BlockWindows windows = BlockWindows.of(blockWindowSize);
         final int numDocsWithField = totals.numDocsWithField();
         final long numValues = totals.numValues();
         final long numNullSlots = totals.numNullSlots();
@@ -183,7 +187,9 @@ public final class StringColumnWriter {
                         directory,
                         context,
                         outputs,
-                        options.enableSkipIndex() ? skipIndex : null
+                        options.enableSkipIndex() ? skipIndex : null,
+                        options.membershipBitsPerValue(),
+                        windows
                     ),
                     vocabulary,
                     summaryPolicy,
@@ -205,6 +211,15 @@ public final class StringColumnWriter {
         final boolean valuesWorthNaming;
         final PlainValues.Metadata written;
         final SlotAddressing addressing;
+        final StringColumnValues values = cursors.get();
+        // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
+        final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
+        final PlainWritePlan plan = PlainWritePlan.of(
+            plainSkipKinds(options, valuesFitAChunk),
+            skipIndex != null,
+            values.streamsValues(),
+            values.mayBeSorted()
+        );
         final PlainValues.Writer stream = new PlainValues.Writer(
             chunkCodec,
             sizes.plainChunks(),
@@ -212,7 +227,9 @@ public final class StringColumnWriter {
             sizes.lengthBlockSize(),
             numValues,
             totals.constantLength(),
-            outputs
+            outputs,
+            windows,
+            plan.capturesValues()
         );
         final AddressingWriter slots = AddressingWriter.open(
             numDocsWithField,
@@ -223,62 +240,112 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
-        final StringColumnValues values = cursors.get();
-        if (values.streamsValues() && values.mayBeSorted() == false) {
-            // No value is held whole: the length marks a null, the cursor marks repeats, and the bytes are copied a
-            // piece at a time.
-            sorted = false;
-            for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
-                slots.startDocument(valueAddress);
-                for (int i = 0, count = values.valueCount(); i < count; i++) {
-                    values.nextValue();
-                    final int length = values.valueLength();
-                    if (length < 0) {
-                        nulls++;
-                        stream.addNull();
-                    } else {
-                        stream.transfer(length, values.repeatsPrevious(), values);
+        final PlainSkipWriters skipWriters = PlainSkipWriters.open(plan, directory, context, outputs.data().getName(), numValues);
+        final StringColumnMetadata.Plain.Skipper[] skippers;
+        boolean finished = false;
+        try {
+            if (plan.streamsValues()) {
+                // No value is held whole: the length marks a null, the cursor marks repeats, and the bytes are copied a
+                // piece at a time.
+                sorted = false;
+                for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    stream.startDoc(doc);
+                    slots.startDocument(valueAddress);
+                    for (int i = 0, count = values.valueCount(); i < count; i++) {
+                        values.nextValue();
+                        final int length = values.valueLength();
+                        if (length < 0) {
+                            nulls++;
+                            stream.addNull();
+                        } else {
+                            stream.transfer(length, values.repeatsPrevious(), values);
+                        }
+                        valueAddress++;
                     }
-                    valueAddress++;
                 }
-            }
-        } else {
-            // Whether the values arrive in term order, which lets a search bisect them instead of comparing
-            // every one. Free to know here: the values are already in hand, and the comparison is one memcmp.
-            // The first value out of order settles it, and the rest are written without being compared: what
-            // the comparison decides cannot be restored, and the value it would compare against is not kept.
-            final BytesRefBuilder previous = new BytesRefBuilder();
-            boolean hasPrevious = false;
-            for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
-                slots.startDocument(valueAddress);
-                for (int i = 0, count = values.valueCount(); i < count; i++) {
-                    values.nextValue();
-                    final BytesRef value = values.value();
-                    if (value == null) {
-                        // A null takes an address like any other and stores no bytes; its length is what tells it
-                        // from an empty string. It has no place in term order either, so a column holding one is
-                        // not one a search can bisect.
-                        sorted = false;
-                        nulls++;
-                        stream.addNull();
-                    } else {
-                        if (sorted) {
-                            if (hasPrevious && previous.get().compareTo(value) > 0) {
-                                sorted = false;
-                            } else {
-                                previous.copyBytes(value);
-                                hasPrevious = true;
+            } else if (plan.skipsRepeatedValueReads()) {
+                // Kept apart from the loop below: with the repeat check inside that loop, a merge of values that rarely
+                // repeat ran about 4% slower.
+                for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    stream.startDoc(doc);
+                    slots.startDocument(valueAddress);
+                    for (int i = 0, count = values.valueCount(); i < count; i++) {
+                        values.nextValue();
+                        if (values.repeatsPrevious()) {
+                            stream.addRepeat();
+                            skipWriters.addRepeat(valueAddress, doc, stream.ownerChunk(), stream.previousValue());
+                            valueAddress++;
+                            continue;
+                        }
+                        final BytesRef value = values.value();
+                        if (value == null) {
+                            sorted = false;
+                            nulls++;
+                            stream.addNull();
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                        } else {
+                            final boolean repeat = stream.add(value);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                        }
+                        valueAddress++;
+                    }
+                }
+            } else {
+                // Whether the values arrive in term order, which lets a search bisect them instead of comparing
+                // every one. Free to know here: the values are already in hand, and the comparison is one memcmp.
+                // The first value out of order settles it, and the rest are written without being compared: what
+                // the comparison decides cannot be restored, and the value it would compare against is not kept.
+                final BytesRefBuilder previous = new BytesRefBuilder();
+                boolean hasPrevious = false;
+                for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    stream.startDoc(doc);
+                    slots.startDocument(valueAddress);
+                    for (int i = 0, count = values.valueCount(); i < count; i++) {
+                        values.nextValue();
+                        final BytesRef value = values.value();
+                        if (value == null) {
+                            // A null takes an address like any other and stores no bytes; its length is what tells it
+                            // from an empty string. It has no place in term order either, so a column holding one is
+                            // not one a search can bisect.
+                            sorted = false;
+                            nulls++;
+                            stream.addNull();
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            }
+                        } else {
+                            if (plan.checksOrder() && sorted) {
+                                if (hasPrevious && previous.get().compareTo(value) > 0) {
+                                    sorted = false;
+                                } else {
+                                    previous.copyBytes(value);
+                                    hasPrevious = true;
+                                }
+                            }
+                            final boolean repeat = stream.add(value);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                             }
                         }
-                        stream.add(value);
+                        valueAddress++;
                     }
-                    valueAddress++;
                 }
             }
+            if (skipWriters != null) {
+                sorted &= skipWriters.ascending();
+            }
+            written = stream.finish();
+            valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
+            addressing = slots.finish(valueAddress);
+            skippers = skipWriters == null
+                ? StringColumnMetadata.Plain.NO_SKIPPERS
+                : skipWriters.finish(skipIndex, sorted && SlotAddressing.NONE.equals(addressing));
+            finished = true;
+        } finally {
+            if (finished == false) {
+                IOUtils.closeWhileHandlingException(skipWriters);
+            }
         }
-        written = stream.finish();
-        valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
-        addressing = slots.finish(valueAddress);
         // Checked rather than asserted: these are on the wire, and a reader, or the next merge, would trust them.
         if (nulls != numNullSlots) {
             throw new IllegalStateException("wrote " + nulls + " null slots, counted " + numNullSlots);
@@ -310,7 +377,7 @@ public final class StringColumnWriter {
                 written,
                 sorted,
                 valuesWorthNaming
-            ),
+            ).withSkippers(skippers),
             vocabulary,
             summaryPolicy,
             numValues - numNullSlots,
@@ -318,6 +385,26 @@ public final class StringColumnWriter {
             sizes,
             outputs
         );
+    }
+
+    /**
+     * The kinds of skip region a plain column is written with. A column that asks for the separators of a column in term
+     * order gets them, and nothing else. Any other gets the filters of its chunks if it asks for them, and the bounds of its
+     * chunks if it asks for them and each value fits a chunk.
+     */
+    private static PlainSkipKind[] plainSkipKinds(StringColumnOptions options, boolean valuesFitAChunk) {
+        if (options.enablePlainSkipIndex()) {
+            return new PlainSkipKind[] { PlainSkipKind.forWriting() };
+        }
+        final PlainSkipKind filters = options.membershipBitsPerValue() > 0 ? BloomSkip.forWriting(options.membershipBitsPerValue()) : null;
+        final PlainSkipKind bounds = options.chunkRangesEnabled() && valuesFitAChunk ? ChunkRangeSkip.INSTANCE : null;
+        if (filters != null && bounds != null) {
+            return new PlainSkipKind[] { filters, bounds };
+        }
+        if (filters != null || bounds != null) {
+            return new PlainSkipKind[] { filters != null ? filters : bounds };
+        }
+        return PlainWritePlan.NO_KINDS;
     }
 
     /**
@@ -371,7 +458,9 @@ public final class StringColumnWriter {
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
-        IndexOutput skipIndex
+        IndexOutput skipIndex,
+        int membershipBitsPerValue,
+        BlockWindows windows
     ) throws IOException {
         final int numDocsWithField = totals.numDocsWithField();
         final long numValues = totals.numValues();
@@ -399,6 +488,7 @@ public final class StringColumnWriter {
         final ValueStream.Writer dictionaryWriter = new ValueStream.Writer(
             ChunkCodec.IDENTITY,
             DICTIONARY_CHUNKS,
+            BlockWindows.NONE,
             TERMS_PER_BLOCK,
             outputs
         );
@@ -413,8 +503,10 @@ public final class StringColumnWriter {
         // column that none does, so that column creates and deletes no file at all.
         IndexOutput escapeTemp = null;
         String escapeTempName = null;
+        PlainSkipKind.Writer escapeFilters = null;
         try {
             long escapes = 0;
+            int previousEscapeDoc = 0;
             // The shortest and longest value written, checked against the totals below.
             int minLength = Integer.MAX_VALUE;
             int maxLength = -1;
@@ -441,6 +533,7 @@ public final class StringColumnWriter {
                 numValues,
                 sizes,
                 skipIndex == null ? null : SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+                windows,
                 outputs
             );
             final StringColumnValues values = cursors.get();
@@ -517,6 +610,8 @@ public final class StringColumnWriter {
                             escapeTemp = directory.createTempOutput(data.getName(), "columnar-escapes", context);
                             escapeTempName = escapeTemp.getName();
                         }
+                        escapeTemp.writeVInt(doc - previousEscapeDoc);
+                        previousEscapeDoc = doc;
                         escapeTemp.writeVInt(value.length);
                         escapeTemp.writeBytes(value.bytes, value.offset, value.length);
                         escapes++;
@@ -557,12 +652,24 @@ public final class StringColumnWriter {
             }
             // One ordinal a slot, reached by value address: nothing asks the ordinals which document a slot
             // belongs to, and the string column already tables that, so they table nothing themselves.
-            // NOTE: a value that escapes has no ordinal to bound, and a column the reader bisects never scans its ordinals.
-            final boolean skipOrdinals = skipIndex != null && escapes == 0 && (sorted && SlotAddressing.NONE.equals(addressing)) == false;
+            // NOTE: an escaped value has no ordinal of its own, so a column with escapes keeps the bounds only when
+            // filters (membershipBitsPerValue > 0) tell a reader which intervals hold them. A column the reader bisects
+            // never scans its ordinals.
+            final boolean skipOrdinals = skipIndex != null
+                && (escapes == 0 || membershipBitsPerValue > 0)
+                && (sorted && SlotAddressing.NONE.equals(addressing)) == false;
             // Finished before the escapes are replayed: both write the data, and the ordinals' blocks have to
             // be whole before the escapes' chunks follow them.
             final NumericColumnMetadata ordinals = ordinalStream.finish(skipOrdinals, skipIndex);
-            escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, outputs);
+            // With the ordinals' bounds in place, the escaped values go into Bloom filters in the skip index as the escapes
+            // are written, an entry for each chunk: a reader finds the escapes of an interval by them.
+            escapeFilters = skipOrdinals && escapes > 0
+                ? BloomSkip.forWritingEscapes(membershipBitsPerValue).newWriter(directory, context, data.getName(), escapes)
+                : null;
+            escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, windows, outputs, escapeFilters);
+            final StringColumnMetadata.Plain.Skipper escapeFilterRegion = escapeFilters == null
+                ? null
+                : escapeFilters.finish(skipIndex, true);
             escapeRanks = escapes == 0 ? MonotonicWriter.Table.NONE : ranks.finish();
             return StringColumnMetadata.dictionary(
                 iterator,
@@ -580,10 +687,10 @@ public final class StringColumnWriter {
                 escapeRankBlockSize,
                 dictionarySize,
                 sorted
-            );
+            ).withEscapeFilters(escapeFilterRegion);
         } finally {
             // Still open only when the pass failed partway; closed before it is deleted either way.
-            IOUtils.closeWhileHandlingException(escapeTemp);
+            IOUtils.closeWhileHandlingException(escapeTemp, escapeFilters);
             if (escapeTempName != null) {
                 IOUtils.deleteFilesIgnoringExceptions(directory, escapeTempName);
             }
@@ -605,6 +712,7 @@ public final class StringColumnWriter {
 
         private final StringColumnOptions.Sizes sizes;
         private final SkipIndexCodec skipCodec;
+        private final BlockWindows windows;
         private final ColumnOutputs outputs;
 
         /** The ordinals held for the trial, and the documents they came from; null once the stream is open. */
@@ -616,9 +724,16 @@ public final class StringColumnWriter {
 
         private NumericColumnWriter.Stream stream;
 
-        OrdinalStream(long numValues, StringColumnOptions.Sizes sizes, SkipIndexCodec skipCodec, ColumnOutputs outputs) {
+        OrdinalStream(
+            long numValues,
+            StringColumnOptions.Sizes sizes,
+            SkipIndexCodec skipCodec,
+            BlockWindows windows,
+            ColumnOutputs outputs
+        ) {
             this.sizes = sizes;
             this.skipCodec = skipCodec;
+            this.windows = windows;
             this.outputs = outputs;
             final int trialValues = ORDINAL_TRIAL_BLOCKS * sizes.compressedOrdinalBlockSize();
             if (numValues < trialValues) {
@@ -680,6 +795,7 @@ public final class StringColumnWriter {
                     : NumericPipeline.runsAndOutliersPipeline(ordinalBlockSize),
                 BlockBytesCodec.forId(compressOrdinals ? BlockBytesCodec.ZSTD_ID : BlockBytesCodec.IDENTITY_ID),
                 skipCodec,
+                windows,
                 outputs
             );
         }
@@ -707,22 +823,38 @@ public final class StringColumnWriter {
         return (numValues + escapeRankBlockSize - 1) / escapeRankBlockSize + 1L;
     }
 
-    /** Writes the staged escaped values, now that how many of them there are is known. */
+    /**
+     * Writes the staged escaped values, each with its document, now that how many of them there are is known. They also go
+     * to {@code filters}, if any, an entry for each chunk, so the entries follow the chunks the values are written in.
+     */
     private static ValueStream.Metadata replayEscapes(
         Directory directory,
         String name,
         long count,
         ChunkCodec chunkCodec,
         StringColumnOptions.Sizes sizes,
-        ColumnOutputs outputs
+        BlockWindows windows,
+        ColumnOutputs outputs,
+        PlainSkipKind.Writer filters
     ) throws IOException {
         if (count == 0) {
             return ValueStream.Metadata.empty();
         }
-        final ValueStream.Writer writer = new ValueStream.Writer(chunkCodec, sizes.escapeChunks(), sizes.valuesPerBlock(), outputs);
+        final ValueStream.Writer writer = new ValueStream.Writer(
+            chunkCodec,
+            sizes.escapeChunks(),
+            windows,
+            sizes.valuesPerBlock(),
+            outputs
+        );
+        // The chunk of a block is known once the block is written, so its values go to the filters then.
+        final EscapeBlock block = new EscapeBlock(sizes.valuesPerBlock());
         try (IndexInput staged = directory.openInput(name, IOContext.READONCE)) {
             final BytesRef value = new BytesRef();
+            int doc = 0;
             for (long i = 0; i < count; i++) {
+                doc += staged.readVInt();
+                writer.startDoc(doc);
                 final int length = staged.readVInt();
                 if (value.bytes.length < length) {
                     value.bytes = new byte[ArrayUtil.oversize(length, Byte.BYTES)];
@@ -731,8 +863,52 @@ public final class StringColumnWriter {
                 value.offset = 0;
                 value.length = length;
                 writer.add(value);
+                if (filters != null && block.add(doc, value)) {
+                    block.drainTo(filters, writer.lastBlockChunk());
+                }
             }
-            return writer.finish();
+            final ValueStream.Metadata metadata = writer.finish();
+            if (filters != null) {
+                block.drainTo(filters, writer.lastBlockChunk());
+            }
+            return metadata;
+        }
+    }
+
+    /** The escaped values of the block being written, held until the chunk that takes the block is known. */
+    private static final class EscapeBlock {
+        private final int[] docs;
+        private final int[] ends;
+        private byte[] bytes = new byte[256];
+        private final BytesRef value = new BytesRef();
+        private int size;
+        private long firstSlot;
+
+        EscapeBlock(int capacity) {
+            docs = new int[capacity];
+            ends = new int[capacity];
+        }
+
+        /** Takes a value, and says whether the block is full. */
+        boolean add(int doc, BytesRef added) {
+            final int start = size == 0 ? 0 : ends[size - 1];
+            bytes = ArrayUtil.grow(bytes, start + added.length);
+            System.arraycopy(added.bytes, added.offset, bytes, start, added.length);
+            docs[size] = doc;
+            ends[size++] = start + added.length;
+            return size == docs.length;
+        }
+
+        void drainTo(PlainSkipKind.Writer filters, int chunk) throws IOException {
+            value.bytes = bytes;
+            for (int i = 0, start = 0; i < size; i++) {
+                value.offset = start;
+                value.length = ends[i] - start;
+                filters.add(firstSlot + i, docs[i], chunk, value, false);
+                start = ends[i];
+            }
+            firstSlot += size;
+            size = 0;
         }
     }
 

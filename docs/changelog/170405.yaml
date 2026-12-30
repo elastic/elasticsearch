@@ -1,0 +1,5 @@
+area: Relevance
+issues: []
+pr: 170405
+summary: Skip fetch-phase re-scoring in diversify retriever
+type: bug

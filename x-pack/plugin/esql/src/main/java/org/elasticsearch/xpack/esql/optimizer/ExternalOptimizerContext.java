@@ -25,7 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
  * coordinator-side optimization, lookup-service planning, tests) that have no external sources
  * in scope.
  */
-public record ExternalOptimizerContext(FormatReaderRegistry formatReaderRegistry) {
+public record ExternalOptimizerContext(FormatReaderRegistry formatReaderRegistry, boolean hasDynamicSplitSource) {
 
     /**
      * Sentinel for callers without any external-source state. Rules that consult external
@@ -33,5 +33,5 @@ public record ExternalOptimizerContext(FormatReaderRegistry formatReaderRegistry
      * out of the optimization, mirroring the previous behavior when the registry field was
      * unset on the parent context.
      */
-    public static final ExternalOptimizerContext NONE = new ExternalOptimizerContext(null);
+    public static final ExternalOptimizerContext NONE = new ExternalOptimizerContext(null, false);
 }

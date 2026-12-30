@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
@@ -98,6 +99,41 @@ sealed interface SourceStatsContribution {
     record Poison() implements SourceStatsContribution {}
 
     /**
+     * Which source produced a contribution and which object version it read, as the data node stamped them
+     * ({@link ExternalStats#SOURCE_IDENTITY_KEY}, {@link ExternalStats#OBJECT_VERSION_KEY}). Either is {@code null} when
+     * not known: an older node stamps neither, and a read with no listed version stamps no version. {@code rewritten} is
+     * set by the reconcile when the source read several versions of the path. {@code bound} is the source that the
+     * stamped part of a group mixing stamped and unstamped contributions came from: the group matches as unstamped (the
+     * unstamped part may come from any source) but must never enrich a record of a different one.
+     */
+    record Provenance(@Nullable String source, @Nullable String version, boolean rewritten, @Nullable String bound) {
+        static final Provenance UNKNOWN = new Provenance(null, null, false);
+
+        Provenance(@Nullable String source, @Nullable String version, boolean rewritten) {
+            this(source, version, rewritten, null);
+        }
+
+        static Provenance of(Map<String, Object> raw) {
+            return new Provenance(
+                raw.get(ExternalStats.SOURCE_IDENTITY_KEY) instanceof String s ? s : null,
+                raw.get(ExternalStats.OBJECT_VERSION_KEY) instanceof String v ? v : null,
+                false
+            );
+        }
+
+        /**
+         * Whether a contribution with this provenance may describe the record at {@code key}: a known source must be
+         * the record's, and a version known on both sides must be the same. Unknown on either side matches, as before
+         * provenance was carried, except a record with no version when the source read several: each of them would
+         * match it, and the last one filed would win.
+         */
+        boolean matches(SchemaCacheKey key) {
+            return (source == null || source.equals(key.dataset().producer()))
+                && (version == null || (key.version() == null ? rewritten == false : version.equals(key.version())));
+        }
+    }
+
+    /**
      * Classifies a raw wire contribution by its marker keys. A poison marker is its own entry; a
      * chunk marker ({@link ExternalStats#PARTIAL_CHUNK_KEY}) makes it a stripe fragment — carrying its
      * ordinal + record-canonical sub-range + tiling anchors when the producing reader is
@@ -117,7 +153,7 @@ sealed interface SourceStatsContribution {
         long mtime = raw.get(ExternalStats.MTIME_MILLIS_KEY) instanceof Number n ? n.longValue() : -1L;
         String fingerprint = raw.get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : null;
         String readConfig = raw.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) instanceof String s ? s : null;
-        boolean rowCountReadConfigIndependent = Boolean.TRUE.equals(raw.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+        boolean rowCountReadConfigIndependent = ExternalStats.rowCountCrossesReadConfigs(raw);
         if (Boolean.TRUE.equals(raw.get(ExternalStats.PARTIAL_CHUNK_KEY)) == false) {
             return new WholeFile(stats, mtime, fingerprint, readConfig, rowCountReadConfigIndependent);
         }

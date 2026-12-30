@@ -79,7 +79,9 @@ public class DateExtract extends EsqlConfigurationFunction implements AnyNullIsN
                 file = "date",
                 tag = "docsDateExtractBusinessHours",
                 description = "Find all events that occurred outside of business hours (before 9 AM or after 5PM), on any given date:"
-            ) }
+            ),
+            @Example(file = "date", tag = "docsDateExtractByHour", description = "Count events by hour of the day:"),
+            @Example(file = "date", tag = "docsDateExtractHiresByYear", description = "Count hires per year:") }
     )
     public DateExtract(
         Source source,
@@ -197,20 +199,22 @@ public class DateExtract extends EsqlConfigurationFunction implements AnyNullIsN
     private ChronoField chronoField(FoldContext ctx) {
         // chronoField’s never checked (the return is). The foldability test is done twice and type is checked in resolveType() already.
         // TODO: move the slimmed down code here to toEvaluator?
-        if (chronoField == null) {
+        ChronoField chrono = chronoField;
+        if (chrono == null) {
             Expression field = children().get(0);
             try {
                 if (field.foldable() && DataType.isString(field.dataType())) {
                     var foldedValue = field.fold(ctx);
                     if (foldedValue != null) {
-                        chronoField = stringToChrono(foldedValue);
+                        chrono = stringToChrono(foldedValue);
+                        chronoField = chrono;
                     }
                 }
             } catch (Exception e) {
                 return null;
             }
         }
-        return chronoField;
+        return chrono;
     }
 
     @Evaluator(extraName = "Millis", warnExceptions = { IllegalArgumentException.class })

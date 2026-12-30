@@ -15,6 +15,7 @@ import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.repositories.blobstore.testkit.analyze.BlobAnalyzeAction;
+import org.elasticsearch.repositories.blobstore.testkit.analyze.ContendedRegisterAnalyzeAction;
 import org.elasticsearch.repositories.blobstore.testkit.analyze.RepositoryAnalyzeAction;
 import org.elasticsearch.repositories.blobstore.testkit.analyze.RestRepositoryAnalyzeAction;
 import org.elasticsearch.repositories.blobstore.testkit.integrity.RepositoryVerifyIntegrityTask;
@@ -75,6 +76,10 @@ public class SnapshotRepositoryTestKit extends Plugin implements ActionPlugin {
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(BlobAnalyzeAction.ENABLE_COPY_DURING_WRITE_CONTENTION);
+        return List.of(
+            BlobAnalyzeAction.ENABLE_COPY_DURING_WRITE_CONTENTION,
+            ContendedRegisterAnalyzeAction.REGISTER_CONTENTION_BACKOFF_THRESHOLD,
+            ContendedRegisterAnalyzeAction.REGISTER_CONTENTION_MAX_BACKOFF
+        );
     }
 }

@@ -26,16 +26,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * One query on one node: its memory account and, when spilling is on, its spilled data. The scope owns the
- * {@link QueryBreaker}, a root view of it for the operations that outlive any driver, a block factory and a
- * {@link BigArrays} over that root view, and the lazily created {@link SpillScope}.
+ * One query on one node: its spill budget and, when spilling is on, its spilled data. The scope owns the
+ * {@link QueryBreaker}, which counts what the query's computes hold below the query's own breaker on this node, a root
+ * view of it for the operations that outlive any driver, a block factory and a {@link BigArrays} over that root view,
+ * and the lazily created {@link SpillScope}.
  * <p>
- * The scope lives as long as any lease on it does: the coordinator's root lease spans the whole query, a compute lease
- * spans one compute on this node, an exchange lease spans a sink handler or a remote sink. On every transfer the
- * destination lease is acquired before the source is released. When the last lease goes, the scope closes
- * asynchronously: its spilled data is deleted and, once no backend worker touches it any more,
- * {@link #addCloseListener} subscribers run. A scope that has started closing hands out no further leases; the registry
- * then creates a fresh one for the same query, which is correct because nothing spilled has to survive the gap.
+ * The scope lives as long as any lease on it does: each compute of the query on this node holds one for as long as it
+ * runs, and computes that overlap share the scope. When the last lease goes, the scope closes asynchronously: its
+ * spilled data is deleted and, once no backend worker touches it any more, {@link #addCloseListener} subscribers run. A
+ * scope that has started closing hands out no further leases; the registry then creates a fresh one for the same query,
+ * which is correct because nothing spilled has to survive the gap. Memory may outlive the scope, a page still buffered
+ * in an exchange for one: it is released against the query's breaker, which needs no scope.
  */
 public final class QueryScope {
 
@@ -59,7 +60,7 @@ public final class QueryScope {
 
     private QueryScope(
         String queryId,
-        BlockFactory nodeFactory,
+        BlockFactory queryFactory,
         long budgetBytes,
         long minSpillBytes,
         @Nullable SpillStore store,
@@ -67,15 +68,11 @@ public final class QueryScope {
         Consumer<QueryScope> onClosing
     ) {
         this.queryId = queryId;
-        this.breaker = new QueryBreaker(nodeFactory.breaker(), budgetBytes);
+        this.breaker = new QueryBreaker(queryFactory.breaker(), budgetBytes);
         this.rootView = breaker.newView();
-        this.bigArrays = nodeFactory.bigArrays().withBreakerService(rootView.service());
-        this.blockFactory = BlockFactory.builder(bigArrays)
-            .breaker(rootView)
-            .maxPrimitiveArraySize(nodeFactory.maxPrimitiveArrayBytes())
-            .bytesRefRamOverestimateThreshold(nodeFactory.bytesRefRamOverestimateThreshold())
-            .bytesRefRamOverestimateFactor(nodeFactory.bytesRefRamOverestimateFactor())
-            .build();
+        this.bigArrays = queryFactory.bigArrays().withBreakerService(rootView.service());
+        // a root of its own over the root view, with the tuning and the Arrow allocator of the factory it comes from
+        this.blockFactory = queryFactory.newQueryFactory(rootView, bigArrays);
         this.store = store;
         this.codecExecutor = codecExecutor;
         this.minSpillBytes = minSpillBytes;
@@ -85,8 +82,9 @@ public final class QueryScope {
     /**
      * A scope with no lease yet; the caller takes the first one.
      *
-     * @param nodeFactory the node's block factory, whose breaker is the request breaker; the scope's factory sits one
-     *                    level below it, so that a block passed to another driver releases against the query's account
+     * @param queryFactory the query's block factory on this node, whose breaker is the query's own, a child of the
+     *                     request breaker; the scope's factory sits one level below it, so that everything the scope
+     *                     allocates is the query's memory and a block passed to another driver releases against it
      * @param budgetBytes the soft limit of {@link QueryBreaker}
      * @param minSpillBytes the own-state minimum below which an operator never spills, see {@link #shouldSpill}
      * @param store the backend, or null when spilling is off, in which case the scope only accounts
@@ -96,14 +94,14 @@ public final class QueryScope {
      */
     public static QueryScope create(
         String queryId,
-        BlockFactory nodeFactory,
+        BlockFactory queryFactory,
         long budgetBytes,
         long minSpillBytes,
         @Nullable SpillStore store,
         Executor codecExecutor,
         Consumer<QueryScope> onClosing
     ) {
-        return new QueryScope(queryId, nodeFactory, budgetBytes, minSpillBytes, store, codecExecutor, onClosing);
+        return new QueryScope(queryId, queryFactory, budgetBytes, minSpillBytes, store, codecExecutor, onClosing);
     }
 
     /**
@@ -112,13 +110,13 @@ public final class QueryScope {
      */
     public static QueryScope create(
         String queryId,
-        BlockFactory nodeFactory,
+        BlockFactory queryFactory,
         long budgetBytes,
         long minSpillBytes,
         @Nullable SpillStore store,
         Consumer<QueryScope> onClosing
     ) {
-        return create(queryId, nodeFactory, budgetBytes, minSpillBytes, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, onClosing);
+        return create(queryId, queryFactory, budgetBytes, minSpillBytes, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, onClosing);
     }
 
     public String queryId() {
@@ -266,10 +264,8 @@ public final class QueryScope {
             return;
         }
         ActionListener<Void> done = ActionListener.running(() -> {
+            // bytes may still be held, pages in an exchange for one: a closed view passes their release through
             rootView.close();
-            if (breaker.used() != 0) {
-                logger.warn("query [{}] closed with [{}] bytes still accounted on this node", queryId, breaker.used());
-            }
             closed.onResponse(null);
         });
         try {

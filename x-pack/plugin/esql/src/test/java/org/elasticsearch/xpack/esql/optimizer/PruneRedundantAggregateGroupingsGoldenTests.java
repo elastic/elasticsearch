@@ -15,12 +15,12 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantAggregateGroupings;
 
@@ -28,8 +28,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Golden (characterization) snapshot of the optimized logical plan for a derived external grouping, which
@@ -76,10 +76,10 @@ public class PruneRedundantAggregateGroupingsGoldenTests extends GoldenTestCase 
     }
 
     private static ExternalSourceResolution externalSourceResolution() {
-        List<Attribute> schema = List.of(
-            referenceAttribute("ClientIP", DataType.INTEGER),
-            referenceAttribute("OtherIP", DataType.INTEGER),
-            referenceAttribute("URL", DataType.KEYWORD)
+        List<DatasetField> schema = List.of(
+            datasetColumn("ClientIP", DataType.INTEGER, false),
+            datasetColumn("OtherIP", DataType.INTEGER, false),
+            datasetColumn("URL", DataType.KEYWORD, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -88,7 +88,7 @@ public class PruneRedundantAggregateGroupingsGoldenTests extends GoldenTestCase 
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

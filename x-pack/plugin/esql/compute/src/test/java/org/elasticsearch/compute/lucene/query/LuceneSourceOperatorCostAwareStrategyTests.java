@@ -12,11 +12,13 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KeywordField;
 import org.apache.lucene.document.LatLonDocValuesField;
 import org.apache.lucene.document.LatLonPoint;
+import org.apache.lucene.document.LatLonShape;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.ShapeField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.geo.Circle;
+import org.apache.lucene.geo.Rectangle;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
@@ -28,6 +30,7 @@ import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.lucene.ShardContext;
@@ -37,6 +40,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.stream.LongStream;
 
 import static org.elasticsearch.compute.lucene.query.LuceneSliceQueue.PartitioningStrategy.DOC;
 import static org.elasticsearch.compute.lucene.query.LuceneSliceQueue.PartitioningStrategy.SEGMENT;
@@ -50,7 +54,8 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
  * <p>A <b>no-limit</b> scan (e.g. {@code STATS}) visits every matching doc, so it shares the cost-threshold rule with
  * count and TopN: a scan-heavy doc-values filter → {@link LuceneSliceQueue.PartitioningStrategy#DOC}; a cheap indexed
  * lookup, an empty result, or the low-cost side of the threshold → {@link LuceneSliceQueue.PartitioningStrategy#SEGMENT};
- * a costly point/multi-term clause → SEGMENT; {@code MatchAll} → DOC.
+ * a costly multi-term clause → SEGMENT; {@code MatchAll} → DOC. A point clause (a range, a point set) is not costly here,
+ * whether required or under {@code MUST_NOT}.
  *
  * <p>A <b>limited</b> scan (implicit {@code LIMIT}) keeps {@link LuceneSliceQueue.PartitioningStrategy#SHARD} for
  * costly-to-build clauses (BKD point ranges, multi-term), for indexed spatial queries (their scorers walk a BKD
@@ -66,6 +71,7 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
 
     private static final String GEO = "geo";
     private static final String GEO_DV = "geo_dv";
+    private static final String GEO_SHAPE = "geo_shape";
     /** Covers every indexed point, so a distance query estimates at or above {@link #MIN_COST_FOR_DOC}. */
     private static final double WORLD_RADIUS_METERS = 20_000_000d;
 
@@ -89,8 +95,9 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
         }
         reader = DirectoryReader.open(directory);
 
-        // Separate from the keyword/points index: one indexed point plus doc values, and a doc-values-only field.
-        // Every point is the origin, inside a world-sized circle, so estimateDocCount is the doc count.
+        // Separate from the keyword/points index: one indexed point plus doc values, a doc-values-only field, and a
+        // shape with doc values. Every point and shape is the origin, inside a world-sized circle and the test boxes,
+        // so estimateDocCount is the doc count.
         geoDirectory = newDirectory();
         try (IndexWriter writer = new IndexWriter(geoDirectory, new IndexWriterConfig())) {
             for (int i = 0; i < NUM_DOCS; i++) {
@@ -98,6 +105,10 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
                 doc.add(new LatLonPoint(GEO, 0, 0));
                 doc.add(new LatLonDocValuesField(GEO, 0, 0));
                 doc.add(new LatLonDocValuesField(GEO_DV, 0, 0));
+                for (Field field : LatLonShape.createIndexableFields(GEO_SHAPE, 0, 0)) {
+                    doc.add(field);
+                }
+                doc.add(LatLonShape.createDocValueField(GEO_SHAPE, 0, 0));
                 writer.addDocument(doc);
             }
         }
@@ -128,8 +139,123 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
         assertThat(pick(Queries.NO_DOCS_INSTANCE, NO_LIMIT), equalTo(SEGMENT));
     }
 
-    public void testStatsPointRangePicksSegment() throws IOException {
-        assertThat(pick(LongPoint.newRangeQuery("pt", 0, NUM_DOCS / 2), NO_LIMIT), equalTo(SEGMENT));
+    public void testStatsPointRangePicksDoc() throws IOException {
+        // A point range is not costly for a no-limit scan, so DOC spreads the matches of a window over the drivers.
+        Query range = LongPoint.newRangeQuery("pt", 0, NUM_DOCS / 2);
+        assertCostlyAfterRewrite(range);
+        assertThat(pick(range, NO_LIMIT), equalTo(DOC));
+    }
+
+    public void testStatsPointSetPicksSegment() throws IOException {
+        // Each DOC slice would build the set over the whole segment again, and the cost estimate of a set spread over
+        // the tree is high even when few docs match, so a point set keeps SEGMENT like a multi-term clause.
+        Query set = LongPoint.newSetQuery("pt", LongStream.range(0, NUM_DOCS / 2).toArray());
+        assertCostlyAfterRewrite(set);
+        assertThat(pick(set, NO_LIMIT), equalTo(SEGMENT));
+        Query absent = LongPoint.newSetQuery("pt", NUM_DOCS + 1, NUM_DOCS + 3, NUM_DOCS + 5);
+        assertThat(pick(absent, NO_LIMIT), equalTo(SEGMENT));
+    }
+
+    public void testStatsPointRangeBelowCostThresholdPicksSegment() throws IOException {
+        // The cost threshold still applies: the range is estimated at the docs of the segment, below this threshold.
+        assertThat(pick(reader, LongPoint.newRangeQuery("pt", 0, NUM_DOCS / 2), NO_LIMIT, 10 * NUM_DOCS), equalTo(SEGMENT));
+    }
+
+    public void testStatsMultiTermClausePicksSegment() throws IOException {
+        // Each DOC slice would enumerate the terms again, with or without a point clause next to it.
+        Query wildcard = new WildcardQuery(new Term("kw", "v*"));
+        assertThat(pick(wildcard, NO_LIMIT), equalTo(SEGMENT));
+        Query withRange = new BooleanQuery.Builder().add(LongPoint.newRangeQuery("pt", 0, NUM_DOCS / 2), BooleanClause.Occur.FILTER)
+            .add(wildcard, BooleanClause.Occur.FILTER)
+            .build();
+        assertThat(pick(withRange, NO_LIMIT), equalTo(SEGMENT));
+    }
+
+    public void testStatsNegatedPointClausesPickDoc() throws IOException {
+        // A point clause under MUST_NOT only removes docs from a scan that the other clauses define.
+        Query scan = SortedNumericDocValuesField.newSlowRangeQuery("dv", 0, NUM_DOCS / 2);
+        Query negatedIndexOrDocValues = new IndexOrDocValuesQuery(
+            LongPoint.newExactQuery("pt", 7),
+            SortedNumericDocValuesField.newSlowExactQuery("pt", 7)
+        );
+        Query negatedConjunction = new BooleanQuery.Builder().add(
+            LongPoint.newRangeQuery("pt", 1, NUM_DOCS - 1),
+            BooleanClause.Occur.FILTER
+        ).add(new TermQuery(new Term("kw", "v7")), BooleanClause.Occur.FILTER).build();
+        for (Query negated : new Query[] { LongPoint.newRangeQuery("pt", 1, NUM_DOCS - 1), negatedIndexOrDocValues, negatedConjunction }) {
+            Query query = new BooleanQuery.Builder().add(scan, BooleanClause.Occur.FILTER)
+                .add(negated, BooleanClause.Occur.MUST_NOT)
+                .build();
+            assertCostlyAfterRewrite(query);
+            assertThat(pick(query, NO_LIMIT), equalTo(DOC));
+            // The cost threshold still applies.
+            assertThat(pick(reader, query, NO_LIMIT, 10 * NUM_DOCS), equalTo(SEGMENT));
+        }
+    }
+
+    public void testStatsNegatedPointSetPicksSegment() throws IOException {
+        // A point set under MUST_NOT is still built over the whole segment in every DOC slice.
+        Query query = new BooleanQuery.Builder().add(
+            SortedNumericDocValuesField.newSlowRangeQuery("dv", 0, NUM_DOCS / 2),
+            BooleanClause.Occur.FILTER
+        ).add(LongPoint.newSetQuery("pt", LongStream.range(0, NUM_DOCS / 2).toArray()), BooleanClause.Occur.MUST_NOT).build();
+        assertThat(pick(query, NO_LIMIT), equalTo(SEGMENT));
+    }
+
+    public void testStatsNegatedMultiTermClausePicksSegment() throws IOException {
+        // A multi-term clause under MUST_NOT still enumerates the terms in every DOC slice.
+        Query query = new BooleanQuery.Builder().add(
+            SortedNumericDocValuesField.newSlowRangeQuery("dv", 0, NUM_DOCS / 2),
+            BooleanClause.Occur.FILTER
+        ).add(new WildcardQuery(new Term("kw", "v1*")), BooleanClause.Occur.MUST_NOT).build();
+        assertThat(pick(query, NO_LIMIT), equalTo(SEGMENT));
+    }
+
+    /**
+     * A detection rule with an exception list: a term that matches every doc and a time range that covers the whole shard, which
+     * is rewritten away, and the exceptions under {@code MUST_NOT}. One is an {@code IndexOrDocValuesQuery} with a point branch,
+     * another a plain point clause in a conjunction with selective terms. Nothing the scan needs is costly, so it takes DOC.
+     */
+    public void testStatsExceptionListUnderMustNotPicksDoc() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                for (int i = 0; i < NUM_DOCS; i++) {
+                    Document doc = new Document();
+                    doc.add(new KeywordField("ds", "panw.panos", Field.Store.NO));
+                    doc.add(new LongPoint("ts", i));
+                    doc.add(new SortedNumericDocValuesField("ts", i));
+                    doc.add(new LongPoint("ip", i % 100));
+                    doc.add(new SortedNumericDocValuesField("ip", i % 100));
+                    doc.add(new LongPoint("sev", i % 4));
+                    doc.add(new KeywordField("rule", "r" + (i % 50), Field.Store.NO));
+                    doc.add(new KeywordField("action", "a" + (i % 3), Field.Store.NO));
+                    writer.addDocument(doc);
+                }
+            }
+            try (IndexReader r = DirectoryReader.open(dir)) {
+                Query ipException = new IndexOrDocValuesQuery(
+                    LongPoint.newExactQuery("ip", 7),
+                    SortedNumericDocValuesField.newSlowExactQuery("ip", 7)
+                );
+                Query severityException = new BooleanQuery.Builder().add(LongPoint.newExactQuery("sev", 3), BooleanClause.Occur.FILTER)
+                    .add(new TermQuery(new Term("rule", "r3")), BooleanClause.Occur.FILTER)
+                    .add(new TermQuery(new Term("action", "a1")), BooleanClause.Occur.FILTER)
+                    .build();
+                Query query = new BooleanQuery.Builder().add(new TermQuery(new Term("ds", "panw.panos")), BooleanClause.Occur.FILTER)
+                    .add(
+                        new IndexOrDocValuesQuery(
+                            LongPoint.newRangeQuery("ts", 0, NUM_DOCS - 1),
+                            SortedNumericDocValuesField.newSlowRangeQuery("ts", 0, NUM_DOCS - 1)
+                        ),
+                        BooleanClause.Occur.FILTER
+                    )
+                    .add(ipException, BooleanClause.Occur.MUST_NOT)
+                    .add(severityException, BooleanClause.Occur.MUST_NOT)
+                    .build();
+                assertCostlyAfterRewrite(r, query);
+                assertThat(pick(r, query, NO_LIMIT), equalTo(DOC));
+            }
+        }
     }
 
     // --- implicit limit: cost-aware, not always SHARD ---
@@ -190,6 +316,24 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
         assertThat(pick(geoReader, query, between(1, 1000)), equalTo(SHARD));
     }
 
+    public void testLimitedGeoShapeBoundingBoxPicksShard() throws IOException {
+        // GeoShapeWithDocValuesFieldMapper builds this for a geo_shape field queried with an envelope: a single
+        // Rectangle becomes a LatLonShapeBoundingBoxQuery, which walks the BKD tree like any other shape query.
+        Query query = LatLonShape.newGeometryQuery(GEO_SHAPE, ShapeField.QueryRelation.INTERSECTS, new Rectangle(-10, 10, -10, 10));
+        assertGeoCostAtLeastDocThreshold(query);
+        assertThat(pick(geoReader, query, between(1, 1000)), equalTo(SHARD));
+    }
+
+    public void testLimitedGeoShapeBoundingBoxIndexOrDocValuesPicksShard() throws IOException {
+        // Shape produced by GeoShapeWithDocValuesFieldMapper.geoShapeQuery when the field has points and doc values.
+        Query query = new IndexOrDocValuesQuery(
+            LatLonShape.newGeometryQuery(GEO_SHAPE, ShapeField.QueryRelation.INTERSECTS, new Rectangle(-10, 10, -10, 10)),
+            LatLonShape.newSlowDocValuesBoxQuery(GEO_SHAPE, ShapeField.QueryRelation.INTERSECTS, -10, 10, -10, 10)
+        );
+        assertGeoCostAtLeastDocThreshold(query);
+        assertThat(pick(geoReader, query, between(1, 1000)), equalTo(SHARD));
+    }
+
     public void testLimitedGeoDocValuesDistancePicksDoc() throws IOException {
         Query query = LatLonDocValuesField.newSlowDistanceQuery(GEO_DV, 0, 0, WORLD_RADIUS_METERS);
         assertGeoCostAtLeastDocThreshold(query);
@@ -210,9 +354,24 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
     }
 
     private LuceneSliceQueue.PartitioningStrategy pick(IndexReader indexReader, Query query, int limit) throws IOException {
+        return pick(indexReader, query, limit, MIN_COST_FOR_DOC);
+    }
+
+    private LuceneSliceQueue.PartitioningStrategy pick(IndexReader indexReader, Query query, int limit, long minCostForDoc)
+        throws IOException {
         ShardContext ctx = new LuceneSourceOperatorTests.MockShardContext(indexReader, 0);
         Query rewritten = new IndexSearcher(indexReader).rewrite(query);
-        return LuceneSourceOperator.Factory.autoStrategy(MIN_COST_FOR_DOC).pickStrategy(limit).apply(ctx, rewritten);
+        return LuceneSourceOperator.Factory.autoStrategy(minCostForDoc).pickStrategy(limit).apply(ctx, rewritten);
+    }
+
+    /** The general check still flags the query, so the no-limit rule is what lets it take DOC. */
+    private void assertCostlyAfterRewrite(Query query) throws IOException {
+        assertCostlyAfterRewrite(reader, query);
+    }
+
+    private static void assertCostlyAfterRewrite(IndexReader indexReader, Query query) throws IOException {
+        Query rewritten = new IndexSearcher(indexReader).rewrite(query);
+        assertTrue("expected a costly clause after rewrite: " + rewritten, LuceneSourceOperator.Factory.containsCostlyClause(rewritten));
     }
 
     private void assertGeoCostAtLeastDocThreshold(Query query) throws IOException {

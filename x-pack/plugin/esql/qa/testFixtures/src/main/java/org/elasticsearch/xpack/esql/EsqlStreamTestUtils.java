@@ -47,7 +47,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.fail;
 
 /**
- * Shared utilities for testing the ES|QL streaming API ({@code POST /_query?streaming=true}).
+ * Shared utilities for testing the ES|QL streaming API ({@code POST /_query/stream}).
  * The main entry point is {@link #stream}, which drives a streaming NDJSON consumer
  * over a real HTTP connection, handing each complete line to a {@link StreamGate}.
  *
@@ -150,9 +150,9 @@ public final class EsqlStreamTestUtils {
     }
 
     public static StreamOutcome stream(RestClient client, String queryJsonBody, StreamGate gate, String... queryParams) throws Exception {
-        String path = "/_query?streaming=true&format=ndjson";
+        String path = "/_query/stream";
         if (queryParams.length > 0) {
-            path += "&" + String.join("&", queryParams);
+            path += "?" + String.join("&", queryParams);
         }
         Request request = new Request("POST", path);
         request.setJsonEntity(queryJsonBody);
@@ -181,14 +181,31 @@ public final class EsqlStreamTestUtils {
     }
 
     public static Response rawStream(RestClient client, String bodyJson, String... queryParams) throws IOException {
-        String path = "/_query";
+        Request request = streamRequest(bodyJson, queryParams);
+        tolerateDefaultLimitWarning(request);
+        return client.performRequest(request);
+    }
+
+    /**
+     * As {@link #rawStream(RestClient, String, String...)}, but {@code warningsHandler} decides which HTTP warning headers fail the
+     * request, instead of tolerating only the default limit warning. A warning raised while the query is planned is sent as a header,
+     * as the headers go out before the stream starts.
+     */
+    public static Response rawStream(RestClient client, String bodyJson, WarningsHandler warningsHandler, String... queryParams)
+        throws IOException {
+        Request request = streamRequest(bodyJson, queryParams);
+        request.setOptions(request.getOptions().toBuilder().setWarningsHandler(warningsHandler));
+        return client.performRequest(request);
+    }
+
+    private static Request streamRequest(String bodyJson, String... queryParams) {
+        String path = "/_query/stream";
         if (queryParams.length > 0) {
             path += "?" + String.join("&", queryParams);
         }
         Request request = new Request("POST", path);
         request.setJsonEntity(bodyJson);
-        tolerateDefaultLimitWarning(request);
-        return client.performRequest(request);
+        return request;
     }
 
     /** Parses a whole response body: a {@link Map} for each object line and a {@link List} for each row. */
@@ -246,7 +263,8 @@ public final class EsqlStreamTestUtils {
                 fail("In-body 'status' " + statusInBody + " does not match HTTP status " + outcome.httpStatus());
             }
             assertThat("a pre-stream error is never complete", errorLine.get("complete"), equalTo(false));
-            assertThat("a pre-stream error has sent no rows", ((Number) errorLine.get("next_offset")).longValue(), equalTo(0L));
+            // assumes store: none, so there is no next to access
+            assertThat("a pre-stream error has no rows to read later", errorLine, not(hasKey("next_offset")));
             assertFalse("Body must not be truncated for a non-200 (pre-stream) error response", outcome.truncated());
             assertNoDisallowedErrorType(outcome);
             return;
@@ -285,15 +303,12 @@ public final class EsqlStreamTestUtils {
             assertFalse("Body must not be truncated after the terminal line", outcome.truncated());
             Map<String, Object> terminalLine = asObject(lines.get(terminalIdx));
             assertThat(
-                "'next_offset' must be the number of rows that arrived before the terminal line",
-                ((Number) terminalLine.get("next_offset")).longValue(),
-                equalTo(outcome.rowCount())
-            );
-            assertThat(
                 "'complete' must be true exactly when the response ended without an error",
                 terminalLine.get("complete"),
                 equalTo(terminalLine.containsKey("error") == false)
             );
+            // assumes store: none, so there is no next to access
+            assertThat("the rows that were not sent are not stored, so they cannot be read", terminalLine, not(hasKey("next_offset")));
         }
 
         if (outcome.terminal() == Terminal.NONE) {
@@ -359,7 +374,7 @@ public final class EsqlStreamTestUtils {
         }
         if ("x_content_parse_exception".equals(type) || "parsing_exception".equals(type)) {
             fail(
-                "Request was malformed, not disrupted — the body or params are wrong for /_query?streaming=true"
+                "Request was malformed, not disrupted — the body or params are wrong for /_query/stream"
                     + " (check that allow_partial_results and other non-body params are sent as URL params, not body fields): "
                     + error
             );

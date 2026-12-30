@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -19,11 +20,15 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -47,15 +52,16 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
-import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 import org.hamcrest.Matcher;
 import org.hamcrest.Matchers;
 
@@ -85,6 +91,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -93,6 +100,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 
 // @TestLogging(value = "org.elasticsearch.xpack.esql:TRACE", reason = "debug")
 public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
@@ -230,7 +238,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailAfterUnionAllOfStats() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(test(), """
             FROM
                 (FROM test
@@ -242,7 +249,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // load now supports subqueries (#142033): outer-only does_not_exist1/2 load in all branches (null-filled where dropped, e.g. the
     // STATS branch) and the statement analyzes successfully (LOOKUP JOIN inside a branch is fine).
     public void testSubquerysMixAndLookupJoinLoad() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
 
         test().addLanguages().addSampleData().addLanguagesLookup().statement(setUnmappedLoad("""
             FROM test,
@@ -262,7 +268,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailSubquerysWithNoMainAndStatsOnlyNullify() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(analyzer().addLanguages(), """
             FROM
                 (FROM languages
@@ -274,7 +279,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailSubquerysWithNoMainAndStatsOnlyLoad() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(analyzer().addLanguages(), """
             FROM
                 (FROM languages
@@ -350,7 +354,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testFailMetadataFieldInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertUnmappedFailure(test(), """
             FROM
                 (FROM test
@@ -432,6 +435,206 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         test().statement(setUnmappedLoad("FROM test | FORK (STATS c = COUNT(*)) (STATS d = AVG(salary))"));
     }
 
+    // The field that a grouping alias reads is an input field, even when the alias has the same name. The Aggregate also exports
+    // the alias, which is not a field to load.
+    public void testLoadModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoad("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    public void testLoadAllModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoadAll("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    public void testNullifyModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedNullify("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    // A bare grouping that is named like an aliased grouping reads an input field, whichever of the two comes last. ES|QL keeps
+    // the last one of the groupings with a name, and with a mapped field both orders are valid.
+    public void testLoadModeBareGroupingNamedLikeAnAliasedGrouping() {
+        for (String groupings : List.of(
+            "does_not_exist = TO_UPPER(first_name), does_not_exist",
+            "does_not_exist, does_not_exist = TO_UPPER(first_name)"
+        )) {
+            assertLoadsUnmappedField(setUnmappedLoad("FROM test | STATS c = COUNT(*) BY " + groupings), "does_not_exist");
+            assertLoadsUnmappedField(setUnmappedLoadAll("FROM test | STATS c = COUNT(*) BY " + groupings), "does_not_exist");
+            // Nullify has nothing to load: the query must analyze, and not fail with an unknown column.
+            test().statement(setUnmappedNullify("FROM test | STATS c = COUNT(*) BY " + groupings)).collect(Aggregate.class);
+        }
+    }
+
+    // Only what an Aggregate exports for its own aliases is not a field to load. A reference of another node that has the name
+    // of such an alias is, as in a subquery whose STATS names an alias like an unmapped field that the outer query reads.
+    public void testLoadModeReferenceOutsideAnAggregateNamedLikeItsGroupingAlias() {
+        assertLoadsUnmappedField(
+            setUnmappedLoad(
+                "FROM test | WHERE does_not_exist IN (FROM test | STATS BY does_not_exist = TO_UPPER(first_name)) | KEEP does_not_exist"
+            ),
+            "does_not_exist"
+        );
+    }
+
+    private void assertLoadsUnmappedField(String query, String field) {
+        var relations = test().statement(query).collect(EsRelation.class);
+        assertThat(
+            "[" + field + "] is loaded from _source by the query: " + query,
+            relations.stream().anyMatch(r -> Expressions.names(r.output()).contains(field)),
+            is(true)
+        );
+    }
+
+    private void assertGroupingAliasReadsUnmappedFieldOfTheSameName(String query) {
+        var aggregates = test().statement(query).collect(Aggregate.class);
+        assertThat(aggregates, hasSize(1));
+        assertThat(Expressions.names(aggregates.get(0).output()), equalTo(List.of("c", "does_not_exist")));
+    }
+
+    // The field that a grouping alias reads is an input field, even when the alias has the same name, so it is loaded. An INLINE
+    // STATS has each of its groupings in its aggregates a second time, and that copy is the grouping.
+    public void testLoadModeInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoad("FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)"),
+            DataType.KEYWORD,
+            DataType.KEYWORD
+        );
+    }
+
+    public void testLoadAllModeInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoadAll("FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)"),
+            DataType.KEYWORD,
+            DataType.KEYWORD
+        );
+    }
+
+    public void testNullifyModeInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedNullify("FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)"),
+            DataType.NULL,
+            DataType.KEYWORD
+        );
+    }
+
+    // The grouping has another type than the field it reads.
+    public void testInlineStatsGroupingAliasOfAnotherTypeThanTheUnmappedFieldOfTheSameName() {
+        String query = "FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = LENGTH(does_not_exist) | SORT emp_no | KEEP c";
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(setUnmappedLoad(query), DataType.KEYWORD, DataType.INTEGER);
+        assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(setUnmappedNullify(query), DataType.NULL, DataType.INTEGER);
+    }
+
+    // A grouping does not see the other groupings: a name in its definition is an input field, also when another grouping has that
+    // name. This is the same for STATS and INLINE STATS, and for the copies of the groupings that INLINE STATS has in its aggregates.
+    public void testGroupingAliasesNamedLikeTheUnmappedFieldsTheOtherReads() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            for (String groupings : List.of(
+                "a = TO_UPPER(does_not_exist), does_not_exist = TO_LOWER(a)",
+                "a = TO_UPPER(b), b = TO_UPPER(a)",
+                "does_not_exist = TO_UPPER(does_not_exist), does_not_exist = TO_LOWER(does_not_exist)"
+            )) {
+                for (String query : List.of(
+                    setUnmappedNullify("FROM test | " + command + " c = COUNT(*) BY " + groupings),
+                    setUnmappedLoad("FROM test | " + command + " c = COUNT(*) BY " + groupings)
+                )) {
+                    var aggregates = test().statement(query).collect(Aggregate.class);
+                    assertThat(query, aggregates, hasSize(1));
+                    Aggregate aggregate = aggregates.get(0);
+                    var relation = as(aggregate.child(), EsRelation.class);
+                    assertThat(query, aggregate.groupings(), hasSize(2));
+                    for (Expression grouping : aggregate.groupings()) {
+                        assertThat(query, grouping.references().size(), is(1));
+                        assertThat(query, relation.outputSet().containsAll(grouping.references()), is(true));
+                    }
+                    if (command.equals("INLINE STATS")) {
+                        assertThat(query, aggregate.aggregates().subList(1, 3), equalTo(aggregate.groupings()));
+                    }
+                }
+            }
+        }
+    }
+
+    // The definition of the grouping alias reads the input field, and an aggregate that has the name means the grouping, as it does
+    // for a mapped field. This is the same for STATS and INLINE STATS.
+    public void testAggregateOverGroupingAliasNamedLikeTheUnmappedFieldItReads() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            for (String aggregation : List.of(
+                "m = MAX(does_not_exist) BY does_not_exist = TO_UPPER(does_not_exist)",
+                "m = SUM(does_not_exist) BY does_not_exist = does_not_exist + 1",
+                "m = COUNT(*) WHERE does_not_exist IS NULL BY does_not_exist = TO_UPPER(does_not_exist)"
+            )) {
+                for (String query : List.of(
+                    setUnmappedNullify("FROM test | " + command + " " + aggregation),
+                    setUnmappedLoad(
+                        "FROM test | " + command + " " + aggregation.replace("does_not_exist + 1", "does_not_exist::INTEGER + 1")
+                    )
+                )) {
+                    var aggregates = test().statement(query).collect(Aggregate.class);
+                    assertThat(query, aggregates, hasSize(1));
+                    Aggregate aggregate = aggregates.get(0);
+                    var relation = as(aggregate.child(), EsRelation.class);
+                    var field = relation.output().stream().filter(a -> a.name().equals("does_not_exist")).findFirst().orElseThrow();
+                    var grouping = as(aggregate.groupings().get(0), Alias.class);
+                    assertThat(query, grouping.child().references().contains(field), is(true));
+                    var m = as(aggregate.aggregates().get(0), Alias.class);
+                    assertThat(query, m.name(), is("m"));
+                    assertThat(query, Expressions.names(m.child().references()), equalTo(List.of("does_not_exist")));
+                    assertThat(query, m.child().references().contains(grouping.toAttribute()), is(true));
+                }
+            }
+        }
+    }
+
+    // In a FORK branch the nullified field of the grouping reaches the other branch as NULL, while the grouping is a KEYWORD. This
+    // fails the same way for STATS and INLINE STATS.
+    public void testNullifyModeGroupingAliasReadsUnmappedFieldOfTheSameNameInFork() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            test().statementError(
+                setUnmappedNullify(
+                    "FROM test | FORK (" + command + " c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)) (WHERE true)"
+                ),
+                containsString("Column [does_not_exist] has conflicting data types in FORK branches: [NULL] and [KEYWORD]")
+            );
+        }
+    }
+
+    /**
+     * Asserts that the unmapped field that the grouping alias of the same name reads is added to the relation with
+     * {@code fieldType}, that the grouping and its copy in the aggregates read it, and that the INLINE STATS outputs the grouping,
+     * of {@code groupingType}, in place of the field.
+     */
+    private void assertInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName(String query, DataType fieldType, DataType groupingType) {
+        var inlineStats = test().statement(query).collect(InlineStats.class);
+        assertThat(inlineStats, hasSize(1));
+        var aggregate = as(inlineStats.get(0).child(), Aggregate.class);
+        var relation = as(aggregate.child(), EsRelation.class);
+
+        List<Attribute> added = relation.output().stream().filter(a -> a.name().equals("does_not_exist")).toList();
+        assertThat(added, hasSize(1));
+        var field = as(added.get(0), FieldAttribute.class);
+        assertThat(field.dataType(), is(fieldType));
+
+        assertThat(aggregate.groupings(), hasSize(1));
+        var grouping = as(aggregate.groupings().get(0), Alias.class);
+        assertThat(grouping.name(), is("does_not_exist"));
+        assertThat(grouping.child().references().contains(field), is(true));
+        assertThat(Expressions.names(aggregate.output()), equalTo(List.of("c", "does_not_exist")));
+        assertThat(aggregate.aggregates().getLast(), equalTo(grouping));
+
+        List<String> expectedNames = new ArrayList<>(Expressions.names(relation.output()));
+        expectedNames.remove("does_not_exist");
+        expectedNames.addAll(List.of("c", "does_not_exist"));
+        List<Attribute> output = inlineStats.get(0).output();
+        assertThat(Expressions.names(output), equalTo(expectedNames));
+        assertThat(output.get(output.size() - 2).dataType(), is(DataType.LONG));
+        assertThat(output.getLast().dataType(), is(groupingType));
+        assertThat(output.getLast().id(), is(grouping.id()));
+    }
+
     public void testLoadModeAllowsForkWithMultipleBranches() {
         test().statement(setUnmappedLoad("FROM test | FORK (WHERE emp_no > 1) (WHERE emp_no < 100) (WHERE salary > 50000)"));
     }
@@ -464,7 +667,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeAllowsSubqueryUnionForkWithDroppedUnmappedField() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         partialMappingTest().statement(setUnmappedLoad("""
             FROM (FROM partial_mapping_sample_data),(FROM partial_mapping_sample_data)
             | FORK (DROP unmapped_message) (WHERE true)
@@ -542,7 +744,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeLoadsUnmappedInSubqueryLeftKeyInsideSubqueryInFrom() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM (FROM partial_mapping_sample_data
                   | WHERE unmapped_message IN (FROM partial_mapping_sample_data | WHERE message == "42" | KEEP unmapped_message)
@@ -552,7 +753,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeLoadsUnmappedInSubqueryLeftKeyWithSubqueryInFromOnRhs() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM partial_mapping_sample_data
             | WHERE unmapped_message IN
@@ -587,6 +787,40 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             """);
     }
 
+    public void testForkSkipsInSubqueryUnmappedField() {
+        for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
+            );
+        }
+    }
+
+    public void testForkMaterializedUnmappedFieldNamesSkipsInSubquery() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+                        | EVAL unmapped_message = "from_eval")
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("unmapped_message")))
+            );
+        }
+    }
+
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.
     public void testLoadModeLoadsUnmappedInSubqueryLeftKeyWithForkOnRhs() {
         expectInSubqueryLeftKeyResolved("unmapped_message", """
@@ -604,7 +838,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // The outer reference (unmapped_message via EVAL) must broadcast-load into the LHS union even when the RHS union's branches
     // transiently surface the same name (3a keeps then drops it; 3b never mentions it) — both must resolve.
     public void testLoadModeBroadcastsOuterRefAcrossSiblingUnionsWhenRhsSurfacesName() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM (FROM partial_mapping_sample_data | WHERE message == "42"),
                  (FROM partial_mapping_sample_data | WHERE message == "Connected to 10.1.0.1!")
@@ -618,7 +851,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeBroadcastsOuterRefAcrossSiblingUnionsWhenRhsHidesName() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         expectInSubqueryLeftKeyResolved("unmapped_message", """
             FROM (FROM partial_mapping_sample_data | WHERE message == "42"),
                  (FROM partial_mapping_sample_data | WHERE message == "Connected to 10.1.0.1!")
@@ -644,7 +876,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         LogicalPlan plan = partialMappingTest().statement(queryWithSet);
         assertThat("plan should be fully resolved once the IN left key loads from _source", plan.resolved(), is(true));
         assertThat("column [" + column + "] should be present in the resolved output", Expressions.names(plan.output()), hasItem(column));
-        plan.forEachDown(AbstractSubqueryJoin.class, join -> {
+        plan.forEachDown(AbstractInSubqueryJoin.class, join -> {
             for (Attribute leftKey : join.config().leftFields()) {
                 if (leftKey.name().equals(column)) {
                     assertThat("IN left key [" + column + "] should be resolved", leftKey.resolved(), is(true));
@@ -686,51 +918,42 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test)"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithWhere() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | WHERE emp_no > 1)"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithEval() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | EVAL x = emp_no + 1)"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithStats() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | STATS c = COUNT(*))"));
     }
 
     public void testLoadMode_AllowsSingleSubqueryInFrom_WithSort() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | SORT emp_no | LIMIT 10)"));
     }
 
     // unmapped_fields="load" now supports subqueries (#142033): a main index plus a subquery analyzes successfully.
     public void testLoadModeAllowsMainIndexPlusSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statement(setUnmappedLoad("FROM test, (FROM languages | WHERE language_code > 1)"));
     }
 
     // unmapped_fields="load" now supports subqueries (#142033): two subqueries without a main index analyze successfully.
     public void testLoadModeAllowsTwoSubqueriesWithoutMainIndex() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test),(FROM test)"));
     }
 
     // unmapped_fields="load" now supports subqueries (#142033): three subqueries analyze successfully.
     public void testLoadModeAllowsThreeSubqueries() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test),(FROM test),(FROM test)"));
     }
 
     // Nested subqueries and their optional fields are resolved bottom-up.
     public void testLoadModeAllowsNestedSubqueriesAtAnalysis() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages()
             .addSampleData()
             .statement(setUnmappedLoad("FROM test, (FROM languages, (FROM sample_data | STATS count(*)) | WHERE language_code > 10)"));
@@ -738,7 +961,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
 
     // unmapped_fields="load" now supports subqueries (#142033): a subquery containing a LOOKUP JOIN analyzes successfully.
     public void testLoadModeAllowsSubqueryWithLookupJoin() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguagesLookup().statement(setUnmappedLoad("""
             FROM test,
                 (FROM test
@@ -748,19 +970,16 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeAllowsSingleSubqueryPlusFork() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // A single subquery without a main index is merged into the main query during analysis, so there is no
         // Subquery node and the only previous blocker (FORK + load) is now allowed.
         test().statement(setUnmappedLoad("FROM (FROM test) | FORK (WHERE emp_no > 1) (WHERE emp_no < 100)"));
     }
 
     public void testLoadModeAllowsMultipleSubqueriesPlusFork() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test),(FROM test) | FORK (WHERE emp_no > 1) (WHERE emp_no < 100)"));
     }
 
     public void testLoadModeAllowsSubqueryAndFork() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var query = setUnmappedLoad("""
             FROM test, (FROM languages | WHERE language_code > 1)
             | FORK (WHERE emp_no > 1) (WHERE emp_no < 100)
@@ -1032,14 +1251,12 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
 
     // unmapped_fields="load" now supports branching views/subqueries (#142033): the branching-view equivalent analyzes successfully.
     public void testLoadModeAllowsBranchingViewEquivalent() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(setUnmappedLoad("FROM (FROM test | WHERE emp_no > 1),(FROM test | WHERE emp_no < 100)"));
     }
 
     // does_not_exist is referenced only in the outer KEEP and is unmapped in every branch, so it is loaded from _source in all branches
     // (#142033); the branching-view equivalent analyzes successfully.
     public void testLoadModeAllowsBranchingViewEquivalentWithUnmappedField() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().statement(
             setUnmappedLoad("FROM (FROM test | WHERE emp_no > 1),(FROM test | WHERE emp_no < 100) | KEEP emp_no, does_not_exist")
         );
@@ -1159,6 +1376,63 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     /**
+     * A cast that rewrites a node rebuilds the nodes above it, and the cast above must still use the view's mode. Under load,
+     * TO_DEGREES of the partially unmapped [foo] is rejected; the caller's default mode would convert it.
+     */
+    public void testUnionTypeCastAboveRewrittenNodeInsideLoadViewUsesTheViewsMode() {
+        partiallyUnmappedFoo().addView("v", """
+            SET unmapped_fields="load";
+            FROM idx* | EVAL s = TO_STRING(foo) | EVAL d = TO_DEGREES(foo)
+            """).statementError("FROM v", allOf(containsString("line 2:59 (in view [v])"), containsString(AMBIGUOUS_FOO)));
+    }
+
+    /**
+     * The view's load mode reaches the subquery side of an IN inside the view, even when casts on both sides rebuild the join
+     * and the subquery nodes above them.
+     */
+    public void testUnionTypeCastInInSubqueryInsideLoadViewUsesTheViewsMode() {
+        partiallyUnmappedFoo().addView("v", """
+            SET unmapped_fields="load";
+            FROM idx* | EVAL s = TO_STRING(foo) | WHERE k IN (FROM idx* | EVAL s = TO_STRING(foo) | EVAL d = TO_DEGREES(foo) | KEEP k)
+            """).statementError("FROM v", allOf(containsString("line 2:109 (in view [v])"), containsString(AMBIGUOUS_FOO)));
+    }
+
+    private static final String AMBIGUOUS_FOO = "Cannot use field [foo] due to ambiguities";
+
+    /**
+     * [foo] is long in more indices than the error message lists, keyword in another one and unmapped in the last one: the message
+     * still counts the indices it doesn't list.
+     */
+    public void testPartiallyUnmappedConflictCountsUnlistedIndices() {
+        List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            responses.add(fieldCapabilitiesIndexResponse("idx_long" + i, fieldResponseMap(Map.of("foo", "long", "k", "keyword"))));
+        }
+        responses.add(fieldCapabilitiesIndexResponse("idx_keyword", fieldResponseMap(Map.of("foo", "keyword", "k", "keyword"))));
+        responses.add(fieldCapabilitiesIndexResponse("idx_unmapped", fieldResponseMap("k", "keyword")));
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(responses, List.of());
+
+        analyzer().addIndex("idx*", mergedResolution("idx*", caps, true))
+            .statementError(
+                setUnmappedLoad("FROM idx* | EVAL x = foo + 1"),
+                allOf(containsString(AMBIGUOUS_FOO), containsString("[long] in [idx_long1, idx_long2, idx_long3] and [2] other indices"))
+            );
+    }
+
+    /** [foo] is double in idx1, long in idx2 and unmapped in idx3; [k] is keyword everywhere. */
+    private TestAnalyzer partiallyUnmappedFoo() {
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("idx1", fieldResponseMap(Map.of("foo", "double", "k", "keyword"))),
+                fieldCapabilitiesIndexResponse("idx2", fieldResponseMap(Map.of("foo", "long", "k", "keyword"))),
+                fieldCapabilitiesIndexResponse("idx3", fieldResponseMap("k", "keyword"))
+            ),
+            List.of()
+        );
+        return analyzer().addIndex("idx*", mergedResolution("idx*", caps, true));
+    }
+
+    /**
      * A caller SET keeps the view as its own branch. A bare time-series aggregation in that view only gets its implicit
      * {@code _timeseries} column after the branch's columns are determined, and the view must still return it, in the same
      * position as the view queried without SET, or its body run directly.
@@ -1175,19 +1449,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         )) {
             assertThat(outputNames(analyzer().addK8s().addView("v", body).statement(set.apply("FROM v"))), equalTo(expected));
         }
-    }
-
-    /**
-     * The {@code LOAD_ALL} command allow-list checks a view body under the view's own mode, not the caller's: {@code TS} is allowed
-     * in a view the caller reads with {@code LOAD_ALL}, but still rejected in a plain subquery next to it, which the caller's mode
-     * does reach.
-     */
-    public void testLoadAllCommandAllowListStopsAtView() {
-        String body = "TS k8s | STATS rate = rate(network.total_bytes_in) BY tbucket = TBUCKET(1 hour)";
-        analyzer().addK8s().addView("v", body).statement(setUnmappedLoadAll("FROM v"));
-        analyzer().addK8s()
-            .addView("v", body)
-            .statementError(setUnmappedLoadAll("FROM v, (" + body + ")"), containsString(Verifier.loadAllUnsupportedCommandMessage("TS")));
     }
 
     private static List<String> outputNames(LogicalPlan plan) {
@@ -1228,12 +1489,9 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             assertNullFillAtViewOutput(test().addView("v", body), AnalyzerUnmappedTestBase::setUnmappedNullify, body);
             assertNullFillAtViewOutput(test().addView("v", body), AnalyzerUnmappedTestBase::setUnmappedLoad, body);
             // The view's own mode lets does_not_exist through its RENAME, so a loading caller is told the boundary null-filled it.
-            String remedy = viewMode.equals("load") ? "reference" : "SET unmapped_fields=\"load\" and reference";
             assertWarnings(
-                "SET unmapped_fields=\"load\" does not affect the contents of view [v], so field [does_not_exist] is null in its rows; "
-                    + "to load such fields, the view definition must "
-                    + remedy
-                    + " them itself"
+                "SET unmapped_fields does not affect the contents of a view, so this field is null in its rows; to load it, "
+                    + "the view definition must reference it under SET unmapped_fields=\"load\": [does_not_exist] in view [v]"
             );
         }
     }
@@ -1285,7 +1543,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeDisallowsCrossBranchTypeConflict() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statementError(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1295,7 +1552,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeAllowsCrossBranchTypeConflictWhenOnlyKept() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statement(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1308,7 +1564,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // not-yet-resolved RENAME alias yielded an UnresolvedAttribute whose dataType() was queried during the type cascade. It must
     // instead surface the same clean cross-branch conflict verification error as other references to the unsupported union column.
     public void testLoadModeCrossBranchTypeConflictRenameFailsCleanly() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statementError(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1320,7 +1575,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // resolved RENAME alias and retargets the OrderBy, then a later pass leaves the alias unresolved (unsupported child). It must still
     // fail cleanly with the cross-branch conflict error rather than crash in ResolveUnionTypesInUnionAll.
     public void testLoadModeCrossBranchTypeConflictRenameThenSortFailsCleanly() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         test().addLanguages().statementError(setUnmappedLoad("""
             FROM languages,
                 (FROM test | KEEP emp_no, language_code)
@@ -1333,7 +1587,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     // {float, keyword} in the merged languages_mixed_numerics+partial_message_types_lookup relation) AND union-typed across the
     // UnionAll branches under load used to fail analysis with "Unknown column [$$language_code_float$converted_to$keyword]".
     public void testLoadModeToStringOverCrossBranchMultiTypeUnionField() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("languages_mixed_numerics", fieldResponseMap("language_code_float", "float")),
@@ -1354,7 +1607,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeToStringOverMultiTypeUnionFieldInSubqueryBranch() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("languages_mixed_numerics", fieldResponseMap("language_code_float", "float")),
@@ -1375,7 +1627,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeCrossBranchTextPunkResolvesToTextNotUnsupported() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // foo is TEXT (no KEYWORD->TEXT converter) in text_idx and unmapped in unmapped_idx -> two-legged PUNK in the merged branch.
         FieldCapabilitiesResponse mergedCaps = new FieldCapabilitiesResponse(
             List.of(
@@ -1408,7 +1659,6 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testLoadModeCrossBranchSmallNumericPunkResolvesToWidenedNotUnsupported() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         FieldCapabilitiesResponse mergedCaps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("float_idx", fieldResponseMap(Map.of("foo", "float", "id", "long"))),
@@ -1452,6 +1702,36 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         for (String suffix : TYPE_CONFLICT_QUERY_SUFFIXES) {
             var plan = ta.statement(setUnmappedLoad("FROM foo, bar " + suffix));
             assertTwoLeggedPunkResolution(plan, "message", DataType.LONG);
+        }
+    }
+
+    /**
+     * A base only converts strings. On a field that is a long in one index and unmapped in another, which is loaded as a keyword where
+     * unmapped, it used to be dropped silently by {@code TO_LONG}, and failed with an internal error in {@code TO_INTEGER}.
+     */
+    public void testBaseConversionOnPartiallyMappedLongFails() {
+        assumeTrue("Requires OPTIONAL_FIELDS_V5", EsqlCapabilities.Cap.OPTIONAL_FIELDS_V5.isEnabled());
+
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("message", "long")),
+                fieldCapabilitiesIndexResponse("bar", Map.of())
+            ),
+            List.of()
+        );
+        var resolutions = indexResolutions(mergedResolution("foo,bar", caps, true));
+        TestAnalyzer ta = analyzer().minimumTransportVersion(CompactMultiTypeEsField.CompactMultiTypeEsField);
+        for (var entry : resolutions.entrySet()) {
+            ta.addIndex(entry.getKey().indexPattern(), entry.getValue());
+        }
+        for (String function : List.of("TO_LONG", "TO_INTEGER")) {
+            String conversion = function + "(message, 16)";
+            String statement = setUnmappedLoad("FROM foo, bar | EVAL x = " + conversion);
+            var e = expectThrows(VerificationException.class, () -> ta.statement(statement));
+            assertThat(
+                e.getMessage(),
+                containsString("Mapped types [long] of partially unmapped field [message] cannot be accepted in [" + conversion + "]")
+            );
         }
     }
 
@@ -1639,6 +1919,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             DataType.DOC_DATA_TYPE,     // internal _doc type
             DataType.TSID_DATA_TYPE,    // internal _tsid type
             DataType.TIME_SERIES_METADATA_DATA_TYPE, // internal _timeseries type
+            DataType.NESTED,            // internal type of the parent of a nested object, which has no value
             DataType.SOURCE,            // internal _source type
             DataType.DATE_PERIOD,       // ESQL-internal, not an ES mapping type
             DataType.TIME_DURATION,     // ESQL-internal, not an ES mapping type
@@ -2112,44 +2393,182 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         );
     }
 
+    private static final String VIEW_BOUNDARY_SINGULAR_ADVICE = "SET unmapped_fields does not affect the contents of a view, so this "
+        + "field is null in its rows; to load it, the view definition must reference it under SET unmapped_fields=\"load\": ";
+    private static final String VIEW_BOUNDARY_PLURAL_ADVICE = "SET unmapped_fields does not affect the contents of views, so these "
+        + "fields are null in their rows; to load them, the view definitions must reference them under SET unmapped_fields=\"load\": ";
+
+    private static AnalyzerContext.ViewBoundary viewBoundary(String viewName) {
+        return new AnalyzerContext.ViewBoundary(null, viewName);
+    }
+
+    private static void addNullFills(
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills,
+        AnalyzerContext.ViewBoundary boundary,
+        String... fields
+    ) {
+        for (String field : fields) {
+            fills.add(new AnalyzerContext.ViewBoundaryNullFill(boundary, field));
+        }
+    }
+
     /**
-     * One warning per view boundary, in the order the fills were recorded, each naming a bounded list of fields.
+     * No null-fills, no warning; a single one reads in the singular.
      */
-    public void testViewBoundaryNullFillWarnings() {
-        var v1 = new AnalyzerContext.ViewBoundary(UnmappedResolution.LOAD, null, "v1", null, false);
-        var v2 = new AnalyzerContext.ViewBoundary(UnmappedResolution.LOAD, "outer", "v2", "v3", false);
+    public void testViewBoundaryNullFillWarningSingle() {
         Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
-        fills.add(new AnalyzerContext.ViewBoundaryNullFill(v1, "a"));
-        fills.add(new AnalyzerContext.ViewBoundaryNullFill(v2, "c"));
-        fills.add(new AnalyzerContext.ViewBoundaryNullFill(v1, "b"));
-        String suffix =
-            " null in its rows; to load such fields, the view definition must SET unmapped_fields=\"load\" and reference them itself";
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), nullValue());
+        addNullFills(fills, viewBoundary("v"), "a");
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), equalTo(VIEW_BOUNDARY_SINGULAR_ADVICE + "[a] in view [v]"));
+    }
+
+    /**
+     * One warning for all view boundaries, with one entry per boundary in the order the fills were recorded. An entry names the
+     * view whose definition SET the mode when it is not the caller's.
+     */
+    public void testViewBoundaryNullFillWarningEntries() {
+        var v1 = viewBoundary("v1");
+        var v2 = new AnalyzerContext.ViewBoundary("outer", "v2");
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        addNullFills(fills, v1, "a");
+        addNullFills(fills, v2, "c");
+        addNullFills(fills, v1, "b");
         assertThat(
-            Analyzer.viewBoundaryNullFillWarnings(fills),
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(VIEW_BOUNDARY_PLURAL_ADVICE + "[a], [b] in view [v1]; [c] in view [v2] (SET by view [outer])")
+        );
+
+        // One view lacking two fields still reads as one view; one field lacking from two views still reads as one field.
+        fills.clear();
+        addNullFills(fills, v1, "a", "b");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            startsWith("SET unmapped_fields does not affect the contents of a view, so these fields are null in its rows; to load them")
+        );
+        fills.clear();
+        addNullFills(fills, v1, "a");
+        addNullFills(fills, v2, "a");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            startsWith("SET unmapped_fields does not affect the contents of views, so this field is null in their rows; to load it")
+        );
+    }
+
+    /**
+     * Views that lack the same fields under the same SET share one entry, so an index pattern over many similar views stays short,
+     * also when their fields were filled in a different order. The same fields under another view's SET, or a different set of fields,
+     * get their own entry.
+     */
+    public void testViewBoundaryNullFillWarningMergesViewsWithSameFields() {
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        addNullFills(fills, viewBoundary("w0"), "a", "b");
+        addNullFills(fills, viewBoundary("w1"), "b", "a");
+        addNullFills(fills, viewBoundary("w2"), "a");
+        addNullFills(fills, new AnalyzerContext.ViewBoundary("outer", "w3"), "a", "b");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
             equalTo(
-                List.of(
-                    "SET unmapped_fields=\"load\" does not affect the contents of view [v1], so fields [a], [b] are" + suffix,
-                    "SET unmapped_fields=\"load\" in view [outer] does not affect the contents of view [v2] nested in view [v3], "
-                        + "so field [c] is"
-                        + suffix
-                )
+                VIEW_BOUNDARY_PLURAL_ADVICE + "[a], [b] in views [w0], [w1]; [a] in view [w2]; [a], [b] in view [w3] (SET by view [outer])"
+            )
+        );
+    }
+
+    /**
+     * At most {@link Analyzer#MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES} views are named; entries that no longer fit are only counted, and
+     * their fields count only if no listed entry names them.
+     */
+    public void testViewBoundaryNullFillWarningCapsViews() {
+        int max = Analyzer.MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES;
+        int extra = randomIntBetween(1, 100);
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        StringBuilder listed = new StringBuilder();
+        for (int i = 0; i < max + extra; i++) {
+            addNullFills(fills, viewBoundary("w" + i), "a");
+            if (i < max) {
+                listed.append(i == 0 ? "" : ", ").append("[w").append(i).append("]");
+            }
+        }
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                "SET unmapped_fields does not affect the contents of views, so this field is null in their rows; to load it, the view "
+                    + "definitions must reference it under SET unmapped_fields=\"load\": [a] in views "
+                    + listed
+                    + " and ["
+                    + extra
+                    + "] more"
             )
         );
 
-        List<String> names = new ArrayList<>();
-        int extra = randomIntBetween(1, 100);
-        for (int i = 0; i < ViewQuerySettings.MAX_LISTED_NAMES_IN_VIEW_WARNINGS + extra; i++) {
-            names.add("f" + i);
-        }
+        // Of the two entries that no longer fit, [a] is already named, so only [b] and [c] count as more fields.
+        addNullFills(fills, viewBoundary("x"), "a", "b");
+        addNullFills(fills, viewBoundary("y"), "c");
         assertThat(
-            Analyzer.viewBoundaryNullFillWarning(
-                new AnalyzerContext.ViewBoundary(UnmappedResolution.LOAD_ALL, null, "v", null, false),
-                names
-            ),
-            containsString(
-                "[f" + (ViewQuerySettings.MAX_LISTED_NAMES_IN_VIEW_WARNINGS - 1) + "] and [" + extra + "] more are null in its rows"
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                VIEW_BOUNDARY_PLURAL_ADVICE + "[a] in views " + listed + " and [" + extra + "] more; and [2] more fields in [2] more views"
             )
         );
+    }
+
+    /**
+     * The view that SET the mode counts against {@link Analyzer#MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES} too, as it is a view name the
+     * warning prints. An entry that no longer fits is only counted, while a later entry that still fits is listed.
+     */
+    public void testViewBoundaryNullFillWarningCountsEveryViewName() {
+        assertThat(Analyzer.MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES, equalTo(5));
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        for (int i = 1; i <= 4; i++) {
+            addNullFills(fills, viewBoundary("y" + i), "f" + i);
+        }
+        addNullFills(fills, new AnalyzerContext.ViewBoundary("outer", "x"), "b");
+        addNullFills(fills, viewBoundary("z"), "g");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                VIEW_BOUNDARY_PLURAL_ADVICE
+                    + "[f1] in view [y1]; [f2] in view [y2]; [f3] in view [y3]; [f4] in view [y4]; [g] in view [z]; "
+                    + "and [1] more field in [1] more view"
+            )
+        );
+
+        // The name of the view that SET the mode uses up the budget once it is printed: it and x leave room for three more views.
+        fills.clear();
+        addNullFills(fills, new AnalyzerContext.ViewBoundary("outer", "x"), "a");
+        for (int i = 1; i <= 4; i++) {
+            addNullFills(fills, viewBoundary("y" + i), "f" + i);
+        }
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                VIEW_BOUNDARY_PLURAL_ADVICE
+                    + "[a] in view [x] (SET by view [outer]); [f1] in view [y1]; [f2] in view [y2]; [f3] in view [y3]; "
+                    + "and [1] more field in [1] more view"
+            )
+        );
+    }
+
+    /**
+     * At most {@link Analyzer#MAX_LISTED_VIEW_BOUNDARY_FIELDS} fields are named, counted across entries.
+     */
+    public void testViewBoundaryNullFillWarningCapsFields() {
+        int max = Analyzer.MAX_LISTED_VIEW_BOUNDARY_FIELDS;
+        int extra = randomIntBetween(1, 100);
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        addNullFills(fills, viewBoundary("v1"), "a", "b");
+        StringBuilder listed = new StringBuilder();
+        for (int i = 0; i < max - 2 + extra; i++) {
+            addNullFills(fills, viewBoundary("v2"), "f" + i);
+            if (i < max - 2) {
+                listed.append(i == 0 ? "" : ", ").append("[f").append(i).append("]");
+            }
+        }
+        addNullFills(fills, viewBoundary("v3"), "a");
+        String expected = VIEW_BOUNDARY_PLURAL_ADVICE + "[a], [b] in view [v1]; " + listed + " and [" + extra + "] more in view [v2]";
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), equalTo(expected + "; and [1] more view"));
+
+        addNullFills(fills, viewBoundary("v4"), "g");
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), equalTo(expected + "; and [1] more field in [2] more views"));
     }
 
     /**
@@ -2272,20 +2691,54 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     /**
-     * The {@code TS} command creates an {@link EsRelation} with {@link IndexMode#TIME_SERIES}, which is rejected by the allow-list.
-     * The error names the source command ({@code TS}), not the internal node type. Tested both with and without a downstream STATS.
+     * The {@code TS} command creates an {@link EsRelation} with {@link IndexMode#TIME_SERIES}, like any other source. A time-series
+     * aggregation drops the {@code _unmapped_fields} column like any STATS, and a TS query without one returns it.
      */
-    public void testLoadAllModeRejectsTimeSeriesCommand() {
-        test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
-            .statementError(
-                setUnmappedLoadAll("TS test | STATS MAX(RATE(network.bytes_in)) BY host"),
-                containsString(Verifier.loadAllUnsupportedCommandMessage("TS"))
-            );
-        test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
-            .statementError(
-                setUnmappedLoadAll("TS test | SORT @timestamp | LIMIT 10"),
-                containsString(Verifier.loadAllUnsupportedCommandMessage("TS"))
-            );
+    public void testLoadAllModeAcceptsTimeSeriesCommand() {
+        LogicalPlan aggregated = test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .statement(setUnmappedLoadAll("TS test | STATS MAX(RATE(network.bytes_in)) BY host"));
+        assertThat(outputNames(aggregated), not(hasItem(UnmappedFieldsAttribute.ATTRIBUTE_NAME)));
+        LogicalPlan rows = test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .statement(setUnmappedLoadAll("TS test | SORT @timestamp | LIMIT 10"));
+        assertThat(outputNames(rows), hasItem(UnmappedFieldsAttribute.ATTRIBUTE_NAME));
+    }
+
+    /**
+     * With two groupings of the same name the last wins, and the aggregates refer to it. When the last is an unmapped field, which is
+     * not resolved until the unmapped fields are, the aggregates used to bind to the first one, that the aggregate then drops.
+     */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenItIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS x = MAX(emp_no), y = COUNT(x) BY x = emp_no, x = does_not_exist", "y", 1);
+    }
+
+    /** Another unmapped grouping between the two of the same name does not change which of them the aggregates refer to. */
+    public void testStatsGroupingTwiceByTheSameNameWithAnotherUnmappedGroupingInBetween() {
+        String query = "FROM test | STATS y = COUNT(x), z = COUNT(w) BY x = emp_no, w = does_not_exist, x = does_not_exist2";
+        assertAggregateReferToTheGrouping(query, "y", 2);
+        assertAggregateReferToTheGrouping(query, "z", 1);
+    }
+
+    /** The mirror of the first: the last grouping of the name is mapped, and the first is unmapped. */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenTheFirstIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS y = COUNT(x) BY x = does_not_exist, x = emp_no", "y", 1);
+    }
+
+    /**
+     * Analyzes the query under each mode, and checks that every reference inside the aggregate {@code aggregate} is to the given
+     * grouping. The references are those of that aggregate alone, not of the whole aggregate list: STATS adds an output reference for
+     * each grouping, which would satisfy a check by name even when the argument of the aggregate is bound to another grouping.
+     */
+    private void assertAggregateReferToTheGrouping(String query, String aggregate, int grouping) {
+        for (String mode : new String[] { "nullify", "load" }) {
+            LogicalPlan plan = test().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            Aggregate stats = plan.collect(Aggregate.class).getFirst();
+            NameId expected = as(stats.groupings().get(grouping), Alias.class).id();
+            Alias function = as(stats.aggregates().stream().filter(a -> a.name().equals(aggregate)).findFirst().orElseThrow(), Alias.class);
+            List<NameId> referenced = new ArrayList<>();
+            function.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+            assertThat(mode, referenced.isEmpty(), is(false));
+            assertThat(mode, referenced, everyItem(equalTo(expected)));
+        }
     }
 
     /**
@@ -2298,6 +2751,25 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
                 setUnmappedLoadAll("PROMQL index=test step=5m avg(network.bytes_in)"),
                 containsString("PROMQL is not supported with unmapped_fields=\"load_all\"")
             );
+    }
+
+    /**
+     * The setting ends at the boundary of a view, so a view that does not set it may use PROMQL, though the query that uses the view
+     * runs under LOAD_ALL. The same PROMQL written in the query itself is still rejected.
+     */
+    public void testLoadAllModeAllowsPromQlInsideAViewThatDoesNotLoad() {
+        assumeTrue("Requires views", EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING.isEnabled());
+        String promql = "PROMQL index=test step=5m avg(network.bytes_in)";
+        // A range selector makes the plan carry the time-series dimension nodes, which LOAD_ALL has to admit too.
+        String promqlRate = "PROMQL index=test step=5m rate(network.bytes_in[5m])";
+        TestAnalyzer analyzer = test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .addView("promql_view", promql)
+            .addView("promql_rate_view", promqlRate);
+
+        analyzer.statement(setUnmappedLoadAll("FROM promql_view"));
+        analyzer.statement(setUnmappedLoadAll("FROM promql_view | LIMIT 10"));
+        analyzer.statement(setUnmappedLoadAll("FROM promql_rate_view"));
+        analyzer.statementError(setUnmappedLoadAll(promql), containsString("PROMQL is not supported with unmapped_fields=\"load_all\""));
     }
 
     /**
@@ -2333,6 +2805,47 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             setUnmappedNullify("PROMQL index=test step=5m sum(network.bytes_in) | EVAL x = does_not_exist"),
             containsString("Unknown column [does_not_exist]")
         );
+    }
+
+    /**
+     * PROMQL nullifies a missing label or metric, so the session analyzes any query containing PROMQL with NULLIFY. A caller
+     * SET keeps view boundaries, and the PROMQL body of a view without its own SET must still be nullified in its own scope
+     * rather than fail with "Unknown column". The same holds for a view that sets {@code unmapped_fields="default"}, which asks
+     * for PromQL's own behavior.
+     */
+    public void testCallerSetUnmappedNullifiesMissingLabelsInPromQlView() {
+        assumeTrue("Requires branching views", EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING.isEnabled());
+        for (String body : List.of(
+            "PROMQL index=k8s step=5m sum(network.total_bytes_in{no_such_label=\"x\"})",
+            "PROMQL index=k8s step=5m sum(no_such_metric)",
+            "SET unmapped_fields=\"default\"; PROMQL index=k8s step=5m sum(network.total_bytes_in{no_such_label=\"x\"})"
+        )) {
+            for (String query : List.of(setUnmappedNullify("FROM promql_view"), setUnmappedLoad("FROM promql_view"))) {
+                LogicalPlan plan = analyzer().addK8s().addView("promql_view", body).statement(query);
+                assertThat(body + " via " + query, plan.resolved(), is(true));
+            }
+        }
+    }
+
+    /** The PROMQL nullification stops at the view's output: a caller reference to a missing column is still null-filled. */
+    public void testCallerSetUnmappedNullifyAfterPromQlView() {
+        assumeTrue("Requires branching views", EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING.isEnabled());
+        LogicalPlan plan = analyzer().addK8s()
+            .addView("promql_view", "PROMQL index=k8s step=5m bytes=(sum(network.total_bytes_in{no_such_label=\"x\"}))")
+            .statement(setUnmappedNullify("FROM promql_view | KEEP bytes, step, does_not_exist"));
+        assertThat(plan.resolved(), is(true));
+        assertThat(Expressions.names(plan.output()), equalTo(List.of("bytes", "step", "does_not_exist")));
+    }
+
+    /** A non-PROMQL view keeps failing on its own missing columns: only PROMQL bodies get NULLIFY in the view's scope. */
+    public void testCallerSetUnmappedDoesNotNullifyNonPromQlViewBody() {
+        assumeTrue("Requires branching views", EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING.isEnabled());
+        analyzer().addK8s()
+            .addView("ts_view", "TS k8s | STATS max(network.total_bytes_in) BY no_such_label")
+            .statementError(
+                setUnmappedNullify("FROM ts_view"),
+                allOf(containsString("in view [ts_view]"), containsString("Unknown column [no_such_label]"))
+            );
     }
 
     /**

@@ -21,12 +21,12 @@ import org.elasticsearch.index.query.MultiMatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.optimizer.GoldenTestCase;
 
@@ -35,8 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Pins what every request-filter shape translates to, for every field type, as the analyzed plan with the translated
@@ -329,7 +329,7 @@ public class RequestFilterGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceResolution externalSourceResolution() {
-        List<Attribute> schema = COLUMNS.stream().<Attribute>map(c -> referenceAttribute(c.name(), c.type())).toList();
+        List<DatasetField> schema = COLUMNS.stream().map(c -> datasetColumn(c.name(), c.type(), false)).toList();
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -337,7 +337,7 @@ public class RequestFilterGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

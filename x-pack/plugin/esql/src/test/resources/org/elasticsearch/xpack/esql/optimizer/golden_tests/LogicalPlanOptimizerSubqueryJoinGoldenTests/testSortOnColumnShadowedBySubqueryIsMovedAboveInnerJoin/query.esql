@@ -1,0 +1,6 @@
+FROM employees
+| EVAL language_code = languages, language_name = first_name
+| SORT language_name
+| INNER JOIN (FROM languages) ON language_code
+| KEEP emp_no, language_name
+| LIMIT 10

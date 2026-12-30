@@ -1,0 +1,25 @@
+IntoExec[MERGE_STATS,dst]
+\_IntoExec[WRITE,dst]
+  \_ProjectExec[[emp_no{r}#0]]
+    \_MergeExec[[avg_worked_seconds{r}#1, birth_date{r}#2, emp_no{r}#0, first_name{r}#3, gender{r}#4, height{r}#5, height.float{r}#6, height.half_float{r}#7, height.scaled_float{r}#8, hire_date{r}#9, is_rehired{r}#10, job_positions{r}#11, languages{r}#12, languages.byte{r}#13, languages.long{r}#14, languages.short{r}#15, last_name{r}#16, salary{r}#17, salary_change{r}#18, salary_change.int{r}#19, salary_change.keyword{r}#20, salary_change.long{r}#21, still_hired{r}#22],UNION]
+      |_ExchangeExec[[avg_worked_seconds{f}#23, birth_date{f}#24, emp_no{f}#25, first_name{f}#26, gender{f}#27, height{f}#28, height.float{f}#29, height.half_float{f}#30, height.scaled_float{f}#31, hire_date{f}#32, is_rehired{f}#33, job_positions{f}#34, languages{f}#35, languages.byte{f}#36, languages.long{f}#37, languages.short{f}#38, last_name{f}#39, salary{f}#40, salary_change{f}#41, salary_change.int{f}#42, salary_change.keyword{f}#43, salary_change.long{f}#44, still_hired{f}#45],false]
+      | \_ProjectExec[[avg_worked_seconds{f}#23, birth_date{f}#24, emp_no{f}#25, first_name{f}#26, gender{f}#27, height{f}#28, height.float{f}#29, height.half_float{f}#30, height.scaled_float{f}#31, hire_date{f}#32, is_rehired{f}#33, job_positions{f}#34, languages{f}#35, languages.byte{f}#36, languages.long{f}#37, languages.short{f}#38, last_name{f}#39, salary{f}#40, salary_change{f}#41, salary_change.int{f}#42, salary_change.keyword{f}#43, salary_change.long{f}#44, still_hired{f}#45]]
+      |   \_FieldExtractExec[[avg_worked_seconds{f}#23, birth_date{f}#24, emp_no{f}#25, first_name{f}#26, gender{f}#27, height{f}#28, height.float{f}#29, height.half_float{f}#30, height.scaled_float{f}#31, hire_date{f}#32, is_rehired{f}#33, job_positions{f}#34, languages{f}#35, languages.byte{f}#36, languages.long{f}#37, languages.short{f}#38, last_name{f}#39, salary{f}#40, salary_change{f}#41, salary_change.int{f}#42, salary_change.keyword{f}#43, salary_change.long{f}#44, still_hired{f}#45]<[],[],[]>,_doc{f}#46]
+      |     \_EsQueryExec[employees], indexMode[standard], [_doc{f}#46], limit[], sort[] estimatedRowSize[360] queryBuilderAndTags [[QueryBuilderAndTags[query=null, tags=[]]]]
+      \_ExchangeExec[[avg_worked_seconds{f}#47, birth_date{f}#48, emp_no{f}#49, first_name{f}#50, gender{f}#51, height{f}#52, height.float{f}#53, height.half_float{f}#54, height.scaled_float{f}#55, hire_date{f}#56, is_rehired{f}#57, job_positions{f}#58, languages{f}#59, languages.byte{f}#60, languages.long{f}#61, languages.short{f}#62, last_name{f}#63, salary{f}#64, salary_change{f}#65, salary_change.int{f}#66, salary_change.keyword{f}#67, salary_change.long{f}#68, still_hired{f}#69],false]
+        \_ProjectExec[[avg_worked_seconds{f}#47, birth_date{f}#48, emp_no{f}#49, first_name{f}#50, gender{f}#51, height{f}#52, height.float{f}#53, height.half_float{f}#54, height.scaled_float{f}#55, hire_date{f}#56, is_rehired{f}#57, job_positions{f}#58, languages{f}#59, languages.byte{f}#60, languages.long{f}#61, languages.short{f}#62, last_name{f}#63, salary{f}#64, salary_change{f}#65, salary_change.int{f}#66, salary_change.keyword{f}#67, salary_change.long{f}#68, still_hired{f}#69]]
+          \_FieldExtractExec[[avg_worked_seconds{f}#47, birth_date{f}#48, emp_no{f}#49, first_name{f}#50, gender{f}#51, height{f}#52, height.float{f}#53, height.half_float{f}#54, height.scaled_float{f}#55, hire_date{f}#56, is_rehired{f}#57, job_positions{f}#58, languages{f}#59, languages.byte{f}#60, languages.long{f}#61, languages.short{f}#62, last_name{f}#63, salary{f}#64, salary_change{f}#65, salary_change.int{f}#66, salary_change.keyword{f}#67, salary_change.long{f}#68, still_hired{f}#69]<[],[],[]>,_doc{f}#70]
+            \_EsQueryExec[employees], indexMode[standard], [_doc{f}#70], limit[], sort[] estimatedRowSize[360] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "esql_single_value" : {
+    "field" : "emp_no",
+    "next" : {
+      "range" : {
+        "emp_no" : {
+          "lt" : 10010,
+          "boost" : 0.0
+        }
+      }
+    },
+    "source" : "emp_no < 10010@1:41"
+  }
+}, tags=[]]]]

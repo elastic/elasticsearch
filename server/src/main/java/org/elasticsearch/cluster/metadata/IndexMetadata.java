@@ -1373,6 +1373,16 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
         return mapping;
     }
 
+    /**
+     * Whether operations on this index must carry routing. The mapping may require it explicitly, and a slice-enabled index always
+     * requires it: slices are routing, and the mapping of such an index does not say so on its own, as a default is not written to
+     * the mapping source. This, and not {@link MappingMetadata#routingRequired()}, is what the data path must consult: the mapping
+     * is shared across indices by the hash of its source, so it cannot carry anything specific to one index's settings.
+     */
+    public boolean isRoutingRequired() {
+        return (mapping != null && mapping.routingRequired()) || IndexSettings.SLICE_ENABLED.get(settings);
+    }
+
     public Map<String, InferenceFieldMetadata> getInferenceFields() {
         return inferenceFields;
     }

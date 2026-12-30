@@ -122,7 +122,6 @@ public class DockerVariantTests {
         expected.put("license", "Elastic License 2.0");
         expected.put("package_manager", "yum");
         expected.put("docker_base", "iron_bank");
-        expected.put("docker_context", "docker-build-context");
         expected.put("version", VERSION);
         expected.put("major_minor_version", "9.3");
         expected.put("retry", ShellRetry.class);
@@ -132,8 +131,7 @@ public class DockerVariantTests {
             VERSION,
             "2026-10-12T00:00Z",
             "abc123",
-            "2.0.2",
-            "docker-build-context"
+            "2.0.2"
         );
         assertEquals(expected, actual);
         assertEquals(List.copyOf(expected.keySet()), List.copyOf(actual.keySet()));
@@ -145,8 +143,7 @@ public class DockerVariantTests {
             VERSION,
             "2026-10-12T00:00Z",
             "abc123",
-            "2.0.2",
-            ""
+            "2.0.2"
         );
         assertEquals(null, expansions.get("base_image"));
         assertEquals("Elastic-License-2.0", expansions.get("license"));

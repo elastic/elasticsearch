@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -35,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
@@ -207,6 +209,62 @@ public class ExternalDistributedNodeUnavailableIT extends AbstractExternalDataSo
                 mockLog.assertAllExpectationsMatched();
             }
         }
+    }
+
+    @TestLogging(value = DISPATCH_LOGGER + ":DEBUG", reason = "asserts the splits of the worker whose open failed were rerouted")
+    public void testFailedFirstOpenIsReassigned() throws Exception {
+        runFailedFirstOpen(true);
+    }
+
+    @TestLogging(value = DISPATCH_LOGGER + ":DEBUG", reason = "asserts the splits of the worker whose open failed were rerouted")
+    public void testFailedFirstOpenIsReassignedWhenPartialResultsDisallowed() throws Exception {
+        runFailedFirstOpen(false);
+    }
+
+    /**
+     * The coordinator's first open to a worker that was assigned splits fails as not connected. The splits go to another worker,
+     * as for a worker that fails right after the open, and no data node request reaches the first.
+     */
+    private void runFailedFirstOpen(boolean allowPartial) throws Exception {
+        DistributedScan scan = distributedScan("failed_first_open_" + allowPartial);
+        try (var response = client(scan.coordinator).execute(EsqlQueryAction.INSTANCE, request(scan.query, true)).actionGet(TIMEOUT)) {
+            assertThat(externalScanNodeNames(response), hasItem(scan.unreachable));
+        }
+
+        var coordinatorTransport = MockTransportService.getInstance(scan.coordinator);
+        var unreachableTransport = MockTransportService.getInstance(scan.unreachable);
+        coordinatorTransport.addSendBehavior(unreachableTransport, (connection, requestId, action, request, options) -> {
+            if (action.equals(ExchangeService.OPEN_EXCHANGE_ACTION_NAME)) {
+                throw new NodeNotConnectedException(connection.getNode(), "simulated: the open does not reach the worker");
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+        AtomicInteger dataRequests = new AtomicInteger();
+        unreachableTransport.addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
+            dataRequests.incrementAndGet();
+            handler.messageReceived(request, channel, task);
+        });
+        var faulted = request(scan.query, false);
+        faulted.allowPartialResults(allowPartial);
+        try (var mockLog = MockLog.capture(DISPATCH_LOGGER)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "splits rerouted off the worker whose open failed",
+                    DISPATCH_LOGGER,
+                    Level.DEBUG,
+                    "external worker [" + scan.unreachable + "] could not be reached; rerouting [*]*"
+                )
+            );
+            try (var response = client(scan.coordinator).execute(EsqlQueryAction.INSTANCE, faulted).actionGet(TIMEOUT)) {
+                assertThat(response.isPartial(), equalTo(false));
+                assertThat(getValuesList(response), equalTo(List.of(List.of(ROWS, ID_SUM))));
+            } finally {
+                coordinatorTransport.clearAllRules();
+                unreachableTransport.clearAllRules();
+            }
+            mockLog.assertAllExpectationsMatched();
+        }
+        assertThat("no data node request reached the worker whose open failed", dataRequests.get(), equalTo(0));
     }
 
     /**

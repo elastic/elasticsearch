@@ -26,10 +26,12 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.uid.VersionsAndSeqNoResolver.DocIdAndVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.VersionFieldMapper;
 import org.elasticsearch.test.ESTestCase;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -47,6 +49,13 @@ import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
  * test per-segment lookup of version-related data structures
  */
 public class VersionLookupTests extends ESTestCase {
+
+    private SeqNoFieldMapper.SeqNoIndexOptions seqNoIndexOptions;
+
+    @Before
+    public void randomizeSeqNoIndexOptions() {
+        seqNoIndexOptions = randomFrom(SeqNoFieldMapper.SeqNoIndexOptions.values());
+    }
 
     /**
      * test version lookup actually works
@@ -812,11 +821,76 @@ public class VersionLookupTests extends ESTestCase {
         LeafReaderContext segment = reader.leaves().getFirst();
         PerThreadIDVersionAndSeqNoLookup lookup = new PerThreadIDVersionAndSeqNoLookup(segment.reader(), true);
         assertTrue(lookup.loadedTimestampRange);
+        assertFalse(lookup.hasTimestampRange());
         assertEquals(0L, lookup.minTimestamp);
         assertEquals(Long.MAX_VALUE, lookup.maxTimestamp);
         reader.close();
         writer.close();
         dir.close();
+    }
+
+    public void testBatchTimeSeriesLookupWithTombstoneOnlySegment() throws Exception {
+        Directory dir = newDirectory();
+        IndexWriter writer = newNoMergeWriter(dir);
+        long ts = 1_000L;
+        String idPresent = makeTsdbId(1, ts);
+        String idMissing = makeTsdbId(2, ts);
+        writer.addDocument(makeDocWithTimestamp(idPresent, ts, 10L, 1L, 1L));
+        writer.flush();
+        writer.addDocument(tombstoneDocument());
+        DirectoryReader reader = DirectoryReader.open(writer);
+        assertEquals(2, reader.leaves().size());
+
+        DocIdAndVersion[] results = batchTimeSeriesLookup(reader, idMissing, idPresent);
+
+        assertNull(results[0]);
+        assertNotNull(results[1]);
+        assertEquals(10L, results[1].version);
+
+        reader.close();
+        writer.close();
+        dir.close();
+    }
+
+    public void testBatchTimeSeriesLookupWithMaxLongTimestamp() throws Exception {
+        Directory dir = newDirectory();
+        IndexWriter writer = newNoMergeWriter(dir);
+        String id = makeTsdbId(1, Long.MAX_VALUE);
+        writer.addDocument(makeDocWithTimestamp(id, Long.MAX_VALUE, 10L, 1L, 1L));
+        DirectoryReader reader = DirectoryReader.open(writer);
+        PerThreadIDVersionAndSeqNoLookup lookup = new PerThreadIDVersionAndSeqNoLookup(reader.leaves().getFirst().reader(), true);
+        assertTrue(lookup.hasTimestampRange());
+
+        DocIdAndVersion[] results = batchTimeSeriesLookup(reader, id);
+
+        assertNotNull(results[0]);
+        assertEquals(10L, results[0].version);
+
+        reader.close();
+        writer.close();
+        dir.close();
+    }
+
+    public void testTimeSeriesLookupWithTombstoneOnlySegment() throws Exception {
+        Directory dir = newDirectory();
+        IndexWriter writer = newNoMergeWriter(dir);
+        long ts = 1_000L;
+        String idMissing = makeTsdbId(2, ts);
+        writer.addDocument(makeDocWithTimestamp(makeTsdbId(1, ts), ts, 10L, 1L, 1L));
+        writer.flush();
+        writer.addDocument(tombstoneDocument());
+        DirectoryReader reader = DirectoryReader.open(writer);
+        assertEquals(2, reader.leaves().size());
+
+        assertNull(VersionsAndSeqNoResolver.timeSeriesLoadDocIdAndVersion(reader, new BytesRef(idMissing), idMissing, false, false));
+
+        reader.close();
+        writer.close();
+        dir.close();
+    }
+
+    private LuceneDocument tombstoneDocument() {
+        return ParsedDocument.deleteTombstone(seqNoIndexOptions, "deleted").docs().getFirst();
     }
 
     private static IndexWriter newNoMergeWriter(Directory dir) throws IOException {
@@ -855,22 +929,19 @@ public class VersionLookupTests extends ESTestCase {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(idBytes);
     }
 
-    private static Document makeDoc(String id, long version, long seqNo, long primaryTerm) {
-        Document doc = new Document();
+    private LuceneDocument makeDoc(String id, long version, long seqNo, long primaryTerm) {
+        LuceneDocument doc = new LuceneDocument();
         doc.add(new StringField(IdFieldMapper.NAME, id, Field.Store.YES));
         doc.add(new NumericDocValuesField(VersionFieldMapper.NAME, version));
-        doc.add(new NumericDocValuesField(SeqNoFieldMapper.NAME, seqNo));
-        doc.add(new NumericDocValuesField(SeqNoFieldMapper.PRIMARY_TERM_NAME, primaryTerm));
+        SeqNoFieldMapper.SequenceIDFields seqIdFields = SeqNoFieldMapper.SequenceIDFields.emptySeqID(seqNoIndexOptions);
+        seqIdFields.set(seqNo, primaryTerm);
+        seqIdFields.addFields(doc);
         return doc;
     }
 
-    private static Document makeDocWithTimestamp(String id, long timestamp, long version, long seqNo, long primaryTerm) {
-        Document doc = new Document();
-        doc.add(new StringField(IdFieldMapper.NAME, id, Field.Store.YES));
+    private LuceneDocument makeDocWithTimestamp(String id, long timestamp, long version, long seqNo, long primaryTerm) {
+        LuceneDocument doc = makeDoc(id, version, seqNo, primaryTerm);
         doc.add(new LongPoint(DataStream.TIMESTAMP_FIELD_NAME, timestamp));
-        doc.add(new NumericDocValuesField(VersionFieldMapper.NAME, version));
-        doc.add(new NumericDocValuesField(SeqNoFieldMapper.NAME, seqNo));
-        doc.add(new NumericDocValuesField(SeqNoFieldMapper.PRIMARY_TERM_NAME, primaryTerm));
         return doc;
     }
 }

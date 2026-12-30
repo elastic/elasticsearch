@@ -97,14 +97,15 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
             "runtime_similarity_function",
             "single_dimension_query_vector",
             "k_option_without_limit", // an explicit k option satisfies the k requirement without a LIMIT after KNN.
-            "inline_dense_vector_conversion_fix"
+            "inline_dense_vector_conversion_fix",
+            "runtime_score_similarity_threshold" // a runtime knn scores zero for a row below its similarity threshold.
         )
         .name("knn");
 
     private final Integer implicitK;
     // Expressions to be used as prefilters in knn query
     private final List<Expression> filterExpressions;
-    private float[] cachedQuery;
+    private volatile float[] cachedQuery;
 
     public static final String MIN_CANDIDATES_OPTION = "min_candidates";
 
@@ -524,6 +525,7 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
             toScorer.toEvaluator().apply(field()),
             queryVector,
             similarityMetric(),
+            similarityThresholdOption(),
             boost,
             context -> new float[queryVector.length]
         );
@@ -586,14 +588,17 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
     }
 
     private float[] queryAsFloats() {
-        if (cachedQuery == null) {
+        float[] query = cachedQuery;
+        if (query == null) {
+            // Fill a local and publish it once: this field is shared by every thread that holds the plan.
             List<Number> queryFolded = queryAsObject();
-            cachedQuery = new float[queryFolded.size()];
+            query = new float[queryFolded.size()];
             for (int i = 0; i < queryFolded.size(); i++) {
-                cachedQuery[i] = queryFolded.get(i).floatValue();
+                query[i] = queryFolded.get(i).floatValue();
             }
+            cachedQuery = query;
         }
-        return cachedQuery;
+        return query;
     }
 
     public Expression withFilters(List<Expression> filterExpressions) {
@@ -821,7 +826,9 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
 
     /**
      * Evaluator factory for runtime KNN scoring (double result): normalizes the vector similarity value to the unit interval
-     * and applies boost.
+     * and applies boost. A row scores zero when the
+     * {@link #runtimeFilter(int, FloatBlock, float[], VectorSimilarityMetric, Float, float[]) filter evaluator} does not match it,
+     * that is when it is not at least as similar as the similarity threshold, by the same comparison.
      * We intentionally do not check for unit length here, because
      * {@link #runtimeFilterForDotProduct(int, FloatBlock, float[], Float, float[]) filter evaluator}
      * should have already done that for DOT_PRODUCT.
@@ -832,6 +839,7 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
         FloatBlock fieldBlock,
         @Fixed float[] queryVector,
         @Fixed VectorSimilarityMetric similarityMetric,
+        @Fixed @Nullable Float similarityThreshold,
         @Fixed float boost,
         @Fixed(includeInToString = false, scope = Fixed.Scope.THREAD_LOCAL) float[] scratchVector
     ) {
@@ -847,6 +855,11 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
         for (int i = 0; i < dimensions; i++) {
             scratchVector[i] = fieldBlock.getFloat(first + i);
         }
-        return similarityMetric.normalizeToRelevanceScore(similarityMetric.calculateSimilarity(scratchVector, queryVector)) * boost;
+        double relevance = similarityMetric.normalizeToRelevanceScore(similarityMetric.calculateSimilarity(scratchVector, queryVector));
+        // The negation of the comparison of the filter and not "<", because a NaN is not at least as large as anything, nor below it
+        if (similarityThreshold != null && (relevance >= similarityMetric.normalizeToRelevanceScore(similarityThreshold)) == false) {
+            return 0.0;
+        }
+        return relevance * boost;
     }
 }

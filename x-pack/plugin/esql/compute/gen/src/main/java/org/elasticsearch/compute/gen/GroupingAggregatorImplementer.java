@@ -31,6 +31,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
@@ -112,10 +113,16 @@ public class GroupingAggregatorImplementer {
     private final boolean anyArgumentSupportsVectors;
     private final boolean processNulls;
     private final boolean supportsPartitioning;
-    /** Whether the per-group state is bounded: with {@link #supportsPartitioning} this makes the function freeze-eligible. */
+    /** Whether the per-group state is bounded: this alone makes the function freeze-eligible. */
     private final boolean boundedState;
     private final boolean hasCombinePartition;
     private final boolean hasReadPartition;
+    /**
+     * Whether partitions of this function's state can be written and read back: true when the declaration has a static
+     * {@code readPartition} or the grouping state has one. Families without a codec keep their partitions in memory.
+     */
+    private final boolean hasPartitionCodec;
+    private final boolean hasEstimatedStateBytes;
     /**
      * True when partition values are {@code BytesRefSequence} and must be merged via
      * {@code combineIntermediate} rather than {@code combine}. This applies when the state
@@ -209,6 +216,17 @@ public class GroupingAggregatorImplementer {
             requireType(PARTITIONED_STATE),
             requireName("readPartition"),
             requireArgs(requireType(STREAM_INPUT), requireType(TypeName.INT), requireType(CIRCUIT_BREAKER))
+        ) != null;
+        this.hasPartitionCodec = supportsPartitioning
+            && (hasReadPartition
+                || elements.getAllMembers(elements.getTypeElement(aggState.type().toString()))
+                    .stream()
+                    .anyMatch(e -> e.getKind() == ElementKind.METHOD && e.getSimpleName().contentEquals("readPartition")));
+        this.hasEstimatedStateBytes = optionalStaticMethod(
+            declarationType,
+            requireType(TypeName.LONG),
+            requireName("estimatedStateBytesForPartitioning"),
+            requireArgs(requireType(aggState.type()))
         ) != null;
         this.useIntermediateForPartitions = supportsPartitioning
             && aggState.declaredType().isPrimitive() == false
@@ -330,10 +348,15 @@ public class GroupingAggregatorImplementer {
             builder.addMethod(supportPartitioning());
             builder.addMethod(createPartitioningSplitter());
             builder.addMethod(combinePartition());
-            builder.addMethod(supportsPartitionCodec());
-            builder.addMethod(readPartition());
+            if (hasEstimatedStateBytes) {
+                builder.addMethod(estimatedStateBytesForPartitioning());
+            }
+            if (hasPartitionCodec) {
+                builder.addMethod(supportsPartitionCodec());
+                builder.addMethod(readPartition());
+            }
         }
-        if (boundedState && supportsPartitioning == false) {
+        if (boundedState) {
             builder.addMethod(freezeEligible());
         }
         builder.addMethod(toStringMethod());
@@ -982,6 +1005,15 @@ public class GroupingAggregatorImplementer {
             .addModifiers(Modifier.PUBLIC)
             .addParameter(TypeName.INT, "size")
             .addStatement("state.ensureCapacity(size)")
+            .build();
+    }
+
+    private MethodSpec estimatedStateBytesForPartitioning() {
+        return MethodSpec.methodBuilder("estimatedStateBytesForPartitioning")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.LONG)
+            .addStatement("return $T.estimatedStateBytesForPartitioning(state)", declarationType)
             .build();
     }
 

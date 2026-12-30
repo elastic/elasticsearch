@@ -9,9 +9,8 @@
 
 
 import org.elasticsearch.gradle.VersionProperties
-import org.elasticsearch.gradle.internal.ConcatFilesTask
-import org.elasticsearch.gradle.internal.DependenciesInfoPlugin
 import org.elasticsearch.gradle.internal.NoticeTask
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.distribution.BundledJdkPlatforms
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin
 
@@ -20,18 +19,11 @@ import static org.elasticsearch.gradle.internal.toolchain.EarlyAccessCatalogJdkT
 plugins {
   id 'base'
   id 'elasticsearch.distro'
+  id 'elasticsearch.dependencies-report'
 }
 
 configurations {
   log4jConfig
-  dependencyInfos {
-    attributes {
-      attribute(Category.CATEGORY_ATTRIBUTE, project.getObjects().named(Category.class, Category.DOCUMENTATION))
-    }
-    attributes {
-      attribute(Usage.USAGE_ATTRIBUTE, project.getObjects().named(Usage.class, DependenciesInfoPlugin.USAGE_ATTRIBUTE))
-    }
-  }
   featuresMetadata {
     attributes {
       attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ClusterFeaturesMetadataPlugin.FEATURES_METADATA_TYPE)
@@ -41,48 +33,6 @@ configurations {
 
 dependencies {
   featuresMetadata project(':server')
-}
-
-def thisProj = project
-rootProject.allprojects { proj ->
-  proj.plugins.withType(DependenciesInfoPlugin) {
-    thisProj.dependencies.add("dependencyInfos", project.dependencies.project(path: proj.path))
-  }
-}
-
-/*****************************************************************************
- *                  Third party dependencies report                          *
- *****************************************************************************/
-
-// Concatenates the dependencies CSV files into a single file
-tasks.register("generateDependenciesReport", ConcatFilesTask) {
-  files = configurations.dependencyInfos
-  headerLine = "name,version,url,license,sourceURL"
-  target = new File(
-    providers.systemProperty('csv')
-      .orElse("${project.buildDir}/reports/dependencies/es-dependencies.csv")
-      .get()
-  )
-  // explicitly add our dependency on the JDK
-  String jdkVersion = VersionProperties.versions.get('bundled_jdk').split('@')[0]
-  String jdkMajorVersion = jdkVersion.split('[+.]')[0]
-  String sourceUrl = "https://github.com/openjdk/jdk${jdkMajorVersion}u/archive/refs/tags/jdk-${jdkVersion}.tar.gz"
-  additionalLines << "OpenJDK,${jdkVersion},https://openjdk.java.net/,GPL-2.0-with-classpath-exception,${sourceUrl}".toString()
-
-  // Explicitly add the dependency on the RHEL UBI Docker base image
-  String[] rhelUbiFields = [
-    'Red Hat Universal Base Image minimal',
-    '9',
-    'https://catalog.redhat.com/software/containers/ubi9-minimal/61832888c0d15aff4912fe0d',
-    'Custom;https://www.redhat.com/licenses/EULA_Red_Hat_Universal_Base_Image_English_20190422.pdf',
-    'https://oss-dependencies.elastic.co/red-hat-universal-base-image-minimal/9/ubi-minimal-9-source.tar.gz'
-  ]
-  additionalLines << rhelUbiFields.join(',')
-  doLast {
-    if(target.text.readLines().size() < 100) {
-      throw new GradleException("Suspiciously low number of dependencies. Double check.")
-    }
-  }
 }
 
 /*****************************************************************************
@@ -97,13 +47,17 @@ def buildDefaultNoticeTaskProvider = tasks.register("buildDefaultNotice", Notice
   licensesDir new File(project(':distribution').projectDir, 'licenses')
 }
 
+// Project paths and directories come from the settings level snapshot, so no other project is read or configured.
+def projectDirectories = ProjectDirectoriesService.of(project)
+
 // The :server and :libs projects belong to all distributions
 tasks.withType(NoticeTask).configureEach {
-  licensesDir project(':server').file('licenses')
-  source project(':server').file('src/main/java')
-  project(':libs').subprojects.each { Project lib ->
-    licensesDir lib.file('licenses')
-    source lib.file('src/main/java')
+  licensesDir new File(projectDirectories.getProjectDir(':server'), 'licenses')
+  source new File(projectDirectories.getProjectDir(':server'), 'src/main/java')
+  projectDirectories.getDescendantPaths(':libs').each { String libPath ->
+    File libDir = projectDirectories.getProjectDir(libPath)
+    licensesDir new File(libDir, 'licenses')
+    source new File(libDir, 'src/main/java')
   }
 }
 
@@ -129,7 +83,9 @@ def processExternalTestOutputsTaskProvider = tasks.register("processExternalTest
 }
 
 // Integ tests work over the rest http layer, so we need a transport included with the integ test zip.
-// All transport modules are included so that they may be randomized for testing
+// All transport modules are included so that they may be randomized for testing.
+// rest-root is included so that every test cluster answers on `/`, which the test framework pings to tell
+// a cluster that is merely unhealthy from one that has died.
 def processIntegTestOutputsTaskProvider = tasks.register("processIntegTestOutputs", Sync) {
   into integTestOutputs
 }
@@ -172,11 +128,8 @@ def buildDefaultLog4jConfigTaskProvider = tasks.register("buildDefaultLog4jConfi
 
   def outputFile = file("${defaultOutputs}/log4j2.properties")
   def inputFiles = fileTree('src/config').matching { include 'log4j2.properties' }
-  project(':modules').subprojects.each {
-    inputFiles = inputFiles + it.fileTree('src/main/config').matching { include 'log4j2.properties' }
-  }
-  project(':x-pack:plugin').subprojects.each {
-    inputFiles = inputFiles + it.fileTree('src/main/config').matching { include 'log4j2.properties' }
+  (projectDirectories.getDescendantPaths(':modules') + projectDirectories.getDescendantPaths(':x-pack:plugin')).each { String modulePath ->
+    inputFiles = inputFiles + fileTree(new File(projectDirectories.getProjectDir(modulePath), 'src/main/config')).matching { include 'log4j2.properties' }
   }
 
   inputs.files(inputFiles).withPathSensitivity(PathSensitivity.RELATIVE)
@@ -200,58 +153,61 @@ ext.restTestExpansions = [
 ]
 // we create the buildOssModules task above but fill it here so we can do a single
 // loop over modules to also setup cross task dependencies and increment our modules counter
-project.rootProject.subprojects.findAll { it.parent.path == ':modules' }.each { Project module ->
-  if (module.name == 'systemd') {
+projectDirectories.getChildPaths(':modules').each { String modulePath ->
+  String moduleName = modulePath.substring(modulePath.lastIndexOf(':') + 1)
+  if (moduleName == 'systemd') {
     // the systemd module is only included in the package distributions
     return
   }
-  File licenses = new File(module.projectDir, 'licenses')
+  File licenses = new File(projectDirectories.getProjectDir(modulePath), 'licenses')
   if (licenses.exists()) {
     buildDefaultNoticeTaskProvider.configure {
       licensesDir licenses
-      source module.file('src/main/java')
+      source new File(projectDirectories.getProjectDir(modulePath), 'src/main/java')
     }
   }
 
-  distro.copyModule(processDefaultOutputsTaskProvider, module)
-  dependencies.add('featuresMetadata', dependencies.project(path: module.path))
-  if (module.name.startsWith('transport-') || (buildParams.snapshotBuild == false && module.name == 'apm')) {
-    distro.copyModule(processIntegTestOutputsTaskProvider, module)
+  distro.copyModule(processDefaultOutputsTaskProvider, modulePath)
+  dependencies.add('featuresMetadata', dependencies.project(path: modulePath))
+  if (moduleName.startsWith('transport-')
+    || moduleName == 'rest-root'
+    || (buildParams.snapshotBuild == false && moduleName == 'apm')) {
+    distro.copyModule(processIntegTestOutputsTaskProvider, modulePath)
   }
 
   restTestExpansions['expected.modules.count'] += 1
 }
 
 // Bundle x-pack modules
-Project xpack = project(':x-pack:plugin')
-Project esqlFunctions = project(':x-pack:plugin:esql:function')
-xpack.subprojects.findAll { it.parent == xpack || it.parent == esqlFunctions }.each { Project xpackModule ->
-  if (xpackModule.name.contains("stateless") == false) {
-    File licenses = new File(xpackModule.projectDir, 'licenses')
+(projectDirectories.getChildPaths(':x-pack:plugin') + projectDirectories.getChildPaths(':x-pack:plugin:esql:function')).each { String xpackModulePath ->
+  String xpackModuleName = xpackModulePath.substring(xpackModulePath.lastIndexOf(':') + 1)
+  if (xpackModuleName.contains("stateless") == false) {
+    File licenses = new File(projectDirectories.getProjectDir(xpackModulePath), 'licenses')
     if (licenses.exists()) {
       buildDefaultNoticeTaskProvider.configure {
         licensesDir licenses
-        source xpackModule.file('src/main/java')
+        source new File(projectDirectories.getProjectDir(xpackModulePath), 'src/main/java')
       }
     }
-    distro.copyModule(processDefaultOutputsTaskProvider, xpackModule)
-    dependencies.add('featuresMetadata', dependencies.project(path: xpackModule.path))
-    if (xpackModule.name.equals('core') || xpackModule.name.equals('security')) {
-      distro.copyModule(processIntegTestOutputsTaskProvider, xpackModule)
+    distro.copyModule(processDefaultOutputsTaskProvider, xpackModulePath)
+    dependencies.add('featuresMetadata', dependencies.project(path: xpackModulePath))
+    if (xpackModuleName.equals('core') || xpackModuleName.equals('security')) {
+      distro.copyModule(processIntegTestOutputsTaskProvider, xpackModulePath)
     }
   }
 }
 
-distro.copyModule(processSystemdOutputsTaskProvider, project(':modules:systemd'))
+distro.copyModule(processSystemdOutputsTaskProvider, ':modules:systemd')
 
-project(':test:external-modules').subprojects.each { Project testModule ->
-  distro.copyModule(processExternalTestOutputsTaskProvider, testModule)
+projectDirectories.getDescendantPaths(':test:external-modules').each { String testModulePath ->
+  distro.copyModule(processExternalTestOutputsTaskProvider, testModulePath)
 }
 
 configure(subprojects.findAll { ['archives', 'packages'].contains(it.name) }) {
 
   apply plugin: 'elasticsearch.jdk-download'
   apply plugin: 'elasticsearch.repositories'
+  apply plugin: 'elasticsearch.native-library-collection'
 
   int bundledJdkMajor = BundledJdkPlatforms.bundledJdkMajor(buildParams)
 
@@ -358,10 +314,9 @@ configure(subprojects.findAll { ['archives', 'packages'].contains(it.name) }) {
       into 'tools/ansi-console'
     }
     library('libsNative') {
-      // Request the dedicated `nativeLibs` consumable variant — see libs/native/libraries/build.gradle.
-      // Do not switch this back to the `default` configuration: it is plugin-order dependent and would
-      // silently bind to the Java runtime variant if `elasticsearch.build` is ever applied to that project.
-      from dependencies.project(path: ':libs:native:native-libraries', configuration: 'nativeLibs')
+      // The native libraries of every project applying elasticsearch.native-library-build, including
+      // libraries loaded only by modules and plugins.
+      from files(configurations.allNativeLibraries)
       into 'platform'
       platformNative()
     }

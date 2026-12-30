@@ -39,8 +39,8 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
-import org.elasticsearch.lucene.queries.BinaryDocValuesScanCost;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 
@@ -52,26 +52,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class BinaryDvConfirmedQueryTests extends ESTestCase {
-
-    public void testIsAccountedForAsABinaryDocValuesScanCost() {
-        Query query = BinaryDvConfirmedQuery.fromWildcardQuery(
-            Queries.ALL_DOCS_INSTANCE,
-            "field",
-            "*",
-            false,
-            false,
-            NoopCircuitBreaker.INSTANCE
-        );
-
-        assertThat(
-            "every matches() call opens a decoder over the field's full binary doc values, same as the Scanning* queries",
-            query,
-            instanceOf(BinaryDocValuesScanCost.class)
-        );
-        assertEquals("field", ((BinaryDocValuesScanCost) query).field());
-    }
 
     public void testNoBinaryDocValuesOpenedDuringPlanning() throws IOException {
         try (Directory dir = newDirectory()) {
@@ -86,7 +69,7 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                         "field",
                         "*",
                         false,
-                        false,
+                        BinaryDocValuesFormat.SEPARATE_COUNT,
                         NoopCircuitBreaker.INSTANCE
                     );
                     final Weight weight = query.createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
@@ -119,7 +102,7 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                         "field",
                         "héllo",
                         fuzzy,
-                        false,
+                        BinaryDocValuesFormat.SEPARATE_COUNT,
                         NoopCircuitBreaker.INSTANCE
                     );
                     // "world" is more than one edit away; the other three are within one edit of the search term
@@ -142,7 +125,7 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                     "field",
                     TOO_COMPLEX_WILDCARD,
                     caseInsensitive,
-                    false,
+                    BinaryDocValuesFormat.SEPARATE_COUNT,
                     NoopCircuitBreaker.INSTANCE
                 )
             );
@@ -160,7 +143,7 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 RegExp.ALL,
                 0,
                 Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
-                false,
+                BinaryDocValuesFormat.SEPARATE_COUNT,
                 NoopCircuitBreaker.INSTANCE
             )
         );
@@ -178,7 +161,14 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
 
     public void testCircuitBreakerConsultedForWildcardDuringQueryConstruction() {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
-        BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "field", COMPLEX_WILDCARD, randomBoolean(), false, breaker);
+        BinaryDvConfirmedQuery.fromWildcardQuery(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            COMPLEX_WILDCARD,
+            randomBoolean(),
+            BinaryDocValuesFormat.SEPARATE_COUNT,
+            breaker
+        );
         assertTrue("circuit breaker should be consulted during wildcard automaton construction", breaker.wasCalled());
     }
 
@@ -195,7 +185,7 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 "field",
                 pattern,
                 caseInsensitive,
-                false,
+                BinaryDocValuesFormat.SEPARATE_COUNT,
                 breaker
             ),
             dfa
@@ -216,7 +206,7 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 RegExp.ALL,
                 0,
                 Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
-                false,
+                BinaryDocValuesFormat.SEPARATE_COUNT,
                 breaker
             ),
             dfa
@@ -228,7 +218,16 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
         final BytesRef upper = new BytesRef("z" + randomAlphaOfLength(5));
         final Automaton dfa = TermRangeQuery.toAutomaton(lower, upper, true, true);
         assertChargesTwiceAutomatonRam(
-            breaker -> BinaryDvConfirmedQuery.fromRangeQuery(Queries.ALL_DOCS_INSTANCE, "field", lower, upper, true, true, false, breaker),
+            breaker -> BinaryDvConfirmedQuery.fromRangeQuery(
+                Queries.ALL_DOCS_INSTANCE,
+                "field",
+                lower,
+                upper,
+                true,
+                true,
+                BinaryDocValuesFormat.SEPARATE_COUNT,
+                breaker
+            ),
             dfa
         );
     }
@@ -239,7 +238,14 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
             Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
         );
         assertChargesTwiceAutomatonRam(
-            breaker -> BinaryDvConfirmedQuery.fromAutomaton(Queries.ALL_DOCS_INSTANCE, "field", () -> dfa, "hello|world", false, breaker),
+            breaker -> BinaryDvConfirmedQuery.fromAutomaton(
+                Queries.ALL_DOCS_INSTANCE,
+                "field",
+                () -> dfa,
+                "hello|world",
+                BinaryDocValuesFormat.SEPARATE_COUNT,
+                breaker
+            ),
             dfa
         );
     }
@@ -295,5 +301,32 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 return null;
             }
         };
+    }
+
+    /**
+     * The terms belong to the caller, and a terms query builder charges them once for every shard that shares them, so the query
+     * reports only its array of references: a reference or two per term, and none of the term bytes.
+     */
+    public void testTermsQueryReportsItsArrayAndNotTheSharedTerms() {
+        final BytesRef[] few = { new BytesRef("a") };
+        final BytesRef[] many = new BytesRef[1_000];
+        for (int i = 0; i < many.length; i++) {
+            many[i] = new BytesRef("a-term-of-some-length-" + i);
+        }
+        final long one = ((Accountable) BinaryDvConfirmedQuery.fromTerms(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            BinaryDocValuesFormat.SEPARATE_COUNT,
+            few
+        )).ramBytesUsed();
+        final long thousand = ((Accountable) BinaryDvConfirmedQuery.fromTerms(
+            Queries.ALL_DOCS_INSTANCE,
+            "field",
+            BinaryDocValuesFormat.SEPARATE_COUNT,
+            many
+        )).ramBytesUsed();
+        final long growth = thousand - one;
+        assertThat(growth, greaterThanOrEqualTo(many.length * 4L - 8L));
+        assertThat(growth, lessThanOrEqualTo(many.length * 8L));
     }
 }

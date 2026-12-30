@@ -42,6 +42,9 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
+import org.elasticsearch.escf.EscfObjectColumns;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -88,6 +91,10 @@ import org.elasticsearch.search.sort.BucketedSort;
 import org.elasticsearch.search.sort.BucketedSort.ExtraData;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.sourcebatch.KeyValueWriter;
+import org.elasticsearch.sourcebatch.ObjectFieldSink;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
+import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.telemetry.TelemetryLogResourceProvider;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.FieldMaskingReader;
@@ -105,12 +112,14 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -118,6 +127,7 @@ import java.util.function.Supplier;
 
 import static java.util.Collections.emptyList;
 import static java.util.stream.Collectors.toList;
+import static org.elasticsearch.index.mapper.BlockLoaderTestCase.TIME_SERIES_DIMENSION_FIELD;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.mockito.Mockito.mock;
@@ -264,6 +274,35 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
 
     protected IndexVersion getVersion() {
         return IndexVersion.current();
+    }
+
+    protected final MapperService createMapperServiceWithParams(Settings settings, org.elasticsearch.datageneration.Mapping mapping)
+        throws IOException {
+        return createMapperServiceWithParams(settings, mapping.raw());
+    }
+
+    protected final MapperService createMapperServiceWithParams(Settings settings, Map<String, Object> mapping) throws IOException {
+        IndexMode indexMode = IndexMode.fromString(settings.get(IndexSettings.MODE.getKey()));
+        var mappingWithDimensions = addTimeSeriesDimensionsIfNeeded(mapping, indexMode);
+        var mappingXContent = XContentBuilder.builder(XContentType.JSON.xContent()).map(mappingWithDimensions);
+        return createMapperService(getVersion(), settings, () -> true, mappingXContent);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> addTimeSeriesDimensionsIfNeeded(Map<String, Object> mapping, IndexMode indexMode) {
+        if (indexMode != IndexMode.TIME_SERIES) {
+            return mapping;
+        }
+
+        // Copies all tha maps down the path to _doc.properties.sensor_id
+        var mappingRawCopy = new HashMap<>(mapping);
+        var doc = (Map<String, Object>) mappingRawCopy.get("_doc");
+        var docCopy = new HashMap<>(doc);
+        var propertiesCopy = new HashMap<>((Map<String, Object>) docCopy.get("properties"));
+        propertiesCopy.put(TIME_SERIES_DIMENSION_FIELD, Map.of("type", "keyword", "time_series_dimension", true));
+        docCopy.put("properties", propertiesCopy);
+        mappingRawCopy.put("_doc", docCopy);
+        return mappingRawCopy;
     }
 
     protected final MapperService createMapperService(Settings settings, XContentBuilder mappings) throws IOException {
@@ -585,6 +624,35 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
     }
 
     /**
+     * Builds the documents whose {@code field} is the object that {@code writer} writes: one where the object went to a column
+     * for each of its fields, and one where it went into the payload of an object. Both are read back from the batch they were
+     * written to, so they are what a mapper gets on the row path.
+     */
+    protected static List<SourceToParse> sourcesOfWrittenObject(String field, Consumer<ObjectFieldSink> writer) throws IOException {
+        List<SourceToParse> sources = new ArrayList<>();
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns(field);
+            columns.row(0);
+            writer.accept(columns);
+            columns.row(1);
+            KeyValueWriter payload = KeyValueWriter.forObjectPayload();
+            writer.accept(payload);
+            columns.whole().addKeyValue(payload.toBytes());
+            builder.commitRows(2);
+            try (EscfBatch batch = builder.build()) {
+                SourceRowCursor rows = batch.rowCursor();
+                for (int row = 0; row < batch.docCount(); row++) {
+                    try (XContentBuilder json = JsonXContent.contentBuilder()) {
+                        SourceRowToXContent.writeRow(rows.advanceTo(row), batch.schema(), json);
+                        sources.add(new SourceToParse("1", BytesReference.bytes(json), XContentType.JSON));
+                    }
+                }
+            }
+        }
+        return sources;
+    }
+
+    /**
      * Parse a dynamic mapping update {@link CompressedXContent} back into a {@link Mapping} for test assertions.
      */
     protected Mapping parseDynamicUpdate(CompressedXContent update) {
@@ -883,6 +951,11 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
             @Override
             public CircuitBreaker breaker() {
                 return breaker;
+            }
+
+            @Override
+            public void addCircuitBreakerMemory(long bytes, String label) {
+                breaker.addEstimateBytesAndMaybeBreak(bytes, label);
             }
 
             @Override

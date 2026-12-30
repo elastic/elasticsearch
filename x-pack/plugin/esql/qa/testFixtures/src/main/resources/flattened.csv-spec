@@ -1045,12 +1045,13 @@ fillNullDefaultOnFlattenedHasNoDefault
 required_capability: fillnull
 required_capability: flattened_datatype
 required_capability: flattened_datatype_sorted_keys
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM flattened_otel_logs
 | WHERE @timestamp == "2020-01-01T00:00:00.000Z"
 | FILLNULL DEFAULT ON attributes
 ;
-warning:Line 3:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [attributes]; provide an explicit value
+warning:Line 3:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [attributes]
 
 @timestamp:date          | attributes:flattened             | resource.attributes:flattened
 2020-01-01T00:00:00.000Z | "{""host.name"":""equal-host""}" | "{""host.name"":""equal-host""}"

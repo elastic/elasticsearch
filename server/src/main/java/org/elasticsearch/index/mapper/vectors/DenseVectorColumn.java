@@ -18,7 +18,10 @@ import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.sourcebatch.CompactedColumns;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.RowWindowSlicer;
+import org.elasticsearch.sourcebatch.Slicer;
 
 import java.util.List;
 
@@ -120,17 +123,21 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
     }
 
     @Override
-    public DenseVectorColumn<T> slice(int from, int sliceCount) {
-        assert from >= 0 && sliceCount >= 0 && from + sliceCount <= count;
-        return new DenseVectorColumn<>(
-            name(),
-            luceneFieldType,
-            vectors,
-            fieldFactory,
-            offset + from,
-            sliceCount,
-            windowValidity(filter, from, sliceCount)
-        );
+    public Slicer<DenseVectorColumn<T>> slicer() {
+        return new RowWindowSlicer<>(count) {
+            @Override
+            protected DenseVectorColumn<T> doSlice(int sliceFrom, int sliceCount) {
+                return new DenseVectorColumn<>(
+                    name(),
+                    luceneFieldType,
+                    vectors,
+                    fieldFactory,
+                    offset + sliceFrom,
+                    sliceCount,
+                    windowValidity(filter, sliceFrom, sliceCount)
+                );
+            }
+        };
     }
 
     @Override
@@ -150,6 +157,11 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
     @Override
     public Column toLuceneColumn() {
         return this;
+    }
+
+    @Override
+    public Column toLuceneColumn(int[] compactedDocIds) {
+        return CompactedColumns.of(this, compactedDocIds);
     }
 
     @Override

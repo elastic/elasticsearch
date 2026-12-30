@@ -136,6 +136,17 @@ public class XPackSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Setting for enabling or disabling batch indexing for metrics ingested through the OTLP endpoint, independently of other
+     * ingestion paths. Defaults to true. Has no effect unless batch indexing is enabled cluster-wide ({@code indices.batch_indexing}).
+     */
+    public static final Setting<Boolean> METRICS_BATCH_INDEXING_ENABLED = Setting.boolSetting(
+        "xpack.metrics.batch_indexing.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     /** Setting for enabling or disabling enterprise search. Defaults to true. */
     public static final Setting<Boolean> ENTERPRISE_SEARCH_ENABLED = Setting.boolSetting(
         "xpack.ent_search.enabled",
@@ -410,6 +421,7 @@ public class XPackSettings {
         settings.add(OTEL_DATA_ENABLED);
         settings.add(PROMETHEUS_ENABLED);
         settings.add(METRIC_EXEMPLARS_ENABLED);
+        settings.add(METRICS_BATCH_INDEXING_ENABLED);
         settings.add(ENTERPRISE_SEARCH_ENABLED);
         settings.add(AUDIT_ENABLED);
         settings.add(WATCHER_ENABLED);

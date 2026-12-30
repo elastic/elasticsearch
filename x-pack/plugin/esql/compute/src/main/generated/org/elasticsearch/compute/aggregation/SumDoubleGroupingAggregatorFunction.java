@@ -92,7 +92,7 @@ public final class SumDoubleGroupingAggregatorFunction implements GroupingAggreg
         }
       };
     }
-    return new GroupingAggregatorFunction.AddInput() {
+    var addInput = new GroupingAggregatorFunction.AddInput() {
       @Override
       public void add(int positionOffset, IntArrayBlock groupIds) {
         addRawInput(positionOffset, groupIds, vVector);
@@ -112,6 +112,7 @@ public final class SumDoubleGroupingAggregatorFunction implements GroupingAggreg
       public void close() {
       }
     };
+    return SumDoubleAggregator.wrapAddInput(addInput, state, vVector);
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, DoubleBlock vBlock) {
@@ -468,6 +469,11 @@ public final class SumDoubleGroupingAggregatorFunction implements GroupingAggreg
   public GroupingAggregatorFunction.PartitionedState readPartition(StreamInput in, int partition,
       CircuitBreaker breaker) throws IOException {
     return SumDoubleAggregator.readPartition(in, partition, breaker);
+  }
+
+  @Override
+  public boolean freezeEligible() {
+    return true;
   }
 
   @Override

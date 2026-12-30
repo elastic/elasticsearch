@@ -11,6 +11,8 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.session.Result;
 
+import java.util.function.UnaryOperator;
+
 /**
  * Drives approximation subplan execution and substitutes sample probabilities into the main plan.
  */
@@ -23,6 +25,7 @@ public interface ApproximationDriver {
         // Verification has already been done before (in SubstituteApproximationPlan)
         // with the minimum transport version for this plan. Therefore, we can just
         // use the current version here instead.
+        logicalPlan = ApproximationVerifier.approximated(logicalPlan);
         ApproximationVerifier.QueryProperties queryProperties = ApproximationVerifier.verifyPlanOrThrow(
             logicalPlan,
             TransportVersion.current()
@@ -40,8 +43,17 @@ public interface ApproximationDriver {
     LogicalPlan firstSubPlan();
 
     /**
+     * Processes a subplan result and returns the substitution of the placeholders that it allows,
+     * which leaves a plan as it is until this calibration step is complete. The result is processed
+     * once, and the substitution can then be applied to each of the plans the query is split into.
+     */
+    UnaryOperator<LogicalPlan> processResult(Result result);
+
+    /**
      * Processes a subplan result and returns the main plan with placeholders substituted
      * when this calibration step is complete.
      */
-    LogicalPlan newMainPlan(LogicalPlan mainPlan, Result result);
+    default LogicalPlan newMainPlan(LogicalPlan mainPlan, Result result) {
+        return processResult(result).apply(mainPlan);
+    }
 }

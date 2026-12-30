@@ -18,13 +18,13 @@ import org.elasticsearch.indices.breaker.CircuitBreakerStats;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * One query's share of the request breaker on one node, and the reservation credit each of its drivers holds.
+ * What one query's scope holds on one node, and the reservation credit each of its drivers holds.
  * <p>
- * Every charge goes to the parent, the request breaker, so the node still sees and still trips on every byte; in addition
- * the query's own total is counted here, so a spill client can read a soft signal, {@link #wouldCrossBudget}, before the
- * parent's hard limit is hit. This breaker never trips on its own. It is thread-safe: drivers, their workers and the spill's
- * codec tasks charge and release from many threads, and a release may arrive after the driver that allocated the bytes has
- * closed.
+ * Every charge goes to the parent, the query's own breaker on the node and through it the request breaker, so the node
+ * still sees and still trips on every byte; in addition the scope's total is counted here, so a spill client can read a
+ * soft signal, {@link #wouldCrossBudget}, before the hard limit is hit. This breaker never trips on its own. It is
+ * thread-safe: drivers, their workers and the spill's codec tasks charge and release from many threads, and a release
+ * may arrive after the driver that allocated the bytes has closed.
  * <p>
  * Drivers do not charge this breaker directly. Each gets a {@link View}, which carries that driver's reservation credit: a
  * reservation is charged to the parent once, and the allocations that follow consume the credit before anything further
@@ -40,7 +40,7 @@ public final class QueryBreaker implements DelegatingCircuitBreaker {
     private final AtomicLong used = new AtomicLong();
 
     /**
-     * @param parent the request breaker, which keeps the hard limit
+     * @param parent the query's breaker on this node, a child of the request breaker, which keeps the hard limit
      * @param budgetBytes the soft limit this query may use on this node before its operators are asked to spill
      */
     public QueryBreaker(CircuitBreaker parent, long budgetBytes) {
@@ -49,7 +49,7 @@ public final class QueryBreaker implements DelegatingCircuitBreaker {
     }
 
     /**
-     * Bytes this query holds on this node, reservations included.
+     * Bytes this query holds on this node through its scope, reservations included.
      */
     public long used() {
         return used.get();

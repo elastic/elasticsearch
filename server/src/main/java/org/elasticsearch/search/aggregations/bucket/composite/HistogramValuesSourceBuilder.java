@@ -89,6 +89,7 @@ public class HistogramValuesSourceBuilder extends CompositeValuesSourceBuilder<H
                         IndexReader reader,
                         int size,
                         LongConsumer addRequestCircuitBreakerBytes,
+                        boolean queryMatchesNoDocs,
                         CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
                         final ValuesSource.Numeric numericValuesSource = (ValuesSource.Numeric) compositeValuesSourceConfig.valuesSource();
                         return new DoubleValuesSource(

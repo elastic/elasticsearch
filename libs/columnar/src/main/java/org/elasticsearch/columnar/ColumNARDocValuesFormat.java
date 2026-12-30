@@ -20,6 +20,7 @@ import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 
 import java.io.IOException;
 
@@ -60,6 +61,15 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
     /** Default block size used when none is specified. */
     public static final int DEFAULT_BLOCK_SIZE = MIN_BLOCK_SIZE;
 
+    /** Smallest block window, in documents: the window a bulk scorer works through. */
+    public static final int MIN_BLOCK_WINDOW_SIZE = 4096;
+
+    /** Largest block window, in documents. */
+    public static final int MAX_BLOCK_WINDOW_SIZE = 1 << 16;
+
+    /** Documents in a block window when none is specified: the most values a chunk holds. */
+    public static final int DEFAULT_BLOCK_WINDOW_SIZE = 16384;
+
     static final String DATA_CODEC = "ColumNARData";
     static final String DATA_EXTENSION = "cnd";
     static final String META_CODEC = "ColumNARMeta";
@@ -83,6 +93,8 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
     private final ColumnarFieldTypeSelector typeSelector;
     private final int blockSize;
     private final StringColumnOptionsSelector stringSelector;
+    private final FormatVersion writeVersion;
+    private final int blockWindowSize;
 
     /** The bounds a string column's dictionary is chosen under when a field names none of its own. */
     public static final DictionaryPolicy DEFAULT_DICTIONARY_POLICY = StringColumnOptions.DEFAULT_DICTIONARY;
@@ -131,18 +143,49 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
             pipelineSelector,
             typeSelector,
             blockSize,
-            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy, summaryPolicy))
+            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy, summaryPolicy)),
+            FormatVersion.CURRENT
         );
     }
 
-    /** Every column is written as the selector for its kind says that field should be. */
+    /**
+     * Every column is written as the selector for its kind says that field should be, in the layout of
+     * {@code writeVersion}. A segment of any version from {@link FormatVersion#BASELINE} on is still read, whatever the
+     * version a format writes.
+     */
     public ColumNARDocValuesFormat(
         final NumericPipelineSelector pipelineSelector,
         final ColumnarFieldTypeSelector typeSelector,
         int blockSize,
-        final StringColumnOptionsSelector stringSelector
+        final StringColumnOptionsSelector stringSelector,
+        final FormatVersion writeVersion
+    ) {
+        this(pipelineSelector, typeSelector, blockSize, stringSelector, writeVersion, DEFAULT_BLOCK_WINDOW_SIZE);
+    }
+
+    /**
+     * As above, with the documents in a block window, a power of two in [{@value #MIN_BLOCK_WINDOW_SIZE},
+     * {@value #MAX_BLOCK_WINDOW_SIZE}]; see {@link BlockWindows}.
+     */
+    public ColumNARDocValuesFormat(
+        final NumericPipelineSelector pipelineSelector,
+        final ColumnarFieldTypeSelector typeSelector,
+        int blockSize,
+        final StringColumnOptionsSelector stringSelector,
+        final FormatVersion writeVersion,
+        int blockWindowSize
     ) {
         super(ColumnarFormat.NAME);
+        if (blockWindowSize < MIN_BLOCK_WINDOW_SIZE || blockWindowSize > MAX_BLOCK_WINDOW_SIZE || Integer.bitCount(blockWindowSize) != 1) {
+            throw new IllegalArgumentException(
+                "blockWindowSize must be a power of 2 in ["
+                    + MIN_BLOCK_WINDOW_SIZE
+                    + ", "
+                    + MAX_BLOCK_WINDOW_SIZE
+                    + "], got: "
+                    + blockWindowSize
+            );
+        }
         if (blockSize < MIN_BLOCK_SIZE || blockSize > MAX_BLOCK_SIZE || (blockSize & (blockSize - 1)) != 0) {
             throw new IllegalArgumentException(
                 "blockSize must be a power of 2 in [" + MIN_BLOCK_SIZE + ", " + MAX_BLOCK_SIZE + "], got: " + blockSize
@@ -152,11 +195,26 @@ public class ColumNARDocValuesFormat extends DocValuesFormat {
         this.typeSelector = typeSelector;
         this.blockSize = blockSize;
         this.stringSelector = stringSelector;
+        this.writeVersion = writeVersion;
+        this.blockWindowSize = blockWindowSize;
+    }
+
+    /** Documents in a block window of the segments this format writes. */
+    public int blockWindowSize() {
+        return blockWindowSize;
     }
 
     @Override
     public DocValuesConsumer fieldsConsumer(SegmentWriteState state) throws IOException {
-        return new ColumNARDocValuesConsumer(state, pipelineSelector, typeSelector, blockSize, stringSelector);
+        return new ColumNARDocValuesConsumer(
+            state,
+            pipelineSelector,
+            typeSelector,
+            blockSize,
+            stringSelector,
+            writeVersion,
+            blockWindowSize
+        );
     }
 
     @Override

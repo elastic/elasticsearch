@@ -196,6 +196,9 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                 }
 
                 final var previousDesiredBalance = new AtomicReference<DesiredBalance>();
+                final long computationStartMillis = threadPool.rawRelativeTimeInMillis();
+                final long iterationsBefore = desiredBalanceComputer.iterations.sum();
+                final long shardMovementsBefore = computedShardMovements.sum();
                 recordTime(
                     cumulativeComputationTime,
                     // We set currentDesiredBalance back to INITIAL when the node stands down as master in onNoLongerMaster.
@@ -216,7 +219,18 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                 computationsExecuted.inc();
 
                 final DesiredBalance currentDesiredBalance = currentDesiredBalanceRef.get();
-                if (currentDesiredBalance == DesiredBalance.NOT_MASTER || currentDesiredBalance == DesiredBalance.BECOME_MASTER_INITIAL) {
+                final boolean discarded = currentDesiredBalance == DesiredBalance.NOT_MASTER
+                    || currentDesiredBalance == DesiredBalance.BECOME_MASTER_INITIAL;
+                if (discarded == false) {
+                    // a discarded result has no meaningful finish reason or moves, so it is not recorded
+                    desiredBalanceMetrics.recordComputation(
+                        currentDesiredBalance.finishReason(),
+                        threadPool.rawRelativeTimeInMillis() - computationStartMillis,
+                        desiredBalanceComputer.iterations.sum() - iterationsBefore,
+                        computedShardMovements.sum() - shardMovementsBefore
+                    );
+                }
+                if (discarded) {
                     logger.debug(
                         () -> Strings.format(
                             "Desired balance computation for [%s] is discarded since master has concurrently changed. "
@@ -303,8 +317,12 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
             if (event.localNodeMaster() == false) {
                 onNoLongerMaster();
             }
-            // Only update on change, to minimise volatile writes
+            // NB if re-elected in a new term without an intervening not-master state, no need to call onNoLongerMaster(): the re-election
+            // always triggers a reroute() which ensures any pending listeners/move-commands are eventually processed and nothing else needs
+            // resetting.
+
             if (event.localNodeMaster() != event.previousState().nodes().isLocalNodeElectedMaster()) {
+                // Only update on change, to minimise volatile writes
                 desiredBalanceMetrics.setNodeIsMaster(event.localNodeMaster());
             }
         });

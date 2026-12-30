@@ -25,18 +25,18 @@ import org.elasticsearch.sourcebatch.SourceValueType;
  *   <li>{@code values} — the BOOL value bitset (bit set = {@code true}); {@code null} for every other kind.</li>
  *   <li>{@code typeVector} — one {@link SourceValueType} byte per document as a windowed {@link BytesRef};
  *       {@code null} for kinds whose per-document type is implied by {@link #kind} (everything except UNION).</li>
- *   <li>{@code offsets} — {@code (docCount + 1)} entries; {@code null} for fixed-width kinds (LONG, DOUBLE) and BOOL.
+ *   <li>{@code offsets} — {@code (docCount + 1)} entries; {@code null} for fixed-width kinds (LONG, DOUBLE, FLOAT) and BOOL.
  *       For STRING/BINARY/UNION these are byte offsets into {@code data}; for ARRAY they are per-row element-range
  *       offsets into {@code child}.</li>
  *   <li>{@code data} — the recycler-backed value payload; {@code null} for BOOL (values live in {@code values})
  *       and for ARRAY (the payload lives in {@code child}).</li>
  *   <li>{@code child} — the dense primitive sub-column for ARRAY (itself a native
- *       {@link EscfColumnData} of kind LONG, DOUBLE, or STRING); {@code null} for every other kind.
+ *       {@link EscfColumnData} of kind LONG, DOUBLE, FLOAT, or STRING); {@code null} for every other kind.
  *       Kept native rather than pre-serialized so the "native in-memory" invariant above also holds for
  *       ARRAY; it is only flattened to {@code child_kind(1) | child_values} bytes at the wire boundary in
  *       {@link EscfBatch}.</li>
- *   <li>{@code lexicalForms} — for DOUBLE, an optional native STRING column with one row per document
- *       holding the client's spelling of each value whose
+ *   <li>{@code lexicalForms} — for DOUBLE, an optional native STRING column with one row per document (per
+ *       element when the DOUBLE column is an ARRAY's child) holding the client's spelling of each value whose
  *       canonical {@code Double.toString} rendering differs from it, zero-length where it does not;
  *       {@code null} for every other kind and for a DOUBLE column in which no value has a stored spelling.</li>
  * </ul>
@@ -78,6 +78,11 @@ public record EscfColumnData(
         assert lexicalForms == null || (lexicalForms.kind() == EscfColumnKind.STRING && lexicalForms.docCount() == docCount)
             : "lexical forms must be a STRING column with one row per value";
         return new EscfColumnData(EscfColumnKind.DOUBLE, docCount, validity, null, null, null, data, null, lexicalForms);
+    }
+
+    /** FLOAT: a dense 4-byte-per-document value payload; no offsets or type vector. Only the child of an ARRAY has this kind. */
+    static EscfColumnData ofFloat(int docCount, FixedBitSet validity, BytesReference data) {
+        return new EscfColumnData(EscfColumnKind.FLOAT, docCount, validity, null, null, null, data, null, null);
     }
 
     /** BOOL: the value bitset directly; no byte payload. */

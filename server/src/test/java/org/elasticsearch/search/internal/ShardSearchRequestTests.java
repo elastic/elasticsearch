@@ -25,7 +25,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RandomQueryBuilder;
@@ -53,6 +52,7 @@ import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -84,7 +84,7 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
     private ShardSearchRequest createShardSearchRequest() throws IOException {
         SearchRequest searchRequest = createSearchRequest();
         if (randomBoolean()) {
-            final String slice = randomBoolean() ? SliceIndexing.SLICE_ALL : randomAlphaOfLengthBetween(2, 10);
+            final String slice = randomAlphaOfLengthBetween(2, 10);
             searchRequest.searchSlice(slice);
         }
         return createShardSearchRequest(searchRequest);
@@ -297,5 +297,21 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
         };
         shardSearchRequest.cacheKey(differentiator);
         assertThat(invoked.get(), is(true));
+    }
+
+    /**
+     * The key is the SHA-256 digest of what the request and its differentiator write, so what the differentiator writes changes it.
+     */
+    public void testCacheKeyDigestsWhatIsWritten() throws IOException {
+        ShardSearchRequest request = createShardSearchRequest();
+        var key = request.cacheKey(null);
+        assertThat(key.length(), equalTo(32));
+        assertThat(request.cacheKey(null), equalBytes(key));
+        assertThat(request.cacheKey((r, out) -> {}), equalBytes(key));
+
+        String written = randomAlphaOfLength(10);
+        var differentiated = request.cacheKey((r, out) -> out.writeString(written));
+        assertThat(differentiated, not(equalBytes(key)));
+        assertThat(request.cacheKey((r, out) -> out.writeString(written)), equalBytes(differentiated));
     }
 }

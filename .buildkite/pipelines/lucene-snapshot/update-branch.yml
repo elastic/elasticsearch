@@ -1,9 +1,15 @@
+# Daily merge of main into a lucene_snapshot* branch, run by Archimedes.
+# TARGET_BRANCH names the branch to update.
+env:
+  TARGET_BRANCH: "${TARGET_BRANCH:-}"
+
 steps:
-  - label: Update lucene-snapshot branch
-    command: .buildkite/scripts/lucene-snapshot/update-branch.sh
-    timeout_in_minutes: 15
-  - wait
-  - trigger: "elasticsearch-lucene-snapshot-tests"
+  - trigger: "elasticsearch-agentic-workflow"
+    label: ":robot_face: lucene-merge-conflicts"
+    async: false
     build:
-      branch: "${BUILDKITE_BRANCH}"
-    async: true
+      message: "lucene-merge-conflicts: main → ${TARGET_BRANCH}"
+      branch: "main"
+      env:
+        WORKFLOW: "lucene-merge-conflicts"
+        TARGET_BRANCH: "${TARGET_BRANCH}"

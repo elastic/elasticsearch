@@ -31,11 +31,17 @@ import org.elasticsearch.search.retriever.KnnRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.GeoDistanceSortBuilder;
 import org.elasticsearch.search.sort.ScoreSortBuilder;
+import org.elasticsearch.search.sort.ScriptSortBuilder;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
+import org.elasticsearch.telemetry.metric.MetricAttributeSchema;
+import org.elasticsearch.telemetry.metric.MetricAttributeSchema.Attribute;
 
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -275,6 +281,57 @@ public final class SearchRequestAttributesExtractor {
     public static final String SYSTEM_THREAD_ATTRIBUTE_NAME = "system_thread";
     public static final Map<String, Object> SEARCH_SCROLL_ATTRIBUTES = Map.of(QUERY_TYPE_ATTRIBUTE, SCROLL);
 
+    /** The attributes of the metrics of a search on the coordinating node. */
+    public static final MetricAttributeSchema SEARCH_ATTRIBUTES = MetricAttributeSchema.of(
+        "search",
+        Attribute.of(
+            TARGET_ATTRIBUTE,
+            List.of(
+                TARGET_USER,
+                TARGET_DS,
+                TARGET_KIBANA,
+                TARGET_ML,
+                TARGET_FLEET,
+                TARGET_SLO,
+                TARGET_ALERTS,
+                TARGET_ELASTIC,
+                TARGET_OTHERS,
+                ERROR
+            )
+        ),
+        Attribute.of(
+            SORT_ATTRIBUTE,
+            List.of(
+                ScoreSortBuilder.NAME,
+                TIMESTAMP,
+                EVENT_INGESTED,
+                _DOC,
+                FIELD,
+                GeoDistanceSortBuilder.NAME,
+                ScriptSortBuilder.NAME,
+                ERROR
+            )
+        ),
+        Attribute.of(QUERY_TYPE_ATTRIBUTE, List.of(HITS_AND_AGGS, HITS_ONLY, AGGS_ONLY, COUNT_ONLY, SCROLL, ERROR)),
+        Attribute.of(PIT_SCROLL_ATTRIBUTE, List.of(PIT, SCROLL)),
+        Attribute.flag(KNN_ATTRIBUTE),
+        Attribute.of(
+            TIME_RANGE_FILTER_FIELD_ATTRIBUTE,
+            List.of(
+                DataStream.TIMESTAMP_FIELD_NAME,
+                IndexMetadata.EVENT_INGESTED_FIELD_NAME,
+                DataStream.TIMESTAMP_FIELD_NAME + "_AND_" + IndexMetadata.EVENT_INGESTED_FIELD_NAME
+            )
+        ),
+        Attribute.of(TIME_RANGE_FILTER_FROM_ATTRIBUTE, Arrays.stream(TimeRangeBucket.values()).map(TimeRangeBucket::label).toList())
+    );
+
+    /** The attributes of the shard phase metrics: those of the search and whether it ran on a system thread. */
+    public static final MetricAttributeSchema SHARD_ATTRIBUTES = SEARCH_ATTRIBUTES.with(
+        "search_shard",
+        Attribute.bool(SYSTEM_THREAD_ATTRIBUTE_NAME)
+    );
+
     static String extractQueryType(SearchSourceBuilder searchSourceBuilder) {
         try {
             int size = searchSourceBuilder.size();
@@ -377,6 +434,13 @@ public final class SearchRequestAttributesExtractor {
                 break;
             default:
         }
+    }
+
+    /**
+     * Sets the target to the given index, for attributes extracted from a shard request of another index.
+     */
+    public static void addTargetAttribute(String index, Map<String, Object> attributes) {
+        attributes.put(TARGET_ATTRIBUTE, extractIndices(index));
     }
 
     public static void addTimeRangeAttribute(Long timeRangeFrom, long nowInMillis, Map<String, Object> attributes) {

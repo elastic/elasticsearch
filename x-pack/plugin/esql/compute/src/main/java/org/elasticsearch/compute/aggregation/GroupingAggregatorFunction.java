@@ -110,6 +110,27 @@ public interface GroupingAggregatorFunction extends Releasable {
          *                 or multivalued
          */
         void add(int positionOffset, IntVector groupIds);
+
+        /**
+         * Send a page of group ids that the hash already split into {@link GroupRuns runs}, which it does when equal keys
+         * are adjacent often enough, for example when the grouping key is the field the index is sorted on. An
+         * implementation can combine a whole run and touch its group's state once, instead of once per position.
+         * <p>
+         *     The runs are a statement about the shape of the ids, never about their order: a group may appear in many
+         *     runs, and the result must equal what {@link #add(int, IntVector)} produces for the expanded ids. The default
+         *     does exactly that. The one difference allowed is {@code SUM(int)}, which adds the total of a run to its group
+         *     with one {@code addExact}, so a partial sum inside a run that would overflow the group's long, which needs a
+         *     state close to the limit, is not reported. Everything else must give the same result: a sum of longs, for
+         *     example, adds every value to the group in order so that it overflows at the same value as the row by row path.
+         * </p>
+         * @param positionOffset offset into the {@link Page} used to build this {@link AddInput} of the first run
+         * @param runs the runs. They are only valid until this method returns.
+         */
+        default void addRuns(int positionOffset, GroupRuns runs) {
+            try (IntVector groupIds = runs.toVector()) {
+                add(positionOffset, groupIds);
+            }
+        }
     }
 
     /**
@@ -261,21 +282,20 @@ public interface GroupingAggregatorFunction extends Releasable {
     /**
      * Whether the state this function keeps per group stays bounded however many values the group receives, so that
      * a frozen set of groups keeps accepting rows within a bounded working set: what a grouping aggregation that
-     * spills to disk relies on, by freezing its groups and routing the rows of new groups to disk. A function that
-     * partitions is bounded by construction; one whose state grows with the values, a list of values, a top-N, a
-     * digest, is not, and the default says so. Wrappers answer for the function they wrap.
-     * <p>
-     * The default takes only a function that partitions whatever its mode: one that partitions in some modes alone,
-     * as a rate does over partial input, makes no such promise about its state, whose intervals grow with the slices
-     * a group receives.
+     * spills to disk relies on, by freezing its groups and routing the rows of new groups to disk. A function whose
+     * state grows with the values, a list of values, a top-N, a digest, is not, and the default says so: partitioning
+     * is no proof of a bounded state, as {@code VALUES} shows. Wrappers answer for the function they wrap.
      */
     default boolean freezeEligible() {
-        for (AggregatorMode mode : AggregatorMode.values()) {
-            if (supportPartitioning(mode) == false) {
-                return false;
-            }
-        }
-        return true;
+        return false;
+    }
+
+    /**
+     * Estimates memory held by this aggregator's grouping state for partitioning decisions.
+     * Operators with low key counts and large per-group states include this alongside key memory.
+     */
+    default long estimatedStateBytesForPartitioning() {
+        return 0L;
     }
 
     interface PartitionedState {

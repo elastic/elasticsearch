@@ -9,6 +9,7 @@
 
 package org.elasticsearch.foreign;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.foreign.adapter.MemorySegmentAdapter;
 
 import java.lang.foreign.Arena;
@@ -37,11 +38,16 @@ public class LinkerHelper {
         // ntdll.dll but not kernel32.dll, so we add an explicit kernel32 lookup on that platform.
         SymbolLookup loaderLookup = SymbolLookup.loaderLookup();
         if (IS_WINDOWS) {
-            SymbolLookup kernel32 = SymbolLookup.libraryLookup("kernel32.dll", Arena.global());
+            SymbolLookup kernel32 = kernel32Lookup();
             SYMBOL_LOOKUP = name -> loaderLookup.find(name).or(() -> LINKER.defaultLookup().find(name)).or(() -> kernel32.find(name));
         } else {
             SYMBOL_LOOKUP = name -> loaderLookup.find(name).or(() -> LINKER.defaultLookup().find(name));
         }
+    }
+
+    @SuppressForbidden(reason = "the binding framework's lookup of kernel32, which the default lookup does not cover")
+    private static SymbolLookup kernel32Lookup() {
+        return SymbolLookup.libraryLookup("kernel32.dll", Arena.global());
     }
 
     public static SymbolLookup defaultLookup() {
@@ -56,10 +62,12 @@ public class LinkerHelper {
         return SYMBOL_LOOKUP.find(function).orElse(null);
     }
 
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandle(String function, FunctionDescriptor functionDescriptor, Linker.Option... options) {
         return LINKER.downcallHandle(functionAddress(function), functionDescriptor, options);
     }
 
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandle(
         MemorySegment functionAddress,
         FunctionDescriptor functionDescriptor,
@@ -140,6 +148,7 @@ public class LinkerHelper {
      * POSIX, {@code GetLastError} on Windows) into the shared buffer, binding that buffer as the
      * leading argument.
      */
+    @SuppressForbidden(reason = "the binding framework's downcall helper")
     public static MethodHandle downcallHandleWithSystemError(
         String function,
         FunctionDescriptor functionDescriptor,

@@ -57,12 +57,22 @@ public class TransportPutShutdownNodeAction extends AcknowledgedTransportMasterN
         }
 
         final boolean nodeSeen = nodeExists.test(request.getNodeId());
+        SingleNodeShutdownMetadata existingRecord = shutdownMetadata.get(request.getNodeId());
+        final long startedAtMillis;
+        if (existingRecord != null
+            && existingRecord.getType() == SingleNodeShutdownMetadata.Type.SIGTERM
+            && request.getType() == SingleNodeShutdownMetadata.Type.SIGTERM
+            && Objects.equals(existingRecord.getNodeEphemeralId(), nodeEphemeralId)) {
+            startedAtMillis = existingRecord.getStartedAtMillis();
+        } else {
+            startedAtMillis = System.currentTimeMillis();
+        }
         SingleNodeShutdownMetadata newNodeMetadata = SingleNodeShutdownMetadata.builder()
             .setNodeId(request.getNodeId())
             .setNodeEphemeralId(nodeEphemeralId)
             .setType(request.getType())
             .setReason(request.getReason())
-            .setStartedAtMillis(System.currentTimeMillis())
+            .setStartedAtMillis(startedAtMillis)
             .setNodeSeen(nodeSeen)
             .setAllocationDelay(request.getAllocationDelay())
             .setTargetNodeName(request.getTargetNodeName())
@@ -70,7 +80,6 @@ public class TransportPutShutdownNodeAction extends AcknowledgedTransportMasterN
             .build();
 
         // log the update
-        SingleNodeShutdownMetadata existingRecord = shutdownMetadata.get(request.getNodeId());
         if (existingRecord != null) {
             logger.info("updating existing shutdown record {} with new record {}", existingRecord, newNodeMetadata);
         } else {
@@ -188,7 +197,8 @@ public class TransportPutShutdownNodeAction extends AcknowledgedTransportMasterN
             && existing.getType().equals(request.getType())
             && existing.getReason().equals(request.getReason())
             && Objects.equals(existing.getAllocationDelay(), request.getAllocationDelay())
-            && Objects.equals(existing.getTargetNodeName(), request.getTargetNodeName());
+            && Objects.equals(existing.getTargetNodeName(), request.getTargetNodeName())
+            && Objects.equals(existing.getGracePeriod(), request.getGracePeriod());
     }
 
     @Override

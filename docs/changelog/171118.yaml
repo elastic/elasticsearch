@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171118
+summary: Speed up Parquet PLAIN bytes decode
+type: enhancement

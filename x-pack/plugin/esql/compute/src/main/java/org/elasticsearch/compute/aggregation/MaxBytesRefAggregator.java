@@ -29,7 +29,7 @@ import static org.elasticsearch.compute.aggregation.GroupingAggregatorFunction.P
  * Gets the biggest BytesRef value, based on its bytes natural order (Delegated to {@link BytesRef#compareTo}).
  */
 @Aggregator({ @IntermediateState(name = "max", type = "BYTES_REF"), @IntermediateState(name = "seen", type = "BOOLEAN") })
-@GroupingAggregator(supportsPartitioning = true)
+@GroupingAggregator(supportsPartitioning = true, boundedState = true)
 class MaxBytesRefAggregator {
     private static boolean isBetter(BytesRef value, BytesRef otherValue) {
         return value.compareTo(otherValue) > 0;

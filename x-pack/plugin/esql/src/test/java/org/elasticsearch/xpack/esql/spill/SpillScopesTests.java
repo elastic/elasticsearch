@@ -16,6 +16,7 @@ import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.monitor.jvm.JvmInfo;
+import org.elasticsearch.tasks.TaskId;
 
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -27,6 +28,8 @@ import static org.hamcrest.Matchers.sameInstance;
  * The registry's factory: no scope while spilling is off or without a store; a scope takes the settings of its start.
  */
 public class SpillScopesTests extends ComputeTestCase {
+
+    private static final TaskId Q = new TaskId("coordinator", 1);
 
     private static ClusterSettings clusterSettings() {
         return new ClusterSettings(Settings.EMPTY, Set.of(SpillSettings.ENABLED, SpillSettings.QUERY_BUDGET, SpillSettings.STORE));
@@ -41,9 +44,9 @@ public class SpillScopesTests extends ComputeTestCase {
         SpillSettings.Holder holder = new SpillSettings.Holder(clusterSettings);
         BlockFactory node = blockFactory();
         Executor codec = EsExecutors.DIRECT_EXECUTOR_SERVICE;
-        assertNull("off", SpillScopes.factory(holder, store(), node, codec).create("q", ignored -> {}));
+        assertNull("off", SpillScopes.factory(holder, store(), codec).create(Q, node, ignored -> {}));
         clusterSettings.applySettings(Settings.builder().put(SpillSettings.ENABLED.getKey(), true).build());
-        assertNull("no store", SpillScopes.factory(holder, null, node, codec).create("q", ignored -> {}));
+        assertNull("no store", SpillScopes.factory(holder, null, codec).create(Q, node, ignored -> {}));
     }
 
     public void testAScopeTakesTheSettingsOfItsStart() {
@@ -54,8 +57,8 @@ public class SpillScopesTests extends ComputeTestCase {
         );
         BlockFactory node = blockFactory();
         Executor codec = command -> { throw new AssertionError("nothing serializes here"); };
-        QueryScopeRegistry.ScopeFactory factory = SpillScopes.factory(holder, store(), node, codec);
-        QueryScope scope = factory.create("q", ignored -> {});
+        QueryScopeRegistry.ScopeFactory factory = SpillScopes.factory(holder, store(), codec);
+        QueryScope scope = factory.create(Q, node, ignored -> {});
         assertNotNull(scope);
         assertTrue(scope.spillEnabled());
         long base = node.breaker().getLimit() > 0 ? node.breaker().getLimit() : JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
@@ -64,7 +67,7 @@ public class SpillScopesTests extends ComputeTestCase {
 
         clusterSettings.applySettings(Settings.EMPTY);
         assertTrue("a running query keeps the settings of its start", scope.spillEnabled());
-        assertNull("a query starting now gets none", factory.create("q2", ignored -> {}));
+        assertNull("a query starting now gets none", factory.create(new TaskId("coordinator", 2), node, ignored -> {}));
 
         QueryScope.Lease lease = scope.tryAcquire();
         assertNotNull(lease);

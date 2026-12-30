@@ -20,13 +20,13 @@ public class EntitlementsDeniedIT extends AbstractEntitlementsIT {
     @ClassRule
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(true, null);
 
-    public EntitlementsDeniedIT(@Name("actionName") String actionName) {
-        super(actionName, false);
+    public EntitlementsDeniedIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, false);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getDeniableCheckActions().stream().map(action -> new Object[] { action }).toList();
+        return parameters(RestEntitlementsCheckAction.DENIABLE);
     }
 
     @Override

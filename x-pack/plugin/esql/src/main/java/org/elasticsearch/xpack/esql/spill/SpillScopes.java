@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.spill;
 
-import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.compute.spill.spi.SpillStore;
@@ -17,12 +16,13 @@ import java.util.concurrent.Executor;
 
 /**
  * The registry's scope factory: a scope from the settings snapshot of the moment and the store, or null when spilling is
- * off or there is no store, in which case the query runs on its pre-feature paths with the node's block factory. The
- * snapshot is read once per scope, here, when the first holder on this node creates it: turning the switch off never
- * touches a scope that exists, so a query that spills keeps spilling. A null is not remembered by the registry, so
- * turning the switch on may give a scope to a later compute of a query that started without one; that is harmless,
- * since every holder of a lease is independent and does without one, as the nodes of a query may disagree anyway while
- * a settings update reaches them.
+ * off or there is no store, in which case the query runs on its pre-feature paths with its own block factory alone. The
+ * scope allocates through the query's block factory on the node, so its memory is the query's, and its budget is a share
+ * of that factory's breaker limit, which is the request breaker's. The snapshot is read once per scope, here, when the
+ * first holder on this node creates it: turning the switch off never touches a scope that exists, so a query that
+ * spills keeps spilling. A null is not remembered by the registry, so turning the switch on may give a scope to a later
+ * compute of a query that started without one; that is harmless, since every holder of a lease is independent and does
+ * without one, as the nodes of a query may disagree anyway while a settings update reaches them.
  */
 public final class SpillScopes {
 
@@ -34,18 +34,17 @@ public final class SpillScopes {
     public static QueryScopeRegistry.ScopeFactory factory(
         SpillSettings.Holder settings,
         @Nullable SpillStore store,
-        BlockFactory nodeFactory,
         Executor codecExecutor
     ) {
-        return (queryId, onClosing) -> {
+        return (queryId, queryFactory, onClosing) -> {
             SpillSettings current = settings.get();
             if (current.enabled() == false || store == null) {
                 return null;
             }
             return QueryScope.create(
-                queryId,
-                nodeFactory,
-                current.budgetBytes(nodeFactory.breaker()),
+                queryId.toString(),
+                queryFactory,
+                current.budgetBytes(queryFactory.breaker()),
                 SpillSettings.MIN_SPILL_BYTES,
                 store,
                 codecExecutor,

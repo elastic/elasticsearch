@@ -117,6 +117,8 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
         private final LongConsumer requestBytesConsumer;
         private final LongConsumer resultBytesConsumer;
         private final Consumer<Exception> onCoordinatorTrip;
+        // The options that the fetch request is sent to the data node with. Not serialized, like the consumers.
+        private final TransportRequestOptions dataNodeRequestOptions;
 
         public Request(
             ShardFetchSearchRequest shardFetchRequest,
@@ -126,12 +128,33 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
             LongConsumer resultBytesConsumer,
             Consumer<Exception> onCoordinatorTrip
         ) {
+            this(
+                shardFetchRequest,
+                dataNode,
+                headers,
+                requestBytesConsumer,
+                resultBytesConsumer,
+                onCoordinatorTrip,
+                TransportRequestOptions.EMPTY
+            );
+        }
+
+        public Request(
+            ShardFetchSearchRequest shardFetchRequest,
+            DiscoveryNode dataNode,
+            Map<String, String> headers,
+            LongConsumer requestBytesConsumer,
+            LongConsumer resultBytesConsumer,
+            Consumer<Exception> onCoordinatorTrip,
+            TransportRequestOptions dataNodeRequestOptions
+        ) {
             this.shardFetchRequest = shardFetchRequest;
             this.dataNode = dataNode;
             this.headers = headers;
             this.requestBytesConsumer = requestBytesConsumer;
             this.resultBytesConsumer = resultBytesConsumer;
             this.onCoordinatorTrip = onCoordinatorTrip;
+            this.dataNodeRequestOptions = dataNodeRequestOptions;
         }
 
         public Request(StreamInput in) throws IOException {
@@ -142,6 +165,7 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
             this.requestBytesConsumer = l -> {};
             this.resultBytesConsumer = l -> {};
             this.onCoordinatorTrip = e -> {};
+            this.dataNodeRequestOptions = TransportRequestOptions.EMPTY;
         }
 
         @Override
@@ -276,7 +300,7 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
                 request.getDataNode(),
                 FETCH_ID_ACTION_NAME,
                 isRemote ? SearchTransportService.countingRequest(fetchReq, request.requestBytesConsumer) : fetchReq,
-                TransportRequestOptions.EMPTY,
+                request.dataNodeRequestOptions,
                 new ActionListenerResponseHandler<>(
                     childListener,
                     isRemote
@@ -291,7 +315,7 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
 
                     @Override
                     public void handleException(TransportException e) {
-                        reservation.reportTrip();
+                        reservation.reportTrip(e);
                         super.handleException(e);
                     }
                 }

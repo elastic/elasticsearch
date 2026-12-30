@@ -163,8 +163,7 @@ public final class ParallelHashAggregationOperator implements Operator {
             success = true;
         } finally {
             if (success == false) {
-                releaseWorkers();
-                Releasables.close(partitions);
+                Releasables.close(this::releaseWorkers, partitions);
             }
         }
     }
@@ -506,8 +505,7 @@ public final class ParallelHashAggregationOperator implements Operator {
             operatorClosed = true;
             in.finish(true);
             out.finish(true);
-            releaseWorkers();
-            partitions.close();
+            Releasables.close(this::releaseWorkers, partitions);
         }
     }
 
@@ -516,11 +514,7 @@ public final class ParallelHashAggregationOperator implements Operator {
     }
 
     private void releaseWorkers() {
-        for (Worker worker : workers) {
-            if (worker != null) {
-                worker.close();
-            }
-        }
+        Releasables.close(workers);
     }
 
     private boolean scheduleWorker(@Nullable Worker worker) {
@@ -769,10 +763,10 @@ public final class ParallelHashAggregationOperator implements Operator {
             if (lock.tryLock()) {
                 if (closed == false) {
                     closed = true;
-                    updateStatus();
-                    emitter.close();
-                    op.close();
-                    partitions.decRef();
+                    // Drop the worker's partition ref before op.close() removes the async action so final
+                    // async-action completion cannot observe retained generation allocations on normal teardown.
+                    // Include updateStatus() so a RuntimeException there cannot strand worker resources or async actions.
+                    Releasables.close(this::updateStatus, emitter, partitions::decRef, op);
                 }
             }
         }

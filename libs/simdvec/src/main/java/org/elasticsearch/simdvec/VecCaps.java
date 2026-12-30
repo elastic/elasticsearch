@@ -9,6 +9,7 @@
 
 package org.elasticsearch.simdvec;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.foreign.LoaderHelper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -69,6 +70,7 @@ public final class VecCaps {
         return -1;
     }
 
+    @SuppressForbidden(reason = "bootstraps libvec's capability level, which SimdVecLibrary's symbol resolution depends on")
     private static int vecCaps() {
         LoaderHelper.loadLibrary("vec");
         var vecCaps$mh = downcallHandle("vec_caps", FunctionDescriptor.of(JAVA_INT));

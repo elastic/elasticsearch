@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.mapper;
 
+import com.carrotsearch.hppc.IntArrayList;
+
 import org.apache.lucene.document.DoubleField;
 import org.apache.lucene.document.DoublePoint;
 import org.apache.lucene.document.Field;
@@ -46,12 +48,15 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
+import org.elasticsearch.escf.MalformedSink;
 import org.elasticsearch.escf.NumberColumnTransform;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -94,6 +99,7 @@ import org.elasticsearch.search.aggregations.support.ValuesSourceType;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParser.Token;
@@ -204,6 +210,22 @@ public class NumberFieldMapper extends FieldMapper {
         public Number numericValue() {
             return numericVal;
         }
+    }
+
+    /**
+     * How a numeric field's doc values are laid out on disk, which the readers of them dispatch on.
+     */
+    public enum DocValuesDiskFormat {
+        /** The field has no doc values. */
+        NONE,
+        /** {@code SORTED_NUMERIC} doc values holding each value as a sortable long. */
+        SORTED_NUMERIC,
+        /**
+         * Binary doc values, one {@link ColumnarNumericDocValuesField} payload per document holding its non-null values in
+         * the order they were written. Nulls aren't kept, so the field has no {@code .offsets} companion. So far only
+         * {@code long} fields are written this way. Which codec stores the payloads is decided by {@code PerFieldFormatSupplier}.
+         */
+        BINARY
     }
 
     public static final class Builder extends FieldMapper.DimensionBuilder {
@@ -363,13 +385,17 @@ public class NumberFieldMapper extends FieldMapper {
 
         private IndexType indexType() {
             if (indexSettings.getIndexVersionCreated().isLegacyIndexVersion()) {
-                return IndexType.archivedPoints();
+                return IndexType.archivedPoints(docValuesParameters.get().enabled());
             }
             if (indexTerms.getValue()) {
                 assert indexed.get() : "[index_terms] requires [index] to be true";
                 return IndexType.terms(indexed.get(), docValuesParameters.get().enabled());
             }
             if (indexed.get() == false && docValuesParameters.get().enabled()) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    // Binary doc values can't carry a doc values skipper; the ColumNAR codec keeps a skip index of its own.
+                    return IndexType.columnSkipIndex();
+                }
                 if (useTimeSeriesDocValuesSkippers(indexSettings, dimension.get())) {
                     return IndexType.skippers();
                 }
@@ -433,6 +459,22 @@ public class NumberFieldMapper extends FieldMapper {
         }
 
         private String offsetsFieldName;
+        private DocValuesDiskFormat diskFormat;
+
+        /**
+         * How the field's doc values are laid out on disk. {@code long} fields of an index that opts into binary numeric
+         * doc values are written as {@link DocValuesDiskFormat#BINARY}.
+         */
+        // TODO: write the other numeric types as binary doc values too.
+        private DocValuesDiskFormat diskFormat() {
+            if (docValuesParameters.getValue().enabled() == false) {
+                return DocValuesDiskFormat.NONE;
+            }
+            if (type == NumberType.LONG && indexSettings.useBinaryNumericDocValues()) {
+                return DocValuesDiskFormat.BINARY;
+            }
+            return DocValuesDiskFormat.SORTED_NUMERIC;
+        }
 
         @Override
         public NumberFieldMapper build(MapperBuilderContext context) {
@@ -442,17 +484,22 @@ public class NumberFieldMapper extends FieldMapper {
 
             hasScript = script.get() != null;
             onScriptError = onScriptErrorParam.getValue();
-            this.offsetsFieldName = getOffsetsFieldName(
-                context,
-                indexSettings.sourceKeepMode(),
-                docValuesParameters.getValue().enabled(),
-                stored.getValue(),
-                this,
-                indexSettings.getIndexVersionCreated(),
-                IndexVersions.SYNTHETIC_SOURCE_STORE_ARRAYS_NATIVELY_NUMBER,
-                indexSettings.getMode().isStrictColumnar(),
-                docValuesParameters.getValue().multiValue()
-            );
+            this.diskFormat = diskFormat();
+            // A binary payload keeps a document's values in the order they were written and keeps no nulls, so it needs no
+            // offsets to rebuild an array.
+            this.offsetsFieldName = diskFormat == DocValuesDiskFormat.BINARY
+                ? null
+                : getOffsetsFieldName(
+                    context,
+                    indexSettings.sourceKeepMode(),
+                    docValuesParameters.getValue().enabled(),
+                    stored.getValue(),
+                    this,
+                    indexSettings.getIndexVersionCreated(),
+                    IndexVersions.SYNTHETIC_SOURCE_STORE_ARRAYS_NATIVELY_NUMBER,
+                    indexSettings.getMode().isStrictColumnar(),
+                    docValuesParameters.getValue().multiValue()
+                );
             MappedFieldType ft = new NumberFieldType(context.buildFullName(leafName()), this, context.isSourceSynthetic());
 
             return new NumberFieldMapper(leafName(), ft, builderParams(this, context), context.isSourceSynthetic(), this, offsetsFieldName);
@@ -2377,6 +2424,10 @@ public class NumberFieldMapper extends FieldMapper {
         private final boolean readInArrayOrder;
         private final boolean indexTerms;
         private final boolean staticallySingleValued;
+        private final DocValuesDiskFormat diskFormat;
+        /** The readers of the field's binary doc values, or {@code null} when its disk format isn't {@link DocValuesDiskFormat#BINARY}. */
+        @Nullable
+        private final ColumnarNumbers columnar;
 
         public NumberFieldType(
             String name,
@@ -2395,7 +2446,47 @@ public class NumberFieldMapper extends FieldMapper {
             boolean indexTerms,
             boolean staticallySingleValued
         ) {
+            this(
+                name,
+                type,
+                indexType,
+                isStored,
+                coerce,
+                nullValue,
+                meta,
+                script,
+                isDimension,
+                metricType,
+                indexMode,
+                isSyntheticSource,
+                readInArrayOrder,
+                indexTerms,
+                staticallySingleValued,
+                indexType.hasDocValues() ? DocValuesDiskFormat.SORTED_NUMERIC : DocValuesDiskFormat.NONE
+            );
+        }
+
+        private NumberFieldType(
+            String name,
+            NumberType type,
+            IndexType indexType,
+            boolean isStored,
+            boolean coerce,
+            Number nullValue,
+            Map<String, String> meta,
+            FieldValues<Number> script,
+            boolean isDimension,
+            MetricType metricType,
+            IndexMode indexMode,
+            boolean isSyntheticSource,
+            boolean readInArrayOrder,
+            boolean indexTerms,
+            boolean staticallySingleValued,
+            DocValuesDiskFormat diskFormat
+        ) {
             super(name, indexType, isStored, meta);
+            this.diskFormat = diskFormat;
+            this.columnar = diskFormat == DocValuesDiskFormat.BINARY ? ColumnarNumbers.of(type) : null;
             this.type = Objects.requireNonNull(type);
             this.coerce = coerce;
             this.nullValue = nullValue;
@@ -2432,7 +2523,8 @@ public class NumberFieldMapper extends FieldMapper {
                     && builder.docValuesParameters.getValue().multiValue()
                     && builder.indexSettings.getMode().isStrictColumnar(),
                 builder.indexTerms.getValue(),
-                builder.script.get() == null && builder.docValuesParameters.getValue().multiValue() == false
+                builder.script.get() == null && builder.docValuesParameters.getValue().multiValue() == false,
+                builder.diskFormat
             );
         }
 
@@ -2531,6 +2623,9 @@ public class NumberFieldMapper extends FieldMapper {
                 }
                 return new TermQuery(new Term(name(), term));
             }
+            if (diskFormat == DocValuesDiskFormat.BINARY) {
+                return columnar.termQuery(name(), value, indexType);
+            }
             return type.termQuery(name(), value, indexType);
         }
 
@@ -2582,6 +2677,9 @@ public class NumberFieldMapper extends FieldMapper {
             SearchExecutionContext context
         ) {
             failIfNotIndexedNorDocValuesFallback(context);
+            if (diskFormat == DocValuesDiskFormat.BINARY) {
+                return columnar.rangeQuery(name(), lowerTerm, upperTerm, includeLower, includeUpper, indexType);
+            }
             return type.rangeQuery(
                 name(),
                 lowerTerm,
@@ -2593,6 +2691,11 @@ public class NumberFieldMapper extends FieldMapper {
                 indexType.hasPoints(),
                 indexType.hasTerms()
             );
+        }
+
+        /** How this field's doc values are laid out on disk. */
+        public DocValuesDiskFormat diskFormat() {
+            return diskFormat;
         }
 
         @Override
@@ -2607,6 +2710,13 @@ public class NumberFieldMapper extends FieldMapper {
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
             if (hasDocValues() && (blContext.fieldExtractPreference() != FieldExtractPreference.STORED || isSyntheticSource)) {
                 BlockLoaderFunctionConfig cfg = blContext.blockLoaderFunctionConfig();
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    if (cfg == null) {
+                        return columnar.blockLoader(name(), null);
+                    }
+                    assert cfg.function() == BlockLoaderFunctionConfig.Function.ROUND_TO : cfg;
+                    return columnar.blockLoader(name(), ((BlockLoaderFunctionConfig.RoundToLongs) cfg).points());
+                }
                 if (cfg == null) {
                     return type.blockLoaderFromDocValues(name(), readInArrayOrder);
                 }
@@ -2640,6 +2750,9 @@ public class NumberFieldMapper extends FieldMapper {
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
             if (hasDocValues() && (preference != FieldExtractPreference.STORED || isSyntheticSource)) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    return config.function() == BlockLoaderFunctionConfig.Function.ROUND_TO && indexType.hasSkipIndex();
+                }
                 return switch (config.function()) {
                     case AMD_MIN, AMD_MAX, AMD_SUM, AMD_COUNT, AMD_DEFAULT, MV_MAX, MV_MIN -> true;
                     case ROUND_TO -> type == NumberType.LONG && indexType.hasDocValuesSkipper();
@@ -2662,7 +2775,9 @@ public class NumberFieldMapper extends FieldMapper {
                 : type.numericType.getValuesSourceType();
 
             if ((operation == FielddataOperation.SEARCH || operation == FielddataOperation.SCRIPT) && hasDocValues()) {
-                return type.getFieldDataBuilder(this, valuesSourceType);
+                return diskFormat == DocValuesDiskFormat.BINARY
+                    ? columnar.fieldDataBuilder(this, valuesSourceType)
+                    : type.getFieldDataBuilder(this, valuesSourceType);
             }
 
             if (operation == FielddataOperation.SCRIPT) {
@@ -2806,6 +2921,9 @@ public class NumberFieldMapper extends FieldMapper {
 
         // this is basically just an inlined version of `(NumberFieldType) super.fieldType()`
         this.fieldType = (NumberFieldType) mappedFieldType;
+        // indexValue's one-field-per-key check reads the last field added, which a binary payload added earlier isn't.
+        assert allowMultipleValues || fieldType.diskFormat != DocValuesDiskFormat.BINARY
+            : "a field that allows only one value can't write binary doc values";
         this.dvFactory = new DocValuesFieldFactory(
             docValuesParameters.multiValue(),
             fieldType.indexType.hasDocValuesSkipper(),
@@ -2897,10 +3015,14 @@ public class NumberFieldMapper extends FieldMapper {
     private static final IndexableFieldType DOUBLE_STORED_ONLY_FIELD_TYPE = new StoredField("_sentinel", 0.0).fieldType();
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
-        // ignore_malformed is not enforced by mapColumnBatch — it only matters for documents the
-        // columnar path already refuses, and refusing late falls back to the row path.
-        return docValuesParameters.enabled() && indexTerms == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        // mapColumnBatch applies ignore_malformed to scalar values; arrays, unions and fields with offsets fall back to the row path.
+        return switch (fieldType.diskFormat) {
+            case NONE -> false;
+            case SORTED_NUMERIC -> indexTerms == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
+            // TODO: map binary doc values a column at a time too; until then these fields take the row path.
+            case BINARY -> false;
+        };
     }
 
     @Override
@@ -2911,7 +3033,7 @@ public class NumberFieldMapper extends FieldMapper {
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
         switch (source.kind()) {
-            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.STRING, EscfColumnKind.ARRAY -> {
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.STRING, EscfColumnKind.ARRAY, EscfColumnKind.UNION -> {
             } // handled below
             default -> throw new UnsupportedOperationException(
                 Strings.format(
@@ -2923,15 +3045,28 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        EscfColumnData outData = NumberColumnTransform.toSortableLongColumn(
-            source,
-            type,
-            coerce(),
-            ctx.recycler(),
-            nullSortableLong,
-            recordsOffsets,
-            ctx::addResource
-        );
+        MalformedSink malformedDocs = null;
+        EscfColumnData outData;
+        try (BatchMalformedValues malformed = ignoreMalformed() ? ctx.malformedValues(this, isSyntheticSource) : null) {
+            // Without a sink the first malformed value throws, so the batch falls back to the row path: with ignore_malformed off,
+            // or when the field or index layout cannot record malformed values in a batch. The converter ignores the sink for arrays.
+            if (malformed != null && malformed.handled()) {
+                malformedDocs = new MalformedSink();
+            }
+            outData = NumberColumnTransform.toSortableLongColumn(
+                source,
+                type,
+                coerce(),
+                ctx.recycler(),
+                nullSortableLong,
+                recordsOffsets,
+                ctx::addResource,
+                malformedDocs
+            );
+            if (malformedDocs != null && malformedDocs.isEmpty() == false) {
+                recordMalformed(malformed, source, malformedDocs.docs());
+            }
+        }
         assert source.kind() != EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.LONG
             : "ARRAY source produced " + EscfColumnKind.name(outData.kind());
         if (fieldType().indexType().hasDocValuesSkipper()) {
@@ -2966,7 +3101,9 @@ public class NumberFieldMapper extends FieldMapper {
                     ctx.recycler(),
                     nullValue != null ? NumberType.FLOAT.toSortableLong(nullValue) : null,
                     false,
-                    ctx::addResource
+                    ctx::addResource,
+                    // A value malformed for half_float is skipped for the stored float too, though a float would accept it.
+                    malformedDocs == null || malformedDocs.isEmpty() ? null : MalformedSink.skipping(malformedDocs.docs())
                 );
                 ctx.addColumn(
                     LuceneLongColumn.of(halfFloatStoredData, fieldType().name(), FLOAT_STORED_ONLY_FIELD_TYPE, LongColumn.NumericKind.FLOAT)
@@ -2986,6 +3123,49 @@ public class NumberFieldMapper extends FieldMapper {
                 ctx.addColumn(offsets);
             }
         }
+    }
+
+    /**
+     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source as the fallback row path does,
+     * which keeps the type of the value in the row: a floating point number is a double for every number type, even where the
+     * mapper reads it as a float, so that the value stays exact.
+     */
+    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs) {
+        final EscfColumnCursor cursor = source.cursor();
+        final BytesRef scratch = new BytesRef();
+        for (int i = 0; i < malformedDocs.size(); i++) {
+            final int doc = malformedDocs.get(i);
+            cursor.advanceTo(doc);
+            final BytesRef encoded = switch (source.kind()) {
+                case EscfColumnKind.LONG -> XContentDataHelper.encodeIntegral(cursor.longValue());
+                case EscfColumnKind.STRING -> XContentDataHelper.encodeString(cursor.binaryValue(scratch));
+                case EscfColumnKind.DOUBLE -> XContentDataHelper.encodeDouble(cursor.doubleValue());
+                case EscfColumnKind.UNION -> encodeMalformedUnionRow(cursor, scratch);
+                default -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: malformed value in a column of unsupported kind [" + EscfColumnKind.name(source.kind()) + "]"
+                );
+            };
+            malformed.record(doc, encoded);
+        }
+        malformed.emit();
+    }
+
+    private static BytesRef encodeMalformedUnionRow(EscfColumnCursor cursor, BytesRef scratch) {
+        final byte rowType = cursor.typeByte();
+        return switch (rowType) {
+            case SourceValueType.STRING -> XContentDataHelper.encodeString(cursor.binaryValue(scratch));
+            case SourceValueType.INT -> XContentDataHelper.encodeIntegral(cursor.intValue());
+            case SourceValueType.LONG -> XContentDataHelper.encodeIntegral(cursor.longValue());
+            // A FLOAT is a lossless compaction of a double, so store it as the double, as BatchMalformedValues does.
+            case SourceValueType.FLOAT -> XContentDataHelper.encodeDouble(cursor.floatValue());
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> XContentDataHelper.encodeDouble(cursor.doubleValue());
+            // The converter only reports the rows above as malformed; any other type falls back to the row path.
+            case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
+                SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: malformed UNION row of unsupported type [" + SourceValueType.name(rowType) + "]"
+                );
+            default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(rowType) + "]");
+        };
     }
 
     private static IndexableFieldType storedOnlyFieldType(NumberType type) {
@@ -3144,7 +3324,16 @@ public class NumberFieldMapper extends FieldMapper {
 
     private void addLongFields(LuceneDocument document, String name, long l) {
         final var indexType = fieldType.indexType();
-        if (indexTerms) {
+        if (fieldType.diskFormat == DocValuesDiskFormat.BINARY) {
+            // LongField and IndexTermsLongField write SORTED_NUMERIC doc values, so a field with binary doc values writes its index
+            // and doc values apart.
+            if (indexTerms) {
+                document.add(new Field(name, encodeLongIndexTerm(l), INDEX_TERMS_FIELD_TYPE_INDEX_ONLY));
+            } else if (indexType.hasPoints()) {
+                document.add(new LongPoint(name, l));
+            }
+            ColumnarNumericDocValuesField.recordValue(document, name, l);
+        } else if (indexTerms) {
             if (indexType.hasDocValues()) {
                 document.add(new IndexTermsLongField(name, l, encodeLongIndexTerm(l)));
             } else {
@@ -3195,6 +3384,12 @@ public class NumberFieldMapper extends FieldMapper {
     }
 
     private SourceLoader.SyntheticFieldLoader docValuesSyntheticFieldLoader() {
+        if (fieldType.diskFormat == DocValuesDiskFormat.BINARY) {
+            var layers = new ArrayList<CompositeSyntheticFieldLoader.Layer>(2);
+            layers.add(new ColumnarNumericPayloadSyntheticFieldLoaderLayer(fullPath(), type::writeValue));
+            CompositeSyntheticFieldLoader.addFallbackLayers(layers, this, indexSettings);
+            return new CompositeSyntheticFieldLoader(leafName(), fullPath(), layers);
+        }
         if (offsetsFieldName != null) {
             var layers = new ArrayList<CompositeSyntheticFieldLoader.Layer>(2);
             layers.add(new SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer(fullPath(), offsetsFieldName, type::writeValue));

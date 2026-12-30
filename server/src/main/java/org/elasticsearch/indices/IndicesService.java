@@ -36,12 +36,14 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.master.AcknowledgedRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -107,6 +109,7 @@ import org.elasticsearch.index.bulk.stats.BulkStats;
 import org.elasticsearch.index.cache.request.ShardRequestCache;
 import org.elasticsearch.index.engine.CommitStats;
 import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.InternalEngineFactory;
 import org.elasticsearch.index.engine.MergeMetrics;
 import org.elasticsearch.index.engine.NoOpEngine;
@@ -124,10 +127,12 @@ import org.elasticsearch.index.merge.MergeStats;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.CoordinatorRewriteContextProvider;
 import org.elasticsearch.index.query.DataRewriteContext;
+import org.elasticsearch.index.query.LookupReservation;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.recovery.RecoveryStats;
 import org.elasticsearch.index.refresh.RefreshStats;
+import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
 import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
@@ -146,6 +151,7 @@ import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -189,6 +195,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -303,7 +310,11 @@ public class IndicesService extends AbstractLifecycleComponent
     final ActionLoggingFieldsProvider loggingFieldsProvider; // pkg-private for testingå
     private final IndexingStatsSettings indexStatsSettings;
     private final SearchStatsSettings searchStatsSettings;
+    private final CoordinatorSearchLoad coordinatorSearchLoad;
+    // the coordinator load of an index that is deleted, or that nobody queries any more, is dropped
+    private final ClusterStateListener coordinatorLoadPruner;
     private final MergeMetrics mergeMetrics;
+    private final FlushMetrics flushMetrics;
     private final PluggableDirectoryMetricsHolder<StoreMetrics> storeMetricHolder;
     private final Map<String, PluggableDirectoryMetricsHolder<?>> directoryMetricHolderMap;
     private final ThrottlingRecoveryService throttlingRecoveryService;
@@ -315,6 +326,8 @@ public class IndicesService extends AbstractLifecycleComponent
 
         // Start watching for timestamp fields
         clusterService.addStateApplier(timestampFieldMapperService);
+
+        clusterService.addListener(coordinatorLoadPruner);
     }
 
     @SuppressWarnings("this-escape")
@@ -384,6 +397,7 @@ public class IndicesService extends AbstractLifecycleComponent
         this.queryRewriteInterceptor = builder.queryRewriteInterceptor;
         this.mapperMetrics = builder.mapperMetrics;
         this.mergeMetrics = builder.mergeMetrics;
+        this.flushMetrics = builder.flushMetrics;
         // doClose() is called when shutting down a node, yet there might still be ongoing requests
         // that we need to wait for before closing some resources such as the caches. In order to
         // avoid closing these resources while ongoing requests are still being processed, we use a
@@ -436,6 +450,8 @@ public class IndicesService extends AbstractLifecycleComponent
         this.loggingFieldsProvider = builder.loggingFieldsProvider;
         this.indexStatsSettings = new IndexingStatsSettings(clusterService.getClusterSettings());
         this.searchStatsSettings = new SearchStatsSettings(clusterService.getClusterSettings());
+        this.coordinatorSearchLoad = new CoordinatorSearchLoad(searchStatsSettings);
+        this.coordinatorLoadPruner = event -> coordinatorSearchLoad.prune(index -> event.state().metadata().findIndex(index).isEmpty());
         this.storeMetricHolder = builder.storeMetricsHolder;
         this.directoryMetricHolderMap = builder.directoryMetricHolderMap;
         this.throttlingRecoveryService = builder.throttlingRecoveryService;
@@ -451,6 +467,7 @@ public class IndicesService extends AbstractLifecycleComponent
     protected void doStop() {
         stopLatch.countDown();
         clusterService.removeApplier(timestampFieldMapperService);
+        clusterService.removeListener(coordinatorLoadPruner);
         timestampFieldMapperService.doStop();
 
         ThreadPool.terminate(danglingIndicesThreadPoolExecutor, 10, TimeUnit.SECONDS);
@@ -462,15 +479,12 @@ public class IndicesService extends AbstractLifecycleComponent
         final CountDownLatch latch = new CountDownLatch(indices.size());
         for (final Index index : indices) {
             indicesStopExecutor.execute(
-                ActionRunnable.wrap(
-                    ActionListener.assertOnce(ActionListener.<Void>releasing(latch::countDown)),
-                    l -> removeIndex(
-                        index,
-                        IndexRemovalReason.SHUTDOWN,
-                        "shutdown",
-                        EsExecutors.DIRECT_EXECUTOR_SERVICE /* node shutdown can be blocking */,
-                        l
-                    )
+                () -> removeIndex(
+                    index,
+                    IndexRemovalReason.SHUTDOWN,
+                    "shutdown",
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE /* node shutdown can be blocking */,
+                    latch::countDown
                 )
             );
         }
@@ -517,30 +531,78 @@ public class IndicesService extends AbstractLifecycleComponent
             }
         }
 
+        if (flags.isSet(Flag.Search)) {
+            // the coordination work that no index took is in the node total only
+            commonStats.search.add(new SearchStats(coordinatorSearchLoad.unattributed(), 0, null));
+            if (flags.isSet(Flag.CoordinatorLoad) == false) {
+                // the node total adds up the coordination load of the indices, which are not reported one by one
+                for (SearchStats.Stats indexStats : coordinatedStats(this, coordinatorSearchLoad).values()) {
+                    commonStats.search.add(new SearchStats(indexStats, 0, null));
+                }
+            }
+        }
+
+        final Map<Index, CommonStats> statsByIndex = statsByIndex(this, coordinatorSearchLoad, flags);
         return new NodeIndicesStats(
             commonStats,
-            statsByIndex(this, flags),
+            statsByIndex,
             statsByShard(this, flags),
-            projectsByIndex(),
+            projectsByIndex(statsByIndex.keySet()),
             includeShardsStats
         );
     }
 
-    static Map<Index, CommonStats> statsByIndex(final IndicesService indicesService, final CommonStatsFlags flags) {
-        // Currently only the Mappings flag is the only possible index-level flag.
-        if (flags.isSet(CommonStatsFlags.Flag.Mappings) == false) {
+    /**
+     * The stats of an index that are not those of its shards: its mappings on this node and, when asked for with
+     * {@link CommonStatsFlags.Flag#CoordinatorLoad}, the coordination load of the queries this node coordinates for it, whether or not
+     * this node holds a shard of the index.
+     */
+    static Map<Index, CommonStats> statsByIndex(
+        final IndicesService indicesService,
+        final CoordinatorSearchLoad coordinatorSearchLoad,
+        final CommonStatsFlags flags
+    ) {
+        final boolean mappings = flags.isSet(CommonStatsFlags.Flag.Mappings);
+        final boolean coordinatorLoad = flags.isSet(CommonStatsFlags.Flag.Search) && flags.isSet(CommonStatsFlags.Flag.CoordinatorLoad);
+        if (mappings == false && coordinatorLoad == false) {
             return Map.of();
         }
 
         final Map<Index, CommonStats> statsByIndex = Maps.newHashMapWithExpectedSize(indicesService.indices.size());
-        for (final IndexService indexService : indicesService) {
-            Index index = indexService.index();
-            CommonStats commonStats = new CommonStats(CommonStatsFlags.NONE);
-            commonStats.nodeMappings = indexService.getNodeMappingStats();
-            var existing = statsByIndex.putIfAbsent(index, commonStats);
-            assert existing == null;
+        if (mappings) {
+            for (final IndexService indexService : indicesService) {
+                Index index = indexService.index();
+                CommonStats commonStats = new CommonStats(CommonStatsFlags.NONE);
+                commonStats.nodeMappings = indexService.getNodeMappingStats();
+                var existing = statsByIndex.putIfAbsent(index, commonStats);
+                assert existing == null;
+            }
+        }
+        if (coordinatorLoad) {
+            for (var entry : coordinatedStats(indicesService, coordinatorSearchLoad).entrySet()) {
+                CommonStats commonStats = statsByIndex.computeIfAbsent(entry.getKey(), ignored -> new CommonStats(CommonStatsFlags.NONE));
+                commonStats.search = new SearchStats(entry.getValue(), 0, null);
+            }
         }
         return statsByIndex;
+    }
+
+    /**
+     * The coordination load of each index the cluster state has. A search that completes after its index was deleted charges it back
+     * until the next cluster state update.
+     */
+    private static Map<Index, SearchStats.Stats> coordinatedStats(IndicesService indicesService, CoordinatorSearchLoad load) {
+        Metadata metadata = indicesService.clusterService.state().metadata();
+        Map<Index, SearchStats.Stats> stats = load.stats();
+        stats.keySet().removeIf(index -> metadata.findIndex(index).isEmpty());
+        return stats;
+    }
+
+    /**
+     * Where the coordination work of queries on this node is charged to the indices they read.
+     */
+    public CoordinatorSearchLoad coordinatorSearchLoad() {
+        return coordinatorSearchLoad;
     }
 
     static Map<Index, List<IndexShardStats>> statsByShard(final IndicesService indicesService, final CommonStatsFlags flags) {
@@ -612,11 +674,17 @@ public class IndicesService extends AbstractLifecycleComponent
         );
     }
 
-    private Map<Index, ProjectId> projectsByIndex() {
-        Map<Index, ProjectId> map = new HashMap<>(indices.size());
+    private Map<Index, ProjectId> projectsByIndex(Set<Index> statsIndices) {
+        Map<Index, ProjectId> map = new HashMap<>(indices.size() + statsIndices.size());
         for (IndexService indexShards : indices.values()) {
             Index index = indexShards.index();
             clusterService.state().metadata().lookupProject(index).ifPresent(project -> map.put(index, project.id()));
+        }
+        // indices this node has no shard of, but coordinates searches for
+        for (Index index : statsIndices) {
+            if (map.containsKey(index) == false) {
+                clusterService.state().metadata().lookupProject(index).ifPresent(project -> map.put(index, project.id()));
+            }
         }
         return map;
     }
@@ -893,6 +961,7 @@ public class IndicesService extends AbstractLifecycleComponent
             indexStatsSettings,
             searchStatsSettings,
             mergeMetrics,
+            flushMetrics,
             storeMetricHolder
         );
         for (IndexingOperationListener operationListener : indexingOperationListeners) {
@@ -994,6 +1063,7 @@ public class IndicesService extends AbstractLifecycleComponent
             indexStatsSettings,
             searchStatsSettings,
             mergeMetrics,
+            flushMetrics,
             storeMetricHolder
         );
         pluginsService.forEach(p -> p.onIndexModule(indexModule));
@@ -1065,21 +1135,13 @@ public class IndicesService extends AbstractLifecycleComponent
         final RetentionLeaseSyncer retentionLeaseSyncer,
         final DiscoveryNode localNode,
         @Nullable final DiscoveryNode sourceNode,
-        long clusterStateVersion,
-        int localRecoveryRetries
+        long clusterStateVersion
     ) throws IOException {
         Objects.requireNonNull(retentionLeaseSyncer);
         ensureChangesAllowed();
         IndexService indexService = indexService(shardRouting.index());
         assert indexService != null;
-        IndexShard indexShard = indexService.createShard(
-            shardRouting,
-            localNode,
-            sourceNode,
-            globalCheckpointSyncer,
-            retentionLeaseSyncer,
-            localRecoveryRetries
-        );
+        IndexShard indexShard = indexService.createShard(shardRouting, localNode, sourceNode, globalCheckpointSyncer, retentionLeaseSyncer);
         indexShard.addShardFailureCallback(onShardFailure);
 
         throttlingRecoveryService.enqueue(projectId, recoveryListener, indexShard, indexService.getMetadata(), listener -> {
@@ -1089,11 +1151,7 @@ public class IndicesService extends AbstractLifecycleComponent
             final var store = indexShard.store();
             if (store.tryIncRef() == false) {
                 assert indexShard.state() == IndexShardState.CLOSED : indexShard.state();
-                listener.onRecoveryFailure(
-                    indexShard.recoveryState(),
-                    new RecoveryFailedException(indexShard.recoveryState(), "index shard closed", null),
-                    ABORT
-                );
+                listener.onRecoveryFailure(new RecoveryFailedException(indexShard.recoveryState(), "index shard closed", null), ABORT);
                 return;
             }
             final var releaseStoreRef = Releasables.assertOnce(Releasables.releaseOnce(store::decRef));
@@ -1135,13 +1193,12 @@ public class IndicesService extends AbstractLifecycleComponent
         final IndexRemovalReason reason,
         final String extraInfo,
         Executor shardCloseExecutor,
-        ActionListener<Void> shardsClosedListener
+        Releasable onShardsClosed
     ) {
         final String indexName = index.getName();
-        ActionListener.run(ActionListener.assertOnce(shardsClosedListener.delegateResponse((l, e) -> {
-            logger.warn(() -> format("failed to remove index %s ([%s][%s])", index, reason, extraInfo), e);
-            l.onResponse(null);
-        })), l -> {
+        // This may be closed on the failure path after IndexService#close has already closed it, so make sure it is only closed once.
+        final var onShardsClosedOnce = Releasables.releaseOnce(onShardsClosed);
+        try {
             final IndexService indexService;
             final IndexEventListener listener;
             synchronized (this) {
@@ -1160,22 +1217,33 @@ public class IndicesService extends AbstractLifecycleComponent
             assert (indexService == null) == (listener == null) : indexService + " vs " + listener;
 
             if (indexService == null) {
-                l.onResponse(null);
+                onShardsClosedOnce.close();
                 return;
             }
 
             listener.beforeIndexRemoved(indexService, reason);
             logger.debug("{} closing index service (reason [{}][{}])", index, reason, extraInfo);
-            indexService.close(extraInfo, reason == IndexRemovalReason.DELETED, shardCloseExecutor, ActionListener.runBefore(l, () -> {
-                logger.debug("{} closed... (reason [{}][{}])", index, reason, extraInfo);
-                final IndexSettings indexSettings = indexService.getIndexSettings();
-                listener.afterIndexRemoved(indexService.index(), indexSettings, reason);
-                if (reason == IndexRemovalReason.DELETED) {
-                    // now we are done - try to wipe data on disk if possible
-                    deleteIndexStore(extraInfo, indexService.index(), indexSettings, reason);
-                }
-            }));
-        });
+            indexService.close(
+                extraInfo,
+                reason == IndexRemovalReason.DELETED,
+                shardCloseExecutor,
+                ActionListener.runBefore(ActionListener.<Void>wrap(ignored -> onShardsClosedOnce.close(), e -> {
+                    logger.warn(() -> format("failed to remove index %s ([%s][%s])", index, reason, extraInfo), e);
+                    onShardsClosedOnce.close();
+                }), () -> {
+                    logger.debug("{} closed... (reason [{}][{}])", index, reason, extraInfo);
+                    final IndexSettings indexSettings = indexService.getIndexSettings();
+                    listener.afterIndexRemoved(indexService.index(), indexSettings, reason);
+                    if (reason == IndexRemovalReason.DELETED) {
+                        // now we are done - try to wipe data on disk if possible
+                        deleteIndexStore(extraInfo, indexService.index(), indexSettings, reason);
+                    }
+                })
+            );
+        } catch (Exception e) {
+            logger.warn(() -> format("failed to remove index %s ([%s][%s])", index, reason, extraInfo), e);
+            onShardsClosedOnce.close();
+        }
     }
 
     public IndicesFieldDataCache getIndicesFieldDataCache() {
@@ -1754,6 +1822,23 @@ public class IndicesService extends AbstractLifecycleComponent
     }
 
     /**
+     * For tests: analyzer cache references held by something other than this node's indices, such as a {@link MapperService}
+     * that was never closed. Zero once in-flight operations finish. Empty if the cache's reference count changed while counting,
+     * since the difference would then be meaningless; callers retry.
+     */
+    public OptionalLong leakedAnalyzerReferences() {
+        long inRegistry = analysisRegistry.heldReferences();
+        long heldByIndices = 0;
+        for (IndexService indexService : this) {
+            // a closed index has no mapper service, and so no analyzers
+            if (indexService.mapperService() != null) {
+                heldByIndices += indexService.getIndexAnalyzers().heldReferences();
+            }
+        }
+        return analysisRegistry.heldReferences() == inRegistry ? OptionalLong.of(inRegistry - heldByIndices) : OptionalLong.empty();
+    }
+
+    /**
      * FieldDataCacheCleaner is a scheduled Runnable used to clean a Guava cache
      * periodically. In this case it is the field data cache, because a cache that
      * has an entry invalidated may not clean up the entry if it is not read from
@@ -2067,7 +2152,7 @@ public class IndicesService extends AbstractLifecycleComponent
         final boolean isProfile,
         final boolean allowPartialSearchResults
     ) {
-        return new QueryRewriteContext(
+        final QueryRewriteContext context = new QueryRewriteContext(
             parserConfig,
             client,
             nowInMillis,
@@ -2081,6 +2166,8 @@ public class IndicesService extends AbstractLifecycleComponent
             isProfile,
             allowPartialSearchResults
         );
+        context.setLookupReservation(new LookupReservation(circuitBreakerService.getBreaker(CircuitBreaker.REQUEST)));
+        return context;
     }
 
     public DataRewriteContext getDataRewriteContext(LongSupplier nowInMillis) {
@@ -2212,10 +2299,11 @@ public class IndicesService extends AbstractLifecycleComponent
     }
 
     /**
-     * Cumulative bytes read from the store directory on the current thread, as tracked by store metrics.
+     * Supplies the cumulative bytes read from the store directory on the current thread,
+     * or 0 if {@link Store#STORE_METRICS_ENABLED_SETTING} is disabled.
      */
-    public long currentStoreBytesRead() {
-        return storeMetricHolder.instance().getBytesRead();
+    public LongSupplier storeBytesReadSupplier() {
+        return directoryMetricHolderMap.containsKey(StoreMetrics.NAME) ? () -> storeMetricHolder.instance().getBytesRead() : () -> 0L;
     }
 
     /**
@@ -2227,7 +2315,7 @@ public class IndicesService extends AbstractLifecycleComponent
         return assertThread(buildDirectoryMetricsDelta(true));
     }
 
-    /** Like {@link #directoryMetricsDelta()} but excludes {@link StoreMetrics#NAME}; always measured regardless of feature flag. */
+    /** Like {@link #directoryMetricsDelta()} but excludes {@link StoreMetrics#NAME}. */
     public Supplier<DirectoryMetrics> cacheMetricsDelta() {
         return assertThread(buildDirectoryMetricsDelta(false));
     }

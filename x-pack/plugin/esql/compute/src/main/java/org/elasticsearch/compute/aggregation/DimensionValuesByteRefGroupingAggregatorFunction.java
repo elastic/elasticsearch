@@ -301,6 +301,12 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
     }
 
     @Override
+    public boolean freezeEligible() {
+        // one value per group
+        return true;
+    }
+
+    @Override
     public PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
         if (values == null) {
             values = builder.build();

@@ -202,7 +202,8 @@ public class BinaryDocValuesLengthQueryTests extends ESTestCase {
                 writer.addDocument(document);
                 try (IndexReader reader = writer.getReader()) {
                     // The real trip path (child breaker -> parent real-heap sampling) cannot be triggered deterministically from a unit
-                    // test, so we substitute a breaker that always trips to verify the length query consults it and passes 0 bytes.
+                    // test, so we substitute a breaker that always trips to verify the length query consults it and reserves the decode
+                    // buffer size.
                     AtomicLong checkpointedBytes = new AtomicLong(-1);
                     CircuitBreaker breaker = new NoopCircuitBreaker("test") {
                         @Override
@@ -222,8 +223,8 @@ public class BinaryDocValuesLengthQueryTests extends ESTestCase {
 
                     Query present = new BinaryDocValuesLengthQuery(fieldName, 1, SEPARATE_COUNT);
                     expectThrows(CircuitBreakingException.class, () -> searcher.count(present));
-                    // Checkpointed with 0 bytes so the child breaker never accumulates and nothing needs releasing.
-                    assertEquals(0L, checkpointedBytes.get());
+                    // The decode buffer is reserved up front, sized from the reader that will decode, before any buffer is allocated.
+                    assertTrue("the decode buffer must be reserved", checkpointedBytes.get() > 0L);
 
                     // A field absent from the segment opens no binary doc values reader, so the checkpoint must not fire.
                     checkpointedBytes.set(-1);
@@ -234,6 +235,66 @@ public class BinaryDocValuesLengthQueryTests extends ESTestCase {
                     // With no breaker configured the query runs normally.
                     searcher.setCircuitBreaker(null);
                     assertEquals(1, searcher.count(present));
+                }
+            }
+        }
+    }
+
+    /**
+     * The decode reservation of a leaf must be released when the leaf finishes, also when nothing
+     * else in the request has set up the leaf accounting, or the reservations of every leaf would
+     * pile up on the breaker until the searcher closes.
+     */
+    public void testDecodeReservationIsReleasedWhenLeafFinishes() throws IOException {
+        String fieldName = "field";
+        try (Directory dir = newDirectory()) {
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+                int leaves = randomIntBetween(2, 5);
+                for (int i = 0; i < leaves; i++) {
+                    Document document = new Document();
+                    var field = new MultiValuedBinaryDocValuesField.SeparateCount(
+                        fieldName,
+                        MultiValuedBinaryDocValuesField.ValueOrdering.SORTED_UNIQUE
+                    );
+                    field.add(new BytesRef("a".getBytes(StandardCharsets.UTF_8)));
+                    document.add(field);
+                    document.add(NumericDocValuesField.indexedField(fieldName + ".counts", 1));
+                    writer.addDocument(document);
+                    writer.commit();
+                }
+                try (IndexReader reader = writer.getReader()) {
+                    AtomicLong used = new AtomicLong();
+                    AtomicLong reserved = new AtomicLong();
+                    CircuitBreaker breaker = new NoopCircuitBreaker("test") {
+                        @Override
+                        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                            used.addAndGet(bytes);
+                            reserved.addAndGet(bytes);
+                        }
+
+                        @Override
+                        public void addWithoutBreaking(long bytes) {
+                            used.addAndGet(bytes);
+                        }
+
+                        @Override
+                        public long getUsed() {
+                            return used.get();
+                        }
+                    };
+                    ContextIndexSearcher searcher = new ContextIndexSearcher(
+                        reader,
+                        IndexSearcher.getDefaultSimilarity(),
+                        null, // no query cache, so nothing else creates the leaf accounting
+                        IndexSearcher.getDefaultQueryCachingPolicy(),
+                        true
+                    );
+                    searcher.setCircuitBreaker(breaker);
+
+                    assertEquals(leaves, searcher.count(new BinaryDocValuesLengthQuery(fieldName, 1, SEPARATE_COUNT)));
+
+                    assertTrue("every leaf must have reserved its decode buffer", reserved.get() > 0L);
+                    assertEquals("the reservations must be released once the leaves are done", 0L, used.get());
                 }
             }
         }

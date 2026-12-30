@@ -269,7 +269,7 @@ public class StatelessUpdateAfterSkippedVersionIT extends AbstractStatelessPlugi
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
                 documentParsingProvider,
                 engineMetrics,
                 indexEngineDynamicSettings,

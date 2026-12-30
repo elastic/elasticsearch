@@ -9,6 +9,7 @@
 package org.elasticsearch.cluster.coordination;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionTestUtils;
@@ -35,6 +36,7 @@ import org.elasticsearch.cluster.service.ClusterStateTaskExecutorUtils;
 import org.elasticsearch.cluster.version.CompatibilityVersionsUtils;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.ReferenceDocs;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.SuppressForbidden;
@@ -48,9 +50,11 @@ import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.index.IndexVersionUtils;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -976,6 +980,82 @@ public class NodeJoinExecutorTests extends ESTestCase {
             ).nodes().get(otherNodeNew.getId()).getEphemeralId(),
             equalTo(otherNodeNew.getEphemeralId())
         );
+    }
+
+    @TestLogging(value = LOGGER_NAME + ":INFO", reason = "to verify the election conflict logging")
+    public void testElectionConflictLogging() throws Exception {
+        final var executor = new NodeJoinExecutor(
+            createAllocationService(),
+            (reason, priority, listener) -> listener.onResponse(null),
+            createFeatureService()
+        );
+        final var masterNode = DiscoveryNodeUtils.create("master");
+        final var oldNode = DiscoveryNodeUtils.builder("old-node").attributes(Map.of("old-attribute", "old-value")).build();
+        final var restartedNode = DiscoveryNodeUtils.builder(oldNode.getId())
+            .address(oldNode.getAddress())
+            .attributes(Map.of("restarted-attribute", "restarted-value"))
+            .build();
+        final var sameIdNode = DiscoveryNodeUtils.builder(oldNode.getId()).attributes(Map.of("id-attribute", "id-value")).build();
+        final var sameAddressNode = DiscoveryNodeUtils.builder("new-node")
+            .address(oldNode.getAddress())
+            .attributes(Map.of("address-attribute", "address-value"))
+            .build();
+        final var initialState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(masterNode).add(oldNode).localNodeId(masterNode.getId()))
+            .build();
+
+        // Exercise a restart that conflicts on both fields and a batch where separate joins conflict with the same old node.
+        for (var joiningNodes : List.of(
+            List.of(restartedNode),
+            List.of(sameIdNode, sameAddressNode),
+            List.of(sameAddressNode, sameIdNode)
+        )) {
+            final var expectedMessage = Strings.format(
+                "removing existing node [%s], which conflicts with incoming join from [%s]",
+                oldNode.descriptionWithoutAttributes(),
+                joiningNodes.getFirst().descriptionWithoutAttributes()
+            );
+            try (var mockLog = MockLog.capture(NodeJoinExecutor.class)) {
+                mockLog.addExpectation(new MockLog.LoggingExpectation() {
+                    private final List<String> conflictMessages = new ArrayList<>();
+
+                    @Override
+                    public void match(LogEvent event) {
+                        if (event.getLevel() == Level.INFO && LOGGER_NAME.equals(event.getLoggerName())) {
+                            final var message = event.getMessage().getFormattedMessage();
+                            if (message.startsWith("removing existing node [")) {
+                                conflictMessages.add(message);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void assertMatched() {
+                        assertEquals(List.of(expectedMessage), conflictMessages);
+                    }
+                });
+                ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
+                    initialState,
+                    executor,
+                    List.of(
+                        JoinTask.completingElection(
+                            Stream.concat(Stream.of(masterNode), joiningNodes.stream())
+                                .map(
+                                    node -> new JoinTask.NodeJoinTask(
+                                        node,
+                                        CompatibilityVersionsUtils.staticCurrent(),
+                                        Set.of(),
+                                        TEST_REASON,
+                                        NO_FAILURE_LISTENER
+                                    )
+                                ),
+                            1L
+                        )
+                    )
+                );
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
     }
 
     public void testUpdatesVotingConfigExclusionsIfNeeded() throws Exception {

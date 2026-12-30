@@ -12,7 +12,9 @@ package org.elasticsearch.swisshash;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.VectorSpecies;
 
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.ArrayUtil;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -65,6 +67,8 @@ import java.util.Objects;
 public final class LongSwissHash extends SwissHash implements LongHashTable, PartitionedHashTable {
 
     static final VectorSpecies<Byte> BS = ByteVector.SPECIES_128;
+
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(LongSwissHash.class);
 
     private static final int BYTE_VECTOR_LANES = BS.vectorByteSize();
 
@@ -264,6 +268,13 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
     }
 
     @Override
+    public long ramBytesUsed() {
+        return BASE_RAM_BYTES_USED + (long) keyPages.length * PageCacheRecycler.PAGE_SIZE_IN_BYTES + (smallCore != null
+            ? smallCore.ramBytesUsed()
+            : bigCore.ramBytesUsed());
+    }
+
+    @Override
     public void close() {
         Releasables.close(smallCore, bigCore);
         Releasables.close(toClose);
@@ -288,7 +299,8 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
      * <p> This uses one page from the {@link PageCacheRecycler} for the
      * {@code ids}.
      */
-    final class SmallCore extends Core {
+    final class SmallCore extends Core implements Accountable {
+        static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(SmallCore.class);
         static final float FILL_FACTOR = 0.6F;
 
         private final byte[] idPage;
@@ -380,6 +392,11 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             }
         }
 
+        @Override
+        public long ramBytesUsed() {
+            return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(idPage);
+        }
+
         void clear() {
             Arrays.fill(idPage, (byte) 0xff);
         }
@@ -441,7 +458,8 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
      * can be sure the array and offset into the array can be calculated by right
      * shifts.
      */
-    final class BigCore extends Core {
+    final class BigCore extends Core implements Accountable {
+        static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(BigCore.class);
         static final float FILL_FACTOR = 0.875F;
 
         private static final byte EMPTY = (byte) 0x80; // empty slot
@@ -600,6 +618,11 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             if (insertSlot < BYTE_VECTOR_LANES) {
                 controlData[insertSlot + capacity] = control;
             }
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            return BASE_RAM_BYTES_USED + controlData.length + (long) idPages.length * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
         }
 
         @Override

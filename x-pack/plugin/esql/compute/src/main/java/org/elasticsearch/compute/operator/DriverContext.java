@@ -11,6 +11,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.spill.QueryBreaker;
@@ -136,7 +137,7 @@ public class DriverContext {
         this(bigArrays, blockFactory, localBreakerSettings, description, WarningsMode.COLLECT, new CpuTracker(), queryScope);
     }
 
-    DriverContext(
+    public DriverContext(
         BigArrays bigArrays,
         BlockFactory blockFactory,
         @Nullable LocalCircuitBreaker.SizeSettings localBreakerSettings,
@@ -200,17 +201,17 @@ public class DriverContext {
     /**
      * A factory for a worker of this driver. Its local breaker sits where the driver's does, on the driver's view of the
      * query breaker when the query has one, and it takes the driver's {@link BigArrays}, so that a worker's blocks and
-     * arrays consume the driver's reservation; without a query scope this is the node's breaker and arrays, as before.
+     * arrays consume the driver's reservation; without one this is the parent factory's breaker and arrays, as before.
      */
     public BlockFactory createChildBlockFactory() {
         BlockFactory parent = blockFactory.parent();
-        CircuitBreaker base = blockFactory.breaker() instanceof LocalCircuitBreaker local ? local.parentBreaker() : parent.breaker();
+        QueryBreaker.View view = queryView();
         final var childBreaker = new LocalCircuitBreaker(
-            base,
+            view == null ? parent.breaker() : view,
             localBreakerSettings.overReservedBytes(),
             localBreakerSettings.maxOverReservedBytes()
         );
-        return parent.newChildFactory(childBreaker, bigArrays);
+        return view == null ? parent.newChildFactory(childBreaker) : parent.newChildFactory(childBreaker, bigArrays);
     }
 
     /**
@@ -346,10 +347,12 @@ public class DriverContext {
 
     /**
      * Removing the last async action can let the driver publish its final status, so this first adds what the calling
-     * thread's open {@link #meteredCpu(CheckedSupplier)} measurement has used so far.
+     * thread's open {@link #meteredCpu(CheckedSupplier)} measurement has used so far, and charges the load of the pool
+     * task running it so far.
      */
     public void removeAsyncAction() {
         cpuTracker.checkpoint();
+        chargeLoadSoFar();
         asyncActions.removeInstance();
     }
 
@@ -367,14 +370,40 @@ public class DriverContext {
      * <p>
      * Hand off to another thread that can let the driver finish only after {@code work} returns. The driver publishes
      * its final status once the async actions are done, and CPU time added after that is not counted. Removing an async
-     * action inside {@code work} is safe, see {@link #removeAsyncAction()}.
+     * action inside {@code work} is safe, see {@link #removeAsyncAction()}. For the same reason, the pool task running
+     * {@code work} is charged its search load so far when {@code work} returns or throws.
      * <p>
      * Measures nothing when the current thread's innermost open measurement already belongs to this driver, such as
      * inside {@link Driver#run}. Otherwise pauses the innermost open measurement, such as another driver's, until
      * {@code work} returns. See {@link CpuTracker}.
      */
     public <T, E extends Exception> T meteredCpu(CheckedSupplier<T, E> work) throws E {
-        return cpuTracker.meteredCpu(work);
+        T result;
+        try {
+            result = cpuTracker.meteredCpu(work);
+        } catch (Exception e) {
+            try {
+                chargeLoadSoFar();
+            } catch (Exception chargeFailure) {
+                e.addSuppressed(chargeFailure);
+            }
+            throw e;
+        }
+        chargeLoadSoFar();
+        return result;
+    }
+
+    /**
+     * Charges the load of the pool task running on this thread so far, unless a driver loop runs on it and charges it.
+     */
+    private static void chargeLoadSoFar() {
+        if (Driver.loopRunningOnThisThread()) {
+            return;
+        }
+        TaskLoadAttribution.Target target = TaskLoadAttribution.target();
+        if (target != null) {
+            TaskLoadAttribution.chargeSoFar(target, System.nanoTime());
+        }
     }
 
     /** {@link #meteredCpu(CheckedSupplier)} for work that returns nothing. */
@@ -383,6 +412,18 @@ public class DriverContext {
             work.run();
             return null;
         });
+    }
+
+    /**
+     * Adds thread CPU time that was measured elsewhere on behalf of this driver, such as the lookup driver of a
+     * {@code LOOKUP JOIN} on another node and the handlers around it, to {@link #cpuNanos()}. {@code cpuNanos} must be thread CPU
+     * time, never wall time. Nothing is measured here, so it is counted once and cannot overlap a measurement on this thread.
+     * <p>
+     * Call it before the {@link #removeAsyncAction()} that can let the driver finish: the driver publishes its final status
+     * once the async actions are done, and CPU time added after that is not counted.
+     */
+    public void addRemoteCpuNanos(long cpuNanos) {
+        cpuTracker.add(cpuNanos);
     }
 
     /**

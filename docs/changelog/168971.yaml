@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168971
+summary: Accept a zero PromQL `offset`, such as `offset 0s`, as Prometheus does
+type: bug

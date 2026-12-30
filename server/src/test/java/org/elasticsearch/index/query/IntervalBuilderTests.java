@@ -198,4 +198,26 @@ public class IntervalBuilderTests extends ESTestCase {
         assertEquals(expected, source);
     }
 
+    public void testWidth() throws IOException {
+        assertEquals(1, width(-1, false, new Token("term1", 1, 2)));
+        assertEquals(3, width(0, true, new Token("term1", 1, 2), new Token("term2", 3, 4), new Token("term3", 5, 6)));
+        // single-term synonyms share a position, so the phrase keeps its width
+        assertEquals(2, width(0, true, new Token("term1", 1, 2), new Token("term2", 3, 4), new Token("term4", 0, 3, 4)));
+
+        int variable = IntervalsSourceProvider.SizedSource.VARIABLE_WIDTH;
+        assertEquals(variable, width(-1, true, new Token("term1", 1, 2), new Token("term2", 3, 4)));
+        assertEquals(variable, width(0, false, new Token("term1", 1, 2), new Token("term2", 3, 4)));
+        assertEquals(variable, width(1, true, new Token("term1", 1, 2), new Token("term2", 3, 4)));
+        // a removed stop word extends the following term
+        assertEquals(variable, width(0, true, new Token("term1", 1, 1, 2), new Token("term3", 2, 5, 6)));
+        assertEquals(variable, width(0, true, new Token("term1", 2, 1, 2), new Token("term3", 1, 5, 6)));
+        // multi-term synonyms produce alternatives of different lengths
+        assertEquals(variable, width(0, true, new Token("term1", 1, 1, 2), new Token("term2", 0, 1, 2, 2), new Token("term3", 1, 3, 4)));
+        assertEquals(variable, width(0, true));
+    }
+
+    private static int width(int maxGaps, boolean ordered, Token... tokens) throws IOException {
+        CachingTokenFilter stream = new CachingTokenFilter(new CannedTokenStream(tokens));
+        return BUILDER.analyzeTextWithWidth(stream, maxGaps, ordered).width();
+    }
 }

@@ -26,8 +26,6 @@ set JOB_BRANCH=%BUILDKITE_BRANCH%
 set GH_TOKEN=%VAULT_GITHUB_TOKEN%
 
 REM Set credentials needed for gradle build cache and smart retries
-for /f "delims=" %%i in ('vault read -field^=username secret/ci/elastic-elasticsearch/migrated/gradle-build-cache') do set GRADLE_BUILD_CACHE_USERNAME=%%i
-for /f "delims=" %%i in ('vault read -field^=password secret/ci/elastic-elasticsearch/migrated/gradle-build-cache') do set GRADLE_BUILD_CACHE_PASSWORD=%%i
 for /f "delims=" %%i in ('vault read -field^=accesskey secret/ci/elastic-elasticsearch/migrated/gradle-build-cache') do set DEVELOCITY_API_ACCESS_KEY=%%i
 set DEVELOCITY_ACCESS_KEY=gradle-enterprise.elastic.co=!DEVELOCITY_API_ACCESS_KEY!
 
@@ -35,7 +33,7 @@ for /f "delims=" %%i in ('vault read -field^=token secret/ci/elastic-elasticsear
 
 bash.exe -c "nohup bash .buildkite/scripts/setup-monitoring.sh </dev/null >/dev/null 2>&1 &"
 
-choco install nodejs --version="24.16.0"
+choco install nodejs --version="24.22.3"
 call refreshenv
 bash.exe -c "bash .buildkite/scripts/setup_node.sh"
 
@@ -125,8 +123,6 @@ set "_GRADLEW_BAT=%GRADLEW_BAT%"
 set "_BUILD_NUMBER=%BUILD_NUMBER%"
 set "_JOB_BRANCH=%JOB_BRANCH%"
 set "_GH_TOKEN=%GH_TOKEN%"
-set "_GRADLE_BUILD_CACHE_USERNAME=%GRADLE_BUILD_CACHE_USERNAME%"
-set "_GRADLE_BUILD_CACHE_PASSWORD=%GRADLE_BUILD_CACHE_PASSWORD%"
 set "_DEVELOCITY_ACCESS_KEY=%DEVELOCITY_ACCESS_KEY%"
 set "_DEVELOCITY_API_ACCESS_KEY=%DEVELOCITY_API_ACCESS_KEY%"
 set "_BUILDKITE_API_TOKEN=%BUILDKITE_API_TOKEN%"
@@ -139,7 +135,7 @@ set "_PATH=%PATH%"
 
 REM End local scope and restore critical variables to parent environment
 REM This ensures bash scripts can access WORKSPACE, GRADLEW, and other variables
-ENDLOCAL && set "WORKSPACE=%_WORKSPACE%" && set "GRADLEW=%_GRADLEW%" && set "GRADLEW_BAT=%_GRADLEW_BAT%" && set "BUILD_NUMBER=%_BUILD_NUMBER%" && set "JOB_BRANCH=%_JOB_BRANCH%" && set "GH_TOKEN=%_GH_TOKEN%" && set "GRADLE_BUILD_CACHE_USERNAME=%_GRADLE_BUILD_CACHE_USERNAME%" && set "GRADLE_BUILD_CACHE_PASSWORD=%_GRADLE_BUILD_CACHE_PASSWORD%" && set "DEVELOCITY_ACCESS_KEY=%_DEVELOCITY_ACCESS_KEY%" && set "DEVELOCITY_API_ACCESS_KEY=%_DEVELOCITY_API_ACCESS_KEY%" && set "BUILDKITE_API_TOKEN=%_BUILDKITE_API_TOKEN%" && set "JAVA_HOME=%_JAVA_HOME%" && set "JAVA16_HOME=%_JAVA16_HOME%" && set "TESTS_SEED=%_TESTS_SEED%" && set "BUILDKITE_RETRY_SOURCE_JOB_ID=%_BUILDKITE_RETRY_SOURCE_JOB_ID%" && set "BUILDKITE_RETRY_TYPE=%_BUILDKITE_RETRY_TYPE%" && set "PATH=%_PATH%"
+ENDLOCAL && set "WORKSPACE=%_WORKSPACE%" && set "GRADLEW=%_GRADLEW%" && set "GRADLEW_BAT=%_GRADLEW_BAT%" && set "BUILD_NUMBER=%_BUILD_NUMBER%" && set "JOB_BRANCH=%_JOB_BRANCH%" && set "GH_TOKEN=%_GH_TOKEN%" && set "DEVELOCITY_ACCESS_KEY=%_DEVELOCITY_ACCESS_KEY%" && set "DEVELOCITY_API_ACCESS_KEY=%_DEVELOCITY_API_ACCESS_KEY%" && set "BUILDKITE_API_TOKEN=%_BUILDKITE_API_TOKEN%" && set "JAVA_HOME=%_JAVA_HOME%" && set "JAVA16_HOME=%_JAVA16_HOME%" && set "TESTS_SEED=%_TESTS_SEED%" && set "BUILDKITE_RETRY_SOURCE_JOB_ID=%_BUILDKITE_RETRY_SOURCE_JOB_ID%" && set "BUILDKITE_RETRY_TYPE=%_BUILDKITE_RETRY_TYPE%" && set "PATH=%_PATH%"
 
 bash.exe -c "bash .buildkite/scripts/get-latest-test-mutes.sh"
 

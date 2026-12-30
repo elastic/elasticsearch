@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 168024
+pr: 168767
+summary: Require field to be specified for collapses
+type: bug

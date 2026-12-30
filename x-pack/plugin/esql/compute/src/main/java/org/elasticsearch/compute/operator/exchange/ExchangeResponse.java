@@ -7,15 +7,15 @@
 
 package org.elasticsearch.compute.operator.exchange;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
-import org.elasticsearch.core.Releasables;
 import org.elasticsearch.transport.TransportResponse;
 
 import java.io.IOException;
@@ -26,40 +26,22 @@ public final class ExchangeResponse extends TransportResponse implements Releasa
     private final Page page;
     private final boolean finished;
     private boolean pageTaken;
-    private final BlockFactory blockFactory;
-    private long reservedBytes = 0;
-    @Nullable
-    private final Releasable onClose;
 
-    public ExchangeResponse(BlockFactory blockFactory, Page page, boolean finished) {
-        this(blockFactory, page, finished, null);
-    }
-
-    /**
-     * @param onClose released with the response's last reference, after its page and serialization reservation went
-     *                back: the lease that keeps the query's scope alive while this page is in flight to the transport
-     */
-    public ExchangeResponse(BlockFactory blockFactory, Page page, boolean finished, @Nullable Releasable onClose) {
-        this.blockFactory = blockFactory;
+    public ExchangeResponse(Page page, boolean finished) {
         this.page = page;
         this.finished = finished;
-        this.onClose = onClose;
     }
 
     public ExchangeResponse(BlockStreamInput in) throws IOException {
-        this.blockFactory = in.blockFactory();
         this.page = in.readOptionalWriteable(Page::new);
         this.finished = in.readBoolean();
-        this.onClose = null;
     }
 
+    /**
+     * Writes the page. The bytes written are charged by the channel that sends the response, until they are sent.
+     */
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        if (page != null) {
-            long bytes = page.ramBytesUsedByBlocks();
-            blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "serialize exchange response");
-            reservedBytes += bytes;
-        }
         out.writeOptionalWriteable(page);
         out.writeBoolean(finished);
     }
@@ -83,6 +65,16 @@ public final class ExchangeResponse extends TransportResponse implements Releasa
         } else {
             return 0;
         }
+    }
+
+    /**
+     * The breaker of the page's blocks, or a no-op breaker if there is no page.
+     */
+    CircuitBreaker pageBreaker() {
+        if (page == null || page.getBlockCount() == 0) {
+            return NoopCircuitBreaker.INSTANCE;
+        }
+        return page.getBlock(0).blockFactory().breaker();
     }
 
     /**
@@ -132,13 +124,8 @@ public final class ExchangeResponse extends TransportResponse implements Releasa
     }
 
     private void closeInternal() {
-        try {
-            blockFactory.breaker().addWithoutBreaking(-reservedBytes);
-            if (pageTaken == false && page != null) {
-                page.releaseBlocks();
-            }
-        } finally {
-            Releasables.close(onClose);
+        if (pageTaken == false && page != null) {
+            page.releaseBlocks();
         }
     }
 }

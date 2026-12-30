@@ -27,6 +27,7 @@ import org.apache.parquet.format.Util;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -43,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Builds a {@link PrefetchedPageReadStore} from prefetched column chunk bytes for a single Parquet
@@ -130,22 +132,74 @@ final class PrefetchedRowGroupBuilder {
         CircuitBreaker breaker,
         ParquetDecodeBudget decodeBudget
     ) {
+        return buildMatching(
+            block,
+            rowGroupOrdinal,
+            projectedSchema,
+            path -> projectedColumnPaths.contains(path.toDotString()),
+            rowRanges,
+            preloadedMetadata,
+            prefetchedChunks,
+            codecFactory,
+            breaker,
+            decodeBudget
+        );
+    }
+
+    static PrefetchedPageReadStore buildForPaths(
+        BlockMetaData block,
+        int rowGroupOrdinal,
+        MessageType projectedSchema,
+        Set<ColumnPath> projectedColumnPaths,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata preloadedMetadata,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> prefetchedChunks,
+        CompressionCodecFactory codecFactory,
+        CircuitBreaker breaker,
+        ParquetDecodeBudget decodeBudget
+    ) {
+        return buildMatching(
+            block,
+            rowGroupOrdinal,
+            projectedSchema,
+            projectedColumnPaths::contains,
+            rowRanges,
+            preloadedMetadata,
+            prefetchedChunks,
+            codecFactory,
+            breaker,
+            decodeBudget
+        );
+    }
+
+    private static PrefetchedPageReadStore buildMatching(
+        BlockMetaData block,
+        int rowGroupOrdinal,
+        MessageType projectedSchema,
+        Predicate<ColumnPath> includes,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata preloadedMetadata,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> prefetchedChunks,
+        CompressionCodecFactory codecFactory,
+        CircuitBreaker breaker,
+        ParquetDecodeBudget decodeBudget
+    ) {
         if (prefetchedChunks == null) {
             throw new IllegalArgumentException("prefetchedChunks must not be null");
         }
-        Map<String, ColumnDescriptor> descriptorsByPath = new HashMap<>();
+        Map<ColumnPath, ColumnDescriptor> descriptorsByPath = new HashMap<>();
         for (ColumnDescriptor desc : projectedSchema.getColumns()) {
-            descriptorsByPath.put(String.join(".", desc.getPath()), desc);
+            descriptorsByPath.put(ColumnPath.get(desc.getPath()), desc);
         }
 
         Map<ColumnDescriptor, PrefetchedPageReader> readers = new HashMap<>();
         boolean success = false;
         try {
             for (ColumnChunkMetaData column : block.getColumns()) {
-                String path = column.getPath().toDotString();
-                if (projectedColumnPaths.contains(path) == false) {
+                if (includes.test(column.getPath()) == false) {
                     continue;
                 }
+                String path = column.getPath().toDotString();
                 if (column.isEncrypted()) {
                     // User-facing error: the file uses a feature we don't support. Use a plain
                     // IllegalArgumentException so it maps to HTTP 400 rather than 500 (a
@@ -159,7 +213,7 @@ final class PrefetchedRowGroupBuilder {
                             + "]"
                     );
                 }
-                ColumnDescriptor descriptor = descriptorsByPath.get(path);
+                ColumnDescriptor descriptor = descriptorsByPath.get(column.getPath());
                 if (descriptor == null) {
                     continue;
                 }
@@ -176,7 +230,9 @@ final class PrefetchedRowGroupBuilder {
                         e
                     );
                 }
-                OffsetIndex offsetIndex = preloadedMetadata != null ? preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path) : null;
+                OffsetIndex offsetIndex = preloadedMetadata != null
+                    ? preloadedMetadata.getOffsetIndex(rowGroupOrdinal, column.getPath())
+                    : null;
 
                 PrefetchedSource source = new PrefetchedSource(prefetchedChunks, rowGroupOrdinal);
                 PrimitiveType primitiveType = descriptor.getPrimitiveType();
@@ -503,8 +559,8 @@ final class PrefetchedRowGroupBuilder {
         }
 
         ByteBuffer slice(long fileOffset, int length, String columnPath, int pageIndex) {
-            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = chunks.floorEntry(fileOffset);
-            if (entry == null || entry.getValue().covers(fileOffset, length) == false) {
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = ColumnChunkPrefetcher.findCoveringChunk(chunks, fileOffset, length);
+            if (chunk == null) {
                 throw new IllegalStateException(
                     "prefetched data does not cover offset="
                         + fileOffset
@@ -518,12 +574,7 @@ final class PrefetchedRowGroupBuilder {
                         + rowGroupOrdinal
                 );
             }
-            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
-            int offsetInChunk = (int) (fileOffset - chunk.offset());
-            ByteBuffer src = chunk.data().duplicate();
-            src.position(offsetInChunk);
-            src.limit(offsetInChunk + length);
-            return src.slice();
+            return chunk.slice(fileOffset, length);
         }
 
         ByteBufferPageHeaderStream openStream(long fileOffset, long totalLength, String columnPath) {

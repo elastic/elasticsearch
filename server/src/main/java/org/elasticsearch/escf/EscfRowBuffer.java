@@ -15,6 +15,8 @@ import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.simdjson.Utf8Value;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentString;
@@ -37,11 +39,22 @@ public final class EscfRowBuffer {
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARENT_STACK_DEPTH = 8;
 
+    /** The {@code scratchNumeric} of an array staged with {@link #floatArrayField}; arrays use no numeric value otherwise. */
+    private static final long FLOAT_ARRAY = 1;
+
+    /**
+     * The {@link #scratchType} of a string array staged as its elements, a {@code Utf8Value[]}; see {@link #utf8StringArrayField}.
+     * Only staged, never encoded, so it is outside the {@link SourceValueType} values.
+     */
+    static final byte UTF8_STRING_ARRAY = 0x40;
+
     private final SourceSchema schema;
 
     private byte[] scratchType;
     private long[] scratchNumeric;
     private Object[] scratchVar;
+    /** For an array staged with its elements' spellings (see {@link #arrayField(String, byte, byte[], XContentString.UTF8Bytes[])}). */
+    private XContentString.UTF8Bytes[][] scratchLexicalForms;
     private FixedBitSet columnsSet;
 
     private int[] parentStack;
@@ -66,6 +79,7 @@ public final class EscfRowBuffer {
         this.scratchType = new byte[INITIAL_CAPACITY];
         this.scratchNumeric = new long[INITIAL_CAPACITY];
         this.scratchVar = new Object[INITIAL_CAPACITY];
+        this.scratchLexicalForms = new XContentString.UTF8Bytes[INITIAL_CAPACITY][];
         this.columnsSet = new FixedBitSet(Math.max(INITIAL_CAPACITY, 64));
         this.parentStack = new int[INITIAL_PARENT_STACK_DEPTH];
         // parentStack[0] = 0 (root) is already set by zero-initialization
@@ -76,6 +90,7 @@ public final class EscfRowBuffer {
         int columnCountBefore = schema.leafCount();
         Arrays.fill(scratchType, 0, Math.min(columnCountBefore, scratchType.length), (byte) 0);
         Arrays.fill(scratchVar, 0, Math.min(columnCountBefore, scratchVar.length), null);
+        Arrays.fill(scratchLexicalForms, 0, Math.min(columnCountBefore, scratchLexicalForms.length), null);
         columnsSet.clear();
         parentDepth = 0;
         predictedLeaf = 0;
@@ -146,17 +161,37 @@ public final class EscfRowBuffer {
         return colIdx;
     }
 
-    /** Stages a UTF-8 string value. Returns the leaf column index. */
-    public int stringField(String name, XContentString.UTF8Bytes value) {
+    /**
+     * Stages a string value, copied into its column on {@link EscfBatchBuilder#commit}, so its bytes must not change before then.
+     * Returns the leaf column index.
+     */
+    int utf8StringField(String name, Utf8Value value) {
         int colIdx = addLeaf(name);
         scratchType[colIdx] = SourceValueType.STRING;
         scratchVar[colIdx] = value;
         return colIdx;
     }
 
+    /**
+     * Stages a non-empty string array as its elements, each copied into the column on {@link EscfBatchBuilder#commit}, so their
+     * bytes must not change before then. Returns the leaf column index.
+     */
+    int utf8StringArrayField(String name, Utf8Value[] elements) {
+        assert elements.length > 0 : "an empty array has no string elements to stage";
+        int colIdx = addLeaf(name);
+        scratchType[colIdx] = UTF8_STRING_ARRAY;
+        scratchVar[colIdx] = elements;
+        return colIdx;
+    }
+
+    /** Stages a UTF-8 string value. Returns the leaf column index. */
+    public int stringField(String name, XContentString.UTF8Bytes value) {
+        return stringField(name, value.bytes(), value.offset(), value.length());
+    }
+
     /** Stages a UTF-8 string value from a raw byte slice. Returns the leaf column index. */
     public int stringField(String name, byte[] bytes, int offset, int length) {
-        return stringField(name, new XContentString.UTF8Bytes(bytes, offset, length));
+        return utf8StringField(name, Utf8Value.of(bytes, offset, length));
     }
 
     /**
@@ -181,6 +216,16 @@ public final class EscfRowBuffer {
         return colIdx;
     }
 
+    /**
+     * Encodes a packed KEY_VALUE object. The bytes are copied on commit, so {@code packed} must not change before then.
+     */
+    public int keyValueField(String name, byte[] packed) {
+        int colIdx = addLeaf(name);
+        scratchType[colIdx] = SourceValueType.KEY_VALUE;
+        scratchVar[colIdx] = packed;
+        return colIdx;
+    }
+
     /** Stages a boolean value. Returns the leaf column index. */
     public int booleanField(String name, boolean value) {
         int colIdx = addLeaf(name);
@@ -200,10 +245,35 @@ public final class EscfRowBuffer {
      * {@link SourceValueType#UNION_ARRAY}). Returns the leaf column index.
      */
     public int arrayField(String name, byte arrayType, byte[] packed) {
+        return arrayField(name, arrayType, packed, null);
+    }
+
+    /**
+     * Like {@link #arrayField(String, byte, byte[])}, with the stored spellings of the elements of a fixed array of doubles
+     * (see {@link SourceBatchEncodeHelper.PackedArray#lexicalForms()}); {@code null} when no element has one.
+     */
+    public int arrayField(String name, byte arrayType, byte[] packed, @Nullable XContentString.UTF8Bytes[] lexicalForms) {
         int colIdx = addLeaf(name);
         scratchType[colIdx] = arrayType;
+        scratchNumeric[colIdx] = 0;
         scratchVar[colIdx] = packed;
+        scratchLexicalForms[colIdx] = lexicalForms;
         return colIdx;
+    }
+
+    /**
+     * Stages a packed inline array whose number elements were parsed straight to float, which the column builder may keep in
+     * a 4-byte {@link EscfColumnKind#FLOAT} child (see {@link EscfColumnBuilder#addFloatArray}). Returns the leaf column index.
+     */
+    public int floatArrayField(String name, byte arrayType, byte[] packed) {
+        int colIdx = arrayField(name, arrayType, packed);
+        scratchNumeric[colIdx] = FLOAT_ARRAY;
+        return colIdx;
+    }
+
+    /** Whether the array staged for {@code col} was staged with {@link #floatArrayField}. */
+    boolean isFloatArray(int col) {
+        return scratchNumeric[col] == FLOAT_ARRAY;
     }
 
     byte scratchType(int col) {
@@ -216,6 +286,12 @@ public final class EscfRowBuffer {
 
     Object scratchVar(int col) {
         return scratchVar[col];
+    }
+
+    /** The elements' spellings staged with the array for {@code col}, or {@code null}. */
+    @Nullable
+    XContentString.UTF8Bytes[] scratchLexicalForms(int col) {
+        return scratchLexicalForms[col];
     }
 
     boolean isStarted() {
@@ -248,6 +324,7 @@ public final class EscfRowBuffer {
         scratchType = Arrays.copyOf(scratchType, cap);
         scratchNumeric = Arrays.copyOf(scratchNumeric, cap);
         scratchVar = Arrays.copyOf(scratchVar, cap);
+        scratchLexicalForms = Arrays.copyOf(scratchLexicalForms, cap);
         columnsSet = FixedBitSet.ensureCapacity(columnsSet, cap);
     }
 

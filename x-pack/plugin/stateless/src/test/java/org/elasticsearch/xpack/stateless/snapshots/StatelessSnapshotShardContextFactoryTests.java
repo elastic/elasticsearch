@@ -57,7 +57,7 @@ import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.junit.After;
@@ -153,7 +153,7 @@ public class StatelessSnapshotShardContextFactoryTests extends ESTestCase {
                 Map.of(
                     randomIdentifier(),
                     new BlobLocation(
-                        new BlobFile("stateless_commit_" + generation, new PrimaryTermAndGeneration(1L, generation)),
+                        new BccBlob("stateless_commit_" + generation, new PrimaryTermAndGeneration(1L, generation)),
                         randomLongBetween(0, 50),
                         randomLongBetween(1, 900)
                     )
@@ -187,7 +187,11 @@ public class StatelessSnapshotShardContextFactoryTests extends ESTestCase {
         final var retryableException = randomFrom(
             new ShardNotFoundException(testHarness.shardId()),
             new IndexNotFoundException(testHarness.shardId().getIndex()),
-            new IllegalIndexShardStateException(testHarness.shardId(), IndexShardState.CLOSED, "shard not in expected state"),
+            new IllegalIndexShardStateException(
+                testHarness.shardId(),
+                randomFrom(IndexShardState.CLOSED, IndexShardState.CREATED, IndexShardState.RECOVERING, IndexShardState.POST_RECOVERY),
+                "shard not in expected state"
+            ),
             new NoShardAvailableActionException(testHarness.shardId(), "no shard available"),
             new UnavailableShardsException(testHarness.shardId(), "no shard available"),
             new AlreadyClosedException("already closed")

@@ -109,6 +109,11 @@ public final class PackDimsGroupingAggregatorFunction implements GroupingAggrega
     }
 
     @Override
+    public boolean freezeEligible() {
+        return delegate.freezeEligible();
+    }
+
+    @Override
     public PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
         return delegate.createPartitioningSplitter(breaker);
     }

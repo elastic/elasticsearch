@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169601
+summary: Fan out paged reducing scan listing across matching folders
+type: enhancement

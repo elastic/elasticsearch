@@ -40,12 +40,13 @@ public final class AutoPartitionDetector implements PartitionDetector {
         Objects.requireNonNull(warningSink, "warningSink: a null sink would fall back to HeaderWarning off the request thread");
         // Try Hive first. A dotted or empty parent (snapshot=2024.05/) is a hive column and would hide a template
         // the user set for the tail ({year}/{month}). When every hive key sits above that tail, the template wins.
+        // AUTO only delegates to TEMPLATE for legacy whole-segment templates (no Composite segments).
         String template = partitionConfig.pathTemplate();
-        boolean templateUsable = template != null && TemplatePartitionDetector.parseTemplateColumns(template).isEmpty() == false;
+        boolean templateUsable = TemplatePartitionDetector.isAutoUsableTemplate(template);
         List<String> hiveWarnings = new ArrayList<>();
-        PartitionMetadata hiveResult = HivePartitionDetector.INSTANCE.detect(files, hiveWarnings::add);
+        PartitionMetadata hiveResult = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(files, hiveWarnings::add);
         if (hiveResult.isEmpty() == false && templateUsable && hiveKeysOnlyOutsideTemplate(files, template)) {
-            PartitionMetadata templated = new TemplatePartitionDetector(template).detect(files, warningSink);
+            PartitionMetadata templated = templateDetector(template).detect(files, warningSink);
             if (templated.isEmpty() == false) {
                 return templated;
             }
@@ -56,13 +57,17 @@ public final class AutoPartitionDetector implements PartitionDetector {
         }
 
         // Fall back to template if configured
-        // Same grammar guard as GlobExpander.resolveDetector: TemplatePartitionDetector's constructor rejects a
-        // template naming no whole-segment {name} placeholders, and this fallback is reachable with any stored value.
+        // AUTO only delegates to TEMPLATE for legacy whole-segment templates (no Composite segments), so
+        // datasets with embedded/composite templates (including mixed whole + composite) keep legacy Hive columns.
         if (templateUsable) {
-            return new TemplatePartitionDetector(template).detect(files, warningSink);
+            return templateDetector(template).detect(files, warningSink);
         }
 
         return PartitionMetadata.EMPTY;
+    }
+
+    private TemplatePartitionDetector templateDetector(String template) {
+        return new TemplatePartitionDetector(template, partitionConfig.declaredTypes());
     }
 
     /**

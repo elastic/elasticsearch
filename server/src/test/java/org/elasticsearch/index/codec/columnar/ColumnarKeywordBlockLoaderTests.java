@@ -27,8 +27,12 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringBlockSink;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -40,7 +44,9 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -98,6 +104,7 @@ public class ColumnarKeywordBlockLoaderTests extends ESTestCase {
      * served, each arriving as a null, and agrees with reading one document at a time.
      */
     public void testDocumentsWithoutTheField() throws IOException {
+        final boolean nulls = randomBoolean();
         assertPageMatchesPerDocument(docs -> {
             boolean absentStretch = false;
             for (int d = 0; d < docs.length; d++) {
@@ -109,8 +116,8 @@ public class ColumnarKeywordBlockLoaderTests extends ESTestCase {
                     continue;
                 }
                 docs[d] = switch (random().nextInt(6)) {
-                    case 0 -> new String[] { "a-" + (d % 5), null, "b" };
-                    case 1 -> new String[] { null };
+                    case 0 -> nulls ? new String[] { "a-" + (d % 5), null, "b" } : new String[] { "a-" + (d % 5), "b" };
+                    case 1 -> new String[] { nulls ? null : "b" };
                     case 2 -> new String[0];
                     case 3 -> new String[] { "" };
                     case 4 -> new String[] { "a-" + (d % 5), "c" };
@@ -164,7 +171,7 @@ public class ColumnarKeywordBlockLoaderTests extends ESTestCase {
 
         final FieldType type = columnarBinaryFieldType();
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec()))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(holdsNullSlots(docs))))) {
                 for (String[] slots : docs) {
                     final Document doc = new Document();
                     // A null entry is a document without the field at all.
@@ -242,7 +249,7 @@ public class ColumnarKeywordBlockLoaderTests extends ESTestCase {
         }
         final FieldType type = columnarBinaryFieldType();
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec()))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(false)))) {
                 for (String[] slots : docs) {
                     final Document doc = new Document();
                     if (slots != null) {
@@ -308,10 +315,28 @@ public class ColumnarKeywordBlockLoaderTests extends ESTestCase {
         };
     }
 
-    /** Every doc-values field through the columnar format, which is what makes the field a column. */
-    private static Codec columnarCodec() {
+    private static boolean holdsNullSlots(String[][] docs) {
+        return Arrays.stream(docs).anyMatch(slots -> slots != null && Arrays.stream(slots).anyMatch(Objects::isNull));
+    }
+
+    /**
+     * Every doc-values field through the columnar format, which is what makes the field a column. Written in the current
+     * version, or in {@link FormatVersion#VERSION_VALUES_LENGTH}, the last version with null slots, where they hold some.
+     */
+    private static Codec columnarCodec(boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
-        final DocValuesFormat columnar = new ColumNARDocValuesFormat(field -> ColumnarFieldType.STRING);
+        final DocValuesFormat columnar = new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
+        );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
                 @Override

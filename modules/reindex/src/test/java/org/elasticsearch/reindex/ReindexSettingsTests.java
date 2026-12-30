@@ -187,21 +187,52 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Values strictly below the 1 MB minimum are rejected so the cached value is unchanged.
+     * Values strictly below the 1 KB minimum are rejected so the cached value is unchanged.
      */
     public void testMemoryAccountingThresholdRejectsBelowMinimum() {
         String key = ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey();
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.builder().put(key, "512kb").build())
+            () -> ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.builder().put(key, "512b").build())
         );
         assertThat(e.getMessage(), containsString(key));
+    }
+
+    /**
+     * The default is 64MB, a dynamic update takes effect, and removing the update restores the default.
+     */
+    public void testBulkMaxSizeFollowsClusterSetting() {
+        ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
+        ReindexSettings reindexSettings = new ReindexSettings(clusterSettings);
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(ByteSizeValue.ofMb(64).getBytes()));
+
+        long updated = randomLongBetween(1, 1L << 30);
+        clusterSettings.applySettings(bulkMaxSize(ByteSizeValue.ofBytes(updated)));
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(updated));
+
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(ByteSizeValue.ofMb(64).getBytes()));
+    }
+
+    /**
+     * Assert the no-arg constructor, which enrich reindex uses, never splits.
+     */
+    public void testNoArgSettingsNeverSplit() {
+        assertThat(new ReindexSettings().bulkMaxSizeInBytes(), equalTo(Long.MAX_VALUE));
+    }
+
+    private static Settings bulkMaxSize(ByteSizeValue size) {
+        return Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), size.getStringRep()).build();
     }
 
     private static ClusterSettings clusterSettings(Settings nodeSettings) {
         return new ClusterSettings(
             nodeSettings,
-            Set.of(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING, ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING)
+            Set.of(
+                ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING,
+                ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING,
+                ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING
+            )
         );
     }
 }

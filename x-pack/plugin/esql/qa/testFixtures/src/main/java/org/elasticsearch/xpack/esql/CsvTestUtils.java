@@ -204,8 +204,13 @@ public final class CsvTestUtils {
         ConcurrentHashMap<String, String> cache = new ConcurrentHashMap<>();
         return templateName -> {
             CsvTestsDataLoader.TestDataset dataset = CsvTestsDataLoader.CSV_DATASET.get(templateName);
-            if (dataset == null || dataset.dataFileName() == null) {
+            if (dataset == null) {
                 throw new IllegalArgumentException("Failed to resolve CSV path for dataset [" + templateName + "]");
+            }
+            if (dataset.dataFileName() == null) {
+                throw new IllegalArgumentException(
+                    "Dataset [" + templateName + "] has no CSV file to be a {{template}} source: its data is generated, or it has none"
+                );
             }
             return cache.computeIfAbsent(templateName, k -> {
                 try {

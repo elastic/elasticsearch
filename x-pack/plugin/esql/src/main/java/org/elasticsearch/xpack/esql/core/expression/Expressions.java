@@ -49,6 +49,9 @@ public final class Expressions {
      *   clear user-facing error. Exception: a two-legged PUNK ({@link TypeConflictedField#isSingleTypePotentiallyUnmapped()})
      *   keeps its single mapped type on the {@link ReferenceAttribute} so it surfaces through a
      *   {@link org.elasticsearch.xpack.esql.plan.logical.MergePlan} output.</li>
+     *   <li>A {@link NestedAttribute} becomes a plain {@link ReferenceAttribute}, unless {@code keepNestedFields}.</li>
+     *   <li>A {@link FieldAttribute} that is the parent of an index's nested objects becomes a reference that carries its field,
+     *   see {@link NestedAttribute#of}, when {@code keepNestedFields}.</li>
      *   <li>An {@link ExternalMetadataAttribute} is rebuilt as the same subtype with the preserved id. The
      *   "virtual column" identity must survive operators that re-class their output (e.g. {@code MergePlan.refreshOutput()})
      *   because downstream rules such as {@code Analyzer.planWithoutSyntheticAttributes} (which strips
@@ -60,7 +63,8 @@ public final class Expressions {
      */
     public static List<Attribute> toReferenceAttributesPreservingIds(
         List<? extends NamedExpression> named,
-        List<Attribute> existingOutput
+        List<Attribute> existingOutput,
+        boolean keepNestedFields
     ) {
         if (named.isEmpty()) {
             return emptyList();
@@ -93,9 +97,22 @@ public final class Expressions {
                     ua.name(),
                     ua.field(),
                     ua.hasCustomMessage() ? ua.unresolvedMessage() : null,
-                    id
+                    id,
+                    ua.isAlwaysNull()
+                );
+                case ReferenceAttribute ra when ra instanceof NestedAttribute<?> && keepNestedFields == false -> new ReferenceAttribute(
+                    ra.source(),
+                    ra.qualifier(),
+                    ra.name(),
+                    ra.dataType(),
+                    ra.nullable(),
+                    id,
+                    ra.synthetic()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
+                // the parent of an index's nested objects keeps its field as a reference, as a rename of it does
+                case FieldAttribute fa when keepNestedFields && NestedAttribute.of(fa) instanceof NestedAttribute<?> nested -> nested
+                    .asReference(fa.source(), fa.name(), fa.nullable(), id, fa.synthetic());
                 case ExternalMetadataAttribute xa -> new ExternalMetadataAttribute(
                     xa.source(),
                     xa.name(),
@@ -115,15 +132,26 @@ public final class Expressions {
      * Keep {@link UnsupportedAttribute}s already on {@code existingOutput}. LOAD_ALL UnionAll type conflicts put that
      * attribute on the union output while the children hold null-keyword aliases so they can still execute; rebuilding
      * from the children would report {@code keyword} and drop {@code original_types}.
+     * <p>
+     * A kept attribute loses {@link UnsupportedAttribute#isAlwaysNull() always null} when the rebuilt column is an unsupported
+     * column that is not always null, so a column that may now hold values is not ignored as always null. A rebuilt column of a
+     * supported type does not clear it: it can be the null keyword those branches hold in place of the unsupported column.
      */
     public static List<Attribute> keepExistingUnsupportedAttributes(List<Attribute> converted, List<Attribute> existingOutput) {
-        Map<String, Attribute> existing = existingOutput.stream()
+        Map<String, UnsupportedAttribute> existing = existingOutput.stream()
             .filter(attr -> attr instanceof UnsupportedAttribute)
             .map(attr -> (UnsupportedAttribute) attr)
             .collect(Collectors.toMap(FieldAttribute::name, e -> e));
-        return existing.isEmpty()
-            ? converted
-            : new ArrayList<>(converted.stream().map(attr -> existing.getOrDefault(attr.name(), attr)).toList());
+        if (existing.isEmpty()) {
+            return converted;
+        }
+        return new ArrayList<>(converted.stream().map(attr -> {
+            UnsupportedAttribute kept = existing.get(attr.name());
+            if (kept == null) {
+                return attr;
+            }
+            return attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() == false ? kept.withAlwaysNull(false) : kept;
+        }).toList());
     }
 
     public static boolean anyMatch(List<? extends Expression> exps, Predicate<? super Expression> predicate) {

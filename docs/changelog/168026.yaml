@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168026
+summary: Return 400 for invalid `time_zone` in `query_string` query
+type: bug

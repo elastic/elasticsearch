@@ -16,9 +16,11 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.BoundRange;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Operator;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.PartitionFilterHint;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -32,6 +34,7 @@ import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -62,7 +65,7 @@ public final class PartitionSpec {
 
     public static final PartitionSpec EMPTY = new PartitionSpec(List.of());
 
-    private static final String LEGAL_TRANSFORMS = "identity, year, month, day, hour";
+    private static final String LEGAL_TRANSFORMS = "identity, year, month, day, hour, minute";
     private static final String LEGAL_UNITS = "epoch_second, epoch_millis";
     /**
      * ES|QL unquoted identifiers ({@code @timestamp} included) plus {@code -} so {@code aws-region} stays bare.
@@ -85,7 +88,8 @@ public final class PartitionSpec {
         YEAR,
         MONTH,
         DAY,
-        HOUR;
+        HOUR,
+        MINUTE;
 
         static Transform parse(String token) {
             return switch (token.toLowerCase(Locale.ROOT)) {
@@ -94,6 +98,7 @@ public final class PartitionSpec {
                 case "month" -> MONTH;
                 case "day" -> DAY;
                 case "hour" -> HOUR;
+                case "minute" -> MINUTE;
                 default -> null;
             };
         }
@@ -777,7 +782,7 @@ public final class PartitionSpec {
                         + column
                         + ", ...)] names column ["
                         + column
-                        + "] which has no temporal bind; add year/month/day/hour on that column"
+                        + "] which has no temporal bind; add year/month/day/hour/minute on that column"
                 );
             }
             windows.put(column, new Window(lags.getOrDefault(column, TimeValue.ZERO), leads.getOrDefault(column, TimeValue.ZERO)));
@@ -1092,9 +1097,9 @@ public final class PartitionSpec {
 
     /**
      * Identity remaps rewrite the hint column to the path key. Temporal binds
-     * on a source column emit a finite {@code year}/{@code month}/{@code day}/{@code hour}
+     * on a source column emit a finite {@code year}/{@code month}/{@code day}/{@code hour}/{@code minute}
      * {@code IN} for each grain the spec actually binds. A grain is omitted when
-     * its calendar-part set is complete (all 12 months, 31 days, or 24 hours),
+     * its calendar-part set is complete (all 12 months, 31 days, 24 hours, or 60 minutes),
      * empty, or larger than {@link #LISTING_IN_CAP}. Independent IN lists are a
      * cross-product superset of the true folder set. Source-column hints
      * ({@code @timestamp}, {@code ts}) are then dropped so they cannot join
@@ -1107,8 +1112,11 @@ public final class PartitionSpec {
     }
 
     public List<PartitionFilterHint> projectListingHints(List<PartitionFilterHint> hints, @Nullable Set<String> detectedKeys) {
-        if (isEmpty() || hints == null || hints.isEmpty()) {
+        if (hints == null || hints.isEmpty()) {
             return hints == null ? List.of() : hints;
+        }
+        if (isEmpty()) {
+            return List.copyOf(dropRangeHints(hints));
         }
         List<PartitionFilterHint> projected = new ArrayList<>(hints.size() + 2);
         boolean emittedYearIn = false;
@@ -1118,7 +1126,9 @@ public final class PartitionSpec {
                 projected.add(hint);
             } else {
                 for (Field remap : remaps) {
-                    projected.add(new PartitionFilterHint(remap.key(), hint.operator(), hint.values()));
+                    // The path key carries the hint, but it stays a file-column comparison: a lossy declared type
+                    // types the virtual column and must not exclude the file.
+                    projected.add(PartitionFilterHint.identityBind(remap.key(), hint.operator(), hint.values()));
                 }
             }
         }
@@ -1151,15 +1161,35 @@ public final class PartitionSpec {
                 bindOf(binds, Transform.HOUR),
                 overlappingParts(bounds, ChronoField.HOUR_OF_DAY, ChronoUnit.HOURS, 24)
             );
+            addIncompleteGrain(
+                inByKey,
+                bindOf(binds, Transform.MINUTE),
+                overlappingParts(bounds, ChronoField.MINUTE_OF_HOUR, ChronoUnit.MINUTES, 60)
+            );
         }
         for (Map.Entry<String, LinkedHashSet<Object>> entry : inByKey.entrySet()) {
             if (entry.getValue().isEmpty()) {
                 continue;
             }
-            projected.add(new PartitionFilterHint(entry.getKey(), Operator.IN, List.copyOf(entry.getValue())));
+            projected.add(PartitionFilterHint.specProjected(entry.getKey(), Operator.IN, List.copyOf(entry.getValue())));
             emittedYearIn = true;
         }
-        return List.copyOf(emittedYearIn ? dropTemporalSourceHints(projected) : projected);
+        List<PartitionFilterHint> listing = emittedYearIn ? dropTemporalSourceHints(projected) : projected;
+        return List.copyOf(dropRangeHints(listing));
+    }
+
+    /**
+     * {@link Operator#RANGE} is the per-branch temporal channel. Glob rewrite and the AND-of-hints
+     * matcher do not consume it; dropping it here keeps listing-cache identity on the hull / grain INs.
+     */
+    private static List<PartitionFilterHint> dropRangeHints(List<PartitionFilterHint> hints) {
+        List<PartitionFilterHint> kept = new ArrayList<>(hints.size());
+        for (PartitionFilterHint hint : hints) {
+            if (hint.operator() != Operator.RANGE) {
+                kept.add(hint);
+            }
+        }
+        return kept;
     }
 
     /**
@@ -1205,8 +1235,28 @@ public final class PartitionSpec {
      * {@code WHERE region == "eu"} matches Hive {@code aws-region=eu} at split
      * time. Listing already remaps the hint; the split matcher still sees the
      * original filter expression.
+     * <p>
+     * A null path value is not copied. A declared type that cannot hold the folder reads null, and that null is
+     * not the file column: {@code code:integer} on {@code code=2147483648} with {@code code=account} must not
+     * certify {@code account} null and drop the file for {@code IS NOT NULL}. The failed cast and a real null
+     * share one cell, so neither is copied; the file column stays absent and the bind is unknown for pruning.
+     * <p>
+     * A declared {@code double} that is not the file column's value is the same kind of lie. {@code code:double} on
+     * {@code code=9007199254740993} stores {@code 9007199254740992.0}; copying that onto {@code account} makes
+     * {@code account > 9007199254740992} false while the file's long is still greater. A fractional token can lie
+     * the same way when the file column is a parquet {@code FLOAT}: {@code code=0.1} is {@code 0.1d}, but
+     * {@code 0.1f} widens to a greater double, so copying it drops {@code reading > 0.1}. The virtual column keeps
+     * the double. The file column is left absent unless the path token agrees as both widths.
      */
     public void aliasIdentityValues(Map<String, Object> partitionValues) {
+        aliasIdentityValues(partitionValues, null, Map.of());
+    }
+
+    /**
+     * {@link #aliasIdentityValues(Map)} with the file path and the types those values were cast under, so a
+     * precision-losing double is not copied onto the bound file column.
+     */
+    public void aliasIdentityValues(Map<String, Object> partitionValues, @Nullable StoragePath path, Map<String, DataType> columnTypes) {
         if (isEmpty() || partitionValues == null || partitionValues.isEmpty()) {
             return;
         }
@@ -1214,10 +1264,38 @@ public final class PartitionSpec {
             if (field.transform() != Transform.IDENTITY || field.key().equals(field.column())) {
                 continue;
             }
-            if (partitionValues.containsKey(field.key()) && partitionValues.containsKey(field.column()) == false) {
-                partitionValues.put(field.column(), partitionValues.get(field.key()));
+            if (partitionValues.containsKey(field.key()) == false || partitionValues.containsKey(field.column())) {
+                continue;
+            }
+            Object value = partitionValues.get(field.key());
+            if (value == null) {
+                continue;
+            }
+            // No Hive key= segment (a template path): the folder text is not here, so keep the typed value.
+            // A token the file column may not hold is the virtual column only and must not be copied.
+            if (path != null && columnTypes != null && columnTypes.get(field.key()) == DataType.DOUBLE) {
+                String raw = folderToken(path, field.key());
+                if (raw != null && PartitionValueMatcher.identityHolds(raw) == false) {
+                    continue;
+                }
+            }
+            partitionValues.put(field.column(), value);
+        }
+    }
+
+    /** The decoded folder token of {@code key}, or {@code null} when this path has no such segment. */
+    @Nullable
+    private static String folderToken(StoragePath path, String key) {
+        String rawPath = path.path();
+        if (rawPath == null) {
+            return null;
+        }
+        for (String segment : HivePartitionDetector.directorySegments(rawPath)) {
+            if (key.equals(PartitionValueMatcher.folderKey(segment))) {
+                return PartitionValueMatcher.folderValue(segment);
             }
         }
+        return null;
     }
 
     /**
@@ -1331,7 +1409,9 @@ public final class PartitionSpec {
      * Cache-key fragment for one temporal group. A range stores the quantized hull (same folder set as
      * {@link InstantRange#overlapsFolder} on grain-aligned folders). Points store each grain-truncated
      * instant: {@link SourceBounds#overlaps} tests membership, so a hull would let two IN lists that
-     * share a year IN and the same min-max collide after complete month/day INs are omitted.
+     * share a year IN and the same min-max collide after complete month/day INs are omitted. Disjuncts
+     * from an {@code OR} of ranges store each quantized interval, sorted, so branch order does not
+     * split the listing cache and a hull of two windows does not collide with the windows themselves.
      */
     private static void appendBoundIdentity(StringBuilder id, SourceBounds bounds, InstantRange covering, Transform grain) {
         if (bounds.points() != null) {
@@ -1346,11 +1426,37 @@ public final class PartitionSpec {
             }
             return;
         }
-        InstantRange quantized = quantizeRange(covering, grain);
+        if (bounds.disjuncts().isEmpty() == false) {
+            TreeSet<InstantRange> quantized = new TreeSet<>(INSTANT_RANGE_ORDER);
+            for (InstantRange disjunct : bounds.disjuncts()) {
+                InstantRange clipped = disjunct.intersect(bounds.range());
+                if (clipped.isEmpty()) {
+                    continue;
+                }
+                quantized.add(quantizeRange(clipped, grain));
+            }
+            if (quantized.isEmpty()) {
+                appendRangeIdentity(id, InstantRange.EMPTY);
+                return;
+            }
+            for (InstantRange range : quantized) {
+                appendRangeIdentity(id, range);
+            }
+            return;
+        }
+        appendRangeIdentity(id, quantizeRange(covering, grain));
+    }
+
+    private static void appendRangeIdentity(StringBuilder id, InstantRange quantized) {
         appendLengthPrefixed(id, "r");
         appendLengthPrefixed(id, quantized.startInclusiveMillis() == null ? "" : Long.toString(quantized.startInclusiveMillis()));
         appendLengthPrefixed(id, quantized.endExclusiveMillis() == null ? "" : Long.toString(quantized.endExclusiveMillis()));
     }
+
+    private static final Comparator<InstantRange> INSTANT_RANGE_ORDER = Comparator.comparing(
+        InstantRange::startInclusiveMillis,
+        Comparator.nullsFirst(Long::compareTo)
+    ).thenComparing(InstantRange::endExclusiveMillis, Comparator.nullsLast(Long::compareTo));
 
     /**
      * Round {@code range} to {@code grain}: lower down, exclusive upper up. Already-on-boundary values stay.
@@ -1460,7 +1566,7 @@ public final class PartitionSpec {
 
     /**
      * Identity equals a folder string to the column value. A date column's value is an instant, so that
-     * comparison cannot skip date folders — fail-open at split time and tell the user to bind year/month/day/hour.
+     * comparison cannot skip date folders — fail-open at split time and tell the user to bind year/month/day/hour/minute.
      */
     private void emitIdentityOnDateNotices(
         @Nullable List<PartitionFilterHint> hints,
@@ -1481,7 +1587,7 @@ public final class PartitionSpec {
                     + field.key()
                     + "] with identity to the date column ["
                     + field.column()
-                    + "]; identity compares values and cannot skip date folders. Use year/month/day/hour."
+                    + "]; identity compares values and cannot skip date folders. Use year/month/day/hour/minute."
             );
         }
     }
@@ -1674,6 +1780,7 @@ public final class PartitionSpec {
             case MONTH -> 1;
             case DAY -> 2;
             case HOUR -> 3;
+            case MINUTE -> 4;
             case IDENTITY -> -1;
         };
     }
@@ -1706,6 +1813,20 @@ public final class PartitionSpec {
             }
             return new InstantRange(min, increment(max));
         }
+        if (bounds.disjuncts().isEmpty() == false) {
+            boolean usable = false;
+            for (InstantRange disjunct : bounds.disjuncts()) {
+                InstantRange clipped = disjunct.intersect(bounds.range());
+                if (clipped.isEmpty()) {
+                    continue;
+                }
+                if (clipped.startInclusiveMillis() == null && clipped.endExclusiveMillis() == null) {
+                    return null;
+                }
+                usable = true;
+            }
+            return usable ? InstantRange.ALL : InstantRange.EMPTY;
+        }
         InstantRange range = bounds.range();
         if (range.startInclusiveMillis() == null && range.endExclusiveMillis() == null) {
             return null;
@@ -1720,6 +1841,7 @@ public final class PartitionSpec {
             case MONTH -> LocalDate.of(z.getYear(), z.getMonthValue(), 1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
             case DAY -> z.toLocalDate().atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
             case HOUR -> z.withMinute(0).withSecond(0).withNano(0).toInstant().toEpochMilli();
+            case MINUTE -> z.withSecond(0).withNano(0).toInstant().toEpochMilli();
             case IDENTITY -> millis;
         };
     }
@@ -1735,6 +1857,7 @@ public final class PartitionSpec {
             case MONTH -> z.plusMonths(1).toInstant().toEpochMilli();
             case DAY -> z.plusDays(1).toInstant().toEpochMilli();
             case HOUR -> z.plusHours(1).toInstant().toEpochMilli();
+            case MINUTE -> z.plusMinutes(1).toInstant().toEpochMilli();
             case IDENTITY -> millis;
         };
     }
@@ -1778,6 +1901,7 @@ public final class PartitionSpec {
         InstantRange range = InstantRange.ALL;
         Set<Long> equalsPoints = null;
         Set<Long> inPoints = null;
+        List<InstantRange> disjuncts = new ArrayList<>();
         for (PartitionFilterHint hint : hints) {
             if (hint.columnName().equals(column) == false) {
                 continue;
@@ -1790,14 +1914,19 @@ public final class PartitionSpec {
                     }
                 }
                 case IN -> {
+                    // A value that does not convert can still match rows, so it leaves the whole IN unrestricted, as it
+                    // does for EQUALS. Keeping only the values that convert would drop that value's folders.
                     Set<Long> next = new LinkedHashSet<>();
+                    boolean allConverted = true;
                     for (Object value : hint.values()) {
                         Long millis = toUtcMillisForProjection(value, unit);
-                        if (millis != null) {
-                            next.add(millis);
+                        if (millis == null) {
+                            allConverted = false;
+                            break;
                         }
+                        next.add(millis);
                     }
-                    if (next.isEmpty() == false) {
+                    if (allConverted && next.isEmpty() == false) {
                         inPoints = intersectSets(inPoints, next);
                     }
                 }
@@ -1825,12 +1954,145 @@ public final class PartitionSpec {
                         range = range.intersect(new InstantRange(null, increment(millis)));
                     }
                 }
-                case NOT_EQUALS -> {
-                    // A single excluded instant cannot drop a folder.
+                case NOT_EQUALS, LIKE -> {
+                    // A single excluded instant cannot drop a folder. LIKE is a file-name pattern, not a time bound.
+                }
+                case RANGE -> {
+                    List<InstantRange> converted = convertBoundRanges(hint.values(), unit);
+                    if (converted != null) {
+                        if (disjuncts.isEmpty()) {
+                            disjuncts.addAll(converted);
+                        } else {
+                            List<InstantRange> intersected = intersectDisjuncts(disjuncts, converted);
+                            disjuncts.clear();
+                            disjuncts.addAll(intersected.isEmpty() ? List.of(InstantRange.EMPTY) : intersected);
+                        }
+                    }
                 }
             }
         }
-        return widen(new SourceBounds(range, combinePoints(equalsPoints, inPoints, range)), column);
+        return widen(new SourceBounds(range, combinePoints(equalsPoints, inPoints, range), List.copyOf(disjuncts)), column);
+    }
+
+    /**
+     * Every {@link BoundRange} converted, or {@code null} when any value is not a range or does not
+     * convert. Dropping only the values that convert would hide a branch that still matches rows.
+     * Overlapping clips are merged so later pairwise AND cannot grow the list exponentially.
+     */
+    @Nullable
+    private static List<InstantRange> convertBoundRanges(List<Object> values, Unit unit) {
+        List<InstantRange> converted = new ArrayList<>(values.size());
+        for (Object value : values) {
+            if (value instanceof BoundRange boundRange) {
+                InstantRange instantRange = toInstantRange(boundRange, unit);
+                if (instantRange == null) {
+                    return null;
+                }
+                converted.add(instantRange);
+            } else {
+                return null;
+            }
+        }
+        if (converted.isEmpty()) {
+            return null;
+        }
+        List<InstantRange> merged = mergeOverlapping(converted);
+        return merged.isEmpty() ? List.of(InstantRange.EMPTY) : merged;
+    }
+
+    /**
+     * AND of two ORs. Both inputs are sorted and non-overlapping ({@link #mergeOverlapping}
+     * on each RANGE hint), so a two-pointer sweep emits the same normalized clips without
+     * an all-pairs scan or a second merge. Unioning would keep folders each conjunct already
+     * excludes and can trip {@code max_discovered_files}.
+     */
+    private static List<InstantRange> intersectDisjuncts(List<InstantRange> left, List<InstantRange> right) {
+        List<InstantRange> out = new ArrayList<>();
+        int i = 0;
+        int j = 0;
+        while (i < left.size() && j < right.size()) {
+            InstantRange a = left.get(i);
+            InstantRange b = right.get(j);
+            InstantRange clipped = a.intersect(b);
+            if (clipped.isEmpty() == false) {
+                out.add(clipped);
+            }
+            if (endKey(a) <= endKey(b)) {
+                i++;
+            } else {
+                j++;
+            }
+        }
+        return out;
+    }
+
+    private static long endKey(InstantRange range) {
+        return range.endExclusiveMillis() != null ? range.endExclusiveMillis() : Long.MAX_VALUE;
+    }
+
+    /**
+     * Collapse overlapping or abutting half-open intervals. Pairwise AND of two unions is
+     * quadratic; without this, overlapping windows in each OR grow the list exponentially.
+     */
+    private static List<InstantRange> mergeOverlapping(List<InstantRange> ranges) {
+        List<InstantRange> live = new ArrayList<>(ranges.size());
+        for (InstantRange range : ranges) {
+            if (range.isEmpty() == false) {
+                live.add(range);
+            }
+        }
+        if (live.size() <= 1) {
+            return live;
+        }
+        live.sort(INSTANT_RANGE_ORDER);
+        List<InstantRange> merged = new ArrayList<>(live.size());
+        InstantRange current = live.get(0);
+        for (int i = 1; i < live.size(); i++) {
+            InstantRange next = live.get(i);
+            if (overlapsOrAbuts(current, next)) {
+                current = current.union(next);
+            } else {
+                merged.add(current);
+                current = next;
+            }
+        }
+        merged.add(current);
+        return merged;
+    }
+
+    private static boolean overlapsOrAbuts(InstantRange a, InstantRange b) {
+        long a0 = a.startInclusiveMillis() != null ? a.startInclusiveMillis() : Long.MIN_VALUE;
+        long a1 = a.endExclusiveMillis() != null ? a.endExclusiveMillis() : Long.MAX_VALUE;
+        long b0 = b.startInclusiveMillis() != null ? b.startInclusiveMillis() : Long.MIN_VALUE;
+        long b1 = b.endExclusiveMillis() != null ? b.endExclusiveMillis() : Long.MAX_VALUE;
+        return (a0 < b1 && b0 < a1) || a1 == b0 || b1 == a0;
+    }
+
+    @Nullable
+    private static InstantRange toInstantRange(BoundRange range, Unit unit) {
+        Long start = null;
+        if (range.lower() != null) {
+            start = range.includeLower() ? toUtcMillisForProjection(range.lower(), unit) : exclusiveLowerStartMillis(range.lower(), unit);
+            if (start == null) {
+                return null;
+            }
+        }
+        Long end = null;
+        if (range.upper() != null) {
+            if (range.includeUpper()) {
+                Long millis = toUtcMillisForProjection(range.upper(), unit);
+                if (millis == null) {
+                    return null;
+                }
+                end = increment(millis);
+            } else {
+                end = exclusiveUpperEndMillis(range.upper(), unit);
+                if (end == null) {
+                    return null;
+                }
+            }
+        }
+        return new InstantRange(start, end);
     }
 
     /**
@@ -1853,12 +2115,29 @@ public final class PartitionSpec {
             for (Long point : bounds.points()) {
                 union = union.union(widenRange(new InstantRange(point, increment(point)), lead, lag));
             }
-            return new SourceBounds(union, null);
+            return new SourceBounds(union, null, List.of());
         }
-        return new SourceBounds(widenRange(bounds.range(), lead, lag), null);
+        if (bounds.disjuncts().isEmpty() == false) {
+            List<InstantRange> widened = new ArrayList<>(bounds.disjuncts().size());
+            for (InstantRange disjunct : bounds.disjuncts()) {
+                InstantRange clipped = disjunct.intersect(bounds.range());
+                if (clipped.isEmpty()) {
+                    continue;
+                }
+                widened.add(widenRange(clipped, lead, lag));
+            }
+            if (widened.isEmpty()) {
+                return new SourceBounds(InstantRange.EMPTY, null, List.of());
+            }
+            return new SourceBounds(InstantRange.ALL, null, List.copyOf(widened));
+        }
+        return new SourceBounds(widenRange(bounds.range(), lead, lag), null, List.of());
     }
 
     private static InstantRange widenRange(InstantRange range, long leadMillis, long lagMillis) {
+        if (range.isEmpty()) {
+            return range;
+        }
         Long lo = range.startInclusiveMillis();
         Long hi = range.endExclusiveMillis();
         if (lo != null && leadMillis != 0) {
@@ -1920,6 +2199,21 @@ public final class PartitionSpec {
     }
 
     private static List<Integer> overlappingYears(SourceBounds bounds) {
+        if (bounds.disjuncts().isEmpty() == false) {
+            LinkedHashSet<Integer> years = new LinkedHashSet<>();
+            for (InstantRange disjunct : bounds.disjuncts()) {
+                InstantRange clipped = disjunct.intersect(bounds.range());
+                if (clipped.isEmpty()) {
+                    continue;
+                }
+                List<Integer> next = overlappingYears(new SourceBounds(clipped, null, List.of()));
+                if (next.isEmpty()) {
+                    return List.of();
+                }
+                years.addAll(next);
+            }
+            return years.size() > (WRONG_UNIT_YEAR_MAX - WRONG_UNIT_YEAR_MIN + 1) ? List.of() : List.copyOf(years);
+        }
         if (bounds.points != null) {
             if (bounds.points.isEmpty()) {
                 return List.of();
@@ -1948,11 +2242,29 @@ public final class PartitionSpec {
 
     /**
      * Unique calendar parts of {@code bounds} for one grain. Empty when the
-     * range is unbounded, the part set is complete (every month/day/hour), or
+     * range is unbounded, the part set is complete (every month/day/hour/minute), or
      * larger than {@link #LISTING_IN_CAP}. Completeness skips an IN that would
      * not narrow (a 3-day window hits all 24 hours).
      */
     private static List<Integer> overlappingParts(SourceBounds bounds, ChronoField field, ChronoUnit step, int completeSize) {
+        if (bounds.disjuncts().isEmpty() == false) {
+            LinkedHashSet<Integer> parts = new LinkedHashSet<>();
+            for (InstantRange disjunct : bounds.disjuncts()) {
+                InstantRange clipped = disjunct.intersect(bounds.range());
+                if (clipped.isEmpty()) {
+                    continue;
+                }
+                List<Integer> next = overlappingParts(new SourceBounds(clipped, null, List.of()), field, step, completeSize);
+                if (next.isEmpty()) {
+                    return List.of();
+                }
+                parts.addAll(next);
+                if (parts.size() >= completeSize) {
+                    return List.of();
+                }
+            }
+            return parts.size() > LISTING_IN_CAP ? List.of() : List.copyOf(parts);
+        }
         if (bounds.points != null) {
             if (bounds.points.isEmpty()) {
                 return List.of();
@@ -1999,6 +2311,7 @@ public final class PartitionSpec {
     private static ZonedDateTime truncateToStep(ZonedDateTime time, ChronoUnit step) {
         LocalDate date = time.toLocalDate();
         return switch (step) {
+            case MINUTES -> time.withSecond(0).withNano(0);
             case HOURS -> time.withMinute(0).withSecond(0).withNano(0);
             case DAYS -> date.atStartOfDay(time.getZone());
             case MONTHS -> date.withDayOfMonth(1).atStartOfDay(time.getZone());
@@ -2016,6 +2329,7 @@ public final class PartitionSpec {
         Integer month = keyOf(binds, partitionValues, Transform.MONTH);
         Integer day = keyOf(binds, partitionValues, Transform.DAY);
         Integer hour = keyOf(binds, partitionValues, Transform.HOUR);
+        Integer minute = keyOf(binds, partitionValues, Transform.MINUTE);
         try {
             return switch (grain) {
                 case YEAR -> {
@@ -2052,6 +2366,15 @@ public final class PartitionSpec {
                     yield new long[] {
                         hourStart.toInstant(ZoneOffset.UTC).toEpochMilli(),
                         hourStart.plusHours(1).toInstant(ZoneOffset.UTC).toEpochMilli() };
+                }
+                case MINUTE -> {
+                    if (year == null || month == null || day == null || hour == null || minute == null) {
+                        yield null;
+                    }
+                    LocalDateTime minuteStart = LocalDateTime.of(year, month, day, hour, minute);
+                    yield new long[] {
+                        minuteStart.toInstant(ZoneOffset.UTC).toEpochMilli(),
+                        minuteStart.plusMinutes(1).toInstant(ZoneOffset.UTC).toEpochMilli() };
                 }
                 case IDENTITY -> null;
             };
@@ -2205,9 +2528,10 @@ public final class PartitionSpec {
     }
 
     /**
-     * Exclusive {@code >} as an inclusive start. {@link Instant#toEpochMilli()} floors,
-     * so a DATE_NANOS bound inside a millisecond would otherwise skip the rest of that
-     * millisecond and drop a folder that still matches.
+     * Exclusive {@code >} as an inclusive start. Numeric epoch bounds are millisecond
+     * (or coarser) already, so start at the next millisecond: {@code ts >} the last
+     * millis of hour 21 must drop that hour. Instant and quoted bounds keep the
+     * containing millisecond so DATE_NANOS rows after an exact-ms Instant still match.
      */
     @Nullable
     private static Long exclusiveLowerStartMillis(Object raw, Unit unit) {
@@ -2215,7 +2539,7 @@ public final class PartitionSpec {
         if (millis == null) {
             return null;
         }
-        return hasSubMilliNanos(raw) ? millis : increment(millis);
+        return isNumericLiteral(raw) ? increment(millis) : millis;
     }
 
     /**
@@ -2232,14 +2556,51 @@ public final class PartitionSpec {
     }
 
     private static boolean hasSubMilliNanos(Object raw) {
-        return raw instanceof Instant instant && instant.getNano() % 1_000_000 != 0;
+        Instant instant = instantOf(raw);
+        return instant != null && instant.getNano() % 1_000_000 != 0;
+    }
+
+    @Nullable
+    private static Instant instantOf(Object raw) {
+        return switch (raw) {
+            case Instant instant -> instant;
+            case OffsetDateTime odt -> odt.toInstant();
+            case ZonedDateTime zdt -> zdt.toInstant();
+            case String s -> parseInstant(s);
+            case BytesRef bytesRef -> parseInstant(bytesRef.utf8ToString());
+            case null, default -> null;
+        };
+    }
+
+    @Nullable
+    private static Instant parseInstant(String text) {
+        try {
+            return Instant.parse(text);
+        } catch (DateTimeParseException ignored) {
+            // try offset / local forms below
+        }
+        try {
+            return OffsetDateTime.parse(text).toInstant();
+        } catch (DateTimeParseException ignored) {
+            // try local date-time below
+        }
+        try {
+            return LocalDateTime.parse(text).toInstant(ZoneOffset.UTC);
+        } catch (DateTimeParseException ignored) {
+            // try date-only below
+        }
+        try {
+            return LocalDate.parse(text).atStartOfDay().toInstant(ZoneOffset.UTC);
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     private static long increment(long millis) {
         return millis == Long.MAX_VALUE ? millis : millis + 1;
     }
 
-    private record SourceBounds(InstantRange range, @Nullable Set<Long> points) {
+    private record SourceBounds(InstantRange range, @Nullable Set<Long> points, List<InstantRange> disjuncts) {
         boolean overlaps(long folderStart, long folderEnd) {
             if (points != null) {
                 if (points.isEmpty()) {
@@ -2247,6 +2608,14 @@ public final class PartitionSpec {
                 }
                 for (Long point : points) {
                     if (point >= folderStart && point < folderEnd) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (disjuncts.isEmpty() == false) {
+                for (InstantRange disjunct : disjuncts) {
+                    if (disjunct.intersect(range).overlapsFolder(folderStart, folderEnd)) {
                         return true;
                     }
                 }

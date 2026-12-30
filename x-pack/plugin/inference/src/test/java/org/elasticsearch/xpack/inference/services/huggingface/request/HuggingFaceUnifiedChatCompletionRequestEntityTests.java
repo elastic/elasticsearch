@@ -38,7 +38,6 @@ public class HuggingFaceUnifiedChatCompletionRequestEntityTests extends ESTestCa
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -57,7 +56,6 @@ public class HuggingFaceUnifiedChatCompletionRequestEntityTests extends ESTestCa
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": false
             }
             """);
@@ -72,7 +70,6 @@ public class HuggingFaceUnifiedChatCompletionRequestEntityTests extends ESTestCa
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -90,7 +87,6 @@ public class HuggingFaceUnifiedChatCompletionRequestEntityTests extends ESTestCa
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }
             """);

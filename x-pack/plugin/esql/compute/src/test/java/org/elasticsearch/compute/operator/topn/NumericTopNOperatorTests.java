@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator.topn;
 
+import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -1045,6 +1046,336 @@ public class NumericTopNOperatorTests extends ComputeTestCase {
         List<Integer> actual = new ArrayList<>(survivingRows);
         java.util.Collections.sort(actual);
         assertThat("surviving set must equal the K most competitive rows", actual, equalTo(expected));
+    }
+
+    public void testThresholdEmissionDropsDominatedAndPreservesTies() {
+        for (boolean asc : List.of(true, false)) {
+            BlockFactory blockFactory = blockFactory();
+            SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(asc, false);
+            try (SharedNumericThreshold threshold = supplier.get()) {
+                threshold.offer(asc ? 20L : 80L);
+                List<Long> values = asc ? List.of(10L, 20L, 20L, 25L, 30L) : List.of(90L, 80L, 80L, 75L, 70L);
+                Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, asc, false, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Page> output = runTopN(op, blockFactory, values, new boolean[values.size()]);
+                try {
+                    List<long[]> emitted = extractLongRows(output);
+                    assertThat(emitted.size(), equalTo(3));
+                    assertRow(emitted.get(0), asc ? 10L : 90L, 0L, false);
+                    assertRow(emitted.get(1), asc ? 20L : 80L, 1L, false);
+                    assertRow(emitted.get(2), asc ? 20L : 80L, 2L, false);
+                } finally {
+                    output.forEach(Page::releaseBlocks);
+                }
+
+                // Late driver whose winners are all strictly worse emits no page at all.
+                Operator dominated = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, asc, false, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Long> worse = asc ? List.of(21L, 22L) : List.of(79L, 78L);
+                List<Page> emptyOut = runTopN(dominated, blockFactory, worse, new boolean[worse.size()]);
+                try {
+                    assertThat(emptyOut.size(), equalTo(0));
+                } finally {
+                    emptyOut.forEach(Page::releaseBlocks);
+                }
+            }
+            assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testThresholdEmissionNoBoundEmitsAll() {
+        for (boolean asc : List.of(true, false)) {
+            for (boolean nullsFirst : List.of(true, false)) {
+                BlockFactory blockFactory = blockFactory();
+                SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
+                try (SharedNumericThreshold threshold = supplier.get()) {
+                    assertThat(threshold.offeredCount(), equalTo(0L));
+                    assertFalse(threshold.noFurtherCandidates());
+                    Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(5, ElementType.LONG, asc, nullsFirst, supplier).get(
+                        new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                    );
+                    List<Page> output = runTopN(op, blockFactory, List.of(10L, 0L, 30L), new boolean[] { false, true, false });
+                    try {
+                        assertThat(extractLongRows(output).size(), equalTo(3));
+                    } finally {
+                        output.forEach(Page::releaseBlocks);
+                    }
+                }
+                assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+            }
+        }
+    }
+
+    public void testThresholdEmissionNullsFirstAndNoFurtherCandidates() {
+        for (boolean asc : List.of(true, false)) {
+            BlockFactory blockFactory = blockFactory();
+            SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(asc, true);
+            try (SharedNumericThreshold threshold = supplier.get()) {
+                // With a numeric bound present under NULLS FIRST, nulls always survive while dominated non-nulls drop.
+                threshold.offer(asc ? 20L : 80L);
+                Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(5, ElementType.LONG, asc, true, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Long> values = asc ? List.of(0L, 10L, 20L, 25L, 0L) : List.of(0L, 90L, 80L, 75L, 0L);
+                boolean[] nulls = new boolean[] { true, false, false, false, true };
+                List<Page> output = runTopN(op, blockFactory, values, nulls);
+                try {
+                    List<long[]> emitted = extractLongRows(output);
+                    assertThat(emitted.size(), equalTo(4));
+                    assertRow(emitted.get(0), 0L, 0L, true);
+                    assertRow(emitted.get(1), 0L, 4L, true);
+                    assertRow(emitted.get(2), asc ? 10L : 90L, 1L, false);
+                    assertRow(emitted.get(3), asc ? 20L : 80L, 2L, false);
+                } finally {
+                    output.forEach(Page::releaseBlocks);
+                }
+
+                // Once K nulls saturate a heap under NULLS FIRST, only nulls survive.
+                threshold.markNoFurtherCandidates();
+                Operator saturated = new NumericTopNOperator.NumericTopNOperatorFactory(5, ElementType.LONG, asc, true, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Page> satOut = runTopN(saturated, blockFactory, values, nulls);
+                try {
+                    List<long[]> emitted = extractLongRows(satOut);
+                    assertThat(emitted.size(), equalTo(2));
+                    assertRow(emitted.get(0), 0L, 0L, true);
+                    assertRow(emitted.get(1), 0L, 4L, true);
+                } finally {
+                    satOut.forEach(Page::releaseBlocks);
+                }
+
+                Operator onlyNonNulls = new NumericTopNOperator.NumericTopNOperatorFactory(5, ElementType.LONG, asc, true, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Page> noneOut = runTopN(onlyNonNulls, blockFactory, List.of(asc ? Long.MIN_VALUE : Long.MAX_VALUE), new boolean[1]);
+                try {
+                    assertThat(noneOut.size(), equalTo(0));
+                } finally {
+                    noneOut.forEach(Page::releaseBlocks);
+                }
+            }
+            assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testThresholdEmissionNullsLast() {
+        for (boolean asc : List.of(true, false)) {
+            BlockFactory blockFactory = blockFactory();
+            SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(asc, false);
+            try (SharedNumericThreshold threshold = supplier.get()) {
+                // Before any driver fills K non-null winners, nulls are preserved.
+                Operator beforeBound = new NumericTopNOperator.NumericTopNOperatorFactory(3, ElementType.LONG, asc, false, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Page> beforeOut = runTopN(beforeBound, blockFactory, List.of(0L, 0L), new boolean[] { true, true });
+                try {
+                    assertThat(extractLongRows(beforeOut).size(), equalTo(2));
+                } finally {
+                    beforeOut.forEach(Page::releaseBlocks);
+                }
+
+                // Once any driver offers a non-null bound, nulls can no longer enter global Top-K.
+                threshold.offer(50L);
+                Operator afterBound = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, asc, false, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Long> values = asc ? List.of(40L, 0L, 50L, 60L) : List.of(60L, 0L, 50L, 40L);
+                boolean[] nulls = new boolean[] { false, true, false, false };
+                List<Page> afterOut = runTopN(afterBound, blockFactory, values, nulls);
+                try {
+                    List<long[]> emitted = extractLongRows(afterOut);
+                    assertThat(emitted.size(), equalTo(2));
+                    assertRow(emitted.get(0), asc ? 40L : 60L, 0L, false);
+                    assertRow(emitted.get(1), 50L, 2L, false);
+                } finally {
+                    afterOut.forEach(Page::releaseBlocks);
+                }
+
+                Operator allNulls = new NumericTopNOperator.NumericTopNOperatorFactory(3, ElementType.LONG, asc, false, supplier).get(
+                    new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+                );
+                List<Page> nullOut = runTopN(allNulls, blockFactory, List.of(0L, 0L), new boolean[] { true, true });
+                try {
+                    assertThat(nullOut.size(), equalTo(0));
+                } finally {
+                    nullOut.forEach(Page::releaseBlocks);
+                }
+            }
+            assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testThresholdEmissionSentinelBounds() {
+        BlockFactory blockFactory = blockFactory();
+        // ASC with bound = Long.MAX_VALUE keeps Long.MAX_VALUE and smaller non-nulls, still drops nulls under NULLS LAST.
+        SharedNumericThreshold.Supplier ascSup = new SharedNumericThreshold.Supplier(true, false);
+        try (SharedNumericThreshold threshold = ascSup.get()) {
+            threshold.offer(Long.MAX_VALUE);
+            Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, true, false, ascSup).get(
+                new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+            );
+            List<Page> out = runTopN(op, blockFactory, List.of(Long.MIN_VALUE, Long.MAX_VALUE, 0L), new boolean[] { false, false, true });
+            try {
+                List<long[]> emitted = extractLongRows(out);
+                assertThat(emitted.size(), equalTo(2));
+                assertRow(emitted.get(0), Long.MIN_VALUE, 0L, false);
+                assertRow(emitted.get(1), Long.MAX_VALUE, 1L, false);
+            } finally {
+                out.forEach(Page::releaseBlocks);
+            }
+
+            // ASC with real bound = Long.MIN_VALUE keeps Long.MIN_VALUE and drops everything strictly larger.
+            threshold.offer(Long.MIN_VALUE);
+            Operator op2 = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, true, false, ascSup).get(
+                new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+            );
+            List<Page> out2 = runTopN(op2, blockFactory, List.of(Long.MIN_VALUE, Long.MIN_VALUE + 1L, Long.MAX_VALUE), new boolean[3]);
+            try {
+                List<long[]> emitted = extractLongRows(out2);
+                assertThat(emitted.size(), equalTo(1));
+                assertRow(emitted.get(0), Long.MIN_VALUE, 0L, false);
+            } finally {
+                out2.forEach(Page::releaseBlocks);
+            }
+        }
+
+        // DESC with bound = Long.MIN_VALUE keeps Long.MIN_VALUE and larger non-nulls, still drops nulls under NULLS LAST.
+        SharedNumericThreshold.Supplier descSup = new SharedNumericThreshold.Supplier(false, false);
+        try (SharedNumericThreshold threshold = descSup.get()) {
+            threshold.offer(Long.MIN_VALUE);
+            Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, false, false, descSup).get(
+                new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+            );
+            List<Page> out = runTopN(op, blockFactory, List.of(Long.MAX_VALUE, Long.MIN_VALUE, 0L), new boolean[] { false, false, true });
+            try {
+                List<long[]> emitted = extractLongRows(out);
+                assertThat(emitted.size(), equalTo(2));
+                assertRow(emitted.get(0), Long.MAX_VALUE, 0L, false);
+                assertRow(emitted.get(1), Long.MIN_VALUE, 1L, false);
+            } finally {
+                out.forEach(Page::releaseBlocks);
+            }
+
+            // DESC with real bound = Long.MAX_VALUE keeps Long.MAX_VALUE and drops everything strictly smaller.
+            threshold.offer(Long.MAX_VALUE);
+            Operator op2 = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, false, false, descSup).get(
+                new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+            );
+            List<Page> out2 = runTopN(op2, blockFactory, List.of(Long.MAX_VALUE, Long.MAX_VALUE - 1L, Long.MIN_VALUE), new boolean[3]);
+            try {
+                List<long[]> emitted = extractLongRows(out2);
+                assertThat(emitted.size(), equalTo(1));
+                assertRow(emitted.get(0), Long.MAX_VALUE, 0L, false);
+            } finally {
+                out2.forEach(Page::releaseBlocks);
+            }
+        }
+        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testThresholdEmissionDoubleSpecialValues() {
+        double[] all = new double[] { Double.NEGATIVE_INFINITY, -1.0, -0.0, +0.0, 1.0, Double.POSITIVE_INFINITY, Double.NaN };
+        assertDoubleThreshold(true, -0.0, all, new double[] { Double.NEGATIVE_INFINITY, -1.0, -0.0 });
+        assertDoubleThreshold(true, +0.0, all, new double[] { Double.NEGATIVE_INFINITY, -1.0, -0.0, +0.0 });
+        assertDoubleThreshold(
+            true,
+            Double.POSITIVE_INFINITY,
+            all,
+            new double[] { Double.NEGATIVE_INFINITY, -1.0, -0.0, +0.0, 1.0, Double.POSITIVE_INFINITY }
+        );
+        assertDoubleThreshold(true, Double.NaN, all, all);
+
+        assertDoubleThreshold(false, Double.NaN, all, new double[] { Double.NaN });
+        assertDoubleThreshold(false, Double.POSITIVE_INFINITY, all, new double[] { Double.NaN, Double.POSITIVE_INFINITY });
+        assertDoubleThreshold(false, +0.0, all, new double[] { Double.NaN, Double.POSITIVE_INFINITY, 1.0, +0.0 });
+        assertDoubleThreshold(false, -0.0, all, new double[] { Double.NaN, Double.POSITIVE_INFINITY, 1.0, +0.0, -0.0 });
+    }
+
+    private void assertDoubleThreshold(boolean asc, double bound, double[] inputValues, double[] expectedValues) {
+        BlockFactory blockFactory = blockFactory();
+        SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(asc, false);
+        try (SharedNumericThreshold threshold = supplier.get()) {
+            threshold.offer(NumericUtils.doubleToSortableLong(bound));
+            Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(inputValues.length, ElementType.DOUBLE, asc, false, supplier)
+                .get(new DriverContext(blockFactory.bigArrays(), blockFactory, null));
+            boolean[] nullMask = new boolean[inputValues.length];
+            List<Page> out = runTopN(op, () -> typedPagesFor(blockFactory, ElementType.DOUBLE, inputValues, nullMask));
+            try {
+                List<Double> actual = new ArrayList<>();
+                for (Page p : out) {
+                    DoubleBlock sort = p.getBlock(NumericTopNOperator.SORT_KEY_CHANNEL);
+                    for (int pos = 0; pos < p.getPositionCount(); pos++) {
+                        actual.add(sort.getDouble(sort.getFirstValueIndex(pos)));
+                    }
+                }
+                assertThat("asc=" + asc + ", bound=" + bound, actual.size(), equalTo(expectedValues.length));
+                for (int i = 0; i < expectedValues.length; i++) {
+                    assertThat(
+                        "asc=" + asc + ", bound=" + bound + ", idx=" + i,
+                        Double.doubleToLongBits(actual.get(i)),
+                        equalTo(Double.doubleToLongBits(expectedValues[i]))
+                    );
+                }
+            } finally {
+                out.forEach(Page::releaseBlocks);
+            }
+        }
+        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Multi-key / tie-breaking safety: strict inequality keeps every tied local winner at the
+     * shared bound in {@code _rowPosition} ASC order so downstream or secondary tie-breaking is
+     * never disturbed.
+     */
+    public void testThresholdEmissionTieBreakOrderSafety() {
+        BlockFactory blockFactory = blockFactory();
+        SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(true, false);
+        try (SharedNumericThreshold threshold = supplier.get()) {
+            threshold.offer(5L);
+            List<Long> values = List.of(5L, 6L, 5L, 5L, 5L, 7L);
+            Operator op = new NumericTopNOperator.NumericTopNOperatorFactory(4, ElementType.LONG, true, false, supplier).get(
+                new DriverContext(blockFactory.bigArrays(), blockFactory, null)
+            );
+            List<Page> output = runTopN(op, blockFactory, values, new boolean[values.size()]);
+            try {
+                List<long[]> emitted = extractLongRows(output);
+                assertThat(emitted.size(), equalTo(4));
+                assertRow(emitted.get(0), 5L, 0L, false);
+                assertRow(emitted.get(1), 5L, 2L, false);
+                assertRow(emitted.get(2), 5L, 3L, false);
+                assertRow(emitted.get(3), 5L, 4L, false);
+            } finally {
+                output.forEach(Page::releaseBlocks);
+            }
+        }
+        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    private static List<long[]> extractLongRows(List<Page> pages) {
+        List<long[]> out = new ArrayList<>();
+        for (Page p : pages) {
+            LongBlock sort = p.getBlock(NumericTopNOperator.SORT_KEY_CHANNEL);
+            LongBlock rp = p.getBlock(NumericTopNOperator.ROW_POSITION_CHANNEL);
+            for (int pos = 0; pos < p.getPositionCount(); pos++) {
+                boolean isNull = sort.isNull(pos);
+                long sv = isNull ? 0L : sort.getLong(sort.getFirstValueIndex(pos));
+                long rpv = rp.getLong(rp.getFirstValueIndex(pos));
+                out.add(new long[] { sv, rpv, isNull ? 1L : 0L });
+            }
+        }
+        return out;
+    }
+
+    private static void assertRow(long[] row, long expectedValue, long expectedRowPosition, boolean expectedNull) {
+        assertThat("null flag", row[2], equalTo(expectedNull ? 1L : 0L));
+        if (expectedNull == false) {
+            assertThat("sort key", row[0], equalTo(expectedValue));
+        }
+        assertThat("rowPosition", row[1], equalTo(expectedRowPosition));
     }
 
     public void testBreakerReleased() {

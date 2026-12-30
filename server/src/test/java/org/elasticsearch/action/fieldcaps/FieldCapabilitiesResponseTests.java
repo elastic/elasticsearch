@@ -50,7 +50,7 @@ public class FieldCapabilitiesResponseTests extends AbstractWireSerializingTestC
         for (int i = 0; i < numResponse; i++) {
             Map<String, IndexFieldCapabilities> fieldCaps = FieldCapabilitiesIndexResponseTests.randomFieldCaps();
             var indexMode = randomFrom(IndexMode.availableModes());
-            responses.add(new FieldCapabilitiesIndexResponse("index_" + i, null, fieldCaps, randomBoolean(), indexMode, 0, 0, 0, 0));
+            responses.add(new FieldCapabilitiesIndexResponse("index_" + i, null, fieldCaps, randomBoolean(), indexMode, 0, 0, 0, 0, null));
         }
         randomResponse = FieldCapabilitiesResponse.builder().withIndexResponses(responses).build();
         return randomResponse;
@@ -167,9 +167,9 @@ public class FieldCapabilitiesResponseTests extends AbstractWireSerializingTestC
         var response = FieldCapabilitiesResponse.builder()
             .withIndexResponses(
                 List.of(
-                    new FieldCapabilitiesIndexResponse("ungrouped", null, fields, true, IndexMode.STANDARD, 0, 0, 0, 0),
-                    new FieldCapabilitiesIndexResponse("grouped-1", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0),
-                    new FieldCapabilitiesIndexResponse("grouped-2", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0)
+                    new FieldCapabilitiesIndexResponse("ungrouped", null, fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
+                    new FieldCapabilitiesIndexResponse("grouped-1", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
+                    new FieldCapabilitiesIndexResponse("grouped-2", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null)
                 )
             )
             .build();
@@ -186,6 +186,27 @@ public class FieldCapabilitiesResponseTests extends AbstractWireSerializingTestC
         assertThat(fieldsPerIndex(current), equalTo(Collections.nCopies(3, fields)));
         var previous = copyInstance(response, TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_INDEX_ANALYZER));
         assertThat(fieldsPerIndex(previous), equalTo(Collections.nCopies(3, withoutAnalyzers)));
+    }
+
+    public void testRuntimeFieldSerialization() throws IOException {
+        var runtime = new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build();
+        var mapped = new IndexFieldCapabilitiesBuilder("items.qty", "long").build();
+        var fields = Map.of("items.calc", runtime, "items.qty", mapped);
+        var response = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    new FieldCapabilitiesIndexResponse("ungrouped", null, fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
+                    new FieldCapabilitiesIndexResponse("grouped-1", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
+                    new FieldCapabilitiesIndexResponse("grouped-2", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null)
+                )
+            )
+            .build();
+        var withoutFlag = Map.of("items.calc", new IndexFieldCapabilitiesBuilder("items.calc", "long").build(), "items.qty", mapped);
+
+        var current = copyInstance(response, FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
+        assertThat(fieldsPerIndex(current), equalTo(Collections.nCopies(3, fields)));
+        var previous = copyInstance(response, TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD));
+        assertThat(fieldsPerIndex(previous), equalTo(Collections.nCopies(3, withoutFlag)));
     }
 
     private static List<Map<String, IndexFieldCapabilities>> fieldsPerIndex(FieldCapabilitiesResponse response) {

@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.NodeUsageStatsForThreadPoolsCollector;
 import org.elasticsearch.cluster.PartitionSizeCollector;
 import org.elasticsearch.cluster.SearchLaneRequirementsCollector;
+import org.elasticsearch.cluster.SearchLoadMetricsCollector;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
@@ -120,6 +121,10 @@ class NodeServiceProvider {
             SearchLaneRequirementsCollector.class,
             () -> SearchLaneRequirementsCollector.EMPTY
         );
+        final SearchLoadMetricsCollector searchLoadMetricsCollector = pluginsService.loadSingletonServiceProvider(
+            SearchLoadMetricsCollector.class,
+            () -> SearchLoadMetricsCollector.EMPTY
+        );
         final InternalClusterInfoService service = new InternalClusterInfoService(
             settings,
             writeLoadConstraintSettings,
@@ -130,7 +135,8 @@ class NodeServiceProvider {
             cacheSizesAndCommitmentCollector,
             partitionSizeCollector,
             new NodeUsageStatsForThreadPoolsCollector(),
-            searchLaneRequirementsCollector
+            searchLaneRequirementsCollector,
+            searchLoadMetricsCollector
         );
         if (DiscoveryNode.isMasterNode(settings)) {
             // listen for state changes (this node starts/stops being the elected master, or new nodes are added)
@@ -235,7 +241,8 @@ class NodeServiceProvider {
             httpServerTransport,
             transportService,
             terminationHandler,
-            actionsToAwaitOnShutdown(pluginsService)
+            actionsToAwaitOnShutdown(pluginsService),
+            drainsOnShutdown(pluginsService)
         );
     }
 
@@ -244,5 +251,12 @@ class NodeServiceProvider {
         return pluginsService.filterPlugins(ShutdownAwarePlugin.class)
             .flatMap(p -> p.getActionsToAwaitOnShutdown().stream())
             .collect(Collectors.toUnmodifiableSet());
+    }
+
+    /** The drains graceful shutdown starts, see {@link ShutdownAwarePlugin#startDrainOnShutdown()}. */
+    static List<ShutdownPrepareService.PluginDrain> drainsOnShutdown(PluginsService pluginsService) {
+        return pluginsService.filterPlugins(ShutdownAwarePlugin.class)
+            .map(p -> new ShutdownPrepareService.PluginDrain(p.getClass().getName(), p::startDrainOnShutdown))
+            .toList();
     }
 }

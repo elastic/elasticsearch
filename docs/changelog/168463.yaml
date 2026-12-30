@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168463
+summary: "ESQL:DS: Index Parquet chunks by merged read"
+type: enhancement

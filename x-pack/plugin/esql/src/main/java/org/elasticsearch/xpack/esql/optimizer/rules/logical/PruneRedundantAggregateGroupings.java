@@ -112,11 +112,7 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
         return aliases.build();
     }
 
-    private static LogicalPlan pruneUnusedChildEvals(
-        LogicalPlan child,
-        List<Expression> newGroupings,
-        List<NamedExpression> newAggregates
-    ) {
+    static LogicalPlan pruneUnusedChildEvals(LogicalPlan child, List<Expression> newGroupings, List<NamedExpression> newAggregates) {
         if (!(child instanceof Eval eval)) {
             return child;
         }
@@ -183,7 +179,7 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
         return null;
     }
 
-    private static Alias reconstruct(NamedExpression aggregateExpression, Expression replacement) {
+    static Alias reconstruct(NamedExpression aggregateExpression, Expression replacement) {
         if (aggregateExpression instanceof Alias alias) {
             return alias.replaceChild(replacement);
         }

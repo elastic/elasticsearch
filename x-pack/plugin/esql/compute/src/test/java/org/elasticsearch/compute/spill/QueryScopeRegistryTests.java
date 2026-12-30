@@ -11,6 +11,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.tasks.TaskId;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,9 +30,14 @@ import static org.hamcrest.Matchers.sameInstance;
  */
 public class QueryScopeRegistryTests extends ComputeTestCase {
 
-    private QueryScopeRegistry registry(BlockFactory node, List<QueryScope> created) {
-        return new QueryScopeRegistry((queryId, onClosing) -> {
-            QueryScope scope = QueryScope.create(queryId, node, ByteSizeValue.ofMb(1).getBytes(), 1024, null, onClosing);
+    private static final TaskId Q = new TaskId("coordinator", 1);
+
+    /**
+     * A registry whose scopes sit on the factory each acquirer hands in, the way a compute hands in its query factory.
+     */
+    private QueryScopeRegistry registry(List<QueryScope> created) {
+        return new QueryScopeRegistry((queryId, queryFactory, onClosing) -> {
+            QueryScope scope = QueryScope.create(queryId.toString(), queryFactory, ByteSizeValue.ofMb(1).getBytes(), 1024, null, onClosing);
             synchronized (created) {
                 created.add(scope);
             }
@@ -41,14 +47,15 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
 
     public void testAcquireCreatesReusesAndReplacesAfterTheLastRelease() {
         List<QueryScope> created = new ArrayList<>();
-        QueryScopeRegistry registry = registry(blockFactory(), created);
-        QueryScope.Lease first = registry.acquire("q");
-        QueryScope.Lease second = registry.acquire("q");
+        QueryScopeRegistry registry = registry(created);
+        BlockFactory queryFactory = blockFactory();
+        QueryScope.Lease first = registry.acquire(Q, queryFactory);
+        QueryScope.Lease second = registry.acquire(Q, queryFactory);
         assertThat(second.scope(), sameInstance(first.scope()));
         assertThat(registry.size(), equalTo(1));
-        QueryScope.Lease resolved = registry.resolve("q");
+        QueryScope.Lease resolved = registry.resolve(Q);
         assertThat("a resolver sees the live scope", resolved.scope(), sameInstance(first.scope()));
-        assertThat(registry.resolve("other"), nullValue());
+        assertThat(registry.resolve(new TaskId("coordinator", 2)), nullValue());
         first.close();
         assertThat(registry.size(), equalTo(1));
         // the second compute's lease and the resolver's lease go; the scope closes and leaves the map
@@ -56,9 +63,9 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
         assertThat(registry.size(), equalTo(1));
         resolved.close();
         assertThat(registry.size(), equalTo(0));
-        assertThat(registry.resolve("q"), nullValue());
+        assertThat(registry.resolve(Q), nullValue());
         // a later compute of the same query, after a gap, gets a fresh scope, never the closed one
-        QueryScope.Lease third = registry.acquire("q");
+        QueryScope.Lease third = registry.acquire(Q, queryFactory);
         assertThat(third.scope(), not(sameInstance(first.scope())));
         assertTrue(first.scope().isClosing());
         third.close();
@@ -67,15 +74,16 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
     }
 
     public void testDisabledQueriesGetNoScope() {
-        QueryScopeRegistry registry = new QueryScopeRegistry((queryId, onClosing) -> null);
-        assertThat(registry.acquire("q"), nullValue());
-        assertThat(registry.resolve("q"), nullValue());
+        QueryScopeRegistry registry = new QueryScopeRegistry((queryId, queryFactory, onClosing) -> null);
+        assertThat(registry.acquire(Q, blockFactory()), nullValue());
+        assertThat(registry.resolve(Q), nullValue());
         assertThat(registry.size(), equalTo(0));
     }
 
     public void testConcurrentAcquireAndReleaseNeverHandsOutAClosingScope() throws Exception {
         List<QueryScope> created = new ArrayList<>();
-        QueryScopeRegistry registry = registry(blockFactory(), created);
+        QueryScopeRegistry registry = registry(created);
+        BlockFactory queryFactory = blockFactory();
         int threads = between(2, 8);
         int rounds = between(200, 2000);
         CyclicBarrier start = new CyclicBarrier(threads);
@@ -87,11 +95,11 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
                 try {
                     start.await();
                     for (int r = 0; r < rounds; r++) {
-                        QueryScope.Lease lease = registry.acquire("q");
+                        QueryScope.Lease lease = registry.acquire(Q, queryFactory);
                         if (lease.scope().isClosing()) {
                             closingSeen.incrementAndGet();
                         }
-                        QueryScope.Lease resolved = registry.resolve("q");
+                        QueryScope.Lease resolved = registry.resolve(Q);
                         if (resolved != null) {
                             resolved.close();
                         }

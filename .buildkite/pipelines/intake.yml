@@ -1,4 +1,4 @@
-# This file is auto-generated. See .buildkite/pipelines/intake.template.yml
+# Buildkite uploads this through intake.yml.sh, which fills in its version and part lists. See .buildkite/scripts/pipelines/render.ts
 steps:
   - label: sanity-check
     command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints precommit
@@ -6,10 +6,10 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-standard-16
+      machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_16_ZONES?}"
+      diskType: ${GCP_SPOT_16_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -43,151 +43,19 @@ steps:
       machineType: n4-custom-32-98304
       diskType: hyperdisk-balanced
       buildDirectory: /dev/shm/bk
-  - label: part1
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart1
+  - label: "part{{matrix.PART}}"
+    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart{{matrix.PART}}
     timeout_in_minutes: 300
+    matrix:
+      setup:
+        PART: $CHECK_PARTS
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
       preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
-      buildDirectory: /dev/shm/bk
-    retry:
-      manual:
-        reason: Retry with smart test selection if desired
-        allowed: true
-        permit_on_passed: false
-      automatic:
-        - limit: 2
-          exit_status: "-1"
-          signal_reason: none
-        - limit: 3
-          exit_status: "47"
-          signal_reason: none
-        - limit: 2
-          signal_reason: agent_stop
-        - exit_status: "1"
-          limit: 1
-  - label: part2
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart2
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
-      preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
-      buildDirectory: /dev/shm/bk
-    retry:
-      manual:
-        reason: Retry with smart test selection if desired
-        allowed: true
-        permit_on_passed: false
-      automatic:
-        - limit: 2
-          exit_status: "-1"
-          signal_reason: none
-        - limit: 3
-          exit_status: "47"
-          signal_reason: none
-        - limit: 2
-          signal_reason: agent_stop
-        - exit_status: "1"
-          limit: 1
-  - label: part3
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart3
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
-      preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
-      buildDirectory: /dev/shm/bk
-    retry:
-      manual:
-        reason: Retry with smart test selection if desired
-        allowed: true
-        permit_on_passed: false
-      automatic:
-        - limit: 2
-          exit_status: "-1"
-          signal_reason: none
-        - limit: 3
-          exit_status: "47"
-          signal_reason: none
-        - limit: 2
-          signal_reason: agent_stop
-        - exit_status: "1"
-          limit: 1
-  - label: part4
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart4
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
-      preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
-      buildDirectory: /dev/shm/bk
-    retry:
-      manual:
-        reason: Retry with smart test selection if desired
-        allowed: true
-        permit_on_passed: false
-      automatic:
-        - limit: 2
-          exit_status: "-1"
-          signal_reason: none
-        - limit: 3
-          exit_status: "47"
-          signal_reason: none
-        - limit: 2
-          signal_reason: agent_stop
-        - exit_status: "1"
-          limit: 1
-  - label: part5
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart5
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
-      preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
-      buildDirectory: /dev/shm/bk
-    retry:
-      manual:
-        reason: Retry with smart test selection if desired
-        allowed: true
-        permit_on_passed: false
-      automatic:
-        - limit: 2
-          exit_status: "-1"
-          signal_reason: none
-        - limit: 3
-          exit_status: "47"
-          signal_reason: none
-        - limit: 2
-          signal_reason: agent_stop
-        - exit_status: "1"
-          limit: 1
-  - label: part6
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart6
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: n4-highmem-16
-      preemptible: true
-      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-      diskType: hyperdisk-balanced
+      spotZones: "${GCP_SPOT_32_ZONES?}"
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
       buildDirectory: /dev/shm/bk
     retry:
       manual:
@@ -208,19 +76,20 @@ steps:
 
   - group: bwc-snapshots
     steps:
-      - label: "{{matrix.BWC_VERSION}} / bwc-snapshots"
-        command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints -Dtests.bwc.mode=auto v$$BWC_VERSION#bwcTest
+      - label: "{{matrix.BWC_VERSION}} / Part {{matrix.PART}} / bwc-snapshots"
+        command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints -Dtests.bwc.mode=auto v$$BWC_VERSION#bwcTestPart{{matrix.PART}}
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION: ["8.19.26", "9.4.10", "9.5.7", "9.6.0", "9.7.0"]
+            BWC_VERSION: $BWC_LIST
+            PART: $BWC_PARTS
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4-standard-16
+          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
           preemptible: true
-          spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c"
-          diskType: hyperdisk-balanced
+          spotZones: "${GCP_SPOT_16_ZONES?}"
+          diskType: ${GCP_SPOT_16_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
         env:
           BWC_VERSION: "{{matrix.BWC_VERSION}}"

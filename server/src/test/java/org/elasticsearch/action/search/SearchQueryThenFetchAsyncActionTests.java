@@ -16,6 +16,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.NoShardAvailableActionException;
@@ -31,26 +32,37 @@ import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.breaker.PeakRecordingCircuitBreaker;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
-import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.lucene.grouping.TopFieldGroups;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.DocValueFormat;
+import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchHitRamUsageEstimator;
+import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
@@ -58,18 +70,26 @@ import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.collapse.CollapseBuilder;
 import org.elasticsearch.search.fetch.FetchPhase;
+import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.fetch.QueryFetchSearchResult;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalAggregationTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesTransportResponse;
 import org.elasticsearch.transport.CloseableConnection;
 import org.elasticsearch.transport.RequestHandlerRegistry;
@@ -100,15 +120,18 @@ import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
+import java.util.function.UnaryOperator;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -150,7 +173,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         // Collect birth refs to release after latch.await(), mirroring InboundHandler's
         // response.decRef() that runs after handleResponse returns.
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(primaryNode);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -310,6 +333,283 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
     }
 
     /**
+     * A single shard on the coordinating node runs the fetch with the query, and the local transport hands its result, charged by the
+     * shard's fetch, straight to the response handler. The coordinator takes that charge over in the handler, so the hits stay charged
+     * once the shard gives its charge back, and the forked fetch phase doesn't estimate them again.
+     */
+    public void testLocalShardChargeIsTakenOver() {
+        PeakRecordingCircuitBreaker breaker = new PeakRecordingCircuitBreaker(FetchSearchPhaseTests.requestBreaker("1gb"));
+        SingleLocalShardSearch search = runSingleLocalShardSearch(breaker, FetchPhaseRuns.AFTER_THE_SHARD_RELEASES, () -> {});
+        assertThat(search.failures(), empty());
+        assertThat(
+            "the coordinator holds the hits once the shard releases",
+            search.chargeAfterTheShardReleased(),
+            equalTo(search.hitBytes())
+        );
+        assertChargedOnce(breaker, search);
+    }
+
+    /**
+     * The forked fetch phase can reserve the hits of a single local shard before the shard gives its charge back. The hits are still
+     * charged once, not by both the shard and the coordinator.
+     */
+    public void testFetchPhaseBeforeShardReleaseChargesOnce() {
+        PeakRecordingCircuitBreaker breaker = new PeakRecordingCircuitBreaker(FetchSearchPhaseTests.requestBreaker("1gb"));
+        SingleLocalShardSearch search = runSingleLocalShardSearch(breaker, FetchPhaseRuns.BEFORE_THE_SHARD_RELEASES, () -> {});
+        assertThat(search.failures(), empty());
+        assertThat(
+            "the response is already released, so the shard has nothing left to give back",
+            search.chargeAfterTheShardReleased(),
+            equalTo(0L)
+        );
+        assertChargedOnce(breaker, search);
+    }
+
+    /**
+     * Hits of a single local shard that the coordinating node can't hold fail the search once, rather than failing the shard, which
+     * would retry it or drop its hits.
+     */
+    public void testTakeOverTripFailsSearch() {
+        CircuitBreaker breaker = FetchSearchPhaseTests.requestBreaker("1mb");
+        AtomicLong filler = new AtomicLong();
+        SingleLocalShardSearch search = runSingleLocalShardSearch(breaker, FetchPhaseRuns.AFTER_THE_SHARD_RELEASES, () -> {
+            // Leaves room for the shard's charge, but not for the rest of the hit.
+            filler.set(breaker.getLimit() - breaker.getUsed() - SearchHitRamUsageEstimator.BASE_BYTES + 1);
+            breaker.addWithoutBreaking(filler.get());
+        });
+        assertThat(search.failures(), hasSize(1));
+        assertThat(search.failures().getFirst(), instanceOf(SearchPhaseExecutionException.class));
+        SearchPhaseExecutionException e = (SearchPhaseExecutionException) search.failures().getFirst();
+        assertThat(e.getPhaseName(), equalTo("query"));
+        assertThat(e.getCause(), instanceOf(CircuitBreakingException.class));
+        assertThat(e.getCause().getMessage(), containsString("fetch[coordinator]"));
+        assertThat(e.shardFailures(), empty());
+        assertThat(breaker.getTrippedCount(), equalTo(1L));
+        assertThat(search.freedContexts(), contains(new ShardSearchContextId("N/A", 1)));
+        // The shard gave its charge back, and the fetch phase never ran.
+        assertThat(breaker.getUsed(), equalTo(filler.get()));
+    }
+
+    /**
+     * A search that fails after the coordinator took over the charge of a single local shard, and before the fetch phase reserves the
+     * hits, gives the charge back with the results.
+     */
+    public void testTakenOverChargeIsReleasedWhenSearchFails() {
+        CircuitBreaker breaker = FetchSearchPhaseTests.requestBreaker("1gb");
+        SingleLocalShardSearch search = runSingleLocalShardSearch(breaker, FetchPhaseRuns.NEVER, () -> {});
+        assertThat(search.failures(), hasSize(1));
+        assertThat(search.failures().getFirst(), instanceOf(SearchPhaseExecutionException.class));
+        SearchPhaseExecutionException e = (SearchPhaseExecutionException) search.failures().getFirst();
+        assertThat(e.getPhaseName(), equalTo("fetch"));
+        assertThat(e.getCause().getMessage(), equalTo("simulated"));
+        assertThat(search.hitBytes(), greaterThan(0L));
+        assertThat(
+            "the coordinator holds the hits once the shard releases",
+            search.chargeAfterTheShardReleased(),
+            equalTo(search.hitBytes())
+        );
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private static void assertChargedOnce(PeakRecordingCircuitBreaker breaker, SingleLocalShardSearch search) {
+        assertThat(search.hitBytes(), greaterThan(0L));
+        assertThat(search.chargeBeforeTheResponse(), equalTo(search.hitBytes()));
+        assertThat(search.chargeWhileResponding(), equalTo(search.hitBytes()));
+        assertThat("the peak is one charge of the hits", breaker.peak(), equalTo(search.hitBytes()));
+        // Released with the response.
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private record SingleLocalShardSearch(
+        long hitBytes,
+        long chargeAfterTheShardReleased,
+        long chargeBeforeTheResponse,
+        long chargeWhileResponding,
+        List<Exception> failures,
+        List<ShardSearchContextId> freedContexts
+    ) {}
+
+    /**
+     * Whether the forked fetch phase runs before or after the shard gives its charge back, or not at all.
+     */
+    private enum FetchPhaseRuns {
+        AFTER_THE_SHARD_RELEASES,
+        BEFORE_THE_SHARD_RELEASES,
+        // The search fails instead, after the shard releases.
+        NEVER
+    }
+
+    /**
+     * Searches one shard on this node, which answers with its query and fetch results through the local transport and releases its
+     * charge for the hits once the response handler returns.
+     *
+     * @param breaker the coordinating node's breaker, which the shard's query breaker counts on too
+     * @param fetchPhaseRuns whether the forked fetch phase runs before or after the shard releases its charge, or not at all
+     * @param beforeResponse runs once the shard has charged the hits, before it responds
+     */
+    private SingleLocalShardSearch runSingleLocalShardSearch(
+        CircuitBreaker breaker,
+        FetchPhaseRuns fetchPhaseRuns,
+        Runnable beforeResponse
+    ) {
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, breaker);
+        DiscoveryNode node = DiscoveryNodeUtils.create("node1");
+        Map<String, Transport.Connection> lookup = Map.of("node1", new SearchAsyncActionTests.MockConnection(node));
+        AtomicLong hitBytes = new AtomicLong(-1L);
+        AtomicLong chargeAfterTheShardReleased = new AtomicLong(-1L);
+        // The fetch phase forks onto the coordination pool, which runs it on another thread, before or after the shard releases.
+        List<Runnable> forked = new ArrayList<>();
+        List<ShardSearchContextId> freedContexts = new ArrayList<>();
+        // Only getLocalNode is used, as the sends are overridden below; a real TransportService needs a transport and thread pool
+        var transportService = mockTransportService();
+        when(transportService.getLocalNode()).thenReturn(node);
+        SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
+            @Override
+            public void sendExecuteQuery(
+                Transport.Connection connection,
+                ShardSearchRequest request,
+                SearchTask task,
+                ShardResponseReservation reservation,
+                ActionListener<SearchPhaseResult> listener,
+                LongConsumer bytesConsumer,
+                LongConsumer requestBytesConsumer
+            ) {
+                SearchShardTarget target = new SearchShardTarget("node1", request.shardId(), null);
+                QuerySearchResult queryResult = new QuerySearchResult(new ShardSearchContextId("N/A", 1), target, null);
+                queryResult.topDocs(
+                    new TopDocsAndMaxScore(
+                        new TopDocs(new TotalHits(1, TotalHits.Relation.EQUAL_TO), new ScoreDoc[] { new ScoreDoc(42, 1.0F) }),
+                        1.0F
+                    ),
+                    new DocValueFormat[0]
+                );
+                queryResult.size(1);
+                FetchSearchResult fetchResult = new FetchSearchResult();
+                fetchResult.setSearchShardTarget(target);
+                SearchHit hit = new SearchHit(42).sourceRef(new BytesArray(randomAlphaOfLength(between(1, 4096))));
+                hitBytes.set(hit.ramBytesUsed());
+                fetchResult.shardResult(new SearchHits(new SearchHit[] { hit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0F), null);
+                QueryFetchSearchResult result = QueryFetchSearchResult.of(queryResult, fetchResult);
+                try (QueryScheduler.QueryPart part = scheduler.part(new TaskId("node1", task.getId()), task.getId())) {
+                    FetchSearchPhaseResultsTests.chargeLikeALocalShard(fetchResult, part.breaker());
+                    beforeResponse.run();
+                    listener.onResponse(result);
+                    if (fetchPhaseRuns == FetchPhaseRuns.BEFORE_THE_SHARD_RELEASES) {
+                        forked.removeFirst().run();
+                    }
+                    // Like SearchService, release only after the local transport has handed the response over.
+                    fetchResult.releaseCircuitBreakerBytes();
+                    chargeAfterTheShardReleased.set(breaker.getUsed());
+                } finally {
+                    result.decRef();
+                    queryResult.decRef();
+                    fetchResult.decRef();
+                }
+            }
+
+            @Override
+            public void sendFreeContext(
+                Transport.Connection connection,
+                ShardSearchContextId contextId,
+                ActionListener<SearchFreeContextResponse> listener
+            ) {
+                freedContexts.add(contextId);
+            }
+        };
+        List<SearchShardIterator> shardsIter = SearchAsyncActionTests.getShardsIter(
+            "idx",
+            new OriginalIndices(new String[] { "idx" }, SearchRequest.DEFAULT_INDICES_OPTIONS),
+            1,
+            false,
+            node,
+            null
+        );
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(false);
+        searchRequest.source(new SearchSourceBuilder().size(1));
+        SearchTask task = new SearchTask(0, "n/a", "n/a", () -> "test", null, Collections.emptyMap());
+        AtomicLong chargeBeforeTheResponse = new AtomicLong(-1L);
+        AtomicLong chargeWhileResponding = new AtomicLong(-1L);
+        List<Exception> failures = new ArrayList<>();
+        try (
+            QueryPhaseResultConsumer resultConsumer = new QueryPhaseResultConsumer(
+                searchRequest,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                new SearchPhaseController((t, r) -> InternalAggregationTestCase.emptyReduceContextBuilder()),
+                task::isCancelled,
+                task.getProgressListener(),
+                shardsIter.size(),
+                exc -> {}
+            )
+        ) {
+            SearchQueryThenFetchAsyncAction action = new SearchQueryThenFetchAsyncAction(
+                logger,
+                null,
+                searchTransportService,
+                new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofBytes(Long.MAX_VALUE)),
+                (clusterAlias, nodeId) -> lookup.get(nodeId),
+                Collections.singletonMap("_na_", AliasFilter.EMPTY),
+                Collections.emptyMap(),
+                forked::add,
+                resultConsumer,
+                breaker,
+                searchRequest,
+                ActionListener.wrap(response -> chargeWhileResponding.set(breaker.getUsed()), failures::add),
+                shardsIter,
+                Collections.emptyMap(),
+                new TransportSearchAction.SearchTimeProvider(0, System.nanoTime(), System::nanoTime),
+                new ClusterState.Builder(new ClusterName("test")).build(),
+                task,
+                SearchResponse.Clusters.EMPTY,
+                null,
+                false,
+                false,
+                new SearchResponseMetrics(TelemetryProvider.NOOP.getMeterRegistry()),
+                Map.of()
+            ) {
+                @Override
+                protected SearchPhase getNextPhase() {
+                    if (fetchPhaseRuns == FetchPhaseRuns.NEVER) {
+                        return new SearchPhase("fetch") {
+                            @Override
+                            protected void run() {
+                                onPhaseFailure("fetch", "simulated", new ElasticsearchException("simulated"));
+                            }
+                        };
+                    }
+                    return new FetchSearchPhase(results, null, this, null) {
+                        @Override
+                        protected SearchPhase nextPhase(
+                            SearchResponseSections searchResponseSections,
+                            AtomicArray<SearchPhaseResult> queryPhaseResults
+                        ) {
+                            chargeBeforeTheResponse.set(breaker.getUsed());
+                            return new SearchPhase("test") {
+                                @Override
+                                protected void run() {
+                                    sendSearchResponse(searchResponseSections, queryPhaseResults);
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+            action.start();
+            while (forked.isEmpty() == false) {
+                forked.removeFirst().run();
+            }
+        }
+        return new SingleLocalShardSearch(
+            hitBytes.get(),
+            chargeAfterTheShardReleased.get(),
+            chargeBeforeTheResponse.get(),
+            chargeWhileResponding.get(),
+            failures,
+            freedContexts
+        );
+    }
+
+    /**
      * A shard response that trips the breaker while it arrives fails the search once, without retrying shards or finishing the phase.
      */
     public void testPerShardResponseTripFailsSearch() throws Exception {
@@ -324,7 +624,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
         Map<Integer, Runnable> responses = new ConcurrentHashMap<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(primaryNode);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -467,16 +767,17 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
 
         Map<String, TransportResponseHandler<?>> batches = new ConcurrentHashMap<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(coordinator);
         doAnswer(invocation -> {
             Transport.Connection connection = invocation.getArgument(0);
-            batches.put(connection.getNode().getId(), invocation.getArgument(4));
+            batches.put(connection.getNode().getId(), invocation.getArgument(5));
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -551,7 +852,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         Map<Integer, Runnable> responses = new ConcurrentHashMap<>();
         List<ShardSearchContextId> freedContexts = Collections.synchronizedList(new ArrayList<>());
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -660,7 +961,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
 
         Map<Integer, Runnable> responses = new ConcurrentHashMap<>();
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -732,7 +1033,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         List<Integer> sentShards = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<Runnable> tripFirst = new AtomicReference<>();
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -795,20 +1096,21 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
 
         List<String> sentNodes = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(coordinator);
         doAnswer(invocation -> {
             Transport.Connection connection = invocation.getArgument(0);
             sentNodes.add(connection.getNode().getId());
             // The first node answers while the coordinator is still sending, and trips
             if (sentNodes.size() == 1) {
-                trip.set(ShardResponseReservationTests.tripWhileArriving((TransportResponseHandler<?>) invocation.getArgument(4)));
+                trip.set(ShardResponseReservationTests.tripWhileArriving((TransportResponseHandler<?>) invocation.getArgument(5)));
             }
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -862,7 +1164,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
         // Unused, as sendExecuteQuery is overridden below, but SearchTransportService needs one; a real one needs a
         // transport and thread pool
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
             public void sendExecuteQuery(
@@ -942,16 +1244,17 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         AtomicReference<CircuitBreakingException> trip = new AtomicReference<>();
         // Only getLocalNode and sendChildRequest are used, to capture each batch's handler; a real TransportService needs a transport
         // and thread pool
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
             failuresWhenSent.add(failures.size());
-            sentBatches.add(invocation.getArgument(4));
+            sentBatches.add(invocation.getArgument(5));
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -1019,15 +1322,16 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
 
         AtomicReference<TransportResponseHandler<?>> batch = new AtomicReference<>();
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
         doAnswer(invocation -> {
-            batch.set(invocation.getArgument(4));
+            batch.set(invocation.getArgument(5));
             return null;
         }).when(transportService)
             .sendChildRequest(
                 any(Transport.Connection.class),
                 eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
                 any(),
                 any(),
                 any()
@@ -1051,6 +1355,153 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             assertThat(batch.get().reserveResponseBytes(1000), sameInstance(TransportResponseHandler.NO_RESERVATION));
             assertThat(failures, empty());
         }
+    }
+
+    /**
+     * A request through a gateway node has no reservation, see {@link SearchTransportService#unlessProxied}, so a trip on this node while
+     * the request is written reaches the search as a failure of its shards. It still fails the search as a whole with a 429, rather than
+     * as failed shards of a search that allows partial results.
+     */
+    public void testTripWhileWritingRequestThroughGatewayFailsSearch() {
+        Transport.Connection gateway = new SearchAsyncActionTests.MockConnection(DiscoveryNodeUtils.create("gateway"));
+        Map<String, Transport.Connection> lookup = Map.of(
+            "node1",
+            TestProxyConnections.newProxyConnection(gateway, DiscoveryNodeUtils.create("node1"))
+        );
+        // Two shards, so that the node gets a batch, and so that a single failed shard would leave the search waiting for the other one
+        OriginalIndices originalIndices = new OriginalIndices(new String[] { "idx" }, SearchRequest.DEFAULT_INDICES_OPTIONS);
+        List<SearchShardIterator> shardsIter = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            shardsIter.add(
+                new SearchShardIterator(
+                    null,
+                    new ShardId("idx", "_na_", i),
+                    List.of("node1"),
+                    originalIndices,
+                    null,
+                    null,
+                    false,
+                    false,
+                    SplitShardCountSummary.UNSET
+                )
+            );
+        }
+
+        // A batch and a request per shard both go through the gateway without a reservation
+        boolean batched = randomBoolean();
+        String action = batched ? SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME : SearchTransportService.QUERY_ACTION_NAME;
+        List<TransportResponseHandler<?>> sent = Collections.synchronizedList(new ArrayList<>());
+        var transportService = mockTransportService();
+        when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
+        doAnswer(invocation -> {
+            sent.add(invocation.getArgument(5));
+            return null;
+        }).when(transportService).sendChildRequest(any(Transport.Connection.class), eq(action), any(), any(), any(), any());
+        SearchTransportService searchTransportService = new SearchTransportService(transportService, null, (connection, l) -> l);
+
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
+        try (QueryPhaseResultConsumer resultConsumer = newResultConsumer(shardsIter.size())) {
+            newSearchThatMustNotFinish(
+                searchTransportService,
+                lookup,
+                shardsIter,
+                resultConsumer,
+                batched,
+                SearchRequest.DEFAULT_MAX_CONCURRENT_SHARD_REQUESTS,
+                failures
+            ).start();
+            assertThat("one batch, or one request per shard", sent, hasSize(batched ? 1 : 2));
+
+            CircuitBreakingException trip = new CircuitBreakingException("no room for the request", CircuitBreaker.Durability.TRANSIENT);
+            sent.getFirst().handleException(new SendRequestTransportException(lookup.get("node1").getNode(), action, trip));
+
+            assertThat(failures, hasSize(1));
+            SearchPhaseExecutionException e = (SearchPhaseExecutionException) failures.getFirst();
+            assertThat(e.getCause(), sameInstance(trip));
+            assertThat("the search fails as a whole rather than as failed shards", e.shardFailures(), empty());
+            assertThat(e.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        }
+    }
+
+    /**
+     * The batch that sends the query of a search to a node holds a copy of the values that its lookups resolved, as a request per shard
+     * does, see {@link SearchTransportServiceTests#testQueryRequestsAreChargedWhileSentOnlyForSearchesThatResolvedLookups}. A search
+     * that resolved lookup values charges the batch to the request breaker until it is written, and any other search charges nothing
+     * for it.
+     */
+    public void testBatchedQueryRequestsAreChargedWhileSentOnlyForSearchesThatResolvedLookups() {
+        CircuitBreaker requestBreaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+
+        SearchTask withoutLookups = new SearchTask(0, "n/a", "n/a", () -> "test", null, Map.of());
+        assertThat(optionsOfBatch(withoutLookups, requestBreaker), sameInstance(TransportRequestOptions.EMPTY));
+
+        SearchTask withLookups = new SearchTask(0, "n/a", "n/a", () -> "test", null, Map.of());
+        withLookups.setChargeQueryRequestsWhileSent();
+        assertThat(optionsOfBatch(withLookups, requestBreaker).circuitBreaker(), sameInstance(requestBreaker));
+    }
+
+    /**
+     * Starts the search of {@code task} on two shards of one node, so that the node gets a batch, and returns the options that the batch
+     * is sent with. {@code requestBreaker} is the request breaker of the search service.
+     */
+    private TransportRequestOptions optionsOfBatch(SearchTask task, CircuitBreaker requestBreaker) {
+        Map<String, Transport.Connection> lookup = Map.of(
+            "node1",
+            new SearchAsyncActionTests.MockConnection(DiscoveryNodeUtils.create("node1"))
+        );
+        OriginalIndices originalIndices = new OriginalIndices(new String[] { "idx" }, SearchRequest.DEFAULT_INDICES_OPTIONS);
+        List<SearchShardIterator> shardsIter = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            shardsIter.add(
+                new SearchShardIterator(
+                    null,
+                    new ShardId("idx", "_na_", i),
+                    List.of("node1"),
+                    originalIndices,
+                    null,
+                    null,
+                    false,
+                    false,
+                    SplitShardCountSummary.UNSET
+                )
+            );
+        }
+
+        AtomicReference<TransportRequestOptions> options = new AtomicReference<>();
+        var transportService = mockTransportService();
+        when(transportService.getLocalNode()).thenReturn(DiscoveryNodeUtils.create("coordinator"));
+        doAnswer(invocation -> {
+            options.set(invocation.getArgument(4));
+            return null;
+        }).when(transportService)
+            .sendChildRequest(
+                any(Transport.Connection.class),
+                eq(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME),
+                any(),
+                any(),
+                any(),
+                any()
+            );
+        SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null);
+        // Only asked for its request breaker, to build the options that charge a request
+        SearchService searchService = mock(SearchService.class);
+        when(searchService.getCircuitBreaker()).thenReturn(requestBreaker);
+        searchTransportService.setSearchService(searchService);
+
+        try (QueryPhaseResultConsumer resultConsumer = newResultConsumer(shardsIter.size())) {
+            newSearchThatMustNotFinish(
+                searchTransportService,
+                lookup,
+                shardsIter,
+                resultConsumer,
+                true,
+                SearchRequest.DEFAULT_MAX_CONCURRENT_SHARD_REQUESTS,
+                new ArrayList<>(),
+                task
+            ).start();
+        }
+        assertNotNull("the node gets a batch", options.get());
+        return options.get();
     }
 
     private static QueryPhaseResultConsumer newResultConsumer(int numShards) {
@@ -1079,6 +1530,32 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         int maxConcurrentShardRequests,
         List<Exception> failures
     ) {
+        return newSearchThatMustNotFinish(
+            searchTransportService,
+            lookup,
+            shardsIter,
+            resultConsumer,
+            batched,
+            maxConcurrentShardRequests,
+            failures,
+            new SearchTask(0, "n/a", "n/a", () -> "test", null, Collections.emptyMap())
+        );
+    }
+
+    /**
+     * Same as {@link #newSearchThatMustNotFinish(SearchTransportService, Map, List, QueryPhaseResultConsumer, boolean, int, List)}, for
+     * a search that runs under {@code task}.
+     */
+    private SearchQueryThenFetchAsyncAction newSearchThatMustNotFinish(
+        SearchTransportService searchTransportService,
+        Map<String, Transport.Connection> lookup,
+        List<SearchShardIterator> shardsIter,
+        QueryPhaseResultConsumer resultConsumer,
+        boolean batched,
+        int maxConcurrentShardRequests,
+        List<Exception> failures,
+        SearchTask task
+    ) {
         SearchRequest request = new SearchRequest().allowPartialSearchResults(true);
         request.setMaxConcurrentShardRequests(maxConcurrentShardRequests);
         return new SearchQueryThenFetchAsyncAction(
@@ -1098,7 +1575,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             Collections.emptyMap(),
             new TransportSearchAction.SearchTimeProvider(0, System.nanoTime(), System::nanoTime),
             new ClusterState.Builder(new ClusterName("test")).build(),
-            new SearchTask(0, "n/a", "n/a", () -> "test", null, Collections.emptyMap()),
+            task,
             SearchResponse.Clusters.EMPTY,
             null,
             batched,
@@ -1184,7 +1661,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         // Collect birth refs to release after latch.await(), mirroring InboundHandler's
         // response.decRef() that runs after handleResponse returns.
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
-        var transportService = mock(TransportService.class);
+        var transportService = mockTransportService();
         when(transportService.getLocalNode()).thenReturn(primaryNode);
         SearchTransportService searchTransportService = new SearchTransportService(transportService, null, null) {
             @Override
@@ -1324,6 +1801,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             false,
             (shardIds, weight) -> (nanos, cpuNanos, finishNanos) -> {},
             new SearchSourceBuilder().size(1).sort(SortBuilders.fieldSort("timestamp")),
+            SearchRequest.DEFAULT_BATCHED_REDUCE_SIZE,
             result -> {
                 openedContexts.add(result.getContextId());
                 result.topDocs(
@@ -1339,6 +1817,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
                 );
                 result.from(0);
                 result.size(1);
+                return result;
             },
             freedContexts::add
         );
@@ -1459,6 +1938,119 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
     }
 
+    /**
+     * The node response reports the load of merging its shard results.
+     */
+    public void testBatchedNodeResponseReportsTheMergeLoad() throws Exception {
+        AtomicLong merged = new AtomicLong();
+        RecordingChannel channel = runBatchedNodeQuery(
+            TransportVersion.current(),
+            newLimitedBreakerService(ByteSizeValue.ofMb(10)),
+            between(2, 5),
+            false,
+            (shardIds, weight) -> (nanos, cpuNanos, finishNanos) -> merged.addAndGet(nanos)
+        );
+        assertNull(channel.failure);
+        long reported = reportedLoad(channel);
+        assertThat(reported, greaterThan(0L));
+        assertThat(reported, lessThanOrEqualTo(merged.get()));
+    }
+
+    /**
+     * When the last shard result starts a partial merge, the merge task completes the shards and builds the response. The
+     * response reports the merge that task did before.
+     */
+    public void testBatchedNodeResponseReportsThePartialMergeThatCompletesIt() throws Exception {
+        long mergeNanos = TimeUnit.MILLISECONDS.toNanos(10);
+        CircuitBreaker breaker = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                // charged by a partial merge only, as the request has no aggregations
+                if ("<reduce_aggs>".equals(label)) {
+                    spin(mergeNanos);
+                }
+            }
+        };
+        CircuitBreakerService breakerService = new NoneCircuitBreakerService() {
+            @Override
+            public CircuitBreaker getBreaker(String name) {
+                return breaker;
+            }
+        };
+        // with three shards merged two at a time, only the last result starts a partial merge
+        RecordingChannel channel = runBatchedNodeQuery(
+            TransportVersion.current(),
+            breakerService,
+            3,
+            false,
+            (shardIds, weight) -> (nanos, cpuNanos, finishNanos) -> {},
+            new SearchSourceBuilder().size(1),
+            2,
+            SearchQueryThenFetchAsyncActionTests::noHits,
+            contextId -> {}
+        );
+        assertNull(channel.failure);
+        assertThat(reportedLoad(channel), greaterThanOrEqualTo(mergeNanos));
+    }
+
+    /**
+     * The load of merging the shard results is not reported with a null result, which is written without its metrics.
+     */
+    public void testBatchedNodeResponseReportsTheMergeLoadWithANullResult() throws Exception {
+        RecordingChannel channel = runBatchedNodeQuery(
+            TransportVersion.current(),
+            newLimitedBreakerService(ByteSizeValue.ofMb(10)),
+            between(2, 5),
+            false,
+            (shardIds, weight) -> (nanos, cpuNanos, finishNanos) -> {},
+            new SearchSourceBuilder().size(0),
+            SearchRequest.DEFAULT_BATCHED_REDUCE_SIZE,
+            result -> {
+                if (result.getSearchShardTarget().getShardId().id() == 0) {
+                    result.decRef();
+                    return QuerySearchResult.nullInstance();
+                }
+                return noHits(result);
+            },
+            contextId -> {}
+        );
+        assertNull(channel.failure);
+        assertThat(reportedLoad(channel), greaterThan(0L));
+    }
+
+    /**
+     * The search load the shard results of a node response report, which releases the response.
+     */
+    private static long reportedLoad(RecordingChannel channel) throws IOException {
+        long reported = 0;
+        var registry = new NamedWriteableRegistry(
+            List.of(
+                new NamedWriteableRegistry.Entry(DirectoryMetrics.PluggableMetrics.class, SearchLoadMetrics.NAME, SearchLoadMetrics::new),
+                new NamedWriteableRegistry.Entry(
+                    DirectoryMetrics.PluggableMetrics.class,
+                    SearchMemoryMetrics.NAME,
+                    SearchMemoryMetrics::new
+                )
+            )
+        );
+        try (StreamInput in = new NamedWriteableAwareStreamInput(((BytesTransportResponse) channel.response).streamInput(), registry)) {
+            var response = new SearchQueryThenFetchAsyncAction.NodeQueryResponse(in);
+            try {
+                for (Object result : response.getResults()) {
+                    if (result instanceof QuerySearchResult q
+                        && q.getDirectoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics m) {
+                        reported += m.loadNanos();
+                    }
+                }
+            } finally {
+                response.decRef();
+            }
+        } finally {
+            channel.response.decRef();
+        }
+        return reported;
+    }
+
     private RecordingChannel runBatchedNodeQuery(
         TransportVersion channelVersion,
         CircuitBreakerService breakerService,
@@ -1495,20 +2087,8 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             failWrites,
             searchLoad,
             new SearchSourceBuilder().size(0),
-            result -> {
-                result.topDocs(
-                    new TopDocsAndMaxScore(
-                        new TopDocs(
-                            new TotalHits(result.getSearchShardTarget().getShardId().id(), TotalHits.Relation.EQUAL_TO),
-                            new ScoreDoc[0]
-                        ),
-                        Float.NaN
-                    ),
-                    new DocValueFormat[0]
-                );
-                result.from(0);
-                result.size(0);
-            },
+            SearchRequest.DEFAULT_BATCHED_REDUCE_SIZE,
+            SearchQueryThenFetchAsyncActionTests::noHits,
             contextId -> {}
         );
     }
@@ -1520,7 +2100,8 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
      * @param failWrites whether the response stream throws on its first write
      * @param searchLoad builds the target the node charges merging the results of its shards to, from the shards and their weights
      * @param source the search source of the request
-     * @param shardResult fills in the query result each shard returns
+     * @param batchedReduceSize how many shard results the node merges at once
+     * @param shardResult fills in the query result of a shard and returns the result it sends
      * @param onFreeContext called with the id of each reader context the node asks to free
      */
     private RecordingChannel runBatchedNodeQuery(
@@ -1530,7 +2111,8 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         boolean failWrites,
         BiFunction<List<ShardId>, ToLongFunction<ShardId>, TaskLoadAttribution.Target> searchLoad,
         SearchSourceBuilder source,
-        Consumer<QuerySearchResult> shardResult,
+        int batchedReduceSize,
+        UnaryOperator<QuerySearchResult> shardResult,
         Consumer<ShardSearchContextId> onFreeContext
     ) throws Exception {
         TestThreadPool threadPool = new TestThreadPool(getTestName());
@@ -1565,12 +2147,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
                 };
             }
         };
-        ClusterService clusterService = new ClusterService(
-            Settings.EMPTY,
-            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
-            threadPool,
-            null
-        );
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
         SearchService searchService = new SearchService(
             clusterService,
@@ -1590,13 +2167,18 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             }
 
             @Override
-            public void executeQueryPhase(ShardSearchRequest req, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
+            public void executeQueryPhase(
+                ShardSearchRequest req,
+                CancellableTask task,
+                ActionListener<SearchPhaseResult> listener,
+                Consumer<SearchLoadMetrics> failedLoad
+            ) {
                 QuerySearchResult result = new QuerySearchResult(
                     new ShardSearchContextId(UUIDs.randomBase64UUID(), 1),
                     new SearchShardTarget(transport.getLocalNode().getId(), req.shardId(), null),
                     null
                 );
-                shardResult.accept(result);
+                result = shardResult.apply(result);
                 resultsToRelease.add(result);
                 listener.onResponse(result);
             }
@@ -1619,6 +2201,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
 
             SearchRequest searchRequest = new SearchRequest();
             searchRequest.source(source);
+            searchRequest.setBatchedReduceSize(batchedReduceSize);
             // The coordinator always sets it before sending. Unset, building each shard request fails.
             searchRequest.allowPartialSearchResults(true);
             var nodeQueryRequest = new SearchQueryThenFetchAsyncAction.NodeQueryRequest(searchRequest, shards, 0L, null);
@@ -1651,6 +2234,22 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         } finally {
             IOUtils.closeWhileHandlingException(searchService, clusterService, transport, threadPool);
         }
+    }
+
+    /**
+     * Fills in a shard result with no hits, matching as many docs as its shard number.
+     */
+    private static QuerySearchResult noHits(QuerySearchResult result) {
+        result.topDocs(
+            new TopDocsAndMaxScore(
+                new TopDocs(new TotalHits(result.getSearchShardTarget().getShardId().id(), TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]),
+                Float.NaN
+            ),
+            new DocValueFormat[0]
+        );
+        result.from(0);
+        result.size(0);
+        return result;
     }
 
     /**
@@ -1713,12 +2312,7 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             Collections.emptySet(),
             nodeId
         );
-        ClusterService clusterService = new ClusterService(
-            Settings.EMPTY,
-            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
-            threadPool,
-            null
-        );
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
         List<QuerySearchResult> resultsToRelease = Collections.synchronizedList(new ArrayList<>());
         SearchService searchService = new SearchService(
             clusterService,
@@ -1738,7 +2332,12 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             }
 
             @Override
-            public void executeQueryPhase(ShardSearchRequest req, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
+            public void executeQueryPhase(
+                ShardSearchRequest req,
+                CancellableTask task,
+                ActionListener<SearchPhaseResult> listener,
+                Consumer<SearchLoadMetrics> failedLoad
+            ) {
                 QuerySearchResult result = new QuerySearchResult(
                     new ShardSearchContextId(UUIDs.randomBase64UUID(), 1),
                     new SearchShardTarget(transport.getLocalNode().getId(), req.shardId(), null),
@@ -1832,4 +2431,14 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         }
     }
 
+    /**
+     * A mocked transport service. Its thread pool is mocked too, as the search only reads response headers from its thread context.
+     */
+    private static TransportService mockTransportService() {
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        TransportService transportService = mock(TransportService.class);
+        when(transportService.getThreadPool()).thenReturn(threadPool);
+        return transportService;
+    }
 }

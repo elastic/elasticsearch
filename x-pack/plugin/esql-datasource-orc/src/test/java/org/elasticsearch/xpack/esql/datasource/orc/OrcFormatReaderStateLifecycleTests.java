@@ -70,6 +70,8 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
         Map.entry("withPushedFilter", WitherLifecycle.CREATES_COPY),
+        Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withExpansion", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDynamicThreshold", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredDateFormats", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.CREATES_COPY),
@@ -79,6 +81,7 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withDeclaredProvenanceBinding", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withReadConfig", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withBlockFactory", WitherLifecycle.CREATES_COPY),
         Map.entry("withSchemaSampleShare", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
@@ -169,6 +172,23 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
                             fieldOf(product, field)
                         );
                     }
+                    if (m.getName().equals("withBlockFactory")) {
+                        assertNotSame(
+                            "withBlockFactory must copy onto the distinct factory, not keep the node's",
+                            fieldOf(receiver, "blockFactory"),
+                            fieldOf(product, "blockFactory")
+                        );
+                        assertSame(
+                            "footer byte cache stays the node instance",
+                            fieldOf(receiver, "footerBytes"),
+                            fieldOf(product, "footerBytes")
+                        );
+                        assertSame(
+                            "parsed footer cache stays the node instance",
+                            fieldOf(receiver, "parsedFooters"),
+                            fieldOf(product, "parsedFooters")
+                        );
+                    }
                 }
             }
         }
@@ -207,6 +227,8 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
         return switch (wither) {
             // Non-null OrcPushedExpressions forces the copy branch (null with no existing filter returns this).
             case "withPushedFilter" -> new Object[] { new OrcPushedExpressions(List.of()) };
+            case "withExpansion" -> new Object[] { List.of() };
+            case "withPruningConditions" -> new Object[] { List.of() };
             // null is accepted by withDynamicThreshold and always produces a copy (no identity shortcut).
             case "withDynamicThreshold" -> new Object[] { null };
             case "withDeclaredDateFormats" -> new Object[] { Map.of("x", "yyyy-MM-dd") };
@@ -216,6 +238,8 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
             case "withDeclaredProvenanceBinding" -> new Object[] { false };
             case "withHeaderBindingByProvenance" -> new Object[] { false };
             case "withReadConfig" -> new Object[] { "" };
+            case "withBlockFactory" -> new Object[] {
+                BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };

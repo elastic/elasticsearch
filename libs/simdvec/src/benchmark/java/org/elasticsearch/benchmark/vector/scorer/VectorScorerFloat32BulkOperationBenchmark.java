@@ -130,14 +130,14 @@ public class VectorScorerFloat32BulkOperationBenchmark {
         numVectorsToScore = vectorData.numVectorsToScore;
 
         // Allocate contiguous dataset in native memory
-        dataset = arena.allocate((long) numVectors * dims * Float.BYTES);
+        dataset = arena.allocate((long) numVectors * dims * Float.BYTES, Float.BYTES);
         for (int v = 0; v < numVectors; v++) {
             MemorySegment.copy(vectorData.vectors[v], 0, dataset, ValueLayout.JAVA_FLOAT, (long) v * dims, dims);
         }
         datasetAddress = dataset.address();
 
         // Query vector: use the target ordinal's vector
-        query = arena.allocate((long) dims * Float.BYTES);
+        query = arena.allocate((long) dims * Float.BYTES, Float.BYTES);
         MemorySegment.copy(vectorData.vectors[vectorData.targetOrd], 0, query, ValueLayout.JAVA_FLOAT, 0L, dims);
 
         // Sequential and random ordinals
@@ -145,8 +145,8 @@ public class VectorScorerFloat32BulkOperationBenchmark {
         ordinals = vectorData.ordinals;
 
         // Native scratch buffers for bulk calls
-        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES);
-        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES);
+        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES, Long.BYTES);
+        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES, Float.BYTES);
         scores = new float[bulkSize];
 
         heapDataset = new byte[numVectors * dims * Float.BYTES];

@@ -5,10 +5,10 @@ toc:
       - file: configuration-reference/circuit-breaker-settings.md
       - file: configuration-reference/auding-settings.md
       - file: configuration-reference/enrich-settings.md
-      - file: configuration-reference/esql-settings.md
       - file: configuration-reference/cluster-level-shard-allocation-routing-settings.md
       - file: configuration-reference/miscellaneous-cluster-settings.md
       - file: configuration-reference/cross-cluster-replication-settings.md
+      - file: configuration-reference/esql-settings.md
       - title: "ES|QL Data Federation settings"
         crosslink: elasticsearch://reference/query-languages/esql/esql-data-federation-cluster-settings.md
       - file: configuration-reference/discovery-cluster-formation-settings.md

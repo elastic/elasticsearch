@@ -13,9 +13,10 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
+import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -31,21 +32,22 @@ import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -225,7 +227,7 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         long baseFileOffset
     ) throws IOException {
         return parallelRead(
@@ -245,6 +247,7 @@ public final class ParallelParsingCoordinator {
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             // No stripe addressing on this convenience path (stripeSize == -1), so file-final is moot;
             // conservatively false preserves the prior never-file-final-for-macro-splits behavior.
             false
@@ -265,7 +268,7 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         int maxConcurrentOpenSegments
     ) throws IOException {
         return parallelRead(
@@ -312,7 +315,7 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         int maxConcurrentOpenSegments,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink
     ) throws IOException {
@@ -333,6 +336,7 @@ public final class ParallelParsingCoordinator {
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             // No stripe addressing on this convenience path (stripeSize == -1), so file-final is moot.
             false
         );
@@ -353,13 +357,14 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         long baseFileOffset,
         int maxConcurrentOpenSegments,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         int maxRecordBytes,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         boolean splitIsFileFinal
     ) throws IOException {
         return parallelRead(
@@ -379,6 +384,7 @@ public final class ParallelParsingCoordinator {
             maxRecordBytes,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             splitIsFileFinal,
             ExternalSourceMetrics.NOOP
         );
@@ -399,13 +405,14 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         long baseFileOffset,
         int maxConcurrentOpenSegments,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         int maxRecordBytes,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         boolean splitIsFileFinal,
         ExternalSourceMetrics metrics
     ) throws IOException {
@@ -426,6 +433,7 @@ public final class ParallelParsingCoordinator {
             maxRecordBytes,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             splitIsFileFinal,
             metrics,
             null,
@@ -457,13 +465,14 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         long baseFileOffset,
         int maxConcurrentOpenSegments,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         int maxRecordBytes,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         boolean splitIsFileFinal,
         ExternalSourceMetrics metrics,
         @Nullable Consumer<String> warningSink,
@@ -488,6 +497,7 @@ public final class ParallelParsingCoordinator {
             maxRecordBytes,
             statsStripeSize,
             statsColumnScope,
+            statsMaxExtremumBytes,
             splitIsFileFinal,
             metrics,
             warningSink,
@@ -513,13 +523,14 @@ public final class ParallelParsingCoordinator {
         ErrorPolicy errorPolicy,
         boolean splitStartsAtRecordBoundary,
         boolean splitIncludesFileLeader,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         long baseFileOffset,
         int maxConcurrentOpenSegments,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         int maxRecordBytes,
         long statsStripeSize,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
         boolean splitIsFileFinal,
         ExternalSourceMetrics metrics,
         @Nullable Consumer<String> warningSink,
@@ -527,6 +538,64 @@ public final class ParallelParsingCoordinator {
         @Nullable FormatReadCounters formatCounters,
         @Nullable BooleanSupplier stop,
         @Nullable List<String> fileHeaderColumns
+    ) throws IOException {
+        return parallelRead(
+            reader,
+            storageObject,
+            projectedColumns,
+            batchSize,
+            parallelism,
+            executor,
+            errorPolicy,
+            splitStartsAtRecordBoundary,
+            splitIncludesFileLeader,
+            readSchema,
+            baseFileOffset,
+            maxConcurrentOpenSegments,
+            captureSink,
+            maxRecordBytes,
+            statsStripeSize,
+            statsColumnScope,
+            statsMaxExtremumBytes,
+            splitIsFileFinal,
+            metrics,
+            warningSink,
+            readCounters,
+            formatCounters,
+            stop,
+            fileHeaderColumns,
+            AsReadyParallelIterator.DEFAULT_CONSUMER_FALLBACK_WAIT_MS,
+            AsReadyParallelIterator.DEFAULT_PRODUCER_FALLBACK_WAIT_MS
+        );
+    }
+
+    private static CloseableIterator<Page> parallelRead(
+        SegmentableFormatReader reader,
+        StorageObject storageObject,
+        List<String> projectedColumns,
+        int batchSize,
+        int parallelism,
+        Executor executor,
+        ErrorPolicy errorPolicy,
+        boolean splitStartsAtRecordBoundary,
+        boolean splitIncludesFileLeader,
+        List<DatasetField> readSchema,
+        long baseFileOffset,
+        int maxConcurrentOpenSegments,
+        @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
+        int maxRecordBytes,
+        long statsStripeSize,
+        StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
+        boolean splitIsFileFinal,
+        ExternalSourceMetrics metrics,
+        @Nullable Consumer<String> warningSink,
+        ExternalReadCounters readCounters,
+        @Nullable FormatReadCounters formatCounters,
+        @Nullable BooleanSupplier stop,
+        @Nullable List<String> fileHeaderColumns,
+        long consumerFallbackWaitMs,
+        long producerFallbackWaitMs
     ) throws IOException {
         long fileLength = storageObject.length();
         long minSegment = reader.minimumSegmentSize();
@@ -574,6 +643,7 @@ public final class ParallelParsingCoordinator {
                 // macro-split is never file-final — a later split supplies the terminal stripe.
                 .stats(baseFileOffset, statsStripeSize, splitIsFileFinal)
                 .statsColumnScope(statsColumnScope)
+                .statsMaxExtremumBytes(statsMaxExtremumBytes)
                 .informationalWarningSink(warningSink)
                 .readCounters(formatCounters)
                 .build();
@@ -642,13 +712,16 @@ public final class ParallelParsingCoordinator {
                 maxRecordBytes,
                 statsStripeSize,
                 statsColumnScope,
+                statsMaxExtremumBytes,
                 splitIsFileFinal,
                 metrics,
                 warningSink,
                 readCounters,
                 formatCounters,
                 stop,
-                segmentHeaderColumns
+                segmentHeaderColumns,
+                consumerFallbackWaitMs,
+                producerFallbackWaitMs
             );
             // Fully constructed and published before any worker is dispatched — see AsReadyParallelIterator#start.
             iterator.start();
@@ -692,12 +765,57 @@ public final class ParallelParsingCoordinator {
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             false,
             ExternalSourceMetrics.NOOP,
             null,
             ExternalReadCounters.NOOP,
             null,
             stop
+        );
+    }
+
+    /**
+     * Test helper: default policy/schema/stats with explicit per-instance fallback wait timeouts for
+     * {@link AsReadyParallelIterator}'s condition waits so signal-wake tests can set a large fallback.
+     */
+    static CloseableIterator<Page> parallelReadWithFallbackTimeoutsForTesting(
+        SegmentableFormatReader reader,
+        StorageObject storageObject,
+        List<String> projectedColumns,
+        int batchSize,
+        int parallelism,
+        Executor executor,
+        long consumerFallbackWaitMs,
+        long producerFallbackWaitMs
+    ) throws IOException {
+        return parallelRead(
+            reader,
+            storageObject,
+            projectedColumns,
+            batchSize,
+            parallelism,
+            executor,
+            null,
+            false,
+            true,
+            null,
+            0L,
+            parallelism,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            -1L,
+            StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+            false,
+            ExternalSourceMetrics.NOOP,
+            null,
+            ExternalReadCounters.NOOP,
+            null,
+            null,
+            null,
+            consumerFallbackWaitMs,
+            producerFallbackWaitMs
         );
     }
 
@@ -821,6 +939,8 @@ public final class ParallelParsingCoordinator {
     private static final class AsReadyParallelIterator implements CloseableIterator<Page> {
 
         private static final long CLOSE_TIMEOUT_SECONDS = 60;
+        static final long DEFAULT_CONSUMER_FALLBACK_WAIT_MS = 200L;
+        static final long DEFAULT_PRODUCER_FALLBACK_WAIT_MS = 500L;
         /**
          * Per-open-segment page budget. Before this rewrite each open segment had its own 16-deep page queue;
          * the single shared queue keeps the same per-segment depth so the total buffered pages stay roughly
@@ -834,7 +954,7 @@ public final class ParallelParsingCoordinator {
         private final ErrorPolicy errorPolicy;
         private final boolean splitIncludesFileLeader;
         @Nullable
-        private final List<Attribute> readSchema;
+        private final List<DatasetField> readSchema;
         /** The file's header columns, handed to every segment so none reads them from its own bytes. */
         @Nullable
         private final List<String> fileHeaderColumns;
@@ -853,6 +973,15 @@ public final class ParallelParsingCoordinator {
         private final long statsStripeSize;
         /** How much per-stripe statistics each segment harvests (row count only / + projected / + all / nothing). */
         private final StripeColumnScope statsColumnScope;
+        private final int statsMaxExtremumBytes;
+        /**
+         * Where the segments of this read hand their pieces of a stripe, so a stripe several segments observed
+         * is staged once rather than once per segment. {@code null} when there is no sink to stage into or no
+         * stripe grid to address pieces on, and each segment then publishes its own pieces. Shared across
+         * segment worker threads.
+         */
+        @Nullable
+        private final StripeStatsStaging stripeStaging;
         /**
          * Whether this storage object is the file's final split. Only then may the trailing segment mark its
          * last stripe file-final ({@code eof}); a mid-file macro-split's trailing segment ends at the range
@@ -882,19 +1011,22 @@ public final class ParallelParsingCoordinator {
         private final Executor executor;
         private final int maxConcurrentSegments;
         /**
-         * Single bounded queue shared by every segment worker. {@code offer} with a timeout provides
-         * backpressure; the consumer drains in as-ready order. The consumer never blocks indefinitely on
-         * it: {@link #takeNextPage()} polls with a 200ms timeout and re-checks the completion counter on
-         * every wake-up, so termination depends only on that poll, not on any wake-up signal from the
-         * workers.
+         * Single bounded queue shared by every segment worker, guarded by {@link #stateLock}. Producers wait
+         * when full (backpressure); the consumer waits in {@link #takeNextPage()} when empty and is woken
+         * immediately on enqueue, terminal EOF, worker failure, or {@link #close()}.
          */
-        private final BlockingQueue<Page> sharedQueue;
+        private final ReentrantLock stateLock = new ReentrantLock();
+        private final Condition stateChanged = stateLock.newCondition();
+        private final ArrayDeque<Page> pageQueue = new ArrayDeque<>();
+        private final int queueCapacity;
+        private final long consumerFallbackWaitMs;
+        private final long producerFallbackWaitMs;
         private final AtomicReference<Throwable> firstError = new AtomicReference<>();
         /**
          * Live file-level GETs. Key is the inner {@code newStream()} instance (not the unregister
          * filter the reader holds) so provider abort (S3 {@code Abortable}) still matches. Value is
          * always the iterator's file-level {@code storageObject}, never the range view — storing
-         * {@code this} would re-enter {@link RegisteringRangeStorageObject#abortStream}.
+         * {@code this} would re-enter the range wrapper's close.
          */
         private final ConcurrentMap<InputStream, StorageObject> liveStreams = new ConcurrentHashMap<>();
         /** Counts segments still running. Reaches 0 when every worker has finished (success or failure). */
@@ -933,19 +1065,22 @@ public final class ParallelParsingCoordinator {
             int maxConcurrentOpenSegments,
             ErrorPolicy errorPolicy,
             boolean splitIncludesFileLeader,
-            List<Attribute> readSchema,
+            List<DatasetField> readSchema,
             long baseFileOffset,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
             int maxRecordBytes,
             long statsStripeSize,
             StripeColumnScope statsColumnScope,
+            int statsMaxExtremumBytes,
             boolean splitIsFileFinal,
             ExternalSourceMetrics metrics,
             @Nullable Consumer<String> warningSink,
             ExternalReadCounters readCounters,
             @Nullable FormatReadCounters formatCounters,
             @Nullable BooleanSupplier stop,
-            @Nullable List<String> fileHeaderColumns
+            @Nullable List<String> fileHeaderColumns,
+            long consumerFallbackWaitMs,
+            long producerFallbackWaitMs
         ) {
             this.reader = reader;
             this.fileHeaderColumns = fileHeaderColumns;
@@ -960,7 +1095,9 @@ public final class ParallelParsingCoordinator {
             this.captureSink = captureSink;
             this.maxRecordBytes = maxRecordBytes;
             this.statsStripeSize = statsStripeSize;
+            this.stripeStaging = captureSink != null && statsStripeSize > 0 ? new StripeStatsStaging(captureSink) : null;
             this.statsColumnScope = statsColumnScope != null ? statsColumnScope : StripeColumnScope.PROJECTED;
+            this.statsMaxExtremumBytes = statsMaxExtremumBytes;
             this.metrics = metrics == null ? ExternalSourceMetrics.NOOP : metrics;
             this.warningSink = warningSink;
             this.readCounters = readCounters;
@@ -975,7 +1112,9 @@ public final class ParallelParsingCoordinator {
             this.allDone = new CountDownLatch(segments.size());
             // Bound total buffered pages to the open-segment window times the per-segment page budget, so
             // backpressure scales with how many streams may be open rather than with the segment count.
-            this.sharedQueue = new LinkedBlockingQueue<>(Math.max(1, maxConcurrentSegments * PAGES_PER_OPEN_SEGMENT));
+            this.queueCapacity = Math.max(1, maxConcurrentSegments * PAGES_PER_OPEN_SEGMENT);
+            this.consumerFallbackWaitMs = consumerFallbackWaitMs;
+            this.producerFallbackWaitMs = producerFallbackWaitMs;
             // Work is dispatched by start(), not here, so no parser thread can observe a partially
             // constructed instance — the constructor fully publishes before any worker runs.
         }
@@ -1108,6 +1247,8 @@ public final class ParallelParsingCoordinator {
                 .maxRecordBytes(maxRecordBytes)
                 .stats(segmentFileOffset, statsStripeSize, statsFileFinal)
                 .statsColumnScope(statsColumnScope)
+                .statsMaxExtremumBytes(statsMaxExtremumBytes)
+                .statsStripeSink(stripeStaging)
                 .informationalWarningSink(warningSink)
                 .readCounters(formatCounters)
                 .build();
@@ -1146,34 +1287,54 @@ public final class ParallelParsingCoordinator {
          * owned by the consumer, or released here — so the caller never has to release it.
          */
         private void enqueueOrRelease(Page page) throws InterruptedException {
-            while (true) {
-                if (closed || firstError.get() != null) {
-                    page.releaseBlocks();
-                    return;
+            boolean enqueued = false;
+            stateLock.lock();
+            try {
+                while (pageQueue.size() >= queueCapacity && closed == false && firstError.get() == null) {
+                    // Fallback timeout only: notifications on poll/close/error are the normal wake path.
+                    stateChanged.await(producerFallbackWaitMs, TimeUnit.MILLISECONDS);
                 }
-                if (sharedQueue.offer(page, 500, TimeUnit.MILLISECONDS)) {
-                    // Wake any consumer parked on waitForReady(): a page is now available at the queue head.
-                    signalReady();
-                    return;
+                if (closed == false && firstError.get() == null) {
+                    pageQueue.addLast(page);
+                    enqueued = true;
+                    stateChanged.signalAll();
                 }
+            } finally {
+                stateLock.unlock();
+            }
+            if (enqueued) {
+                // Wake any consumer parked on waitForReady(): a page is now available at the queue head.
+                signalReady();
+            } else {
+                page.releaseBlocks();
             }
         }
 
         /**
-         * Marks one segment finished. The consumer does not need an explicit wake-up: {@link #takeNextPage()}
-         * polls the shared queue with a 200ms timeout and re-checks the completion counter on every wake-up,
-         * so it observes the final segment finishing within one poll interval.
+         * Marks one segment finished and immediately wakes a blocked {@link #takeNextPage()} consumer on
+         * terminal EOF or error so it never waits out a poll timeout.
          */
         private void finishSegment() {
+            boolean wakeReady;
+            stateLock.lock();
+            try {
+                int remaining = remainingSegments.decrementAndGet();
+                // Only wake a parked consumer when this completion actually flips isReadyNow() to true: an error
+                // was recorded, or this was the last segment and the queue is now drained (terminal EOF). A
+                // mid-parse segment finishing with pages still to come leaves isReadyNow() false, so signalling
+                // waitForReady() here would spuriously complete the listener and drop drainHotPath into a blocking
+                // hasNext() — exactly the starvation this override removes. Enqueued pages are woken by
+                // enqueueOrRelease's own signalReady(), so no wake-up is lost. Mirrors StreamingParallelIterator's
+                // task-exit gate.
+                wakeReady = firstError.get() != null || (remaining == 0 && pageQueue.isEmpty());
+                if (wakeReady) {
+                    stateChanged.signalAll();
+                }
+            } finally {
+                stateLock.unlock();
+            }
             allDone.countDown();
-            remainingSegments.decrementAndGet();
-            // Only wake a parked consumer when this completion actually flips isReadyNow() to true: an error
-            // was recorded, or this was the last segment and the queue is now drained (terminal EOF). A
-            // mid-parse segment finishing with pages still to come leaves isReadyNow() false, so signalling
-            // here would spuriously complete the listener and drop drainHotPath into a blocking hasNext() —
-            // exactly the starvation this override removes. Enqueued pages are woken by enqueueOrRelease's
-            // own signalReady(), so no wake-up is lost. Mirrors StreamingParallelIterator's task-exit gate.
-            if (firstError.get() != null || (remainingSegments.get() == 0 && sharedQueue.isEmpty())) {
+            if (wakeReady) {
                 signalReady();
             }
         }
@@ -1186,11 +1347,16 @@ public final class ParallelParsingCoordinator {
          * {@link #takeNextPage()} — the consumer should park on {@link #waitForReady()} instead.
          */
         private boolean isReadyNow() {
-            return buffered != null
-                || closed
-                || firstError.get() != null
-                || sharedQueue.peek() != null
-                || (remainingSegments.get() == 0 && sharedQueue.isEmpty());
+            stateLock.lock();
+            try {
+                return buffered != null
+                    || closed
+                    || firstError.get() != null
+                    || pageQueue.isEmpty() == false
+                    || remainingSegments.get() == 0;
+            } finally {
+                stateLock.unlock();
+            }
         }
 
         @Override
@@ -1265,7 +1431,16 @@ public final class ParallelParsingCoordinator {
                 return result;
             }
             checkError();
-            return sharedQueue.poll();
+            stateLock.lock();
+            try {
+                Page page = pageQueue.pollFirst();
+                if (page != null) {
+                    stateChanged.signalAll();
+                }
+                return page;
+            } finally {
+                stateLock.unlock();
+            }
         }
 
         @Override
@@ -1274,36 +1449,42 @@ public final class ParallelParsingCoordinator {
                 return true;
             }
             checkError();
-            return remainingSegments.get() == 0 && sharedQueue.isEmpty() && buffered == null;
+            stateLock.lock();
+            try {
+                return remainingSegments.get() == 0 && pageQueue.isEmpty() && buffered == null;
+            } finally {
+                stateLock.unlock();
+            }
         }
 
         /**
          * Drains the shared queue in as-ready order. Returns the next data page, or {@code null} once every
-         * segment has finished and the queue is empty. Polls with a timeout (rather than blocking forever) so
-         * the loop re-checks the completion counter and any error within one poll interval — termination does
-         * not depend on any wake-up signal from the workers.
+         * segment has finished and the queue is empty or {@link #close()} has been called. Waits on
+         * {@link #stateChanged} so enqueue, terminal EOF, worker failure, and close all wake the consumer
+         * immediately without polling delays or busy spinning, with a 200ms fallback timeout as a safety net only.
          */
         private Page takeNextPage() throws InterruptedException {
-            while (true) {
-                checkError();
-                // EOF-first: once every segment has finished and the queue is drained no page will ever
-                // arrive, so return without burning a residual 200ms poll. This is the same terminal
-                // condition the post-poll branch below checks; hoisting it only removes the final idle wait.
-                // The poll below remains the termination guarantee for the racing case where the last
-                // segment finishes just after this check but before a page we still need to drain. No
-                // checkError() here: the top-of-loop call just ran and nothing yields in between.
-                if (remainingSegments.get() == 0 && sharedQueue.isEmpty()) {
-                    return null;
-                }
-                Page page = sharedQueue.poll(200, TimeUnit.MILLISECONDS);
-                if (page != null) {
-                    return page;
-                }
-                // No page available: if all segments are done and the queue is now empty, we're finished.
-                if (remainingSegments.get() == 0 && sharedQueue.isEmpty()) {
+            stateLock.lock();
+            try {
+                while (true) {
                     checkError();
-                    return null;
+                    if (closed) {
+                        return null;
+                    }
+                    Page page = pageQueue.pollFirst();
+                    if (page != null) {
+                        stateChanged.signalAll();
+                        return page;
+                    }
+                    if (remainingSegments.get() == 0) {
+                        checkError();
+                        return null;
+                    }
+                    // Fallback timeout only: notifications on enqueue/EOF/error/close are the normal wake path.
+                    stateChanged.await(consumerFallbackWaitMs, TimeUnit.MILLISECONDS);
                 }
+            } finally {
+                stateLock.unlock();
             }
         }
 
@@ -1324,17 +1505,33 @@ public final class ParallelParsingCoordinator {
             // An early close (LIMIT, cancellation) leaves a segment cut off mid-parse — a partial row
             // count under that segment's full byte range — which the coverage tiling could otherwise
             // accept as complete and cache as an under-count. So a non-clean scan poisons the file.
-            boolean cleanCompletion = firstError.get() == null
-                && stoppedEarly == false
-                && remainingSegments.get() == 0
-                && sharedQueue.isEmpty()
-                && buffered == null;
-            closed = true;
+            boolean cleanCompletion;
+            stateLock.lock();
+            try {
+                cleanCompletion = firstError.get() == null
+                    && stoppedEarly == false
+                    && remainingSegments.get() == 0
+                    && pageQueue.isEmpty()
+                    && buffered == null;
+                closed = true;
+                stateChanged.signalAll();
+            } finally {
+                stateLock.unlock();
+            }
             // Wake any consumer parked on waitForReady(); isReadyNow() now returns true on closed.
             signalReady();
             // Abort leftover GETs before waiting for workers. Skip on a clean drain — those streams
             // already unregistered from close(). Otherwise LIMIT/cancel sits on allDone.await(60s).
             if (cleanCompletion == false) {
+                try {
+                    storageObject.close();
+                } catch (IOException e) {
+                    logger.warn(
+                        "Failed to close storage object for [{}]",
+                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                        e
+                    );
+                }
                 abortLiveStreams();
             }
             // Release the page parked by a hasNext() with no following next(); drainQueue() only sees the shared
@@ -1352,6 +1549,14 @@ public final class ParallelParsingCoordinator {
                 Thread.currentThread().interrupt();
             }
             drainQueue();
+            // Stage whatever stripes this read left partly covered, for the coordinator's interval cover —
+            // the only place that can tell whether another read completes them. The wait above USUALLY means
+            // every segment has finished, but it can time out and leave one running, so a piece may arrive after
+            // this and never be staged. That costs coverage, not correctness, and only on a path that has
+            // already failed cleanCompletion and poisons the file anyway.
+            if (stripeStaging != null) {
+                stripeStaging.flush();
+            }
             // Coverage tiling at the reconciler establishes completeness for a clean scan; an early/error
             // close can leave a segment with a partial count under a full range, so discard the file's
             // contributions when the scan did not drain cleanly.
@@ -1363,16 +1568,34 @@ public final class ParallelParsingCoordinator {
         }
 
         private void drainQueue() {
-            Page p;
-            while ((p = sharedQueue.poll()) != null) {
+            while (true) {
+                Page p;
+                stateLock.lock();
+                try {
+                    p = pageQueue.pollFirst();
+                    if (p != null) {
+                        stateChanged.signalAll();
+                    }
+                } finally {
+                    stateLock.unlock();
+                }
+                if (p == null) {
+                    return;
+                }
                 p.releaseBlocks();
             }
         }
 
         private void recordError(Throwable e) {
             if (firstError.compareAndSet(null, e)) {
-                abortLiveStreams();
+                stateLock.lock();
+                try {
+                    stateChanged.signalAll();
+                } finally {
+                    stateLock.unlock();
+                }
                 signalReady();
+                abortLiveStreams();
             }
         }
 
@@ -1395,14 +1618,13 @@ public final class ParallelParsingCoordinator {
             try {
                 abortRegistered(in);
             } catch (Exception e) {
-                logger.warn("Failed to abort stream for [{}]", storageObject.path(), e);
+                logger.warn("Failed to abort stream for [{}]", ExternalFailures.redactHttpUrl(storageObject.path().toString()), e);
             }
         }
 
         private void abortRegistered(InputStream inner) throws IOException {
-            StorageObject owner = liveStreams.remove(inner);
-            if (owner != null) {
-                owner.abortStream(inner);
+            if (liveStreams.remove(inner) != null) {
+                inner.close();
             }
         }
 
@@ -1423,15 +1645,6 @@ public final class ParallelParsingCoordinator {
             @Override
             public InputStream newStream(long position, long rangeLength) throws IOException {
                 return registerLiveStream(super.newStream(position, rangeLength));
-            }
-
-            @Override
-            public void abortStream(InputStream stream) throws IOException {
-                if (stream instanceof LiveStream live) {
-                    abortRegistered(live.inner());
-                    return;
-                }
-                super.abortStream(stream);
             }
 
             @Override

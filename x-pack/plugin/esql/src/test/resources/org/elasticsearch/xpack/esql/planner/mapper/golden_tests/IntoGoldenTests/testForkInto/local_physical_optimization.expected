@@ -1,0 +1,38 @@
+IntoExec[MERGE_STATS,dst]
+\_IntoExec[WRITE,dst]
+  \_ProjectExec[[emp_no{r}#0]]
+    \_MergeExec[[emp_no{r}#0],FORK]
+      |_ExchangeExec[[emp_no{f}#1],false]
+      | \_ProjectExec[[emp_no{f}#1]]
+      |   \_FieldExtractExec[[emp_no{f}#1]<[],[],[]>,_doc{f}#2]
+      |     \_EsQueryExec[employees], indexMode[standard], [_doc{f}#2], limit[], sort[] estimatedRowSize[8] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "esql_single_value" : {
+    "field" : "emp_no",
+    "next" : {
+      "range" : {
+        "emp_no" : {
+          "lt" : 10010,
+          "boost" : 0.0
+        }
+      }
+    },
+    "source" : "emp_no < 10010@1:30"
+  }
+}, tags=[]]]]
+      \_ExchangeExec[[emp_no{f}#3],false]
+        \_ProjectExec[[emp_no{f}#3]]
+          \_FieldExtractExec[[emp_no{f}#3]<[],[],[]>,_doc{f}#4]
+            \_EsQueryExec[employees], indexMode[standard], [_doc{f}#4], limit[], sort[] estimatedRowSize[8] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "esql_single_value" : {
+    "field" : "emp_no",
+    "next" : {
+      "range" : {
+        "emp_no" : {
+          "gt" : 10090,
+          "boost" : 0.0
+        }
+      }
+    },
+    "source" : "emp_no > 10090@1:67"
+  }
+}, tags=[]]]]

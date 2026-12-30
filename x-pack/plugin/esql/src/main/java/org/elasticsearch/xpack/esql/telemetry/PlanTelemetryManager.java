@@ -7,9 +7,23 @@
 
 package org.elasticsearch.xpack.esql.telemetry;
 
+import org.elasticsearch.action.search.SearchRequestAttributesExtractor;
+import org.elasticsearch.action.search.TimeRangeBucket;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.telemetry.metric.LongCounter;
+import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
+import org.elasticsearch.telemetry.metric.MetricAttributeSchema;
+import org.elasticsearch.telemetry.metric.MetricAttributeSchema.Attribute;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -31,6 +45,8 @@ public class PlanTelemetryManager {
     private final LongCounter viewSettingsCounterAll;
     private final LongCounter viewResolvedSettingsCounter;
     private final LongCounter linkedProjectsHistogram;
+    private final LongHistogram queryDurationHistogram;
+    private final LongCounter queryCounter;
 
     /**
      * Number of times a command is used.
@@ -98,6 +114,83 @@ public class PlanTelemetryManager {
      */
     public static final String LINKED_PROJECTS_HISTOGRAM = "es.esql.linked_projects.histogram";
 
+    /**
+     * Duration in milliseconds of each successful ES|QL query: its {@code took}, as reported in the response and the query logs.
+     * Split by {@link #QUERY_ATTRIBUTES}, so latency can be analyzed by how old the data a query asks for is and by whether it is a
+     * metrics query. Failed and cancelled queries are left out, as their duration says little
+     * about query latency; they are counted by {@link #QUERY_TOTAL}, which must be read alongside this histogram: the slowest
+     * queries are the most likely to time out or be cancelled, so the tail of a bucket with many of them is biased low.
+     */
+    public static final String QUERY_DURATION_HISTOGRAM = "es.esql.query.duration.histogram";
+
+    /**
+     * Number of ES|QL queries, by {@link #QUERY_TOTAL_ATTRIBUTES}, so the share of
+     * queries that failed or were cancelled can be read per bucket of {@link #QUERY_DURATION_HISTOGRAM}.
+     */
+    public static final String QUERY_TOTAL = "es.esql.query.total";
+
+    /**
+     * Explicit millisecond bucket boundaries for {@link #QUERY_DURATION_HISTOGRAM}, covering 1 ms up to 10 minutes.
+     * Avoids the default sqrt(2) ladder, which clips above ~131 s and emits 36 buckets per series.
+     */
+    private static final List<Long> QUERY_DURATION_BUCKET_BOUNDARIES = List.of(
+        1L,
+        5L,
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_500L,
+        5_000L,
+        10_000L,
+        30_000L,
+        60_000L,
+        120_000L,
+        300_000L,
+        600_000L
+    );
+
+    /**
+     * Attribute of the query metrics: what the query reads, the name of a
+     * {@link QuerySourceCommand}.
+     */
+    public static final String SOURCE_COMMAND = "es_esql_source_command";
+
+    /**
+     * Attribute of the query metrics: the age of the lower bound of the {@code @timestamp}
+     * range the query asks for when it started, bucketed by {@link TimeRangeBucket}. Absent if the range has no lower bound.
+     * Shared with the search metrics, which bucket a Query DSL search's time range the same way, so one filter covers both.
+     */
+    public static final String TIME_RANGE_FILTER_FROM = SearchRequestAttributesExtractor.TIME_RANGE_FILTER_FROM_ATTRIBUTE;
+
+    /**
+     * Attribute of {@link #QUERY_TOTAL}: how the query ended, the lowercase name of a {@link QueryMetricsListener.Outcome}.
+     */
+    public static final String OUTCOME = "es_esql_outcome";
+
+    /**
+     * The attributes of the query metrics: {@link #SOURCE_COMMAND} and {@link #TIME_RANGE_FILTER_FROM}. {@link #QUERY_TOTAL} adds
+     * {@link #OUTCOME}.
+     */
+    public static final MetricAttributeSchema QUERY_ATTRIBUTES = MetricAttributeSchema.of(
+        "esql_query",
+        Attribute.of(SOURCE_COMMAND, sourceCommandNames()),
+        Attribute.of(TIME_RANGE_FILTER_FROM, Arrays.stream(TimeRangeBucket.values()).map(TimeRangeBucket::label).toList())
+    );
+
+    /** The attributes of {@link #QUERY_TOTAL}. */
+    public static final MetricAttributeSchema QUERY_TOTAL_ATTRIBUTES = QUERY_ATTRIBUTES.with(
+        "esql_query_total",
+        Attribute.of(OUTCOME, QueryMetricsListener.Outcome.class)
+    );
+
+    private static List<String> sourceCommandNames() {
+        return Arrays.stream(QuerySourceCommand.values()).map(QuerySourceCommand::name).toList();
+    }
+
     public static final String FEATURE_NAME = "feature_name";
 
     /**
@@ -154,6 +247,17 @@ public class PlanTelemetryManager {
             "Histogram of linked projects per esql query",
             "unit"
         );
+        queryDurationHistogram = meterRegistry.registerLongHistogram(
+            QUERY_DURATION_HISTOGRAM,
+            "ESQL query duration on the coordinator for successful queries, by source command and time range filter age",
+            "ms",
+            QUERY_DURATION_BUCKET_BOUNDARIES
+        );
+        queryCounter = meterRegistry.registerLongCounter(
+            QUERY_TOTAL,
+            "ESQL queries on the coordinator, by source command, time range filter age and outcome",
+            "unit"
+        );
     }
 
     /**
@@ -170,6 +274,50 @@ public class PlanTelemetryManager {
         if (metrics.linkedProjectsCount() != null) {
             linkedProjectsHistogram.incrementBy(1, Map.of("es_linked_projects_count", metrics.linkedProjectsCount()));
         }
+    }
+
+    /**
+     * The {@link #QUERY_ATTRIBUTES} of a query.
+     *
+     * @param requestedTimeRange the {@code @timestamp} range the query asks for, with the now its age is relative to, or
+     *                           {@code null} if unknown
+     */
+    public static Map<String, Object> queryAttributes(QuerySourceCommand sourceCommand, @Nullable RequestedTimeRange requestedTimeRange) {
+        Map<String, Object> attributes = new HashMap<>();
+        attributes.put(SOURCE_COMMAND, sourceCommand.name());
+        if (requestedTimeRange != null && requestedTimeRange.from() != null) {
+            attributes.put(TIME_RANGE_FILTER_FROM, timeRangeFilterFrom(requestedTimeRange));
+        }
+        return attributes;
+    }
+
+    /**
+     * Records a query, once per query: counts it by its outcome, and records its duration if it succeeded.
+     */
+    public void recordQuery(Map<String, Object> attributes, QueryMetricsListener.Outcome outcome, TimeValue took) {
+        attributes = QUERY_ATTRIBUTES.check(attributes);
+        Map<String, Object> countAttributes = new HashMap<>(attributes);
+        countAttributes.put(OUTCOME, outcome.name().toLowerCase(Locale.ROOT));
+        queryCounter.incrementBy(1, QUERY_TOTAL_ATTRIBUTES.check(countAttributes));
+        if (outcome == QueryMetricsListener.Outcome.SUCCESS) {
+            queryDurationHistogram.record(took.millis(), attributes);
+        }
+    }
+
+    /**
+     * Buckets how long before the query started the requested range starts, as {@link SearchRequestAttributesExtractor} does for
+     * Query DSL searches. A range that starts in the future lands in the first bucket.
+     */
+    private static String timeRangeFilterFrom(RequestedTimeRange requestedTimeRange) {
+        Duration age = Duration.between(requestedTimeRange.from(), requestedTimeRange.now());
+        long ageMillis;
+        try {
+            ageMillis = age.toMillis();
+        } catch (ArithmeticException e) {
+            // A date far outside the epoch millisecond range is as old, or as far in the future, as can be.
+            ageMillis = age.isNegative() ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
+        return TimeRangeBucket.resolve(ageMillis);
     }
 
     private void incCommand(String name, int count, boolean success) {

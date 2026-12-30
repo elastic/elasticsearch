@@ -117,6 +117,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXPLAIN;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FILLNULL;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.VIEWS_IN_CLUSTER_STATE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.WHERE_IN_SUBQUERY;
@@ -135,6 +136,7 @@ import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlActionIT extends AbstractEsqlIntegTestCase {
@@ -147,6 +149,7 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
     private static final int EXPLAIN_COL_ROLE = explainColIndex("role");
     private static final int EXPLAIN_COL_TYPE = explainColIndex("type");
     private static final int EXPLAIN_COL_PLAN = explainColIndex("plan");
+    private static final int EXPLAIN_COL_PLAN_JSON = explainColIndex("plan_json");
 
     private static int explainColIndex(String name) {
         for (int i = 0; i < Explain.OUTPUT_ATTRIBUTES.size(); i++) {
@@ -2429,6 +2432,17 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testFillNullWholeNumberIntoUnsignedLong() {
+        assumeTrue("requires FILLNULL capability", FILLNULL.isEnabled());
+        assumeTrue("requires whole number fills into unsigned_long", FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG.isEnabled());
+        try (EsqlQueryResponse results = run("ROW ul = null | EVAL ul = ul::unsigned_long | FILLNULL 7 ON ul | KEEP ul")) {
+            assertThat(results.columns().get(0).type(), is(DataType.UNSIGNED_LONG));
+            List<List<Object>> values = getValuesList(results);
+            assertThat(values, hasSize(1));
+            assertThat(((Number) values.get(0).get(0)).longValue(), is(7L));
+        }
+    }
+
     public void testMaxFillNullFieldsSetting() {
         assumeTrue("requires FILLNULL capability", FILLNULL.isEnabled());
         updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey(), 1));
@@ -2443,6 +2457,50 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
             }
         } finally {
             clearPersistentSettings(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS);
+        }
+    }
+
+    public void testMaxBinaryOperatorsPerExpressionSetting() {
+        String query = "row x = 1 + 1 + 1 | keep x";
+        updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getKey(), 1));
+        try {
+            var e = expectThrows(ParsingException.class, () -> runParsedOnTheNode(query));
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "exceeded the maximum number of binary operators allowed between commas or pipes (1), "
+                        + "set by the [esql.query.max_binary_operators_per_expression] cluster setting"
+                )
+            );
+            // raising the setting makes the same query work, without restarting anything
+            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getKey(), 2));
+            try (EsqlQueryResponse results = runParsedOnTheNode(query)) {
+                assertThat(getValuesList(results), equalTo(List.of(List.of(3))));
+            }
+        } finally {
+            clearPersistentSettings(EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION);
+        }
+    }
+
+    public void testMaxParenthesesCountSetting() {
+        String query = "row x = abs(abs(-1)) | keep x";
+        // the parser allows half of the parentheses, so two function calls need a count of four
+        updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_PARENTHESES_COUNT.getKey(), 2));
+        try {
+            var e = expectThrows(ParsingException.class, () -> runParsedOnTheNode(query));
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "exceeded the maximum number of left parentheses allowed in an expression (1), "
+                        + "which is half of the [esql.query.max_parentheses_count] cluster setting"
+                )
+            );
+            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_PARENTHESES_COUNT.getKey(), 4));
+            try (EsqlQueryResponse results = runParsedOnTheNode(query)) {
+                assertThat(getValuesList(results), equalTo(List.of(List.of(1))));
+            }
+        } finally {
+            clearPersistentSettings(EsqlFlags.ESQL_MAX_PARENTHESES_COUNT);
         }
     }
 
@@ -2761,6 +2819,15 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * Runs the query on the node, like {@link #run(String)} but never as a pre-built statement. {@link #run(EsqlQueryRequest)} randomly
+     * parses the query in the test with the default flags, which would skip the limits the cluster settings configure on the node.
+     */
+    private EsqlQueryResponse runParsedOnTheNode(String query) {
+        return client().execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query).pragmas(randomPragmas()))
+            .actionGet(DEFAULT_REQUEST_TIMEOUT);
+    }
+
     private void clearPersistentSettings(Setting<?>... settings) {
         Settings.Builder clearedSettings = Settings.builder();
 
@@ -2815,7 +2882,8 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
                         new ColumnInfoImpl("node", "keyword", null),
                         new ColumnInfoImpl("role", "keyword", null),
                         new ColumnInfoImpl("type", "keyword", null),
-                        new ColumnInfoImpl("plan", "keyword", null)
+                        new ColumnInfoImpl("plan", "keyword", null),
+                        new ColumnInfoImpl("plan_json", "keyword", null)
                     )
                 )
             );
@@ -2906,7 +2974,7 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         return operators;
     }
 
-    public void testExplainSimple() {
+    public void testExplainSimple() throws IOException {
         assumeTrue("EXPLAIN requires the capability to be enabled", EXPLAIN.isEnabled());
         try (EsqlQueryResponse results = run("EXPLAIN (ROW x = 1)")) {
             // Verify the columns are correct
@@ -2918,7 +2986,8 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
                         new ColumnInfoImpl("node", "keyword", null),
                         new ColumnInfoImpl("role", "keyword", null),
                         new ColumnInfoImpl("type", "keyword", null),
-                        new ColumnInfoImpl("plan", "keyword", null)
+                        new ColumnInfoImpl("plan", "keyword", null),
+                        new ColumnInfoImpl("plan_json", "keyword", null)
                     )
                 )
             );
@@ -2926,6 +2995,12 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
             // Verify we have rows with plan information (ROW doesn't need data nodes)
             List<List<Object>> values = getValuesList(results);
             assertThat(values.size(), greaterThanOrEqualTo(3));
+            String planJson = (String) values.get(0).get(EXPLAIN_COL_PLAN_JSON);
+            try (var parser = createParser(JsonXContent.jsonXContent, planJson)) {
+                Map<String, Object> parsed = parser.map();
+                assertThat(parsed.get("type"), notNullValue());
+                assertThat(parsed.get("children") instanceof List, is(true));
+            }
 
             // The node column must contain an actual node name for local-cluster rows.
             // Remote-cluster rows (cluster != "") are excluded: this test has no CCS setup.

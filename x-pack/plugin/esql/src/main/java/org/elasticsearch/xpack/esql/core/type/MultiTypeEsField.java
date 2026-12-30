@@ -56,7 +56,19 @@ public final class MultiTypeEsField extends UnionTypeEsField {
         TimeSeriesFieldType timeSeriesFieldType,
         @Nullable Expression potentiallyUnmappedExpression
     ) {
-        super(name, dataType, Map.of(), aggregatable, timeSeriesFieldType);
+        this(name, dataType, Map.of(), aggregatable, indexToConversionExpressions, timeSeriesFieldType, potentiallyUnmappedExpression);
+    }
+
+    private MultiTypeEsField(
+        String name,
+        DataType dataType,
+        Map<String, EsField> properties,
+        boolean aggregatable,
+        Map<String, Expression> indexToConversionExpressions,
+        TimeSeriesFieldType timeSeriesFieldType,
+        @Nullable Expression potentiallyUnmappedExpression
+    ) {
+        super(name, dataType, properties, aggregatable, timeSeriesFieldType);
         this.indexToConversionExpressions = indexToConversionExpressions;
         this.potentiallyUnmappedExpression = potentiallyUnmappedExpression;
     }
@@ -128,10 +140,24 @@ public final class MultiTypeEsField extends UnionTypeEsField {
     }
 
     @Override
+    public UnionTypeEsField withProperties(Map<String, EsField> newProperties) {
+        return new MultiTypeEsField(
+            getName(),
+            getDataType(),
+            newProperties,
+            isAggregatable(),
+            indexToConversionExpressions,
+            getTimeSeriesFieldType(),
+            potentiallyUnmappedExpression
+        );
+    }
+
+    @Override
     public UnionTypeEsField withPotentiallyUnmappedExpression(Expression potentiallyUnmappedExpression) {
         return new MultiTypeEsField(
             getName(),
             getDataType(),
+            getProperties(),
             isAggregatable(),
             indexToConversionExpressions,
             getTimeSeriesFieldType(),

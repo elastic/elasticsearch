@@ -82,7 +82,7 @@ public class LimitByGenerator implements CommandGenerator {
             return new ValidationResult(false, "LIMIT 0 BY should return no rows, got [" + output.size() + "]");
         }
 
-        ValidationResult columnsResult = CommandGenerator.expectSameColumns(previousCommands, previousColumns, columns);
+        ValidationResult columnsResult = CommandGenerator.expectSameColumns(previousCommands, commandDescription, previousColumns, columns);
         if (columnsResult.success() == false) {
             return columnsResult;
         }

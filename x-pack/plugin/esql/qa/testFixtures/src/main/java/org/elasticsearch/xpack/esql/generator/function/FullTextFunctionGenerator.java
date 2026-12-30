@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -62,6 +63,11 @@ public final class FullTextFunctionGenerator {
             return false;
         }
         if (isFromSource(previousCommands.get(0)) == false) {
+            return false;
+        }
+        // An outer filter is pushed into the subquery, right after its INLINE STATS, where a full-text function can crash a data node.
+        // TODO: remove this once https://github.com/elastic/elasticsearch/issues/171770 is fixed.
+        if (Boolean.TRUE.equals(previousCommands.get(0).context().get(FromGenerator.SUBQUERY_HAS_INLINE_STATS))) {
             return false;
         }
         for (CommandGenerator.CommandDescription cmd : previousCommands) {

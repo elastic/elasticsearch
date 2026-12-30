@@ -40,7 +40,6 @@ import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.FakeCpuClock;
-import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.TestResultPageSinkOperator;
@@ -644,33 +643,74 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * first split's copy crossed the breaker before anything spilled.
      */
     public void testWideKeysSpillWithinTheBreaker() {
-        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
         long budget = ByteSizeValue.ofMb(4).getBytes();
+        var config = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 4, between(1, 8), 1024, budget * 5 / 8);
+        assertWideKeysSpillWithinTheBreaker(budget, config, 64, between(70_000, 90_000));
+    }
+
+    /**
+     * The shape of a small heap's reduction: a 25.6mb budget at half the breaker, sixteen workers, the default split
+     * threshold and pages of 5000 rows of four 120-byte keys, about 2.4mb each, charged to the query as the exchange's
+     * pages are. Every worker holding a page, its hash and the split's copy is several times the breaker, before the
+     * pages waiting for the workers: under such a budget fewer workers hash, and fewer pages wait.
+     */
+    public void testWideKeysSpillWithinTheBreakerAtProductionShape() {
+        long budget = ByteSizeValue.ofMb(1024).getBytes() / 20 / 2;
+        // sixteen threads, so that the sixteen workers hash at once as they would on a sixteen-core node
+        TestThreadPool sixteen = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "sixteen", 16, 1024, "sixteen", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            var config = new HashAggregationOperator.ParallelConfig(
+                sixteen.executor("sixteen"),
+                16,
+                ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+                HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+            );
+            assertWideKeysSpillWithinTheBreaker(budget, config, 5000, between(60_000, 80_000));
+        } finally {
+            ThreadPool.terminate(sixteen, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The in-flight shape is the configured one unless the budget is small for the pages and batches: a large budget, or
+     * pages of unknown size, bound nothing; a 1 GB heap's default budget only shortens the input's queue; the budget of a
+     * 5% breaker on a 1 GB heap, against pages of 2.4mb, leaves one worker and one page.
+     */
+    public void testInFlightBoundsOnlyASmallBudget() {
+        long threshold = HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD;
+        long mb = ByteSizeValue.ofMb(1).getBytes();
+        var configured = new PartitionedHashAggregations.InFlight(16, ParallelHashAggregationOperator.PAGE_PER_WORKER, false);
+        assertSame(configured, configured.within(Long.MAX_VALUE / 4, 3 * mb, threshold));
+        assertSame(configured, configured.within(25 * mb, 0, threshold));
+        // half of a 60% breaker on a 30gb heap, and on an 8gb one
+        assertSame(configured, configured.within(9 * 1024 * mb, mb / 4, threshold));
+        assertSame(configured, configured.within(2 * 1024 * mb + 400 * mb, mb / 4, threshold));
+        // half of a 60% breaker on a 1gb heap
+        var oneGb = configured.within(307 * mb, mb / 4, threshold);
+        assertTrue(oneGb.bounded());
+        assertThat(oneGb.workers(), equalTo(16));
+        assertThat(oneGb.pagesPerWorker(), greaterThan(1));
+        // half of a 5% breaker on a 1gb heap
+        assertThat(
+            configured.within(1024 * mb / 20 / 2, 5 * mb / 2, threshold),
+            equalTo(new PartitionedHashAggregations.InFlight(1, 1, true))
+        );
+    }
+
+    private void assertWideKeysSpillWithinTheBreaker(
+        long budget,
+        HashAggregationOperator.ParallelConfig config,
+        int rowsPerPage,
+        int rows
+    ) {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
         BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
         DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, newStore(), codecExecutor());
-        // a configured threshold most of the budget, as 16mb is of a 25.6mb one, and several workers, each of which
-        // may hold a batch that large
-        var config = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 4, between(1, 8), 1024, budget * 5 / 8);
         int keyColumns = 4;
-        // about ten times the budget in keys
-        int rows = between(70_000, 90_000);
-        List<Page> input = new ArrayList<>();
-        BlockFactory inputFactory = TestBlockFactory.getNonBreakingInstance();
-        // pages well under a worker's share of the budget
-        for (int start = 0; start < rows; start += 64) {
-            int count = Math.min(64, rows - start);
-            Block[] blocks = new Block[keyColumns + 1];
-            for (int c = 0; c < keyColumns; c++) {
-                try (BytesRefBlock.Builder builder = inputFactory.newBytesRefBlockBuilder(count)) {
-                    for (int r = start; r < start + count; r++) {
-                        builder.appendBytesRef(new BytesRef(Strings.format("%120d", (long) r * keyColumns + c)));
-                    }
-                    blocks[c] = builder.build();
-                }
-            }
-            blocks[keyColumns] = inputFactory.newConstantIntBlockWith(1, count);
-            input.add(new Page(blocks));
-        }
         List<BlockHash.GroupSpec> groups = new ArrayList<>();
         for (int c = 0; c < keyColumns; c++) {
             groups.add(new BlockHash.GroupSpec(c, ElementType.BYTES_REF));
@@ -692,7 +732,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         try (
             Driver d = TestDriverFactory.create(
                 driverContext,
-                new CannedSourceOperator(input.iterator()),
+                new WideKeysSource(driverContext.blockFactory(), keyColumns, rows, rowsPerPage),
                 List.of(hash),
                 new TestResultPageSinkOperator(results::add)
             )
@@ -714,6 +754,74 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         } finally {
             Releasables.close(results);
         }
+    }
+
+    /**
+     * Unique rows of {@code keyColumns} 120-byte keys and a constant one, made a page at a time by the driver's block
+     * factory, so that the pages count against the query as the pages an exchange receives do.
+     */
+    private static final class WideKeysSource extends SourceOperator {
+        private final BlockFactory blockFactory;
+        private final int keyColumns;
+        private final int rows;
+        private final int rowsPerPage;
+        private int next;
+        private boolean finished;
+
+        WideKeysSource(BlockFactory blockFactory, int keyColumns, int rows, int rowsPerPage) {
+            this.blockFactory = blockFactory;
+            this.keyColumns = keyColumns;
+            this.rows = rows;
+            this.rowsPerPage = rowsPerPage;
+        }
+
+        @Override
+        public Page getOutput() {
+            if (next >= rows) {
+                finished = true;
+                return null;
+            }
+            int count = Math.min(rowsPerPage, rows - next);
+            Block[] blocks = new Block[keyColumns + 1];
+            try {
+                for (int c = 0; c < keyColumns; c++) {
+                    try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(count)) {
+                        for (int r = next; r < next + count; r++) {
+                            builder.appendBytesRef(new BytesRef(Strings.format("%120d", (long) r * keyColumns + c)));
+                        }
+                        blocks[c] = builder.build();
+                    }
+                }
+                blocks[keyColumns] = blockFactory.newConstantIntBlockWith(1, count);
+                Page page = new Page(blocks);
+                blocks = null;
+                next += count;
+                return page;
+            } finally {
+                if (blocks != null) {
+                    Releasables.close(blocks);
+                }
+            }
+        }
+
+        @Override
+        public boolean isFinished() {
+            return finished;
+        }
+
+        @Override
+        public void finish() {
+            finished = true;
+        }
+
+        @Override
+        public boolean canProduceMoreDataWithoutExtraInput() {
+            // pages are made on demand: nothing is buffered
+            return false;
+        }
+
+        @Override
+        public void close() {}
     }
 
     /**

@@ -987,7 +987,8 @@ public class HashAggregationOperator implements Operator {
     /**
      * Raises the memory threshold a worker splits at, never lowering it, and the key count threshold in proportion:
      * the parallel operator calls it once its registry spills, so that generations grow with the query's budget rather
-     * than with its input, which bounds how many there are.
+     * than with its input, which bounds how many there are, and when its budget lets fewer workers hash, each of which
+     * may then hold a larger share.
      */
     void raiseSplitThresholds(long memoryThreshold) {
         if (memoryThreshold > partitioningMemoryThreshold) {
@@ -1013,6 +1014,30 @@ public class HashAggregationOperator implements Operator {
             assert false : "expected a partitioned block hash; got " + blockHash;
             return -1;
         }
+    }
+
+    /**
+     * What an input page adds to the hash when every row is a new group, from the rows a page has carried and the bytes a
+     * group takes so far; zero before the first page or with no group. Read from counters the operator keeps anyway.
+     */
+    long estimatedPageBytes() {
+        int keys = blockHash.numKeys();
+        if (pagesProcessed == 0 || keys == 0) {
+            return 0;
+        }
+        return rowsReceived / pagesProcessed * Math.max(1, estimatedBytesForPartitioning() / keys);
+    }
+
+    /**
+     * The groups a batch holds before it splits: a page's rows over its memory threshold, at the bytes a group takes so
+     * far; zero before the first page or with no group.
+     */
+    long estimatedBatchKeys() {
+        int keys = blockHash.numKeys();
+        if (pagesProcessed == 0 || keys == 0) {
+            return 0;
+        }
+        return rowsReceived / pagesProcessed + partitioningMemoryThreshold / Math.max(1, estimatedBytesForPartitioning() / keys);
     }
 
     long estimatedAggregatorStateBytesForPartitioning() {

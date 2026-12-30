@@ -81,7 +81,8 @@ public final class ParallelHashAggregationOperator implements Operator {
     /** The driver's context, not the workers' child contexts. Worker tasks meter their CPU time into it. */
     private final DriverContext driverContext;
     private final Executor executor;
-    private final int partitionKeysThreshold;
+    /** The keys a worker's hash is sized for before its first page: a batch's under a budget that bounds what is in flight. */
+    private final int preallocatedKeys;
     private final int pagesPerWorker;
 
     private final Worker[] workers;
@@ -123,17 +124,40 @@ public final class ParallelHashAggregationOperator implements Operator {
 
     public ParallelHashAggregationOperator(HashAggregationOperator.ParallelConfig config, HashAggregationOperator operator) {
         DriverContext mainDriverContext = operator.driverContext;
-        final int numWorkers = Math.clamp(config.numWorkers(), 1, MAX_WORKERS);
-        this.pagesPerWorker = Math.max(1, config.pagesPerWorker());
+        QueryScope scope = mainDriverContext.queryScope();
+        boolean maySpill = scope != null && scope.spillEnabled() && operator.partitionCodecs();
+        final int configuredWorkers = Math.clamp(config.numWorkers(), 1, MAX_WORKERS);
+        PartitionedHashAggregations.InFlight inFlight = new PartitionedHashAggregations.InFlight(
+            configuredWorkers,
+            Math.max(1, config.pagesPerWorker()),
+            false
+        );
+        if (maySpill) {
+            inFlight = inFlight.within(scope.budgetBytes(), operator.estimatedPageBytes(), config.partitioningMemoryThreshold());
+            if (inFlight.workers() < configuredWorkers) {
+                // fewer workers split larger batches, which the workers inherit from the operator
+                operator.raiseSplitThresholds(
+                    Math.min(
+                        config.partitioningMemoryThreshold(),
+                        PartitionedHashAggregations.spillSplitThreshold(scope.budgetBytes(), inFlight.workers())
+                    )
+                );
+            }
+        }
+        final int numWorkers = inFlight.workers();
+        this.pagesPerWorker = inFlight.pagesPerWorker();
         this.driverContext = mainDriverContext;
         this.executor = config.executor();
         this.inputCapacity = numWorkers * pagesPerWorker;
         this.in = new ExchangeBuffer(inputCapacity);
         this.out = new ExchangeBuffer(numWorkers * pagesPerWorker);
-        this.partitionKeysThreshold = config.partitionKeysThreshold();
+        // a batch under a bounded budget may be a few pages, far from the keys threshold every hash would be sized for
+        this.preallocatedKeys = inFlight.bounded()
+            ? (int) Math.min(config.partitionKeysThreshold(), operator.estimatedBatchKeys())
+            : config.partitionKeysThreshold();
         this.workers = new Worker[numWorkers];
         this.workerStatuses = new AtomicReferenceArray<>(numWorkers + 1);
-        this.partitions = newRegistry(mainDriverContext, operator, numWorkers);
+        this.partitions = maySpill ? newSpillingRegistry(mainDriverContext, operator, numWorkers) : newRegistry(mainDriverContext);
         this.pendingSplits = new AtomicInteger(numWorkers);
         boolean success = false;
         try {
@@ -167,16 +191,24 @@ public final class ParallelHashAggregationOperator implements Operator {
     }
 
     /**
-     * The registry, spilling when the query's scope does and every key and state family has a partition codec: a
-     * time series hash or an aggregator without one keeps the whole aggregation resident.
+     * The registry of an aggregation that keeps every generation resident: one whose query does not spill, or with a
+     * time series hash or an aggregator without a partition codec.
      */
-    private PartitionedHashAggregations newRegistry(DriverContext mainDriverContext, HashAggregationOperator operator, int numWorkers) {
+    private static PartitionedHashAggregations newRegistry(DriverContext mainDriverContext) {
+        return new PartitionedHashAggregations(mainDriverContext.blockFactory().parent().breaker());
+    }
+
+    /**
+     * The registry of an aggregation that spills: the query's scope does and every key and state family has a partition
+     * codec.
+     */
+    private PartitionedHashAggregations newSpillingRegistry(
+        DriverContext mainDriverContext,
+        HashAggregationOperator operator,
+        int numWorkers
+    ) {
         var globalBreaker = mainDriverContext.blockFactory().parent().breaker();
         QueryScope scope = mainDriverContext.queryScope();
-        boolean codecs = operator.partitionCodecs();
-        if (scope == null || scope.spillEnabled() == false || codecs == false) {
-            return new PartitionedHashAggregations(globalBreaker);
-        }
         HashAggregationOperator decoder = operator.spawnWorker();
         try {
             var registry = new PartitionedHashAggregations(globalBreaker, scope, mainDriverContext, decoder, numWorkers, new Events());
@@ -684,8 +716,8 @@ public final class ParallelHashAggregationOperator implements Operator {
         void processOnePage(Page page) {
             if (initialized == false) {
                 try {
-                    if (partitionKeysThreshold < Integer.MAX_VALUE) {
-                        op.blockHash.ensureCapacity(partitionKeysThreshold);
+                    if (preallocatedKeys > 0 && preallocatedKeys < Integer.MAX_VALUE) {
+                        op.blockHash.ensureCapacity(preallocatedKeys);
                     }
                     initialized = true;
                 } finally {

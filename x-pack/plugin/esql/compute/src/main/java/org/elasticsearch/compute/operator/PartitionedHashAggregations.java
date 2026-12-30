@@ -174,6 +174,51 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
+     * How many workers hash at once and how many input pages wait for each, so that what is in flight beyond the
+     * resident generations stays within three quarters of the budget of a query that may spill, the margin a budget at
+     * half the breaker leaves. A budget large for its pages and batches leaves the configured shape, and bounds nothing;
+     * a small one first shortens the input's queue, then lets fewer workers hash.
+     *
+     * @param bounded whether the budget bounded the shape
+     */
+    record InFlight(int workers, int pagesPerWorker, boolean bounded) {
+        /**
+         * This shape within {@code budgetBytes}, for input pages adding {@code pageBytes} of keys each, zero when not
+         * known, and workers splitting at {@code configuredThreshold} or the budget's share, whichever is lower.
+         */
+        InFlight within(long budgetBytes, long pageBytes, long configuredThreshold) {
+            if (pageBytes <= 0) {
+                return this;
+            }
+            long limit = budgetBytes / 4 * 3;
+            if (inFlightBytes(budgetBytes, pageBytes, configuredThreshold, workers, pagesPerWorker) <= limit) {
+                return this;
+            }
+            for (int pages = pagesPerWorker - 1; pages > 1; pages--) {
+                if (inFlightBytes(budgetBytes, pageBytes, configuredThreshold, workers, pages) <= limit) {
+                    return new InFlight(workers, pages, true);
+                }
+            }
+            for (int w = workers; w > 1; w--) {
+                if (inFlightBytes(budgetBytes, pageBytes, configuredThreshold, w, 1) <= limit) {
+                    return new InFlight(w, 1, true);
+                }
+            }
+            return new InFlight(1, 1, true);
+        }
+
+        /**
+         * What {@code workers} hashing hold with {@code pages} queued for each: the queued pages and the one being hashed,
+         * at about twice their keys; the hash, at about twice its batch, which is at least a page; the split's copy of
+         * the batch; and a copy for every write in flight.
+         */
+        static long inFlightBytes(long budgetBytes, long pageBytes, long configuredThreshold, int workers, int pages) {
+            long batch = Math.max(pageBytes, Math.min(configuredThreshold, spillSplitThreshold(budgetBytes, workers)));
+            return workers * ((pages + 1) * 2 * pageBytes + 3 * batch) + MAX_WRITES_IN_FLIGHT * batch;
+        }
+    }
+
+    /**
      * Whether the registry may spill at all: without a spill every generation stays resident, nothing is written or
      * restored, and the operator waits as it does without a query scope.
      */

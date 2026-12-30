@@ -101,6 +101,24 @@ final class PageToEscfBatch {
         int skippedColumn,
         @Nullable int[] rows
     ) {
+        append(batch, page, names, types, skippedColumn, rows, null);
+    }
+
+    /**
+     * As {@link #append(EscfColumnBatchBuilder, Page, List, List, int, int[])}, but writes a column whose {@code objectFields} entry is
+     * not {@code null} as a key of the object with the name of that field, which must be a prefix of the name of the column, followed
+     * by a dot. A column with no entry, or all of them with {@code objectFields} {@code null}, is written by its name, as one top-level
+     * key. Only the columns of a type with one column are written by the field: the others are objects of their own.
+     */
+    static void append(
+        EscfColumnBatchBuilder batch,
+        Page page,
+        List<String> names,
+        List<DataType> types,
+        int skippedColumn,
+        @Nullable int[] rows,
+        @Nullable String[] objectFields
+    ) {
         int count = rows == null ? page.getPositionCount() : rows.length;
         if (count == 0) {
             return;
@@ -112,7 +130,17 @@ final class PageToEscfBatch {
             if (c == skippedColumn || block.areAllValuesNull()) {
                 continue;
             }
-            appendColumn(batch, names.get(c), types.get(c), block, rows, count, firstRow, scratch);
+            appendColumn(
+                batch,
+                names.get(c),
+                objectFields == null ? null : objectFields[c],
+                types.get(c),
+                block,
+                rows,
+                count,
+                firstRow,
+                scratch
+            );
         }
         batch.commitRows(count);
     }
@@ -158,6 +186,11 @@ final class PageToEscfBatch {
         }
     }
 
+    /** The column of {@code name}, which is a key of the object {@code objectField}, unless that is {@code null}. */
+    private static EscfColumnBuilder column(EscfColumnBatchBuilder batch, String name, @Nullable String objectField) {
+        return objectField == null ? batch.column(name) : batch.columnUnder(objectField, name.substring(objectField.length() + 1));
+    }
+
     /**
      * Appends the values of one column of the page for the {@code count} rows, the first of which is row {@code firstRow} of the
      * batch. A type with one value form has one column, with an absent value for a null and an array for several values. A type
@@ -166,6 +199,7 @@ final class PageToEscfBatch {
     private static void appendColumn(
         EscfColumnBatchBuilder batch,
         String name,
+        @Nullable String objectField,
         DataType type,
         Block block,
         @Nullable int[] rows,
@@ -174,15 +208,15 @@ final class PageToEscfBatch {
         Scratch scratch
     ) {
         switch (toKind(type)) {
-            case LONG -> appendLongs(batch.pathColumn(name), (LongBlock) block, rows, count, scratch);
-            case INT -> appendInts(batch.pathColumn(name), (IntBlock) block, rows, count, scratch);
-            case DOUBLE -> appendDoubles(batch.pathColumn(name), (DoubleBlock) block, rows, count, scratch);
-            case DENSE_VECTOR -> appendDenseVectors(batch.pathColumn(name), (FloatBlock) block, rows, count, scratch);
-            case BOOLEAN -> appendBooleans(batch.pathColumn(name), (BooleanBlock) block, rows, count);
-            case UNSIGNED_LONG -> appendUnsignedLongs(batch.pathColumn(name), (LongBlock) block, rows, count);
-            case KEYWORD -> appendKeywords(batch.pathColumn(name), (BytesRefBlock) block, rows, count, scratch);
-            case SOURCE -> appendSources(batch.pathColumn(name), (BytesRefBlock) block, rows, count, scratch);
-            case STRINGIFIED -> appendStringified(batch.pathColumn(name), type, block, rows, count, scratch);
+            case LONG -> appendLongs(column(batch, name, objectField), (LongBlock) block, rows, count, scratch);
+            case INT -> appendInts(column(batch, name, objectField), (IntBlock) block, rows, count, scratch);
+            case DOUBLE -> appendDoubles(column(batch, name, objectField), (DoubleBlock) block, rows, count, scratch);
+            case DENSE_VECTOR -> appendDenseVectors(column(batch, name, objectField), (FloatBlock) block, rows, count, scratch);
+            case BOOLEAN -> appendBooleans(column(batch, name, objectField), (BooleanBlock) block, rows, count);
+            case UNSIGNED_LONG -> appendUnsignedLongs(column(batch, name, objectField), (LongBlock) block, rows, count);
+            case KEYWORD -> appendKeywords(column(batch, name, objectField), (BytesRefBlock) block, rows, count, scratch);
+            case SOURCE -> appendSources(column(batch, name, objectField), (BytesRefBlock) block, rows, count, scratch);
+            case STRINGIFIED -> appendStringified(column(batch, name, objectField), type, block, rows, count, scratch);
             case GEO_POINT -> appendObjects(
                 batch.objectColumns(name),
                 block,

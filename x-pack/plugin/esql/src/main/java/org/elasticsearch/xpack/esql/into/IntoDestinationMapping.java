@@ -15,6 +15,8 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.mapper.ObjectMapper.Dynamic;
 
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +39,25 @@ public final class IntoDestinationMapping {
     private static final String TYPE = "type";
     private static final String DYNAMIC = "dynamic";
     private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", "passthrough");
+    /**
+     * The types of the fields whose mappers take an object as their value ({@code FieldMapper#supportsParsingObject}) and that a query
+     * can build from a column for each key of it, such as the {@code values} and the {@code counts} of a histogram. A column below a
+     * field of another type is written by its name, as it is for any other column.
+     */
+    private static final Set<String> OBJECT_VALUED_TYPES = Set.of(
+        "histogram",
+        "exponential_histogram",
+        "tdigest",
+        "aggregate_metric_double",
+        "geo_point",
+        "flattened",
+        "date_range",
+        "double_range",
+        "float_range",
+        "integer_range",
+        "long_range",
+        "ip_range"
+    );
 
     /**
      * The {@code dynamic} that applies to an unmapped field, and the object that sets it.
@@ -99,6 +120,60 @@ public final class IntoDestinationMapping {
     public boolean isObject(String path) {
         // A prefix only carries settings: a leaf of the same name may sit next to its sub-fields.
         return prefixes.get(path) instanceof Map<?, ?> == false && field(path) instanceof Map<?, ?> object && parsesAsObject(object);
+    }
+
+    /**
+     * For each of {@code columns}, the path of the field of an object-valued type, such as a histogram, that the column is a key of,
+     * or {@code null} for a column that is not. A column is a key of the nearest field that is mapped above it, when that field has
+     * an object-valued type. It is not when the destination maps the column by its own name, as {@code subobjects: false} lets it,
+     * nor when the field is one of the columns itself, as that column writes its keys.
+     *
+     * <p>A destination parses each dotted name of a document on its own, so the columns that are keys of one field must be written as
+     * one object. Every other column is written by its name, as it always was.
+     */
+    public String[] objectValuedFieldsOf(List<String> columns) {
+        Set<String> names = new HashSet<>(columns);
+        String[] fields = new String[columns.size()];
+        for (int c = 0; c < fields.length; c++) {
+            fields[c] = objectValuedFieldOf(columns.get(c), names);
+        }
+        return fields;
+    }
+
+    @Nullable
+    private String objectValuedFieldOf(String column, Set<String> columns) {
+        if (runtime.containsKey(column) || prefixes.containsKey(column) || field(column) != null) {
+            return null;
+        }
+        for (String parent = parentOf(column); parent != null && parent.isEmpty() == false; parent = parentOf(parent)) {
+            if (runtime.containsKey(parent) || prefixes.containsKey(parent)) {
+                return null;
+            }
+            if (field(parent) instanceof Map<?, ?> mapped) {
+                boolean objectValued = OBJECT_VALUED_TYPES.contains(String.valueOf(mapped.get(TYPE)));
+                return objectValued && columns.contains(parent) == false && isPathOfNames(column.substring(parent.length() + 1))
+                    ? parent
+                    : null;
+            }
+        }
+        return null;
+    }
+
+    /** Whether {@code path} has something other than whitespace before, after and between its dots. */
+    private static boolean isPathOfNames(String path) {
+        boolean named = false;
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c == '.') {
+                if (named == false) {
+                    return false;
+                }
+                named = false;
+            } else if (Character.isWhitespace(c) == false) {
+                named = true;
+            }
+        }
+        return named;
     }
 
     /**

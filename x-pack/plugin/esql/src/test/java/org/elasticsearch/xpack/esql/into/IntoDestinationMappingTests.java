@@ -106,6 +106,105 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.isMapped("k"), equalTo(true));
     }
 
+    /** A column below a field of an object-valued type is a key of that field, whichever way the field is reached. */
+    public void testColumnsBelowAFieldOfAnObjectValuedTypeAreItsKeys() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {
+              "load_time": {"properties": {"p75": {"type": "double"}, "histogram": {"type": "histogram"}}},
+              "m": {"type": "aggregate_metric_double", "metrics": ["min", "max"], "default_metric": "max"},
+              "e": {"type": "exponential_histogram"}
+            }}""");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(
+                List.of("load_time.p75", "load_time.histogram.values", "load_time.histogram.counts", "m.min", "e.positive.indices")
+            ),
+            equalTo(new String[] { null, "load_time.histogram", "load_time.histogram", "m", "e" })
+        );
+    }
+
+    public void testEveryObjectValuedTypeTakesKeys() {
+        for (String type : List.of(
+            "histogram",
+            "exponential_histogram",
+            "tdigest",
+            "aggregate_metric_double",
+            "geo_point",
+            "flattened",
+            "date_range",
+            "double_range",
+            "float_range",
+            "integer_range",
+            "long_range",
+            "ip_range"
+        )) {
+            IntoDestinationMapping mapping = mapping("{\"properties\": {\"f\": {\"type\": \"" + type + "\"}}}");
+            assertThat(type, mapping.objectValuedFieldsOf(List.of("f.k")), equalTo(new String[] { "f" }));
+        }
+    }
+
+    /** A column that is not a key of an object-valued field is written by its own name, as it always was. */
+    public void testOtherColumnsAreNotKeys() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {
+              "kw": {"type": "keyword"},
+              "o": {"properties": {"inner": {"type": "long"}}},
+              "n": {"type": "nested", "properties": {"x": {"type": "long"}}},
+              "h": {"type": "histogram"}
+            }}""");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(List.of("kw", "kw.sub", "o.inner", "o.other", "n.x", "unmapped", "unmapped.sub", "h")),
+            equalTo(new String[8])
+        );
+    }
+
+    /** With {@code subobjects: false} a dotted name can be a field of its own, which is then where the column is written. */
+    public void testColumnThatIsMappedByItsDottedNameIsNotAKey() {
+        IntoDestinationMapping mapping = mapping("""
+            {"subobjects": false, "properties": {
+              "h": {"type": "histogram"},
+              "h.note": {"type": "keyword"},
+              "a": {"type": "long"},
+              "a.b": {"type": "long"}
+            }}""");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(List.of("h.note", "h.values", "a", "a.b")),
+            equalTo(new String[] { null, "h", null, null })
+        );
+    }
+
+    /** The object of a column is a column itself when it is selected next to its keys, and then it is what writes them. */
+    public void testFieldThatIsAlsoAColumnHasNoKeys() {
+        IntoDestinationMapping mapping = mapping("{\"properties\": {\"flattened\": {\"type\": \"flattened\"}}}");
+
+        assertThat(mapping.objectValuedFieldsOf(List.of("flattened", "flattened.a")), equalTo(new String[2]));
+        assertThat(mapping.objectValuedFieldsOf(List.of("flattened.a", "flattened.b")), equalTo(new String[] { "flattened", "flattened" }));
+    }
+
+    /** A name that has an empty or blank part is not a path of names, so it is left for the destination to refuse. */
+    public void testNameWithAnEmptyPartIsNotAKey() {
+        IntoDestinationMapping mapping = mapping("{\"properties\": {\"h\": {\"type\": \"histogram\"}}}");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(List.of("h.", "h..a", "h. ", "h.a.", "h.a")),
+            equalTo(new String[] { null, null, null, null, "h" })
+        );
+    }
+
+    public void testRuntimeFieldAndWhatIsBelowItAreNotKeys() {
+        IntoDestinationMapping mapping = mapping("""
+            {"runtime": {"r": {"type": "keyword"}},
+             "properties": {"h": {"type": "histogram"}}}""");
+
+        assertThat(mapping.objectValuedFieldsOf(List.of("r", "r.x", "h.x")), equalTo(new String[] { null, null, "h" }));
+    }
+
+    private static IntoDestinationMapping mapping(String json) {
+        return IntoDestinationMapping.resolve(project(index("m", json)), "m");
+    }
+
     private static ProjectMetadata project(IndexMetadata.Builder index) {
         return ProjectMetadata.builder(randomProjectIdOrDefault()).put(index).build();
     }

@@ -148,64 +148,61 @@ public class EscfColumnBatchBuilderTests extends ESTestCase {
         }
     }
 
-    /** The leaves of a path that share a parent share its object, in the same run of rows and in the next. */
-    public void testPathColumnsShareTheObjectsOfTheirPaths() throws IOException {
+    /** The leaves under one object share it, in the same run of rows and in the next, and the dots of its name stay in the name. */
+    public void testColumnsUnderAnObjectShareIt() throws IOException {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
             for (int run = 0; run < 2; run++) {
-                builder.pathColumn("h.values").addLong(run);
-                builder.pathColumn("h.counts").addLong(10 + run);
-                builder.pathColumn("a.b.c").addString(utf8("deep" + run));
-                builder.pathColumn("a.d").addAbsent();
-                builder.pathColumn("top").addLong(100 + run);
+                builder.columnUnder("load_time.histogram", "values").addLong(run);
+                builder.columnUnder("load_time.histogram", "counts").addLong(10 + run);
+                builder.column("load_time.p75").addLong(100 + run);
                 builder.commitRows(1);
             }
 
             try (EscfBatch batch = builder.build()) {
                 assertEquals(2, batch.docCount());
-                assertEquals(
-                    asMap("{\"h\":{\"values\":0,\"counts\":10},\"a\":{\"b\":{\"c\":\"deep0\"}},\"top\":100}"),
-                    reconstruct(batch, 0)
-                );
-                assertEquals(
-                    asMap("{\"h\":{\"values\":1,\"counts\":11},\"a\":{\"b\":{\"c\":\"deep1\"}},\"top\":101}"),
-                    reconstruct(batch, 1)
-                );
-                assertEquals(5, batch.schema().leafCount());
-                // one object for each prefix, whatever the number of leaves and runs
-                assertEquals(1 + 3, batch.schema().nonLeafCount());
+                assertEquals(asMap("{\"load_time.histogram\":{\"values\":0,\"counts\":10},\"load_time.p75\":100}"), reconstruct(batch, 0));
+                assertEquals(asMap("{\"load_time.histogram\":{\"values\":1,\"counts\":11},\"load_time.p75\":101}"), reconstruct(batch, 1));
+                assertEquals(3, batch.schema().leafCount());
+                // the root, and one object however many leaves and runs
+                assertEquals(1 + 1, batch.schema().nonLeafCount());
+                assertEquals("load_time.histogram.values", batch.schema().getFullPath(0));
             }
         }
     }
 
-    /** A leaf of a path that has no value in a row is absent in it, like a column of the top level. */
-    public void testPathColumnIsAbsentInTheRowsItHasNoValueFor() throws IOException {
+    /** Each dot of the path of a leaf starts an object within the object, which the leaves of the same start share. */
+    public void testColumnUnderAnObjectWithADottedPathNestsIt() throws IOException {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
-            EscfColumnBuilder x = builder.pathColumn("o.x");
+            builder.columnUnder("h", "scale").addLong(0L);
+            builder.columnUnder("h", "positive.indices").addLong(1L);
+            builder.columnUnder("h", "positive.counts").addLong(2L);
+            builder.columnUnder("h", "negative.deep.counts").addLong(3L);
+            builder.commitRows(1);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(
+                    asMap("{\"h\":{\"scale\":0,\"positive\":{\"indices\":1,\"counts\":2},\"negative\":{\"deep\":{\"counts\":3}}}}"),
+                    reconstruct(batch, 0)
+                );
+                assertEquals(4, batch.schema().leafCount());
+                assertEquals(1 + 4, batch.schema().nonLeafCount());
+            }
+        }
+    }
+
+    /** A leaf under an object that has no value in a row is absent in it, like a column of the top level. */
+    public void testColumnUnderAnObjectIsAbsentInTheRowsItHasNoValueFor() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfColumnBuilder x = builder.columnUnder("o", "x");
             x.addLong(1L);
             x.addAbsent();
-            builder.pathColumn("o.y").addBoolean(true);
-            builder.pathColumn("o.y").addBoolean(false);
+            builder.columnUnder("o", "y").addBoolean(true);
+            builder.columnUnder("o", "y").addBoolean(false);
             builder.commitRows(2);
 
             try (EscfBatch batch = builder.build()) {
                 assertEquals(asMap("{\"o\":{\"x\":1,\"y\":true}}"), reconstruct(batch, 0));
                 assertEquals(asMap("{\"o\":{\"y\":false}}"), reconstruct(batch, 1));
-            }
-        }
-    }
-
-    /** A name that has no name between each pair of dots, and at both ends, is not a path: it stays a leaf of the top level. */
-    public void testPathColumnOfANameThatIsNotAPathIsATopLevelLeaf() throws IOException {
-        for (String name : new String[] { "plain", "a..b", ".a", "a.", ".", "..", "a. .b", " .a", "a. " }) {
-            try (EscfColumnBatchBuilder builder = newBuilder()) {
-                builder.pathColumn(name).addLong(1L);
-                builder.commitRows(1);
-                try (EscfBatch batch = builder.build()) {
-                    assertEquals(name, 1, batch.schema().leafCount());
-                    assertEquals(name, 1, batch.schema().nonLeafCount());
-                    assertEquals(name, name, batch.schema().getLeafName(0));
-                    assertEquals(name, Map.of(name, 1), reconstruct(batch, 0));
-                }
             }
         }
     }

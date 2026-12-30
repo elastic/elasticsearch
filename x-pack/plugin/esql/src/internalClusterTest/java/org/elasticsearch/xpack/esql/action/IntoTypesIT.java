@@ -45,6 +45,7 @@ import static org.elasticsearch.xpack.esql.into.IntoTestTypes.WITHOUT_BATCH_SUPP
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.notNullValue;
 
 public class IntoTypesIT extends AbstractEsqlIntegTestCase {
 
@@ -347,6 +348,94 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
             String metrics = getValuesList(readBack).getFirst().getFirst().toString();
             assertThat(metrics, containsString("1.5"));
             assertThat(metrics, containsString("7.5"));
+        }
+    }
+
+    /** Every type whose field takes its value as one object takes it from the columns that are its keys, to any depth. */
+    public void testColumnsOfEveryObjectValuedTypeAreWrittenAsOneObject() {
+        record Case(String type, String row) {}
+        List<Case> cases = List.of(
+            new Case("geo_point", "`f.lat` = 2.0, `f.lon` = 1.0"),
+            new Case("flattened", "`f.a` = \"x\", `f.b.c` = \"y\""),
+            new Case("double_range", "`f.gte` = 1.0, `f.lte` = 2.0"),
+            new Case("tdigest", "`f.centroids` = [1.0, 2.0], `f.counts` = [3, 4]"),
+            new Case("exponential_histogram", "`f.scale` = 0, `f.positive.indices` = [0, 1], `f.positive.counts` = [1, 1]")
+        );
+        Map<String, String> problems = new LinkedHashMap<>();
+        for (Case c : cases) {
+            String destination = "keys-" + c.type().replace('_', '-');
+            try {
+                assertAcked(
+                    indicesAdmin().prepareCreate(destination)
+                        .setSettings(Settings.builder().put("index.number_of_shards", 1))
+                        .setMapping(Strings.format("{\"dynamic\": \"strict\", \"properties\": {\"f\": {\"type\": \"%s\"}}}", c.type()))
+                );
+                try (EsqlQueryResponse written = run("ROW " + c.row() + " | INTO " + destination)) {
+                    // total, created, updated, version_conflicts, failures, failure_details
+                    assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null))));
+                }
+                refresh(destination);
+                try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP f")) {
+                    assertThat(getValuesList(readBack).getFirst().getFirst(), notNullValue());
+                }
+            } catch (Exception | AssertionError e) {
+                problems.put(c.type(), ExceptionsHelper.stackTrace(e));
+            }
+        }
+        assertThat(problems, equalTo(Map.of()));
+    }
+
+    /**
+     * With {@code subobjects: false} a dotted name is the name of a field, so a column that is the path of another can be a field of
+     * its own, written next to it, and neither is an object with the other in it.
+     */
+    public void testColumnThatIsTheNameOfAnObjectsPathIsWrittenNextToIt() {
+        String destination = "dotted-prefix-destination";
+        assertAcked(indicesAdmin().prepareCreate(destination).setMapping("""
+            {"subobjects": false, "dynamic": "strict", "properties": {"a": {"type": "long"}, "a.b": {"type": "long"}}}"""));
+        try (EsqlQueryResponse written = run("ROW a = 1, `a.b` = 2, _id = \"a1\" | INTO " + destination)) {
+            // total, created, updated, version_conflicts, failures, failure_details
+            assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null))));
+        }
+        refresh(destination);
+        try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP a, `a.b`")) {
+            assertThat(getValuesList(readBack), equalTo(List.of(List.of(1L, 2L))));
+        }
+        // A client that reads the source must find each of them once, not an object and a number under one name
+        assertThat(client().prepareGet(destination, "a1").get().getSourceAsMap(), equalTo(Map.of("a", 1, "a.b", 2)));
+    }
+
+    /**
+     * A dotted name that a {@code subobjects: false} destination maps is written to that field, also when a field of an object-valued
+     * type is mapped at the start of the name.
+     */
+    public void testColumnThatIsMappedByItsDottedNameIsNotWrittenIntoAnObjectValuedField() {
+        String destination = "dotted-mapped-destination";
+        assertAcked(indicesAdmin().prepareCreate(destination).setMapping("""
+            {
+              "subobjects": false,
+              "dynamic": "strict",
+              "properties": { "h": { "type": "histogram" }, "h.note": { "type": "keyword" } }
+            }"""));
+        try (EsqlQueryResponse written = run("ROW `h.note` = \"x\" | INTO " + destination)) {
+            // total, created, updated, version_conflicts, failures, failure_details
+            assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null))));
+        }
+        refresh(destination);
+        try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP `h.note`")) {
+            assertThat(getValuesList(readBack), equalTo(List.of(List.of("x"))));
+        }
+    }
+
+    /** A field of an object-valued type and one of its keys, both read from the source, are two columns that are written as they are. */
+    public void testObjectValuedColumnAndOneOfItsKeysAreBothWritten() {
+        String destination = "dotted-flattened-destination";
+        assertAcked(indicesAdmin().prepareCreate(destination).setMapping("""
+            {"dynamic": "strict", "properties": {"flattened": {"type": "flattened"}}}"""));
+        writeColumns(destination, "flattened", "flattened.a");
+        refresh(destination);
+        try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP flattened.a")) {
+            assertThat(getValuesList(readBack).size(), equalTo(1));
         }
     }
 

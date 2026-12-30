@@ -17,7 +17,6 @@ import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.LocalExchange;
-import org.elasticsearch.compute.spill.ResultCollector;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -25,6 +24,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
+import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
@@ -125,7 +125,6 @@ final class SubPlansExecutor {
         Runnable warnIndexCoordinatorOnce,
         PlanTimeProfile planTimeProfile,
         SubPlan.Merge rootPlan,
-        @Nullable ResultCollector collector,
         @Nullable ByteSizeValue maxResultSize,
         ActionListener<Result> listener
     ) {
@@ -151,32 +150,17 @@ final class SubPlansExecutor {
             // For a plan with merge branches this must run only after the root merge has combined every branch's shard accounting, not at
             // the end of each branch (executePlan), which shares the same EsqlExecutionInfo, and would otherwise treat the first all-failed
             // leaf as "all query targets failed". Streaming roots never fill collectedPages; skip the check if rows already went out.
-            ComputeService.failIfAllShardsFailedUnlessStreamed(
-                execInfo,
-                collector != null ? collector.rows() > 0 : ComputeService.hasRows(collectedPages),
-                streamPublisher
-            );
+            ComputeService.failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
             execInfo.markEndQuery();
-            ComputeService.finishResult(
-                collector,
-                collectedPages,
-                listener.map(
-                    pages -> new Result(rootPlan.plan().output(), collectedPages, pages, null, configuration, info, execInfo, null)
-                )
-            );
+            listener.onResponse(new Result(rootPlan.plan().output(), collectedPages, null, configuration, info, execInfo, null));
         }, e -> {
             Releasables.close(collectedPages);
-            if (collector != null) {
-                collector.close();
-            }
             listener.onFailure(e);
         });
         this.rootExecution = new ExecutionMerge(
             null,
             rootPlan,
-            rootPlan.plan() instanceof StreamingOutputExec
-                ? rootPlan.plan()
-                : ComputeService.outputSink(rootPlan.plan(), collector, pageCollector),
+            rootPlan.plan() instanceof StreamingOutputExec ? rootPlan.plan() : new OutputExec(rootPlan.plan(), pageCollector),
             "main.final",
             rootPlanTimeProfile,
             null,
@@ -433,7 +417,6 @@ final class SubPlansExecutor {
                     path,
                     resultListener.safeMap(Result::completionInfo),
                     () -> parent.exchange.exchangeSink(() -> {}),
-                    null,
                     initialClusterStatuses,
                     configuration.profile() ? new PlanTimeProfile() : null,
                     warnIndexCoordinatorOnce,

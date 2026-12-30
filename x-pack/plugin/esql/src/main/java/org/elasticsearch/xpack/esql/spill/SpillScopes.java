@@ -42,7 +42,7 @@ public final class SpillScopes {
             if (current.enabled() == false || store == null) {
                 return null;
             }
-            QueryScope scope = QueryScope.create(
+            return QueryScope.create(
                 queryId,
                 nodeFactory,
                 current.budgetBytes(nodeFactory.breaker()),
@@ -51,8 +51,6 @@ public final class SpillScopes {
                 codecExecutor,
                 onClosing
             );
-            scope.setResultBudgetBytes(current.resultBudgetBytes(nodeFactory.breaker()));
-            return scope;
         };
     }
 }

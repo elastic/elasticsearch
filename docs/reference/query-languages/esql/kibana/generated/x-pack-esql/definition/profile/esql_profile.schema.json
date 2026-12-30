@@ -1320,46 +1320,6 @@
       ],
       "additionalProperties" : false
     },
-    "OperatorStatus_output" : {
-      "type" : "object",
-      "properties" : {
-        "pages_received" : {
-          "type" : "integer"
-        },
-        "rows_received" : {
-          "type" : "integer"
-        },
-        "rows_spilled" : {
-          "type" : "integer"
-        },
-        "spilled_bytes" : {
-          "type" : "integer"
-        },
-        "spilled" : {
-          "type" : "string"
-        },
-        "read_back_bytes" : {
-          "type" : "integer"
-        },
-        "read_back" : {
-          "type" : "string"
-        },
-        "spill_runs" : {
-          "type" : "integer"
-        },
-        "spill_nanos" : {
-          "type" : "integer"
-        },
-        "spill_time" : {
-          "type" : "string"
-        }
-      },
-      "required" : [
-        "pages_received",
-        "rows_received"
-      ],
-      "additionalProperties" : false
-    },
     "OperatorStatus_page_mapping" : {
       "type" : "object",
       "properties" : {
@@ -1783,9 +1743,6 @@
                 },
                 {
                   "$ref" : "#/definitions/OperatorStatus_mv_expand"
-                },
-                {
-                  "$ref" : "#/definitions/OperatorStatus_output"
                 },
                 {
                   "$ref" : "#/definitions/OperatorStatus_page_mapping"

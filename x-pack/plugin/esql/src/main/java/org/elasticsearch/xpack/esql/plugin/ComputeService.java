@@ -55,8 +55,6 @@ import org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.QueryScopeRegistry;
-import org.elasticsearch.compute.spill.ResultCollector;
-import org.elasticsearch.compute.spill.ResultPages;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
@@ -145,7 +143,6 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
-import org.elasticsearch.xpack.esql.session.EsqlSession;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
@@ -161,7 +158,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.LongConsumer;
@@ -1193,7 +1189,6 @@ public class ComputeService {
         String sessionId,
         CancellableTask rootTask,
         EsqlFlags flags,
-        EsqlSession.PlanRunner.Role role,
         PhysicalPlan physicalPlan,
         Configuration configuration,
         FoldContext foldContext,
@@ -1256,16 +1251,6 @@ public class ComputeService {
         if (completeIfStopped(execInfo, physicalPlan, configuration, null, dispatchListener)) {
             return;
         }
-        // The client's answer goes through the collector, which keeps its pages up to the result budget and sends the
-        // rest to a run of the query's scope. An intermediate result the session consumes stays a list, as its cap is far
-        // below any budget; so does a streamed result, which goes out as it comes, and one of a query that cannot spill.
-        // Nor does a plan that brings its own sink, an INTO's writer, whose pages never reach a collector.
-        final ResultCollector collector = role == EsqlSession.PlanRunner.Role.OUTPUT
-            && physicalPlan instanceof StreamingOutputExec == false
-            && physicalPlan instanceof OutputExec == false ? resultCollector(sessionId) : null;
-        // the session caps an intermediate result only, and only the client's answer has a collector
-        assert collector == null || maxResultSize == null : "a size cap on a result that spills";
-        final ActionListener<Result> resultListener = closingCollector(collector, dispatchListener);
         try {
             switch (executionPlan) {
                 case SubPlan.Leaf leaf -> executePlan(
@@ -1277,9 +1262,8 @@ public class ComputeService {
                     foldContext,
                     execInfo,
                     null,
-                    resultListener,
+                    dispatchListener,
                     null,
-                    collector,
                     initialClusterStatuses,
                     planTimeProfile,
                     warnIndexCoordinatorOnce,
@@ -1299,26 +1283,16 @@ public class ComputeService {
                     warnIndexCoordinatorOnce,
                     planTimeProfile,
                     merge,
-                    collector,
                     maxResultSize,
-                    resultListener
+                    dispatchListener
                 ).executePlan();
             }
         } catch (Exception e) {
             // executePlan does planning work outside its own try/catch (breakPlanBetweenCoordinatorAndDataNode, getIndices), so a
             // legitimate planning error lands here. SubPlansExecutor can also settle the listener from a finally and then throw out
             // of that same finally; notifyOnce drops that second completion.
-            resultListener.onFailure(e);
+            dispatchListener.onFailure(e);
         }
-    }
-
-    /**
-     * Closes the collector with the query, whichever way it completes. Nothing to do once the collector handed its
-     * result over; before that, what it holds, its pages, its run and its lease on the scope, goes with the completion:
-     * a failure, or an answer that never reached the hand-over, as when a STOP lands between discovery and compute.
-     */
-    static ActionListener<Result> closingCollector(@Nullable ResultCollector collector, ActionListener<Result> listener) {
-        return collector == null ? listener : ActionListener.runBefore(listener, collector::close);
     }
 
     /**
@@ -1366,7 +1340,6 @@ public class ComputeService {
         String profileQualifier,
         ActionListener<Result> listener,
         Supplier<ExchangeSink> exchangeSinkSupplier,
-        @Nullable ResultCollector collector,
         Map<String, EsqlExecutionInfo.Cluster.Status> initialClusterStatuses,
         PlanTimeProfile planTimeProfile,
         Runnable warnIndexCoordinatorOnce,
@@ -1404,7 +1377,6 @@ public class ComputeService {
                     profileQualifier,
                     releasing,
                     exchangeSinkSupplier,
-                    collector,
                     initialClusterStatuses,
                     planTimeProfile,
                     warnIndexCoordinatorOnce,
@@ -1523,7 +1495,6 @@ public class ComputeService {
         String profileQualifier,
         ActionListener<Result> listener,
         Supplier<ExchangeSink> exchangeSinkSupplier,
-        @Nullable ResultCollector collector,
         Map<String, EsqlExecutionInfo.Cluster.Status> initialClusterStatuses,
         PlanTimeProfile planTimeProfile,
         Runnable warnIndexCoordinatorOnce,
@@ -1556,9 +1527,6 @@ public class ComputeService {
         final List<Page> collectedPages = pageCollector.pages();
         listener = listener.delegateResponse((l, e) -> {
             collectedPages.forEach(p -> Releasables.closeExpectNoException(p::releaseBlocks));
-            if (collector != null) {
-                collector.close();
-            }
             l.onFailure(e);
         });
         Map<String, OriginalIndices> clusterToConcreteIndices = getIndices(resolvedPlan, EsRelation::concreteIndices);
@@ -1569,12 +1537,10 @@ public class ComputeService {
         final PageStreamPublisher streamPublisher = coordinatorPlan instanceof StreamingOutputExec streaming
             ? streaming.pageStream()
             : null;
-        // the collector, when given, is the client's answer: never a producer's pages, nor a streamed result's
-        assert collector == null || (exchangeSinkSupplier == null && streamPublisher == null) : "a collector for pages that go elsewhere";
         if (exchangeSinkSupplier == null
             && coordinatorPlan instanceof StreamingOutputExec == false
             && coordinatorPlan instanceof OutputExec == false) {
-            coordinatorPlan = outputSink(coordinatorPlan, collector, pageCollector);
+            coordinatorPlan = new OutputExec(coordinatorPlan, pageCollector);
         }
 
         PhysicalPlan dataNodePlan = coordinatorAndDataNode.v2();
@@ -1605,11 +1571,9 @@ public class ComputeService {
                 false
             );
             updateShardCountForCoordinatorOnlyQuery(execInfo);
-            try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.delegateFailureAndWrap((l, completionInfo) -> {
+            try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.map(completionInfo -> {
                 updateExecutionInfoAfterCoordinatorOnlyQuery(execInfo, exchangeSinkSupplier == null);
-                finishResult(collector, collectedPages, l.map(pages -> {
-                    return new Result(resolvedPlan.output(), collectedPages, pages, null, configuration, completionInfo, execInfo, null);
-                }));
+                return new Result(resolvedPlan.output(), collectedPages, null, configuration, completionInfo, execInfo, null);
             }))) {
                 runCompute(
                     rootTask,
@@ -1637,7 +1601,6 @@ public class ComputeService {
                 resolvedPlan,
                 distributionResult.distributionPlan(),
                 collectedPages,
-                collector,
                 execInfo,
                 profileQualifier,
                 cancelQueryOnFailure,
@@ -1669,18 +1632,10 @@ public class ComputeService {
             // A non-null sink means this executePlan is one FORK / UNION ALL / FROM-subquery branch. Skip the query-wide all-targets check
             // and markEndQuery; the root merge listener runs both after every branch has reported.
             if (exchangeSinkSupplier == null) {
-                failIfAllShardsFailedUnlessStreamed(
-                    execInfo,
-                    collector != null ? collector.rows() > 0 : hasRows(collectedPages),
-                    streamPublisher
-                );
+                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
                 execInfo.markEndQuery();
             }
-            finishResult(
-                collector,
-                collectedPages,
-                l.map(pages -> new Result(outputAttributes, collectedPages, pages, null, configuration, completionInfo, execInfo, null))
-            );
+            l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
         }))) {
             try (Releasable ignored = exchangeSource.addEmptySink()) {
                 // run compute on the coordinator
@@ -1843,7 +1798,6 @@ public class ComputeService {
         PhysicalPlan resolvedPlan,
         ExternalDistributionPlan distributionPlan,
         List<Page> collectedPages,
-        @Nullable ResultCollector collector,
         EsqlExecutionInfo execInfo,
         String profileQualifier,
         Runnable cancelQueryOnFailure,
@@ -1859,11 +1813,7 @@ public class ComputeService {
             if (exchangeSinkSupplier == null) {
                 execInfo.markEndQuery();
             }
-            finishResult(
-                collector,
-                collectedPages,
-                l.map(pages -> new Result(outputAttributes, collectedPages, pages, null, configuration, completionInfo, execInfo, null))
-            );
+            l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
         }))) {
             // Run the coordinator plan
             runCompute(
@@ -2074,67 +2024,12 @@ public class ComputeService {
      */
     static void failIfAllShardsFailedUnlessStreamed(
         EsqlExecutionInfo execInfo,
-        boolean hasRows,
+        List<Page> collectedPages,
         @Nullable PageStreamPublisher streamPublisher
     ) {
         if (streamPublisher == null || streamPublisher.rowsPublished() == 0) {
-            failIfAllShardsFailed(execInfo, hasRows);
+            failIfAllShardsFailed(execInfo, collectedPages);
         }
-    }
-
-    static boolean hasRows(List<Page> pages) {
-        for (Page p : pages) {
-            if (p.getPositionCount() > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * The collector of the main query's result, over the query's scope when it has one on this node: the scope's lease
-     * is the collector's, handed to the result source, until the response closes.
-     */
-    @Nullable
-    private ResultCollector resultCollector(String sessionId) {
-        QueryScope.Lease lease = queryScopes.resolve(rootOf(sessionId));
-        if (lease == null) {
-            return null;
-        }
-        QueryScope scope = lease.scope();
-        if (scope.spillEnabled() == false) {
-            lease.close();
-            return null;
-        }
-        // the budget is read at every page: the pragma that replaces it is applied by the first compute, after this
-        return new ResultCollector(scope, lease, scope::resultBudgetBytes, "result-" + rootOf(sessionId));
-    }
-
-    /**
-     * The sink of a result collected on the coordinator. The collector goes in as the page consumer it is, the same
-     * one for every driver of the sink, so that the output operator forwards its blocked state and reports what it
-     * spilled; handed over as a plain {@link Consumer} it would be wrapped, and neither block nor report.
-     */
-    static OutputExec outputSink(PhysicalPlan plan, @Nullable ResultCollector collector, Consumer<Page> pages) {
-        return collector != null ? OutputExec.withFactory(null, plan, driverContext -> collector) : new OutputExec(plan, pages);
-    }
-
-    /**
-     * Hands the client's answer over: the pages the collector kept in memory go back to the list, as without it, and a
-     * run, once sealed, goes as the result's source; without a collector the list is the result.
-     */
-    static void finishResult(@Nullable ResultCollector collector, List<Page> collectedPages, ActionListener<ResultPages> listener) {
-        if (collector == null) {
-            listener.onResponse(null);
-            return;
-        }
-        collector.handOver(listener.map(pages -> {
-            if (pages.spilled()) {
-                return pages;
-            }
-            collectedPages.addAll(pages.resident());
-            return null;
-        }));
     }
 
     /**
@@ -2142,10 +2037,12 @@ public class ComputeService {
      * regardless of the partial_results configuration or skip_unavailable setting. This behavior doesn't fully align with the search API,
      * which doesn't consider the failures from the remote clusters when skip_unavailable is true.
      */
-    static void failIfAllShardsFailed(EsqlExecutionInfo execInfo, boolean hasRows) {
+    static void failIfAllShardsFailed(EsqlExecutionInfo execInfo, List<Page> finalResults) {
         // do not fail if any final result has results
-        if (hasRows) {
-            return;
+        for (Page p : finalResults) {
+            if (p.getPositionCount() > 0) {
+                return;
+            }
         }
         int totalFailedShards = 0;
         for (EsqlExecutionInfo.Cluster cluster : execInfo.clusterInfo.values()) {
@@ -2248,10 +2145,6 @@ public class ComputeService {
             ByteSizeValue pragmaMinimum = pragmas.spillMinBytes();
             if (pragmaMinimum.getBytes() >= 0) {
                 queryScope.setMinSpillBytes(pragmaMinimum.getBytes());
-            }
-            ByteSizeValue pragmaResultBudget = pragmas.spillResultBudget();
-            if (pragmaResultBudget.getBytes() >= 0) {
-                queryScope.setResultBudgetBytes(pragmaResultBudget.getBytes());
             }
         }
         try {

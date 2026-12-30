@@ -22,10 +22,9 @@ $$$esql-spill-enabled$$$
 `esql.spill.enabled`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether {{esql}} operators
     may write intermediate state to the spill store when a query's memory on a node reaches its budget, instead of
-    failing the query. Applies to grouped aggregations, `LIMIT ... BY`, `DEDUP`, `SORT` with a `LIMIT`, and the
-    collection of a query's results on the coordinating node. Defaults to `false`. A query that started with
-    spilling enabled finishes its spills and reads them back even if the setting is turned off while it runs; a
-    query that started with it disabled never spills.
+    failing the query. Applies to grouped aggregations and `SORT` with a `LIMIT`. Defaults to `false`. A query
+    that started with spilling enabled finishes its spills and reads them back even if the setting is turned off
+    while it runs; a query that started with it disabled never spills.
 
 $$$esql-spill-store$$$
 
@@ -42,15 +41,6 @@ $$$esql-spill-query-budget$$$
     spill, as a percentage. Defaults to `50%`, so that two queries at their budget fit under the breaker together.
     The breaker remains the limit for all requests on the node, so more queries than that can still be stopped by
     it. An operator holding less than 16 MB of state never spills.
-
-$$$esql-spill-result-budget$$$
-
-`esql.spill.result_budget`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The share of the request
-    circuit breaker's limit that a query's result may occupy in memory on the coordinating node before the rest of
-    it goes to the spill store, from where the response is read as it is sent, as a percentage. Defaults to `25%`.
-    Applies to synchronous queries; an asynchronous query kept on completion cannot store a result that went to
-    the spill store.
 
 $$$esql-spill-disk-path$$$
 

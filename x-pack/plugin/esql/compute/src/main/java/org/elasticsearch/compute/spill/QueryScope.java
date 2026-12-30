@@ -31,11 +31,11 @@ import java.util.function.Consumer;
  * {@link BigArrays} over that root view, and the lazily created {@link SpillScope}.
  * <p>
  * The scope lives as long as any lease on it does: the coordinator's root lease spans the whole query, a compute lease
- * spans one compute on this node, an exchange lease spans a sink handler or a remote sink, a response lease spans the
- * reading of a result. On every transfer the destination lease is acquired before the source is released. When the last
- * lease goes, the scope closes asynchronously: its spilled data is deleted and, once no backend worker touches it any
- * more, {@link #addCloseListener} subscribers run. A scope that has started closing hands out no further leases; the
- * registry then creates a fresh one for the same query, which is correct because nothing spilled has to survive the gap.
+ * spans one compute on this node, an exchange lease spans a sink handler or a remote sink. On every transfer the
+ * destination lease is acquired before the source is released. When the last lease goes, the scope closes
+ * asynchronously: its spilled data is deleted and, once no backend worker touches it any more,
+ * {@link #addCloseListener} subscribers run. A scope that has started closing hands out no further leases; the registry
+ * then creates a fresh one for the same query, which is correct because nothing spilled has to survive the gap.
  */
 public final class QueryScope {
 
@@ -50,8 +50,6 @@ public final class QueryScope {
     private final SpillStore store;
     private final Executor codecExecutor;
     private volatile long minSpillBytes;
-    /** The bytes of result pages the coordinator keeps in memory before the rest goes to a run; a share of the budget. */
-    private volatile long resultBudgetBytes;
     private final Consumer<QueryScope> onClosing;
     private final AtomicInteger leases = new AtomicInteger();
     private final AtomicBoolean closeStarted = new AtomicBoolean();
@@ -81,7 +79,6 @@ public final class QueryScope {
         this.store = store;
         this.codecExecutor = codecExecutor;
         this.minSpillBytes = minSpillBytes;
-        this.resultBudgetBytes = budgetBytes / 4;
         this.onClosing = onClosing;
     }
 
@@ -178,18 +175,6 @@ public final class QueryScope {
      */
     public void setMinSpillBytes(long minSpillBytes) {
         this.minSpillBytes = minSpillBytes;
-    }
-
-    /**
-     * The bytes of result pages the coordinator keeps in memory before the rest goes to a run: a quarter of the budget
-     * unless the setting or the test pragma says otherwise.
-     */
-    public long resultBudgetBytes() {
-        return resultBudgetBytes;
-    }
-
-    public void setResultBudgetBytes(long resultBudgetBytes) {
-        this.resultBudgetBytes = resultBudgetBytes;
     }
 
     /**

@@ -248,6 +248,9 @@ final class TopNValueStore implements Releasable {
         /** Guards the lane's in-flight count and the rows' append generations, which the codec's completions read. */
         private final Object lock = new Object();
         private long bytesInFlight;
+        /** Completed when the appends in flight have all landed; guarded by {@link #lock}. */
+        @Nullable
+        private SubscribableListener<Void> drainWait;
         @Nullable
         private volatile Exception failure;
         private boolean sealedForGood;
@@ -411,10 +414,18 @@ final class TopNValueStore implements Releasable {
 
         private void appendDone(long length) {
             SubscribableListener<Void> wake;
+            SubscribableListener<Void> drained = null;
             boolean last;
             synchronized (lock) {
                 bytesInFlight -= length;
                 last = bytesInFlight == 0;
+                if (last) {
+                    drained = drainWait;
+                    drainWait = null;
+                }
+            }
+            if (drained != null) {
+                drained.onResponse(null);
             }
             synchronized (queueLock) {
                 queuedBytes -= length;
@@ -426,6 +437,22 @@ final class TopNValueStore implements Releasable {
             }
             if (last) {
                 driverContext.removeAsyncAction();
+            }
+        }
+
+        /**
+         * Blocked while an append of this lane is in flight, each of which holds its values' memory until it lands:
+         * what an appender waits for that found no room for a row.
+         */
+        IsBlockedResult drained() {
+            synchronized (lock) {
+                if (bytesInFlight == 0) {
+                    return NOT_BLOCKED;
+                }
+                if (drainWait == null) {
+                    drainWait = new SubscribableListener<>();
+                }
+                return new IsBlockedResult(drainWait, "top-n value appends landing");
             }
         }
 

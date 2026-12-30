@@ -367,6 +367,12 @@ public class TopNOperator implements Operator, Accountable {
      */
     @Nullable
     private ValueRun run;
+    /**
+     * Whether every page reaches this operator after {@link #needsInput} said it may, as a driver feeds its operators:
+     * the value run may then keep the rest of a page for later. Not so for the workers and the merge target of the
+     * parallel operator, which take the pages of an exchange buffer as they come.
+     */
+    private boolean pagesFollowNeedsInput;
 
     public TopNOperator(
         BlockFactory blockFactory,
@@ -468,6 +474,7 @@ public class TopNOperator implements Operator, Accountable {
             this.valueStore = scope != null && scope.spillEnabled() ? new LazyValueStore(driverContext, scope) : null;
             this.ownsValueStore = valueStore != null;
         }
+        this.pagesFollowNeedsInput = sharedStore == null;
     }
 
     @Override
@@ -809,6 +816,18 @@ public class TopNOperator implements Operator, Accountable {
         private boolean housekept;
         /** Whether the parallel operator merged its workers' rows into the heap, behind the back of the counts above. */
         private boolean merged;
+        /**
+         * The rest of a page, from {@link #parkedFrom}, whose row tripped the breaker after the switch: kept, with a
+         * reference of its own to the blocks, until what the lane has on its way has landed and returned its memory.
+         */
+        @Nullable
+        private Page parkedPage;
+        @Nullable
+        private RowFiller parkedFiller;
+        private int parkedFrom;
+        /** The parked page while its rows are taken up again, which a second trip parks as it is. */
+        @Nullable
+        private Page resuming;
 
         ValueRun(TopNValueStore store) {
             this.store = store;
@@ -817,6 +836,9 @@ public class TopNOperator implements Operator, Accountable {
 
         boolean needsInput() {
             if (output != null || finished) {
+                return false;
+            }
+            if (parkedPage != null && resumeParked() == false) {
                 return false;
             }
             beforePage();
@@ -838,6 +860,9 @@ public class TopNOperator implements Operator, Accountable {
          * page would take the query across its budget. Returns whether the page's rows go to the lane.
          */
         boolean startPage(Page page) {
+            if (parkedPage != null) {
+                throw new IllegalStateException("a page was added while the rest of the last one waits for the value lane");
+            }
             if (housekept == false) {
                 beforePage();
             }
@@ -880,17 +905,29 @@ public class TopNOperator implements Operator, Accountable {
          * {@link SpillableTopNRow}s, and for a row that is admitted, whose values go through its builder into the lane's
          * segment, the builder going to the codec and the row keeping a pointer. A row still stays resident while the
          * lane has no writer, between a seal and the next writer, or has too much queued, and goes to the lane at the
-         * next page. Returns whether the heap changed.
+         * next page. A row that trips the breaker before it enters the heap {@link #park}s the rest of the page. Returns
+         * whether the heap changed.
          */
         boolean addRows(Page page, RowFiller rowFiller, int from) {
             boolean modified = false;
             for (int i = from; i < page.getPositionCount(); i++) {
-                SpillableTopNRow row = spillableSpare(rowFiller);
-                rowFiller.writeKey(i, row);
+                SpillableTopNRow row;
+                try {
+                    row = spillableSpare(rowFiller);
+                    rowFiller.writeKey(i, row);
+                } catch (CircuitBreakingException e) {
+                    park(e, page, rowFiller, i);
+                    break;
+                }
 
                 // As in addInput, the values are written before the queue is modified.
                 if (inputQueue.size() < inputQueue.topCount) {
-                    admit(rowFiller, i, row);
+                    try {
+                        admit(rowFiller, i, row);
+                    } catch (CircuitBreakingException e) {
+                        park(e, page, rowFiller, i);
+                        break;
+                    }
                     if (globalTopK != null) {
                         row.contributed = false;
                         uncontributedGlobalKeys++;
@@ -903,7 +940,12 @@ public class TopNOperator implements Operator, Accountable {
                     }
                 } else if (inputQueue.lessThan(inputQueue.top(), row)) {
                     TopNRow nextSpare = inputQueue.top();
-                    admit(rowFiller, i, row);
+                    try {
+                        admit(rowFiller, i, row);
+                    } catch (CircuitBreakingException e) {
+                        park(e, page, rowFiller, i);
+                        break;
+                    }
                     if (globalTopK != null) {
                         boolean evictedWasUncontributed = nextSpare.contributed == false;
                         row.contributed = false;
@@ -924,6 +966,81 @@ public class TopNOperator implements Operator, Accountable {
                 }
             }
             return modified;
+        }
+
+        /**
+         * A row of the second regime tripped the breaker before it entered the heap, at its shell, its keys or its
+         * values. The values of the heap are on their way out, and their memory comes back as the codec lands them, so
+         * the rest of the page is kept, from {@code position}, and {@link #needsInput} takes it up again once the lane
+         * has nothing in flight; the operator is blocked on that meanwhile. The rows still resident go to the lane
+         * first, whatever it has queued: their bytes move, they are not charged again. Throws {@code e}, the query's
+         * failure as it is for an operator that never spills, when nothing is on its way out, so that waiting would
+         * free nothing, and for an operator whose pages come without {@link #needsInput} being asked, a worker or the
+         * merge target of the parallel operator, which has nowhere to keep one.
+         */
+        private void park(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
+            if (pagesFollowNeedsInput == false || lane.failure() != null) {
+                throw e;
+            }
+            boolean freeing = lane.quiescent() == false;
+            if (residentRows > 0) {
+                if (lane.compacting() || lane.pending()) {
+                    // they go once the compaction or the next writer has landed
+                    freeing = true;
+                } else if (lane.ready()) {
+                    spillResident();
+                    freeing = true;
+                }
+            }
+            if (freeing == false) {
+                throw e;
+            }
+            parkedPage = page == resuming ? page : page.shallowCopy();
+            parkedFiller = rowFiller;
+            parkedFrom = position;
+        }
+
+        /**
+         * What a parked page waits for: the lane's writer or its compaction, then the appends in flight, whose memory
+         * the rest of the page needs.
+         */
+        private IsBlockedResult parkedOn() {
+            if (lane.compacting() || lane.pending()) {
+                return lane.blocked();
+            }
+            return lane.drained();
+        }
+
+        /**
+         * Takes up the parked page where it stopped, if what it waited for has landed. Returns whether the page is
+         * done; it may park again, further on, when its rows outgrow what came back.
+         */
+        private boolean resumeParked() {
+            if (parkedOn().listener().isDone() == false) {
+                return false;
+            }
+            long start = System.nanoTime();
+            beforePage();
+            if (lane.compacting()) {
+                return false;
+            }
+            Page page = parkedPage;
+            RowFiller rowFiller = parkedFiller;
+            parkedPage = null;
+            parkedFiller = null;
+            resuming = page;
+            try {
+                if (addRows(page, rowFiller, parkedFrom)) {
+                    updateMinCompetitive();
+                }
+            } finally {
+                resuming = null;
+                if (parkedPage != page) {
+                    page.releaseBlocks();
+                }
+                receiveNanos += System.nanoTime() - start;
+            }
+            return parkedPage == null;
         }
 
         /**
@@ -1077,6 +1194,14 @@ public class TopNOperator implements Operator, Accountable {
                 return;
             }
             finished = true;
+            if (parkedPage != null) {
+                // the rest of the page comes first: outputReady takes it up, then seals
+                return;
+            }
+            sealAtFinish();
+        }
+
+        private void sealAtFinish() {
             if (merged) {
                 // the workers' rows came in and pushed rows out without a word: count what the heap holds now
                 int spilled = 0;
@@ -1104,6 +1229,12 @@ public class TopNOperator implements Operator, Accountable {
                 if (finished == false) {
                     return true;
                 }
+                if (parkedPage != null) {
+                    if (resumeParked() == false) {
+                        return false;
+                    }
+                    sealAtFinish();
+                }
                 landCompaction();
                 if (lane.compacting() || lane.settled() == false) {
                     return false;
@@ -1123,6 +1254,9 @@ public class TopNOperator implements Operator, Accountable {
             if (output instanceof SpilledResult spilled) {
                 return spilled.blocked();
             }
+            if (parkedPage != null) {
+                return parkedOn();
+            }
             if (finished) {
                 return output == null ? lane.blocked() : NOT_BLOCKED;
             }
@@ -1134,6 +1268,11 @@ public class TopNOperator implements Operator, Accountable {
 
         @Override
         public void close() {
+            if (parkedPage != null) {
+                parkedPage.releaseBlocks();
+                parkedPage = null;
+                parkedFiller = null;
+            }
             lane.close();
         }
     }
@@ -1236,7 +1375,12 @@ public class TopNOperator implements Operator, Accountable {
             // Each worker numbers origins in a table of its own, so the merged queue would mix numbers from different tables
             return this;
         }
+        if (run != null && run.parkedPage != null) {
+            // the parallel operator feeds its merge target without asking: the rest of the page first
+            return this;
+        }
         if (rowsReceived > parallelWorkerConfig.promotionThresholdRows()) {
+            pagesFollowNeedsInput = false;
             return new ParallelTopNOperator(parallelWorkerConfig, driverContext, this);
         }
         return this;

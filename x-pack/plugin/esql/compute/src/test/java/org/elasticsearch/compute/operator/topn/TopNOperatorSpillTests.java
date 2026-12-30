@@ -33,10 +33,13 @@ import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.compute.operator.topn.TopNEncoder.DEFAULT_UNSORTABLE;
@@ -800,6 +803,210 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);
         }
+    }
+
+    /**
+     * The reserves of a driver's local breaker, over-reserve and maximum: none, {@link #spillingDriverContext}'s, and the
+     * planner's defaults for a heap under 4 GB, under 8 GB and above.
+     */
+    private static final long[][] LOCAL_RESERVES = {
+        { 0, 0 },
+        { 4 * 1024, 16 * 1024 },
+        { 8 * 1024, 512 * 1024 },
+        { 128 * 1024, 2 * 1024 * 1024 },
+        { 512 * 1024, 4 * 1024 * 1024 } };
+
+    /**
+     * The backstop with a codec that runs between pages only, as a codec pool that lags does: the values the trip hands
+     * over free nothing while the page that tripped is still being read, so its next row trips as well, with whatever
+     * the local breaker has in reserve. The rest of the page is parked, the operator is blocked and takes no input
+     * until the codec has landed the values, and the query answers.
+     */
+    public void testATripAfterTheHandOverParksThePageUntilTheCodecLands() throws Exception {
+        long[] reserve = randomFrom(LOCAL_RESERVES);
+        TripRun run = runTrip(Codec.BETWEEN_PAGES, reserve[0], reserve[1], AtTheFirstWait.GO_ON);
+        assertThat("the operator waited for the codec", run.waits, greaterThan(0));
+    }
+
+    /**
+     * The backstop with the codec on a thread of its own, under a driver, which has to be woken when the codec has
+     * landed what a parked page waits for.
+     */
+    public void testATripAfterTheHandOverWithACodecOnItsOwnThread() throws Exception {
+        long[] reserve = randomFrom(LOCAL_RESERVES);
+        runTrip(Codec.OWN_THREAD, reserve[0], reserve[1], AtTheFirstWait.GO_ON);
+    }
+
+    /**
+     * The input ends while the rest of a page is parked: the operator is finished once, and its output takes the
+     * parked rows up before it seals the lane, so none of them is lost.
+     */
+    public void testFinishWithTheRestOfAPageParked() throws Exception {
+        // no reserve: the row after the hand-over finds none to draw on, so the page is parked for certain
+        TripRun run = runTrip(Codec.BETWEEN_PAGES, 0, 0, AtTheFirstWait.FINISH);
+        assertThat("the operator waited for the codec", run.waits, equalTo(1));
+    }
+
+    /**
+     * The operator is closed while the rest of a page is parked, as on a failure elsewhere in the driver: the page's
+     * blocks and everything else go back.
+     */
+    public void testCloseWithTheRestOfAPageParked() throws Exception {
+        TripRun run = runTrip(Codec.BETWEEN_PAGES, 0, 0, AtTheFirstWait.CLOSE);
+        assertThat("the operator waited for the codec", run.waits, equalTo(1));
+    }
+
+    private enum Codec {
+        /** On the test's thread and only between pages, the operator being fed by hand as a driver feeds it. */
+        BETWEEN_PAGES,
+        /** On a thread of its own, under a driver. */
+        OWN_THREAD
+    }
+
+    /** What a run with the codec between pages does when the operator first refuses input. */
+    private enum AtTheFirstWait {
+        GO_ON,
+        FINISH,
+        CLOSE
+    }
+
+    /**
+     * What a run of {@link #runTrip} saw.
+     *
+     * @param waits how often the operator refused input until the codec had run, blocked meanwhile
+     * @param peakOverLimit the most the node's breaker stood over its limit after a page, the codec not having run
+     */
+    private record TripRun(int waits, long peakOverLimit) {}
+
+    /**
+     * Rows of one width fill the node until one trips its breaker, with a run armed: 2,500 rows of 4 KB in pages of
+     * 500, every one kept, on a node that holds some 1,900 of them, the limit moved by a few KB so that the room left
+     * at the trip varies. The driver allocates as the planner's does, through a local breaker over the query's. The
+     * output is checked against the resident run's over the rows that were fed.
+     */
+    private TripRun runTrip(Codec codecMode, long overReserved, long maxOverReserved, AtTheFirstWait atTheFirstWait) throws Exception {
+        int rows = 2_500;
+        long[] keys = new long[rows];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = i;
+        }
+        BytesRef[] values = randomValues(rows, 4 * 1024, 4 * 1024);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        ArrayDeque<Runnable> codecTasks = new ArrayDeque<>();
+        Executor codec = switch (codecMode) {
+            case BETWEEN_PAGES -> codecTasks::add;
+            case OWN_THREAD -> threadPool.generic();
+        };
+        Runnable runCodec = () -> {
+            Runnable task;
+            while ((task = codecTasks.poll()) != null) {
+                task.run();
+            }
+        };
+        long nodeLimit = ByteSizeValue.ofKb(8 * 1024 + 100 + between(0, 11)).getBytes();
+        int waits = 0;
+        int fed = 0;
+        boolean closed = false;
+        long peakOverLimit = Long.MIN_VALUE;
+        List<Page> expected = new ArrayList<>();
+        try {
+            // the run is armed past 5.5 MB, half the budget, and the policy does not switch before 11 MB less a page
+            BlockFactory node = blockFactory(ByteSizeValue.ofBytes(nodeLimit));
+            QueryScope scope = QueryScope.create("trip", node, ByteSizeValue.ofMb(11).getBytes(), 0, store, codec, ignored -> {});
+            QueryScope.Lease lease = scope.tryAcquire();
+            LocalCircuitBreaker.SizeSettings settings = new LocalCircuitBreaker.SizeSettings(overReserved, maxOverReserved);
+            LocalCircuitBreaker local = new LocalCircuitBreaker(node.breaker(), overReserved, maxOverReserved);
+            List<Page> actual = new ArrayList<>();
+            // the input is built apart from the node breaker, which is to account the operator's own state alone
+            List<Page> input = input(blockFactory(), keys, values, 500);
+            try {
+                DriverContext ctx = new DriverContext(node.bigArrays(), node.newChildFactory(local), settings, "top-n", scope);
+                TopNOperator op = factory(rows, true, 50, null).get(ctx);
+                switch (codecMode) {
+                    case BETWEEN_PAGES -> {
+                        try {
+                            feed: for (int p = 0; p < input.size(); p++) {
+                                while (op.needsInput() == false) {
+                                    // each round returns what the lane had in flight, which the rows that follow get to use
+                                    assertThat("a parked page makes progress", ++waits, lessThanOrEqualTo(rows));
+                                    assertFalse("an operator that takes no input is blocked", op.isBlocked().listener().isDone());
+                                    if (atTheFirstWait != AtTheFirstWait.GO_ON) {
+                                        break feed;
+                                    }
+                                    runCodec.run();
+                                    assertTrue("the codec landing the values wakes it", op.isBlocked().listener().isDone());
+                                }
+                                Page page = input.get(p);
+                                input.set(p, null);
+                                fed += page.getPositionCount();
+                                op.addInput(page);
+                                peakOverLimit = Math.max(peakOverLimit, node.breaker().getUsed() - nodeLimit);
+                            }
+                            if (atTheFirstWait == AtTheFirstWait.CLOSE) {
+                                assertThat("the operator refused input", waits, equalTo(1));
+                                closed = true;
+                            } else {
+                                op.finish();
+                                while (op.isFinished() == false) {
+                                    Page page = op.getOutput();
+                                    if (page != null) {
+                                        // copied out of the node's breaker, which does not hold the whole output
+                                        actual.addAll(BlockTestUtils.deepCopyOf(List.of(page), TestBlockFactory.getNonBreakingInstance()));
+                                        page.releaseBlocks();
+                                    } else {
+                                        runCodec.run();
+                                    }
+                                }
+                            }
+                        } finally {
+                            op.close();
+                            runCodec.run();
+                            ctx.finish();
+                            PlainActionFuture<Void> quiet = new PlainActionFuture<>();
+                            ctx.waitForAsyncActions(quiet);
+                            runCodec.run();
+                            quiet.get(30, TimeUnit.SECONDS);
+                        }
+                    }
+                    case OWN_THREAD -> {
+                        fed = rows;
+                        actual.addAll(new TestDriverRunner().builder(ctx).input(input).run(op));
+                    }
+                }
+                assertThat("a row tripped the breaker", node.breaker().getTrippedCount(), greaterThanOrEqualTo(1L));
+                if (closed == false) {
+                    assertThat("every row went to the lane", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo((long) fed));
+                    expected.addAll(runResident(Arrays.copyOf(keys, fed), Arrays.copyOf(values, fed), rows, true, 50, null));
+                    assertRows(expected, actual);
+                }
+            } finally {
+                Releasables.close(actual);
+                for (Page page : input) {
+                    if (page != null) {
+                        page.releaseBlocks();
+                    }
+                }
+                local.close();
+                PlainActionFuture<Void> scopeClosed = new PlainActionFuture<>();
+                scope.addCloseListener(scopeClosed);
+                lease.close();
+                runCodec.run();
+                scopeClosed.get(30, TimeUnit.SECONDS);
+            }
+            assertThat("everything went back", node.breaker().getUsed(), equalTo(0L));
+        } finally {
+            Releasables.close(expected);
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+        return new TripRun(waits, peakOverLimit);
     }
 
     /**

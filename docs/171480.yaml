@@ -1,0 +1,6 @@
+area: Mapping
+issues:
+  - 167980
+pr: 171480
+summary: Save text field's doc_values subfields as direct leaves on mapping update.
+type: bug

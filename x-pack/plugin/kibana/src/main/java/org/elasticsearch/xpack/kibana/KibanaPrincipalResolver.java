@@ -27,9 +27,9 @@ import java.util.Map;
  * to be the one Kibana stores in {@code principal_type} and {@code principal_id}, so that an implicitly granted document level
  * security query that filters on those fields limits callers to their own documents.
  * <p>
- * Users of the Elastic Cloud SAML realm who authenticate with a Cloud-managed credential, and API keys created from that
- * realm, get the uid Kibana derives for them without a profile document. They must resolve before they ever log in to Kibana,
- * and without a search. Every other user resolves through the profile lookup and has no principal until a profile is
+ * Users of the Elastic Cloud SAML realm who authenticate with a Cloud-managed credential get the uid Kibana derives for them
+ * without a profile document. They must resolve before they ever log in to Kibana, and without a search. Every other user,
+ * and the owner of every Elasticsearch API key, resolves through the profile lookup and has no principal until a profile is
  * activated.
  * <p>
  * The result is always a map with a boolean {@code known} entry, and never {@code null}.
@@ -82,10 +82,8 @@ public class KibanaPrincipalResolver implements DlsPrincipalResolver {
                 if (ServiceAccountSettings.REALM_TYPE.equals(metadata.get(AuthenticationField.API_KEY_CREATOR_REALM_TYPE))) {
                     // a key created by a service account acts for that service account
                     listener.onResponse(known(TYPE_SERVICE_ACCOUNT, principal));
-                } else if (CLOUD_SAML_REALM_NAME.equals(metadata.get(AuthenticationField.API_KEY_CREATOR_REALM_NAME))) {
-                    // the key records the realm name of its creator but not its domain, so the name alone decides
-                    listener.onResponse(known(TYPE_USER, deriveProfileUid(principal)));
                 } else {
+                    // Kibana asks Elasticsearch for the profile of the key's owner and derives nothing, whatever the realm
                     lookUpProfileUid(authentication, listener);
                 }
             }

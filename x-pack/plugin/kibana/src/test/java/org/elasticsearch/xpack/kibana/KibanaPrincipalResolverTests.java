@@ -161,12 +161,21 @@ public class KibanaPrincipalResolverTests extends ESTestCase {
         );
     }
 
-    public void testApiKeyCreatedByCloudSamlUserIsDerivedWithoutLookup() throws Exception {
-        final String username = randomAlphanumericOfLength(12);
-        final Authentication authentication = apiKeyAuthentication(username, KibanaPrincipalResolver.CLOUD_SAML_REALM_NAME, "saml");
+    public void testApiKeyCreatedByCloudSamlUserGoesThroughTheLookup() {
+        // an Elasticsearch API key is never derived, also when it was created from the Elastic Cloud SAML realm
+        final Authentication authentication = apiKeyAuthentication(
+            randomAlphanumericOfLength(12),
+            KibanaPrincipalResolver.CLOUD_SAML_REALM_NAME,
+            "saml"
+        );
 
-        assertThat(resolve(authentication), equalTo(known("user", independentlyDerivedUid(username))));
-        assertThat(lookups, empty());
+        profileUid = randomProfileUid();
+        assertThat(resolve(authentication), equalTo(known("user", profileUid)));
+        assertThat(lookups, contains(authentication));
+
+        profileUid = null;
+        assertThat(resolve(authentication), equalTo(UNKNOWN));
+        assertThat(lookups, contains(authentication, authentication));
     }
 
     public void testDerivedUidMatchesTheProfileUidFormula() throws Exception {

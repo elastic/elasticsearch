@@ -25,7 +25,6 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -36,6 +35,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -44,6 +44,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentType;
@@ -66,6 +67,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -107,7 +110,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME)
     );
 
-    private ThreadPool threadPool;
+    private ManualTimerThreadPool threadPool;
     private IntoTestUtils.CapturingClient client;
     private BlockFactory factory;
     private DriverContext driverContext;
@@ -116,7 +119,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     @Before
     public void setUpWriter() {
-        threadPool = new TestThreadPool(getTestName());
+        threadPool = new ManualTimerThreadPool(getTestName());
         client = new IntoTestUtils.CapturingClient(threadPool);
         factory = blockFactory();
         driverContext = new DriverContext(mockBigArrays(), factory, null);
@@ -124,11 +127,73 @@ public class IntoPageWriterTests extends ComputeTestCase {
         writer = sink.create(driverContext);
     }
 
+    /** Holds what is scheduled until the test runs it, so that no test waits for a timer. */
+    private static final class ManualTimerThreadPool extends TestThreadPool {
+        private final List<Timer> timers = new ArrayList<>();
+
+        ManualTimerThreadPool(String name) {
+            super(name);
+        }
+
+        @Override
+        public synchronized Scheduler.ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+            Timer timer = new Timer(command);
+            timers.add(timer);
+            return timer;
+        }
+
+        /** Runs the timers that were not cancelled, in the order they were scheduled. */
+        synchronized void runTimers() {
+            List<Timer> due = List.copyOf(timers);
+            timers.clear();
+            for (Timer timer : due) {
+                if (timer.cancelled == false) {
+                    timer.command.run();
+                }
+            }
+        }
+
+        synchronized boolean hasTimers() {
+            return timers.stream().anyMatch(timer -> timer.cancelled == false);
+        }
+
+        private static final class Timer implements Scheduler.ScheduledCancellable {
+            private final Runnable command;
+            private boolean cancelled;
+
+            Timer(Runnable command) {
+                this.command = command;
+            }
+
+            @Override
+            public boolean cancel() {
+                boolean wasCancelled = cancelled;
+                cancelled = true;
+                return wasCancelled == false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return cancelled;
+            }
+
+            @Override
+            public long getDelay(TimeUnit unit) {
+                return 0;
+            }
+
+            @Override
+            public int compareTo(Delayed other) {
+                return 0;
+            }
+        }
+    }
+
     @After
     public void stopThreadPool() {
         if (client != null) {
             while (client.listeners.isEmpty() == false) {
-                client.fail(new EsRejectedExecutionException("test cleanup"));
+                client.fail(new IllegalStateException("test cleanup"));
             }
         }
         if (threadPool != null) {
@@ -378,6 +443,18 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertFalse(driverContext.hasPendingAsyncActions());
     }
 
+    /** Closing the writer after finish() releases the rows that wait for a retry. */
+    public void testCloseAfterFinishDropsRowsThatWaitToBeSentAgain() {
+        writer.consume(page("ok", "busy"));
+        writer.finish();
+        client.answer(CREATED, REJECTED);
+        assertTrue(threadPool.hasTimers());
+        writer.close();
+        assertFalse(threadPool.hasTimers());
+        assertFalse(driverContext.hasPendingAsyncActions());
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
     public void testCloseWithoutFinishDropsRowsThatWereNotSent() {
         for (int i = 0; i < IN_FLIGHT + 1; i++) {
             writer.consume(widePage());
@@ -499,18 +576,21 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(details.getFirst(), startsWith("[400] xxx"));
     }
 
-    public void testKeepGoingStillFailsOnTransientItemFailure() {
+    /** A row rejected with 429 is sent again under {@code keep_going} and counted once. */
+    public void testKeepGoingSendsATransientItemFailureAgain() {
         keepGoingSink();
         writer.consume(page("ok", "busy"));
         client.answer(CREATED, REJECTED);
+        assertThat(client.bulks, empty());
+        threadPool.runTimers();
+        assertThat(client.bulks, hasSize(1));
+        client.answer(CREATED);
         writer.finish();
 
-        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
-        assertThat(failure.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertNull(sink.failure());
+        assertThat(writer.stats().total(), equalTo(2L));
+        assertThat(writer.stats().created(), equalTo(2L));
         assertThat(writer.stats().failures(), equalTo(0L));
-
-        writer.consume(page("dropped"));
-        assertThat(client.bulks, empty());
     }
 
     /** A caller who may not write has not sent a row the destination dislikes, so the query fails, whatever {@code keep_going} says. */
@@ -571,7 +651,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
     public void testKeepGoingStillFailsOnWholeBulkFailure() {
         keepGoingSink();
         writer.consume(page("h1"));
-        Exception rejected = new EsRejectedExecutionException("rejected");
+        Exception rejected = new IllegalStateException("rejected");
         client.fail(rejected);
         writer.finish();
 
@@ -580,7 +660,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
     public void testWholeBulkFailureIsRecordedAndSettles() {
         writer.consume(page("h1"));
-        Exception rejected = new EsRejectedExecutionException("rejected");
+        Exception rejected = new IllegalStateException("rejected");
         client.fail(rejected);
         writer.finish();
 
@@ -1352,7 +1432,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
             default -> throw new AssertionError();
         }
         while (client.bulks.isEmpty() == false) {
-            client.fail(new EsRejectedExecutionException("settled"));
+            client.fail(new IllegalStateException("settled"));
         }
         writer.close();
         // the page, its ranges and what the writer held are all given back, once

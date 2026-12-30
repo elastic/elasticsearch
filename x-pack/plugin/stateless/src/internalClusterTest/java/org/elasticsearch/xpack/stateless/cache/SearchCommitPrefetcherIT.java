@@ -1108,7 +1108,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             ) {
                 @Override
                 protected void warmCacheForShardOpen(
-                    Type type,
+                    WarmingType type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,

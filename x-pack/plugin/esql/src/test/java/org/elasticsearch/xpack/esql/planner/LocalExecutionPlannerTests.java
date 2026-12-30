@@ -57,6 +57,7 @@ import org.elasticsearch.compute.operator.DistinctByOperator;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.FilterOperator;
+import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
 import org.elasticsearch.compute.operator.MvExpandOperator;
 import org.elasticsearch.compute.operator.Operator;
@@ -178,7 +179,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
@@ -187,6 +190,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
@@ -228,6 +232,7 @@ import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
@@ -254,6 +259,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -2157,6 +2163,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getDefault(Settings.EMPTY),
             PlannerSettings.DEFAULTS.minCompetitiveTimestampOptimizationEnabled(),
             PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeEnabled(),
+            PlannerSettings.DEFAULTS.crossNodeTopKBoundEnabled(),
             PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeBatchPages(),
             PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeMaxPendingKeys(),
             PlannerSettings.DEFAULTS.aggregationPartitioningCountThreshold(),
@@ -4363,6 +4370,487 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             LocalExecutionPlanner.findExternalSourceBelow(new ExchangeSinkExec(Source.EMPTY, List.of(id, grp), false, externalSource)),
             nullValue()
         );
+    }
+
+    public void testTopAggregationMultiKeyAndGating() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        Attribute vec = new FieldAttribute(
+            Source.EMPTY,
+            "vec",
+            new EsField("vec", DataType.DENSE_VECTOR, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        ExternalSourceExec source = externalParquetSource(
+            List.of(id, grp, vec),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp, vec)))
+        );
+
+        Alias countAll = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        AggregateExec singleAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, countAll),
+            AggregatorMode.SINGLE,
+            List.of(grp, countAll.toAttribute()),
+            64
+        );
+        Order descCount = new Order(Source.EMPTY, countAll.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        Order ascCount = new Order(Source.EMPTY, countAll.toAttribute(), Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        Order ascGrp = new Order(Source.EMPTY, grp, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+
+        // Single-key COUNT(*) DESC LIMIT 10 -> attached with hasTieBreaker=false.
+        HashAggregationOperator.TopAggregation singleKey = topAggregationOf(
+            planSingleDriverOperator(
+                testPlanner,
+                new TopNExec(Source.EMPTY, singleAgg, List.of(descCount), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                HashAggregationOperator.Factory.class
+            )
+        );
+        assertThat(singleKey, notNullValue());
+        assertFalse(singleKey.hasTieBreaker());
+        // Single-key COUNT(*) DESC LIMIT 100_000 (above 65_536) -> still attached (no regression).
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, singleAgg, List.of(descCount), new Literal(Source.EMPTY, 100_000, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            notNullValue()
+        );
+        // Single-key COUNT(*) LIMIT 0 -> attached.
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, singleAgg, List.of(descCount), new Literal(Source.EMPTY, 0, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            notNullValue()
+        );
+        // Multi-key SORT c DESC, grp ASC LIMIT 5 -> attached (Stage 1) with hasTieBreaker=true.
+        HashAggregationOperator.TopAggregation multiKey = topAggregationOf(
+            planSingleDriverOperator(
+                testPlanner,
+                new TopNExec(Source.EMPTY, singleAgg, List.of(descCount, ascGrp), new Literal(Source.EMPTY, 5, DataType.INTEGER), 64),
+                HashAggregationOperator.Factory.class
+            )
+        );
+        assertThat(multiKey, notNullValue());
+        assertTrue(multiKey.hasTieBreaker());
+        // Multi-key SORT c ASC, grp ASC LIMIT 5 -> attached (Stage 1 selectTopN supports ASC).
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, singleAgg, List.of(ascCount, ascGrp), new Literal(Source.EMPTY, 5, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            notNullValue()
+        );
+        // Row-preserving ProjectExec and non-redefining EvalExec between AggregateExec and TopNExec -> attached.
+        ProjectExec project = new ProjectExec(Source.EMPTY, singleAgg, List.of(grp, countAll.toAttribute()));
+        EvalExec passthroughEval = new EvalExec(
+            Source.EMPTY,
+            project,
+            List.of(
+                new Alias(
+                    Source.EMPTY,
+                    "c2",
+                    new Add(Source.EMPTY, countAll.toAttribute(), new Literal(Source.EMPTY, 1L, DataType.LONG), config())
+                )
+            )
+        );
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(
+                        Source.EMPTY,
+                        passthroughEval,
+                        List.of(descCount, ascGrp),
+                        new Literal(Source.EMPTY, 5, DataType.INTEGER),
+                        64
+                    ),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            notNullValue()
+        );
+        // EvalExec redefining c -> fresh AttributeId -> excluded.
+        Alias redefinedC = new Alias(
+            Source.EMPTY,
+            "c",
+            new Add(Source.EMPTY, countAll.toAttribute(), new Literal(Source.EMPTY, 1L, DataType.LONG), config())
+        );
+        EvalExec redefiningEval = new EvalExec(Source.EMPTY, singleAgg, List.of(redefinedC));
+        Order descRedefinedC = new Order(Source.EMPTY, redefinedC.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(
+                        Source.EMPTY,
+                        redefiningEval,
+                        List.of(descRedefinedC, ascGrp),
+                        new Literal(Source.EMPTY, 5, DataType.INTEGER),
+                        64
+                    ),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // COUNT(field) -> attached.
+        Alias countField = new Alias(Source.EMPTY, "cf", new Count(Source.EMPTY, id));
+        AggregateExec countFieldAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, countField),
+            AggregatorMode.SINGLE,
+            List.of(grp, countField.toAttribute()),
+            64
+        );
+        Order descCountField = new Order(Source.EMPTY, countField.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(
+                        Source.EMPTY,
+                        countFieldAgg,
+                        List.of(descCountField, ascGrp),
+                        new Literal(Source.EMPTY, 5, DataType.INTEGER),
+                        64
+                    ),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            notNullValue()
+        );
+        // Filtered COUNT(field) in SINGLE mode -> attached (delegates supportsTopAggregation).
+        Alias filteredCount = new Alias(
+            Source.EMPTY,
+            "fc",
+            new Count(
+                Source.EMPTY,
+                id,
+                new GreaterThan(Source.EMPTY, id, new Literal(Source.EMPTY, 0L, DataType.LONG)),
+                AggregateFunction.NO_WINDOW
+            )
+        );
+        AggregateExec filteredCountAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, filteredCount),
+            AggregatorMode.SINGLE,
+            List.of(grp, filteredCount.toAttribute()),
+            64
+        );
+        Order descFilteredCount = new Order(Source.EMPTY, filteredCount.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(
+                        Source.EMPTY,
+                        filteredCountAgg,
+                        List.of(descFilteredCount, ascGrp),
+                        new Literal(Source.EMPTY, 5, DataType.INTEGER),
+                        64
+                    ),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            notNullValue()
+        );
+        // Excluded: COUNT_DISTINCT (HLL++).
+        Alias countDistinct = new Alias(
+            Source.EMPTY,
+            "cd",
+            new CountDistinct(Source.EMPTY, id, Literal.TRUE, AggregateFunction.NO_WINDOW, null)
+        );
+        AggregateExec countDistinctAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, countDistinct),
+            AggregatorMode.SINGLE,
+            List.of(grp, countDistinct.toAttribute()),
+            64
+        );
+        Order descCountDistinct = new Order(Source.EMPTY, countDistinct.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(
+                        Source.EMPTY,
+                        countDistinctAgg,
+                        List.of(descCountDistinct),
+                        new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                        64
+                    ),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // DenseVectorCountGroupingAggregatorFunction inherits exact count selectTopN, so both single-key and multi-key keep TopAggregation.
+        Alias countVec = new Alias(Source.EMPTY, "cv", new Count(Source.EMPTY, vec));
+        AggregateExec countVecAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, countVec),
+            AggregatorMode.SINGLE,
+            List.of(grp, countVec.toAttribute()),
+            64
+        );
+        Order descCountVec = new Order(Source.EMPTY, countVec.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        HashAggregationOperator.TopAggregation singleKeyDenseVecTop = topAggregationOf(
+            planSingleDriverOperator(
+                testPlanner,
+                new TopNExec(Source.EMPTY, countVecAgg, List.of(descCountVec), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                HashAggregationOperator.Factory.class
+            )
+        );
+        assertThat(singleKeyDenseVecTop, equalTo(new HashAggregationOperator.TopAggregation(0, false, 10, false)));
+        HashAggregationOperator.TopAggregation multiKeyDenseVecTop = topAggregationOf(
+            planSingleDriverOperator(
+                testPlanner,
+                new TopNExec(Source.EMPTY, countVecAgg, List.of(descCountVec, ascGrp), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                HashAggregationOperator.Factory.class
+            )
+        );
+        assertThat(multiKeyDenseVecTop, equalTo(new HashAggregationOperator.TopAggregation(0, false, 10, true)));
+        // Excluded: SUM (non-COUNT aggregator in Stage 1).
+        Alias sumAlias = new Alias(Source.EMPTY, "s", new Sum(Source.EMPTY, id));
+        AggregateExec sumAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, sumAlias),
+            AggregatorMode.SINGLE,
+            List.of(grp, sumAlias.toAttribute()),
+            64
+        );
+        Order descSum = new Order(Source.EMPTY, sumAlias.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, sumAgg, List.of(descSum), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // Excluded: FilterExec (WHERE c > 1) between AggregateExec and TopNExec.
+        FilterExec filter = new FilterExec(
+            Source.EMPTY,
+            singleAgg,
+            new GreaterThan(Source.EMPTY, countAll.toAttribute(), new Literal(Source.EMPTY, 1L, DataType.LONG))
+        );
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, filter, List.of(descCount, ascGrp), new Literal(Source.EMPTY, 5, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // Excluded: MvExpandExec between AggregateExec and TopNExec.
+        Attribute grpExpanded = keywordField("grp_expanded");
+        MvExpandExec mvExpand = new MvExpandExec(Source.EMPTY, singleAgg, grp, grpExpanded);
+        Order ascGrpExpanded = new Order(Source.EMPTY, grpExpanded, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(
+                        Source.EMPTY,
+                        mvExpand,
+                        List.of(descCount, ascGrpExpanded),
+                        new Literal(Source.EMPTY, 5, DataType.INTEGER),
+                        64
+                    ),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // Excluded: LimitExec between AggregateExec and TopNExec.
+        LimitExec limit = new LimitExec(Source.EMPTY, singleAgg, new Literal(Source.EMPTY, 50, DataType.INTEGER), null);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, limit, List.of(descCount, ascGrp), new Literal(Source.EMPTY, 5, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // Excluded: TopNByExec (LIMIT 5 BY grp).
+        TopNByExec topNBy = new TopNByExec(
+            Source.EMPTY,
+            singleAgg,
+            List.of(descCount),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            List.of(grp),
+            64
+        );
+        assertThat(topAggregationOf(planSingleDriverOperator(testPlanner, topNBy, HashAggregationOperator.Factory.class)), nullValue());
+        // Excluded: primary sort is grouping key.
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, singleAgg, List.of(ascGrp), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+        // Excluded: INITIAL partial mode.
+        List<Attribute> initialIntermediate = AbstractPhysicalOperationProviders.intermediateAttributes(
+            List.of(grp, countAll),
+            List.of(grp)
+        );
+        AggregateExec initialAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, countAll),
+            AggregatorMode.INITIAL,
+            initialIntermediate,
+            64
+        );
+        Order descInitialCount = new Order(Source.EMPTY, initialIntermediate.get(1), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        assertThat(
+            topAggregationOf(
+                planSingleDriverOperator(
+                    testPlanner,
+                    new TopNExec(Source.EMPTY, initialAgg, List.of(descInitialCount), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                    HashAggregationOperator.Factory.class
+                )
+            ),
+            nullValue()
+        );
+    }
+
+    public void testTopAggregationMultiKeyExecutionPrunesAndPreservesWinningTies() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec source = externalParquetSource(List.of(grp), List.of(fileSplit("s3://bucket/a.parquet", List.of(grp))));
+
+        Alias countAll = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        AggregateExec agg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            List.of(grp, countAll),
+            AggregatorMode.SINGLE,
+            List.of(grp, countAll.toAttribute()),
+            64
+        );
+        Order descCount = new Order(Source.EMPTY, countAll.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
+        Order ascGrp = new Order(Source.EMPTY, grp, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+
+        // Plan multi-key TopN and run only the HashAggregationOperator to observe rows_emitted.
+        HashAggregationOperator.Factory prunedFactory = planSingleDriverOperator(
+            testPlanner,
+            new TopNExec(Source.EMPTY, agg, List.of(descCount, ascGrp), new Literal(Source.EMPTY, 5, DataType.INTEGER), 64),
+            HashAggregationOperator.Factory.class
+        );
+        // Fixture: 3 groups with c=5, 5 tied at boundary c=3 (losing tie-breakers inserted FIRST so they have
+        // LOWER groupIds than winning tie-breakers "t_a", "t_b"), and 12 low-count groups with c=1.
+        List<String> keys = new ArrayList<>();
+        addRepeated(keys, "z_high1", 5);
+        addRepeated(keys, "z_high2", 5);
+        addRepeated(keys, "z_high3", 5);
+        addRepeated(keys, "t_m", 3);
+        addRepeated(keys, "t_n", 3);
+        addRepeated(keys, "t_o", 3);
+        addRepeated(keys, "t_a", 3);
+        addRepeated(keys, "t_b", 3);
+        for (int i = 0; i < 12; i++) {
+            keys.add("low_" + i);
+        }
+        Map<String, Long> prunedRows = runGroupCountOperator(prunedFactory, keys);
+        assertEquals(8, prunedRows.size());
+        assertEquals(Long.valueOf(3L), prunedRows.get("t_a"));
+        assertEquals(Long.valueOf(3L), prunedRows.get("t_b"));
+        assertEquals(Long.valueOf(3L), prunedRows.get("t_m"));
+        assertEquals(Long.valueOf(3L), prunedRows.get("t_n"));
+        assertEquals(Long.valueOf(3L), prunedRows.get("t_o"));
+        assertEquals(Long.valueOf(5L), prunedRows.get("z_high1"));
+        assertEquals(Long.valueOf(5L), prunedRows.get("z_high2"));
+        assertEquals(Long.valueOf(5L), prunedRows.get("z_high3"));
+
+        // Discriminating control: WHERE c > 1 between AggregateExec and TopNExec must NOT prune.
+        FilterExec filter = new FilterExec(
+            Source.EMPTY,
+            agg,
+            new GreaterThan(Source.EMPTY, countAll.toAttribute(), new Literal(Source.EMPTY, 1L, DataType.LONG))
+        );
+        HashAggregationOperator.Factory controlFactory = planSingleDriverOperator(
+            testPlanner,
+            new TopNExec(Source.EMPTY, filter, List.of(descCount, ascGrp), new Literal(Source.EMPTY, 5, DataType.INTEGER), 64),
+            HashAggregationOperator.Factory.class
+        );
+        Map<String, Long> controlRows = runGroupCountOperator(controlFactory, keys);
+        assertEquals(20, controlRows.size());
+    }
+
+    private static void addRepeated(List<String> out, String value, int times) {
+        for (int i = 0; i < times; i++) {
+            out.add(value);
+        }
+    }
+
+    private static Map<String, Long> runGroupCountOperator(HashAggregationOperator.Factory factory, List<String> keys) {
+        var blockFactory = TestBlockFactory.getNonBreakingInstance();
+        DriverContext ctx = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        Map<String, Long> out = new HashMap<>();
+        try (var builder = blockFactory.newBytesRefBlockBuilder(keys.size())) {
+            for (String k : keys) {
+                builder.appendBytesRef(new BytesRef(k));
+            }
+            try (Page input = new Page(builder.build()); HashAggregationOperator op = factory.get(ctx)) {
+                op.addInput(input);
+                op.finish();
+                while (op.isFinished() == false) {
+                    try (Page page = op.getOutput()) {
+                        if (page == null) {
+                            break;
+                        }
+                        BytesRefBlock grpBlock = page.getBlock(0);
+                        LongBlock cntBlock = page.getBlock(1);
+                        BytesRef scratch = new BytesRef();
+                        for (int i = 0; i < page.getPositionCount(); i++) {
+                            grpBlock.getBytesRef(grpBlock.getFirstValueIndex(i), scratch);
+                            out.put(scratch.utf8ToString(), cntBlock.getLong(i));
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    private static HashAggregationOperator.TopAggregation topAggregationOf(HashAggregationOperator.Factory factory) {
+        return factory.topAggregation();
     }
 
     private LocalExecutionPlanner externalTestPlanner() throws IOException {

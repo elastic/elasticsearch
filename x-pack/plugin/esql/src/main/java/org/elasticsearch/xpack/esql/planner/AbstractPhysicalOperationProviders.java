@@ -252,7 +252,7 @@ public abstract class AbstractPhysicalOperationProviders {
                     .parallelConfig(parallelConfig)
                     .analysisRegistry(analysisRegistry)
                     .allowPartitionedOutput(allowPartitionedOutput);
-                HashAggregationOperator.TopAggregation topAggregation = extractTopAggregation(aggregateExec, context);
+                HashAggregationOperator.TopAggregation topAggregation = extractTopAggregation(aggregateExec, aggregatorFactories, context);
                 if (topAggregation != null) {
                     builder.topAggregation(topAggregation);
                 }
@@ -581,13 +581,14 @@ public abstract class AbstractPhysicalOperationProviders {
      */
     private static HashAggregationOperator.TopAggregation extractTopAggregation(
         AggregateExec aggregateExec,
+        List<GroupingAggregator.Factory> aggregatorFactories,
         LocalExecutionPlannerContext context
     ) {
         if (aggregateExec.getMode().isOutputPartial()) {
             return null;
         }
         TopNExec topN = context.lastVisitedTopN().get();
-        if (topN == null || topN.order().size() != 1) {
+        if (topN == null || topN.order().isEmpty()) {
             return null;
         }
         PhysicalPlan child = topN.child();
@@ -599,6 +600,9 @@ public abstract class AbstractPhysicalOperationProviders {
             } else {
                 return null;
             }
+        }
+        if (topN.limit().foldable() == false) {
+            return null;
         }
         int limit = -1;
         if (topN.limit().fold(context.foldCtx()) instanceof Number number) {
@@ -612,9 +616,7 @@ public abstract class AbstractPhysicalOperationProviders {
             return null;
         }
         Order order = topN.order().getFirst();
-        if (topN.limit().foldable() == false) {
-            return null;
-        }
+        boolean hasTieBreaker = topN.order().size() > 1;
         Attribute sortAttribute = Expressions.attribute(order.child());
         if (sortAttribute == null) {
             return null;
@@ -626,7 +628,16 @@ public abstract class AbstractPhysicalOperationProviders {
                 continue;
             }
             if (aggregate.toAttribute().semanticEquals(sortAttribute)) {
-                return new HashAggregationOperator.TopAggregation(aggregatorIndex, order.direction() == Order.OrderDirection.ASC, limit);
+                if (aggregatorIndex >= aggregatorFactories.size()
+                    || aggregatorFactories.get(aggregatorIndex).supportsTopAggregation() == false) {
+                    return null;
+                }
+                return new HashAggregationOperator.TopAggregation(
+                    aggregatorIndex,
+                    order.direction() == Order.OrderDirection.ASC,
+                    limit,
+                    hasTieBreaker
+                );
             }
             aggregatorIndex++;
         }

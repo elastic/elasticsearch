@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171867
+pr: 171876
+summary: Fix RLIKE reading ~ as a literal on the values-only push-down
+type: bug

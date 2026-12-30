@@ -994,6 +994,28 @@ tasks.named('stringTemplates').configure {
     it.outputFile = "org/elasticsearch/compute/aggregation/ValuesBytesRefAggregator.java"
   }
 
+  File countDistinctExactAggregatorInputFile = new File("${projectDir}/src/main/java/org/elasticsearch/compute/aggregation/X-CountDistinctExactAggregator.java.st")
+  template {
+    it.properties = intProperties
+    it.inputFile = countDistinctExactAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/CountDistinctExactIntAggregator.java"
+  }
+  template {
+    it.properties = longProperties
+    it.inputFile = countDistinctExactAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/CountDistinctExactLongAggregator.java"
+  }
+  template {
+    it.properties = doubleProperties
+    it.inputFile = countDistinctExactAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/CountDistinctExactDoubleAggregator.java"
+  }
+  template {
+    it.properties = bytesRefProperties
+    it.inputFile = countDistinctExactAggregatorInputFile
+    it.outputFile = "org/elasticsearch/compute/aggregation/CountDistinctExactBytesRefAggregator.java"
+  }
+
   File stdDevAggregatorInputFile = file("src/main/java/org/elasticsearch/compute/aggregation/X-StdDevAggregator.java.st")
   template {
     it.properties = intProperties

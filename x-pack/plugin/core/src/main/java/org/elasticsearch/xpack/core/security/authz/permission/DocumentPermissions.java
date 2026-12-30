@@ -25,6 +25,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.security.authz.support.DLSRoleQueryValidator;
+import org.elasticsearch.xpack.core.security.authz.support.ResolvedDlsPrincipal;
 import org.elasticsearch.xpack.core.security.authz.support.SecurityQueryTemplateEvaluator;
 import org.elasticsearch.xpack.core.security.authz.support.SecurityQueryTemplateEvaluator.DlsQueryEvaluationContext;
 import org.elasticsearch.xpack.core.security.support.CacheKey;
@@ -53,6 +54,9 @@ public final class DocumentPermissions implements CacheKey {
     private final List<Set<BytesReference>> listOfQueries;
     @Nullable
     private List<List<String>> listOfEvaluatedQueries;
+    // Computed on first use, see requiresDlsPrincipal()
+    @Nullable
+    private Boolean requiresDlsPrincipal;
 
     private static final DocumentPermissions ALLOW_ALL = new DocumentPermissions();
 
@@ -105,6 +109,26 @@ public final class DocumentPermissions implements CacheKey {
     }
 
     /**
+     * @return {@code true} if the text of any query mentions
+     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}, which means that a principal has to be resolved
+     * for the request before the queries are evaluated. Only the text of the query is inspected, so the body of a stored script
+     * is not taken into account.
+     */
+    public boolean requiresDlsPrincipal() {
+        if (listOfQueries == null) {
+            return false;
+        }
+        Boolean required = requiresDlsPrincipal;
+        if (required == null) {
+            required = listOfQueries.stream()
+                .flatMap(Set::stream)
+                .anyMatch(query -> query.utf8ToString().contains(SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE));
+            requiresDlsPrincipal = required;
+        }
+        return required;
+    }
+
+    /**
      * Creates a {@link BooleanQuery} to be used as filter to restrict access to documents.<br>
      * Document permission queries are used to create a boolean query.<br>
      * If the document permissions are limited, then there is an additional filter added restricting access to documents only allowed by the
@@ -123,8 +147,24 @@ public final class DocumentPermissions implements CacheKey {
         ShardId shardId,
         Function<ShardId, SearchExecutionContext> searchExecutionContextProvider
     ) throws IOException {
+        return filter(user, null, scriptService, shardId, searchExecutionContextProvider);
+    }
+
+    /**
+     * Same as {@link #filter(User, ScriptService, ShardId, Function)}, with the DLS principal resolved for the request made
+     * available to query templates.
+     *
+     * @param principal the principal resolved for the request, or {@code null} when nothing was resolved
+     */
+    public BooleanQuery filter(
+        User user,
+        @Nullable ResolvedDlsPrincipal principal,
+        ScriptService scriptService,
+        ShardId shardId,
+        Function<ShardId, SearchExecutionContext> searchExecutionContextProvider
+    ) throws IOException {
         if (hasDocumentLevelPermissions()) {
-            evaluateQueries(SecurityQueryTemplateEvaluator.wrap(user, scriptService));
+            evaluateQueries(SecurityQueryTemplateEvaluator.wrap(user, scriptService, principal));
             assert listOfEvaluatedQueries != null : "evaluated queries must not be null";
             assert false == listOfEvaluatedQueries.isEmpty() : "evaluated queries must not be empty";
 

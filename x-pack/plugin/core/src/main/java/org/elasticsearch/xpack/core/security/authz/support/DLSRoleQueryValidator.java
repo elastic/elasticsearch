@@ -138,8 +138,25 @@ public final class DLSRoleQueryValidator {
         NamedXContentRegistry xContentRegistry,
         User user
     ) {
+        return evaluateAndVerifyRoleQuery(query, scriptService, xContentRegistry, user, null);
+    }
+
+    /**
+     * Same as {@link #evaluateAndVerifyRoleQuery(BytesReference, ScriptService, NamedXContentRegistry, User)}, with the DLS
+     * principal resolved for the request made available to a template query.
+     *
+     * @param principal the principal resolved for the request, or {@code null} when nothing was resolved
+     */
+    @Nullable
+    public static QueryBuilder evaluateAndVerifyRoleQuery(
+        BytesReference query,
+        ScriptService scriptService,
+        NamedXContentRegistry xContentRegistry,
+        User user,
+        @Nullable ResolvedDlsPrincipal principal
+    ) {
         if (query != null) {
-            String templateResult = SecurityQueryTemplateEvaluator.evaluateTemplate(query.utf8ToString(), scriptService, user);
+            String templateResult = SecurityQueryTemplateEvaluator.evaluateTemplate(query.utf8ToString(), scriptService, user, principal);
             try {
                 return evaluateAndVerifyRoleQuery(templateResult, xContentRegistry);
             } catch (ElasticsearchParseException | ParsingException | XContentParseException | IOException e) {

@@ -117,6 +117,19 @@ public class IndicesAccessControl {
         }
     }
 
+    /**
+     * @return {@code true} if a document level security query of any index mentions the DLS principal template variable, see
+     * {@link DocumentPermissions#requiresDlsPrincipal()}
+     */
+    public boolean requiresDlsPrincipal() {
+        for (IndexAccessControl iac : this.getAllIndexPermissions().values()) {
+            if (iac.documentPermissions.hasDocumentLevelPermissions() && iac.documentPermissions.requiresDlsPrincipal()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public List<String> getIndicesWithFieldOrDocumentLevelSecurity() {
         return getIndexNames(iac -> iac.fieldPermissions.hasFieldLevelSecurity() || iac.documentPermissions.hasDocumentLevelPermissions());
     }

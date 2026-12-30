@@ -338,9 +338,6 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      * <p>
      * A stream that is still being written is safe: its metadata is stored before its first page, so a search that sees a page also sees
      * the metadata.
-     *
-     * @param after    the last stream of the previous call, or null to start with the first stream
-     * @param pageSize the most streams, or documents, to ask for in one search. Smaller after a circuit breaker
      */
     private void sweep(Run run, @Nullable String after, int pageSize, ActionListener<Void> listener) {
         if (run.sweepTries.get() >= maxStreamsPerRun || stopped.getAsBoolean()) {
@@ -387,7 +384,11 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      */
     private record SweepPage(List<String> withoutMetadata, @Nullable String last) {}
 
-    /** The next streams with their lowest page number. The memory this takes depends on {@code size}, not on the number of streams. */
+    /**
+     * The search that the sweep normally uses: an aggregation with one bucket for each of the next {@code size} streams, in the order of
+     * their ids. A bucket has the lowest {@code seq} of its stream, which is -1 if the stream has metadata. The memory this takes depends
+     * on {@code size}, not on how many streams or pages there are.
+     */
     private static SearchSourceBuilder lowestSeqs(@Nullable String after, int size) {
         CompositeAggregationBuilder streams = new CompositeAggregationBuilder(
             STREAMS_AGGREGATION,
@@ -413,7 +414,11 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         return new SweepPage(withoutMetadata, streams.getBuckets().size() == size ? last : null);
     }
 
-    /** The next documents in the order of the index. Slower than {@link #lowestSeqs} if streams have many pages, but has no buckets. */
+    /**
+     * The search that the sweep uses if {@code search.max_buckets} is 0, when no aggregation with buckets works. It returns the next
+     * {@code size} documents, without their content, sorted by stream id and then by {@code seq}. So the first document of a stream is its
+     * metadata, or a page if it has none. Slower than {@link #lowestSeqs} if streams have many pages, because it returns each page.
+     */
     private static SearchSourceBuilder inOrder(@Nullable String after, int size) {
         SearchSourceBuilder source = new SearchSourceBuilder().size(size)
             .storedField(StoredFieldsContext._NONE_)

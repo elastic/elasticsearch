@@ -21,6 +21,7 @@ import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.DocumentMissingException;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.rest.RestStatus;
 
 import java.time.Instant;
@@ -37,10 +38,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *     <li>Delete the pages, in bulks, stopping at the first bulk that fails.</li>
  *     <li>Delete the metadata, once every page is gone.</li>
  * </ol>
- * A delete that fails after the tombstone leaves an expired stream, and another delete does not finish it.
- * <p>
- * TODO: nothing removes expired streams yet. Until a reaper of expired streams does, what such a delete leaves behind stays in the
- * index, as do the pages and the metadata of a running stream that was deleted with force.
+ * A delete that fails after the tombstone leaves an expired stream, and another delete does not finish it. {@link ExpiredStreamReaper}
+ * removes it.
  */
 public class SystemIndexStreamDeleter {
 
@@ -234,5 +233,72 @@ public class SystemIndexStreamDeleter {
                 )
             )
         ));
+    }
+
+    /**
+     * Removes an expired stream for {@link ExpiredStreamReaper}: its pages, then its metadata. If a page cannot be deleted the metadata
+     * stays, so that a later run finds the stream again. An index that is not found is such a failure too, as it can be temporary.
+     * <p>
+     * A stream without a final status is left alone: it may still have a writer, and its number of pages is not known.
+     * <p>
+     * TODO: remove such a stream too, once nothing writes it any more.
+     * <p>
+     * TODO: decide whether to wait for a while after the expiration, before the reaper runs periodically. A read that found the stream
+     *  before it expired ends early, as not complete, once its pages are gone.
+     *
+     * @param streamId  the id of the stream to remove
+     * @param expiredBy epoch millis: a stream that expires then or later is left alone. A read at its expiration time still finds a
+     *                  stream, and a read may have extended it
+     * @param listener  gets whether the stream was removed: {@code false} if it was left alone, or if the index was not found when its
+     *                  metadata was to be deleted
+     */
+    void reap(String streamId, long expiredBy, ActionListener<Boolean> listener) {
+        SubscribableListener.<StreamMetadata>newForked(l -> tombstoneIfExpired(streamId, expiredBy, l))
+            .<Boolean>andThen((removed, tombstoned) -> {
+                if (tombstoned == null) {
+                    removed.onResponse(false);
+                    return;
+                }
+                SubscribableListener.<Void>newForked(l -> deletePages(streamId, 0, tombstoned.completionInfo().pages(), l))
+                    .<Boolean>andThen(metadataDeleted -> deleteMetadata(streamId, metadataDeleted))
+                    .addListener(removed);
+            })
+            .addListener(listener);
+    }
+
+    /**
+     * Writes a tombstone, so that no read with a keep-alive extends the stream while it is removed. Both write only if the metadata has not
+     * changed since they read it, so only one of them succeeds.
+     */
+    private void tombstoneIfExpired(String streamId, long expiredBy, ActionListener<StreamMetadata> listener) {
+        reader.getStoredStream(streamId, ActionListener.wrap(stored -> {
+            StreamMetadata metadata = stored.metadata();
+            if (metadata.expiration().toEpochMilli() >= expiredBy || metadata.completionInfo() == null) {
+                listener.onResponse(null);
+            } else {
+                // a tombstone is written again: the replica may not have the one this read found, and must before a page is deleted
+                SystemIndexStreamWriter.updateExpiration(
+                    storeClient,
+                    streamId,
+                    Instant.EPOCH,
+                    stored.seqNo(),
+                    stored.primaryTerm(),
+                    ActionListener.wrap(updated -> listener.onResponse(updated ? metadata : null), e -> {
+                        if (ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
+                            // changed since the read: a later run looks at it again
+                            listener.onResponse(null);
+                        } else {
+                            listener.onFailure(e);
+                        }
+                    })
+                );
+            }
+        }, e -> {
+            if (ExceptionsHelper.unwrapCause(e) instanceof ResourceNotFoundException) {
+                listener.onResponse(null);
+            } else {
+                listener.onFailure(e);
+            }
+        }));
     }
 }

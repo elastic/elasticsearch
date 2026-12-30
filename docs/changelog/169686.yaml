@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 162645
+pr: 169686
+summary: Fix vector similarity pushdown for one-element vectors
+type: bug

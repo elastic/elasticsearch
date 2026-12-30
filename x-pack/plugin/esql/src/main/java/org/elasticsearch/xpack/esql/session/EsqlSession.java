@@ -36,6 +36,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -157,6 +158,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -1162,7 +1164,7 @@ public class EsqlSession {
             return;
         }
         // without the names, a user whose privileges come through an alias is denied
-        assert askedForGrantedNames : "no command is marked with MayNeedSnapshot in [" + request.query() + "]";
+        assert askedForGrantedNames : "the resolution of the indices didn't ask for the granted names of [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,
@@ -1871,7 +1873,9 @@ public class EsqlSession {
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
         if (ApproximationPlan.is(plan)) {
             if (approximation.get() == null) {
-                approximation.set(ApproximationDriver.create(plan, QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())));
+                approximation.set(
+                    ApproximationDriver.create(subPlans.query(), QuerySettings.APPROXIMATION.get(configuration.resolvedSettings()))
+                );
             }
             LogicalPlan subPlan = approximation.get().firstSubPlan();
             if (subPlan != null) {
@@ -2477,11 +2481,7 @@ public class EsqlSession {
         LogicalPlan parsed = scopeEqlIndexPatterns(rewritten, requestFilter, queryTimeFilters.keySet());
         TimeSpanMarker preAnalysisProfile = executionInfo.queryProfile().preAnalysis();
         preAnalysisProfile.start();
-        PreAnalyzer.PreAnalysis parsedPreAnalysis = preAnalyzer.preAnalyze(parsed);
-        // column_metadata reports the field semantics of every column.
-        PreAnalyzer.PreAnalysis preAnalysis = QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())
-            ? parsedPreAnalysis.withFieldSemantics()
-            : parsedPreAnalysis;
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyze(parsed, configuration);
         askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
@@ -2957,6 +2957,10 @@ public class EsqlSession {
      * relation - contributes the local cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
+     * An {@link UnresolvedExternalRelation} - a dataset or an EXTERNAL source - is read on the local cluster only, so it also
+     * contributes the local cluster. Without it the scope is empty, which {@link EsqlCCSUtils#onlyRunning} masks only while no
+     * cluster is registered: once another part of the query, e.g. an IN subquery, reads an index, a LOOKUP JOIN after a dataset
+     * finds no lookup index. The behavior is validated by the {@code lookupJoinWithInSubqueryOverIndex} csv-spec.
      */
     private static void collectSourceClusterScope(LogicalPlan plan, Set<String> scope, Map<IndexPattern, IndexResolution> indexResolution) {
         switch (plan) {
@@ -2967,6 +2971,8 @@ public class EsqlSession {
                 }
             }
             case Row row -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            // A dataset (FROM <dataset>, rewritten before pre-analysis) or an EXTERNAL source is read on the local cluster only.
+            case UnresolvedExternalRelation external -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             // The EQL engine returns its matches to the coordinator, so its rows are local even when its pattern targets a remote.
             case UnresolvedEqlRelation eql -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             case IndependentSubqueryJoin subqueryJoin -> collectSourceClusterScope(subqueryJoin.left(), scope, indexResolution);
@@ -3014,6 +3020,9 @@ public class EsqlSession {
         // resolver to selective eager stats: only the listed specs read every file's footer at
         // planning time; the rest defer (see ExternalStatsRequirementExtractor).
         Set<ExternalSourceSpec> specsRequiringStats = ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan);
+        // Preserve unbounded listing warming and cache reuse for ungrouped aggregates whose eager footer stats are
+        // deferred (such as SUM and AVG).
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing = ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan);
 
         // Always non-null (empty when every relation is read for its rows). A spec in this set is one whose rows
         // the query all discards, so its resolution owes a schema and nothing else and may stop listing as soon
@@ -3026,6 +3035,7 @@ public class EsqlSession {
             filterHints.isEmpty() ? null : filterHints,
             declaredMappings.isEmpty() ? null : declaredMappings,
             specsRequiringStats,
+            specsRequiringUnboundedListing,
             specsReadingNoRows,
             folderRanges.isEmpty() ? null : folderRanges,
             configuration.pragmas().externalPagedReducers(),
@@ -3955,8 +3965,10 @@ public class EsqlSession {
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
-            if (usedFilter == false) {
-                // if the initial request didn't have a filter, then just pass the exception back to the user
+            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it.
+            if (usedFilter == false || ve.failures().stream().anyMatch(DestinationIsReadFailure.class::isInstance)) {
+                // if the initial request didn't have a filter, or retrying cannot fix the failure, then just pass the exception back to
+                // the user
                 verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
@@ -4055,6 +4067,23 @@ public class EsqlSession {
         // physical plan we built.
         planSnapshot = planSnapshot.withPhysical(physicalPlan);
         return physicalPlan;
+    }
+
+    /**
+     * What {@code parsed} needs from the resolution of its indices, with what the settings and pragmas of the query add.
+     */
+    private PreAnalyzer.PreAnalysis preAnalyze(LogicalPlan parsed, Configuration configuration) {
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyzer.preAnalyze(parsed);
+        if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
+            // column_metadata reports the field semantics of every column.
+            preAnalysis = preAnalysis.withFieldSemantics();
+        }
+        // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
+        if (crossProjectModeDecider.crossProjectEnabled()
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration)) {
+            preAnalysis = preAnalysis.withGrantedNames();
+        }
+        return preAnalysis;
     }
 
     /**
@@ -4213,8 +4242,20 @@ public class EsqlSession {
         for (EsRelation source : into.child().collect(EsRelation.class)) {
             if (source.concreteQualifiedIndices().contains(writeIndex)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
-                throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
+                throw new VerificationException(
+                    List.of(new DestinationIsReadFailure(into, message, into.destination(), source.indexPattern()))
+                );
             }
+        }
+    }
+
+    /**
+     * Marks the {@link VerificationException} of an {@code INTO} whose destination is also read by its query as one that analyzing the
+     * query again cannot fix: a retry with less index filtering only adds indices, so the query still reads its destination.
+     */
+    private static final class DestinationIsReadFailure extends Failure {
+        DestinationIsReadFailure(Node<?> node, String message, Object... args) {
+            super(node, LoggerMessageFormat.format(message, args));
         }
     }
 

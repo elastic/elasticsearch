@@ -44,10 +44,10 @@ sourceCommand
     | showCommand
     | timeSeriesCommand
     | promqlCommand
+    | eqlCommand
     // in development
     | {this.isDevVersion()}? explainCommand
     | {EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled()}? externalCommand
-    | {EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()}? eqlCommand
     ;
 
 processingCommand
@@ -124,7 +124,7 @@ externalCommand
     ;
 
 eqlCommand
-    : DEV_EQL indexPattern (COMMA indexPattern)* stringOrParameter metadata? commandNamedParameters
+    : EQL indexPattern (COMMA indexPattern)* stringOrParameter metadata? commandNamedParameters
     ;
 
 indexPatternAndMetadataFields
@@ -144,7 +144,7 @@ subquerySourceCommand
     : fromCommand
     | rowCommand
     | timeSeriesCommand
-    | {EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()}? eqlCommand
+    | eqlCommand
     ;
 
 indexPattern

@@ -51,6 +51,8 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -83,6 +85,8 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.plugin.ReductionPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -90,6 +94,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering.SORTED;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -1161,15 +1166,19 @@ public class PlanFetchTests extends ESTestCase {
         assertThat("the same branches over one index get the fetch phase", applyTo(sameIndices).collect(Fetch.class), hasSize(1));
     }
 
-    /** Rows from a remote cluster cannot be fetched yet, so a branch over one keeps the plan eager. */
-    public void testAForkBranchOverARemoteClusterStaysEager() {
+    /** The branches of a {@code FORK} may read remote clusters, if every branch reads the same ones. */
+    public void testAForkOverARemoteClusterFetches() {
         assumeQuerySnapshot();
         Attribute firstName = field("first_name", DataType.KEYWORD);
         Attribute sort = field("sort", DataType.LONG);
         List<Attribute> output = List.of(firstName, sort);
-        EsRelation remote = relation("idx", output, Map.of("remote", List.of("idx")));
-        LogicalPlan plan = forkPlan(firstName, sort, List.of(remote, remote));
-        assertThat(applyTo(plan), sameInstance(plan));
+        EsRelation both = relation("idx", output, Map.of("", List.of("idx"), "remote", List.of("idx")));
+        Fetch fetch = single(applyTo(forkPlan(firstName, sort, List.of(both, both))), Fetch.class);
+        assertThat(fetch.originalIndices().keySet(), containsInAnyOrder("", "remote"));
+
+        EsRelation remoteOnly = relation("idx", output, Map.of("remote", List.of("idx")));
+        LogicalPlan otherClusters = forkPlan(firstName, sort, List.of(both, remoteOnly));
+        assertThat(applyTo(otherClusters), sameInstance(otherClusters));
     }
 
     /** An aggregation before the cut builds each row from several documents, so no row has one {@code _doc}. */
@@ -1281,10 +1290,165 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(names(fetch.child().output()), equalTo(List.of("_doc", "unmapped_kw", "sort")));
     }
 
-    /** Rows from a remote cluster cannot be fetched yet, the plan stays eager. */
-    public void testRemoteClusterStaysEager() {
-        LogicalPlan plan = topNPlan(List.of(field("first_name", DataType.KEYWORD)), Map.of("remote", List.of("idx")));
-        assertThat(applyTo(plan), sameInstance(plan));
+    /**
+     * A fetch from a remote cluster carries the index expressions of every cluster it reads. A cluster without a matching index
+     * has no document to fetch.
+     */
+    public void testFetchesFromRemoteClusters() {
+        assumeQuerySnapshot();
+        Map<String, List<String>> concreteIndices = Map.of("", List.of("idx"), "remote", List.of("idx"), "empty", List.of());
+        LogicalPlan plan = applyTo(topNPlan(List.of(field("first_name", DataType.KEYWORD)), concreteIndices));
+        Fetch fetch = single(plan, Fetch.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        assertThat(fetch.originalIndices(), equalTo(Map.of("", List.of("idx"), "remote", List.of("idx"))));
+        assertTrue("the documents name the readers of the snapshot", QuerySnapshots.needed(plan, TransportVersion.current()));
+    }
+
+    /**
+     * Every node of every cluster takes part in a fetch across clusters. One that is too old keeps the plan eager. A fetch from
+     * the local cluster doesn't need the newer version.
+     */
+    public void testAFetchFromARemoteClusterNeedsEveryNodeToSupportIt() {
+        assumeQuerySnapshot();
+        List<Attribute> returned = List.of(field("first_name", DataType.KEYWORD));
+        TransportVersion tooOld = TransportVersionUtils.getPreviousVersion(PlanFetch.REMOTE_MINIMUM);
+        LogicalPlan remote = topNPlan(returned, Map.of("remote", List.of("idx")));
+        assertThat(applyTo(remote, ALWAYS, tooOld), sameInstance(remote));
+        assertThat(applyTo(remote, ALWAYS, PlanFetch.REMOTE_MINIMUM).collect(Fetch.class), hasSize(1));
+        LogicalPlan local = topNPlan(returned, Map.of("", List.of("idx")));
+        assertThat(applyTo(local, ALWAYS, tooOld).collect(Fetch.class), hasSize(1));
+    }
+
+    /** The pragma plans the fetch for any query over a remote cluster, so each of them needs the names its snapshot opens on. */
+    public void testThePragmaMayFetchAnyColumnFromARemoteCluster() {
+        assumeQuerySnapshot();
+        for (String from : List.of("remote:idx", "idx,remote:idx", "*:idx", "(FROM idx), (FROM remote:idx)")) {
+            LogicalPlan query = TEST_PARSER.parseQuery("FROM " + from + " | SORT a | LIMIT 10");
+            assertTrue(from, PlanFetch.mayFetchFromARemoteCluster(query, randomFrom(FetchPhaseMode.values()), fetchPhasePragma(true)));
+            assertFalse(from, PlanFetch.mayFetchFromARemoteCluster(query, randomFrom(FetchPhaseMode.values()), fetchPhasePragma(false)));
+        }
+        LogicalPlan local = TEST_PARSER.parseQuery("FROM idx | SORT a | LIMIT 10");
+        assertFalse(PlanFetch.mayFetchFromARemoteCluster(local, FetchPhaseMode.ALWAYS, fetchPhasePragma(true)));
+    }
+
+    /**
+     * {@code AUTO} fetches from a remote cluster only for {@code _source}, so only a query that asks for it needs the names. It can
+     * ask in a subquery or with a pattern. Around a subquery that doesn't ask for it, {@code METADATA _source} is null.
+     */
+    public void testAutoMayFetchOnlyTheSourceFromARemoteCluster() {
+        assumeQuerySnapshot();
+        for (String from : List.of(
+            "remote:idx METADATA _source",
+            "idx,remote:idx METADATA _id, _source",
+            "*:idx METADATA _sou*",
+            "(FROM remote:idx METADATA _source)"
+        )) {
+            assertTrue(from, autoMayFetch("FROM " + from));
+        }
+        for (String from : List.of(
+            "remote:idx",
+            "idx,remote:idx METADATA _id, _index",
+            "(FROM remote:idx) METADATA _source",
+            "idx METADATA _source"
+        )) {
+            assertFalse(from, autoMayFetch("FROM " + from));
+        }
+    }
+
+    private static boolean autoMayFetch(String query) {
+        LogicalPlan parsed = TEST_PARSER.parseQuery(query + " | SORT a");
+        return PlanFetch.mayFetchFromARemoteCluster(parsed, FetchPhaseMode.AUTO, configuration(Settings.EMPTY));
+    }
+
+    /** A query for exemplars returns their {@code _source}, although it doesn't ask for it. */
+    public void testAutoMayFetchTheSourceOfExemplars() {
+        assumeQuerySnapshot();
+        LogicalPlan query = TEST_PARSER.parseQuery("TS remote:metrics-a | STATS AVG(cpu)");
+        Configuration exemplars = new ConfigurationBuilder(configuration(Settings.EMPTY)).resolvedSettings(
+            ResolvedSettings.EMPTY.withOverride(QuerySettings.EXEMPLARS, ExemplarsSettings.ENABLED)
+        ).build();
+        assertTrue(PlanFetch.mayFetchFromARemoteCluster(query, FetchPhaseMode.AUTO, exemplars));
+        assertFalse(PlanFetch.mayFetchFromARemoteCluster(query, FetchPhaseMode.AUTO, configuration(Settings.EMPTY)));
+    }
+
+    /**
+     * With {@code AUTO}, a query across clusters gets the fetch phase from {@link PlanFetch#MIN_LIMIT_ACROSS_CLUSTERS} rows on. Fewer
+     * rows save too little to pay for the round trips to the remote cluster.
+     */
+    public void testAutoFetchesTheSourceOfManyRowsFromARemoteCluster() {
+        assumeQuerySnapshot();
+        for (Map<String, List<String>> clusters : List.of(
+            Map.of("remote", List.of("idx")),
+            Map.of("", List.of("idx"), "remote", List.of("idx"))
+        )) {
+            LogicalPlan enough = topNPlan(List.of(source()), clusters, PlanFetch.MIN_LIMIT_ACROSS_CLUSTERS);
+            assertThat(applyTo(enough, AUTO, TransportVersion.current()).collect(Fetch.class), hasSize(1));
+
+            LogicalPlan tooFew = topNPlan(List.of(source()), clusters, PlanFetch.MIN_LIMIT_ACROSS_CLUSTERS - 1);
+            assertThat(applyTo(tooFew, AUTO, TransportVersion.current()), sameInstance(tooFew));
+            assertThat("the plan can use the fetch phase", applyTo(tooFew).collect(Fetch.class), hasSize(1));
+        }
+    }
+
+    /** With {@code AUTO}, a query across clusters that loads no {@code _source} stays eager at any limit. */
+    public void testAutoKeepsARemoteClusterWithoutTheSourceEager() {
+        assumeQuerySnapshot();
+        LogicalPlan text = topNPlan(List.of(field("title", DataType.TEXT)), Map.of("remote", List.of("idx")), 10_000);
+        assertThat(applyTo(text, AUTO, TransportVersion.current()), sameInstance(text));
+        assertThat("the plan can use the fetch phase", applyTo(text).collect(Fetch.class), hasSize(1));
+    }
+
+    /** The one node that holds the shard loads the {@code _source} of the winners only, also when it is in a remote cluster. */
+    public void testAutoKeepsASingleRemoteShardEager() {
+        assumeQuerySnapshot();
+        for (int shards : new int[] { 1, 2 }) {
+            Attribute sort = field("sort", DataType.LONG);
+            EsRelation relation = new EsRelation(
+                Source.EMPTY,
+                "idx",
+                IndexMode.STANDARD,
+                Map.of("remote", List.of("idx")),
+                Map.of("remote", List.of("idx")),
+                Map.of("remote:idx", new IndexProperties(IndexMode.STANDARD, shards)),
+                List.of(source(), sort)
+            );
+            LogicalPlan plan = topN(relation, sort, PlanFetch.MIN_LIMIT_ACROSS_CLUSTERS);
+            assertThat(shards + " shards", applyTo(plan, AUTO, TransportVersion.current()).collect(Fetch.class), hasSize(shards - 1));
+        }
+    }
+
+    /**
+     * With {@code AUTO}, a {@code FORK} across clusters must pass the rule for a {@code FORK} and the one for remote clusters. A
+     * {@code text} field is enough for the first one only.
+     */
+    public void testAutoFetchesAForkOverARemoteClusterThatPassesBothRules() {
+        assumeQuerySnapshot();
+        int enough = PlanFetch.MIN_LIMIT_ACROSS_CLUSTERS;
+        assertThat(applyTo(remoteFork(source(), enough, enough), AUTO, TransportVersion.current()).collect(Fetch.class), hasSize(1));
+
+        for (LogicalPlan eager : List.of(
+            remoteFork(field("title", DataType.TEXT), enough, enough),
+            remoteFork(source(), enough, enough - 1),
+            // together the branches keep fewer than twice the rows of the cut
+            remoteFork(source(), enough - 1, enough)
+        )) {
+            assertThat(applyTo(eager, AUTO, TransportVersion.current()), sameInstance(eager));
+            assertThat("the plan can use the fetch phase", applyTo(eager).collect(Fetch.class), hasSize(1));
+        }
+    }
+
+    private static LogicalPlan remoteFork(Attribute returned, int branchLimit, int limit) {
+        Attribute sort = field("sort", DataType.LONG);
+        EsRelation both = relation("idx", List.of(returned, sort), Map.of("", List.of("idx"), "remote", List.of("idx")));
+        return forkPlan(returned, sort, List.of(both, both), branchLimit, limit);
+    }
+
+    private static Attribute source() {
+        return new MetadataAttribute(Source.EMPTY, "_source", DataType.SOURCE, false);
+    }
+
+    private static Configuration fetchPhasePragma(boolean fetchPhase) {
+        return configuration(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), fetchPhase).build());
     }
 
     /** A local TopN only cuts the rows of one node, so it doesn't pick the global winners the fetch loads. */
@@ -1564,11 +1728,15 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static LogicalPlan applyTo(LogicalPlan plan) {
+        return applyTo(plan, ALWAYS, TransportVersion.current());
+    }
+
+    private static LogicalPlan applyTo(LogicalPlan plan, EsqlFlags flags, TransportVersion minimumVersion) {
         LogicalOptimizerContext context = new LogicalOptimizerContext(
             configuration(Settings.EMPTY),
             FoldContext.small(),
-            TransportVersion.current(),
-            ALWAYS
+            minimumVersion,
+            flags
         );
         return new PlanFetch().apply(plan, context);
     }
@@ -1578,10 +1746,14 @@ public class PlanFetchTests extends ESTestCase {
      * relations the analyzer cannot produce in a unit test.
      */
     private static LogicalPlan topNPlan(List<Attribute> returned, Map<String, List<String>> concreteIndices) {
+        return topNPlan(returned, concreteIndices, 10);
+    }
+
+    private static LogicalPlan topNPlan(List<Attribute> returned, Map<String, List<String>> concreteIndices, int limit) {
         Attribute sort = field("sort", DataType.LONG);
         List<Attribute> relationOutput = new ArrayList<>(returned);
         relationOutput.add(sort);
-        return new Project(Source.EMPTY, topN(relation(relationOutput, concreteIndices), sort), returned);
+        return new Project(Source.EMPTY, topN(relation(relationOutput, concreteIndices), sort, limit), returned);
     }
 
     private static EsRelation relation(List<Attribute> output, Map<String, List<String>> concreteIndices) {
@@ -1589,11 +1761,13 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static EsRelation relation(String index, List<Attribute> output, Map<String, List<String>> concreteIndices) {
+        Map<String, List<String>> originalIndices = new HashMap<>();
+        concreteIndices.keySet().forEach(cluster -> originalIndices.put(cluster, List.of(index)));
         return new EsRelation(
             Source.EMPTY,
             index,
             IndexMode.STANDARD,
-            Map.of("", List.of(index)),
+            concreteIndices.isEmpty() ? Map.of("", List.of(index)) : originalIndices,
             concreteIndices,
             Map.of(index, new IndexProperties(IndexMode.STANDARD, 0)),
             output
@@ -1605,18 +1779,26 @@ public class PlanFetchTests extends ESTestCase {
      * relation, built by hand for branches the analyzer cannot produce: over other indices or remote clusters.
      */
     private static LogicalPlan forkPlan(Attribute returned, Attribute sort, List<EsRelation> relations) {
-        List<LogicalPlan> branches = new ArrayList<>();
-        for (EsRelation relation : relations) {
-            branches.add(new Project(Source.EMPTY, topN(relation, sort), List.of(returned, sort)));
-        }
-        Fork fork = new Fork(Source.EMPTY, branches, MergePlan.outputUnion(branches));
-        return new Project(Source.EMPTY, topN(fork, sort), List.of(returned));
+        return forkPlan(returned, sort, relations, 10, 10);
     }
 
-    /** {@code SORT sort | LIMIT 10}, the cut the data nodes and the coordinator both apply. */
+    private static LogicalPlan forkPlan(Attribute returned, Attribute sort, List<EsRelation> relations, int branchLimit, int limit) {
+        List<LogicalPlan> branches = new ArrayList<>();
+        for (EsRelation relation : relations) {
+            branches.add(new Project(Source.EMPTY, topN(relation, sort, branchLimit), List.of(returned, sort)));
+        }
+        Fork fork = new Fork(Source.EMPTY, branches, MergePlan.outputUnion(branches));
+        return new Project(Source.EMPTY, topN(fork, sort, limit), List.of(returned));
+    }
+
     private static TopN topN(LogicalPlan child, Attribute sort) {
+        return topN(child, sort, 10);
+    }
+
+    /** {@code SORT sort | LIMIT limit}, the cut the data nodes and the coordinator both apply. */
+    private static TopN topN(LogicalPlan child, Attribute sort, int limit) {
         List<Order> order = List.of(new Order(Source.EMPTY, sort, Order.OrderDirection.ASC, Order.NullsPosition.LAST));
-        return new TopN(Source.EMPTY, child, order, EsqlTestUtils.of(10), false);
+        return new TopN(Source.EMPTY, child, order, EsqlTestUtils.of(limit), false);
     }
 
     /**

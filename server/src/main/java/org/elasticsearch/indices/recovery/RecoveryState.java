@@ -43,8 +43,15 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         "recovery_priority_in_recovery_state"
     );
     private static final TransportVersion RECOVERY_STAGE_CREATED_TRANSPORT_VERSION = TransportVersion.fromName("recovery_stage_created");
+    // Local recovery retries are no longer tracked (the feature was removed). Safe to remove once no supported upgrade
+    // path still goes through a node older than RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION.
     private static final TransportVersion RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION = TransportVersion.fromName(
         "recovery_local_retry_count_in_recovery_state"
+    );
+    // Gates removal of both RecoveryState.localRetries and HealthInfo/UpdateHealthInfoCacheAction's removal of the same feature's
+    // health-reporting field, since both land in this same PR.
+    public static final TransportVersion RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION = TransportVersion.fromName(
+        "recovery_local_retry_count_removed"
     );
 
     public enum Stage {
@@ -113,8 +120,6 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     /// recovery is queued on the target node, for instance when the source node is shutting down.
     private volatile RecoveryPriority recoveryPriority;
 
-    private final int localRetries;
-
     private final Index index;
     private final Translog translog;
     private final VerifyIndex verifyIndex;
@@ -128,20 +133,11 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     private final boolean primary;
 
     public RecoveryState(ShardRouting shardRouting, DiscoveryNode targetNode, @Nullable DiscoveryNode sourceNode) {
-        this(shardRouting, targetNode, sourceNode, 0);
+        this(shardRouting, targetNode, sourceNode, new Index());
     }
 
-    public RecoveryState(ShardRouting shardRouting, DiscoveryNode targetNode, @Nullable DiscoveryNode sourceNode, int localRetries) {
-        this(shardRouting, targetNode, sourceNode, new Index(), localRetries);
-    }
-
-    public RecoveryState(
-        ShardRouting shardRouting,
-        DiscoveryNode targetNode,
-        @Nullable DiscoveryNode sourceNode,
-        Index index,
-        int localRetries
-    ) {
+    /// For subclasses that need their own {@link Index} subtype (e.g. {@code SearchableSnapshotRecoveryState}).
+    protected RecoveryState(ShardRouting shardRouting, DiscoveryNode targetNode, @Nullable DiscoveryNode sourceNode, Index index) {
         this(
             shardRouting.shardId(),
             shardRouting.primary(),
@@ -150,14 +146,11 @@ public class RecoveryState implements ToXContentFragment, Writeable {
             sourceNode,
             targetNode,
             index,
-            new Timer(),
-            localRetries
+            new Timer()
         );
         assert shardRouting.initializing() : "only allow initializing shard routing to be recovered: " + shardRouting;
         assert shardRouting.recoverySource().getType() != RecoverySource.Type.PEER || sourceNode != null
             : "peer recovery requires source node but it is null";
-        assert shardRouting.recoverySource().getType() != RecoverySource.Type.RESHARD_SPLIT || sourceNode != null
-            : "reshard split target recovery requires source node but it is null";
         assert shardRouting.recoveryPriority() != null : "recovery priority must not be null in shard routing: " + shardRouting;
     }
 
@@ -169,8 +162,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         @Nullable DiscoveryNode sourceNode,
         DiscoveryNode targetNode,
         Index index,
-        Timer timer,
-        int localRetries
+        Timer timer
     ) {
         this.shardId = shardId;
         this.primary = primary;
@@ -179,7 +171,6 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         this.sourceNode = sourceNode;
         this.targetNode = targetNode;
         stage = Stage.CREATED;
-        this.localRetries = localRetries;
         this.index = index;
         translog = new Translog();
         verifyIndex = new VerifyIndex();
@@ -189,10 +180,10 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     private RecoveryState(StreamInput in) throws IOException {
         timer = new Timer(in);
         stage = Stage.fromId(in.readByte());
-        if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
-            localRetries = in.readVInt();
-        } else {
-            localRetries = 0; // serializing node is too old to have this field, so it is also too old to do local retries
+        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so discard it
+        if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)
+            && in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            in.readVInt();
         }
         shardId = new ShardId(in);
         recoverySource = RecoverySource.readFrom(in);
@@ -218,10 +209,10 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         } else {
             out.writeByte(stageToWrite.id());
         }
-        // Only send localRetries to nodes which are new enough to know about it.
-        // This is fine as the only time this is serialized is when returning in the response to the recovery API.
-        if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
-            out.writeVInt(getLocalRetries());
+        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so send nothing
+        if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)
+            && out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            out.writeVInt(0);
         }
         shardId.writeTo(out);
         recoverySource.writeTo(out);
@@ -276,7 +267,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
             }
             case INIT -> {
                 // Covers both the CREATED to INIT transition and re-initialization via reset().
-                // In both cases, all substate is reset but the start time and retry count are preserved once set.
+                // In both cases, all substate is reset except the start time which is preserved once set.
                 this.stage = Stage.INIT;
                 if (timer.startTime() == 0) {
                     timer.start();
@@ -315,8 +306,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
 
     /**
      * Returns a {@link RecoveryState} equivalent to this one with all index, verify index and translog information cleared, keeping the
-     * original timing information and local retry count. The returned state is at stage {@link Stage#INIT}, since the recovery is already
-     * in flight.
+     * original timing information. The returned state is at stage {@link Stage#INIT}, since the recovery is already in flight.
      */
     public RecoveryState reset() {
         final RecoveryState freshState = new RecoveryState(
@@ -327,8 +317,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
             sourceNode,
             targetNode,
             new Index(),
-            timer,
-            localRetries
+            timer
         );
         freshState.setStage(Stage.INIT);
         return freshState;
@@ -342,13 +331,8 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         return setStage(Stage.TRANSLOG);
     }
 
-    /// Returns the number of times this recovery has failed in a way which is retried locally (i.e. on the data node).
-    ///
-    /// Non-locally-retryable failures will not be counted here. They will be sent back to the master, which update the cluster state to
-    /// increment the [org.elasticsearch.cluster.routing.UnassignedInfo]'s `failedAllocations` value instead. Then the master should trigger
-    /// a new recovery, with this field starting again from zero.
     public int getLocalRetries() {
-        return this.localRetries;
+        return 0; // local recovery retries are no longer tracked
     }
 
     public Index getIndex() {
@@ -405,12 +389,10 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     @Override
     public String toString() {
         return Strings.format(
-            "RecoveryState{shardId=%s, recoverySource=%s, stage=%s, localRetries=%d, primary=%s, recoveryPriority=%s, "
-                + "sourceNode=%s, targetNode=%s}",
+            "RecoveryState{shardId=%s, recoverySource=%s, stage=%s, primary=%s, recoveryPriority=%s, sourceNode=%s, targetNode=%s}",
             shardId,
             recoverySource.getType(),
             getStage(),
-            getLocalRetries(),
             primary,
             recoveryPriority,
             sourceNode != null ? sourceNode.getId() : "null",
@@ -424,7 +406,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         builder.field(Fields.ID, shardId.id());
         builder.field(Fields.TYPE, recoverySource.getType());
         builder.field(Fields.STAGE, stage.toString());
-        builder.field(Fields.LOCAL_RETRIES, localRetries);
+        builder.field(Fields.LOCAL_RETRIES, 0); // local recovery retries are no longer tracked
         builder.field(Fields.PRIMARY, primary);
         builder.field(Fields.PRIORITY, recoveryPriority);
         // Note: a recovery still at Stage.CREATED has not started its timer, so it reports a start time of 0.

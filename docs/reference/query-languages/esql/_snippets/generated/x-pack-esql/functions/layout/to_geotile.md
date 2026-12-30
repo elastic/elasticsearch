@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_geotile.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_GEOTILE function
 :class: text-center
 :::
+
+```esql
+TO_GEOTILE(field)
+```
 
 
 :::{include} ../parameters/to_geotile.md

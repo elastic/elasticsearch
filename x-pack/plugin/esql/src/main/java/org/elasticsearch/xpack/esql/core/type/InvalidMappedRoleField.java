@@ -46,6 +46,11 @@ public class InvalidMappedRoleField extends EsField {
     }
 
     @Override
+    public EsField withProperties(Map<String, EsField> newProperties) {
+        return new InvalidMappedRoleField(getName(), errorMessage, newProperties);
+    }
+
+    @Override
     public void writeContent(StreamOutput out) {
         throw new UnsupportedOperationException("InvalidMappedRoleField [" + getName() + "] must never leave the coordinator");
     }

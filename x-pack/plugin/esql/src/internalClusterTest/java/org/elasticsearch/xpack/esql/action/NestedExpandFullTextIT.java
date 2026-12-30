@@ -260,7 +260,10 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         }
         String number = "FROM typed_a, typed_b | NESTED_EXPAND items | WHERE MATCH(items.v::long, 1) | KEEP id";
         Exception converted = expectThrows(Exception.class, () -> run(number).close());
-        assertThat(converted.getMessage(), containsString("mapped as one type, can be searched"));
+        assertThat(
+            converted.getMessage(),
+            containsString("[MATCH] function cannot search [items.v]: only a field mapped as one type can be searched")
+        );
     }
 
     public void testSearchOfAnExpressionOverAChildIsRefused() {

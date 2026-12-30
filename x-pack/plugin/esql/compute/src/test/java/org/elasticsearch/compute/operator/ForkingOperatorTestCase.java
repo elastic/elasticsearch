@@ -142,9 +142,11 @@ public abstract class ForkingOperatorTestCase extends OperatorTestCase {
         List<Page> results = new ArrayList<>();
         DriverProfile profile;
         try {
-            Operator last = simpleWithMode(AggregatorMode.FINAL).get(driverContext);
-            if (last instanceof HashAggregationOperator hash && hash.freezeEligible() == false) {
-                Releasables.close(last);
+            boolean eligible;
+            try (Operator probe = simpleWithMode(AggregatorMode.FINAL).get(driverContext)) {
+                eligible = (probe instanceof HashAggregationOperator hash && hash.freezeEligible() == false) == false;
+            }
+            if (eligible == false) {
                 Releasables.close(Releasables.wrap(() -> Iterators.map(input.iterator(), p -> p::releaseBlocks)));
                 assumeTrue("the final operator is not eligible to freeze", false);
             }
@@ -165,15 +167,17 @@ public abstract class ForkingOperatorTestCase extends OperatorTestCase {
             // page's groups reach, the smallest group set the input makes holding five groups of over a hundred bytes,
             // which needs a second partial page for the freeze to come at all
             long minSpillBytes = partials.size() > 1 && randomBoolean() ? between(1, 100) : 0;
-            driverContext.queryScope().setMinSpillBytes(minSpillBytes);
+            // the stages that consume the partial pages run in a compute of their own, as a reduce does: a scope keeps
+            // its own-state minimum for life, and theirs is known only now
+            DriverContext reduceContext = spillingDriverContext(driverContext, minSpillBytes);
             List<Operator> operators = new ArrayList<>();
             if (intermediate) {
-                operators.add(simpleWithMode(AggregatorMode.INTERMEDIATE).get(driverContext));
+                operators.add(simpleWithMode(AggregatorMode.INTERMEDIATE).get(reduceContext));
             }
-            operators.add(last);
+            operators.add(simpleWithMode(AggregatorMode.FINAL).get(reduceContext));
             try (
                 Driver d = TestDriverFactory.create(
-                    driverContext,
+                    reduceContext,
                     new CannedSourceOperator(partials.iterator()),
                     operators,
                     new TestResultPageSinkOperator(results::add)
@@ -203,7 +207,7 @@ public abstract class ForkingOperatorTestCase extends OperatorTestCase {
                     assertThat("froze on the first page's groups", freeze.groupsFrozen(), greaterThan(0L));
                 }
             }
-            assertDriverContext(driverContext);
+            assertDriverContext(reduceContext);
         } finally {
             Releasables.close(Releasables.wrap(() -> Iterators.map(results.iterator(), p -> p::releaseBlocks)));
             Releasables.close(Releasables.wrap(() -> Iterators.map(origInput.iterator(), p -> p::releaseBlocks)));

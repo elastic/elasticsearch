@@ -139,8 +139,8 @@ public abstract class ComputeTestCase extends ESTestCase {
     }
 
     /**
-     * The context of another driver of the query {@code sibling} belongs to: the two share the scope, so what one
-     * passes to the other stays in one account, as two drivers of one query on a node do.
+     * The context of another driver of the compute {@code sibling} belongs to: the two share the scope, so what one
+     * passes to the other stays in one account, as two drivers of one compute do.
      */
     protected DriverContext spillingDriverContext(DriverContext sibling) {
         for (SpillingScope spilling : spillingScopes) {
@@ -149,6 +149,27 @@ public abstract class ComputeTestCase extends ESTestCase {
             }
         }
         throw new IllegalArgumentException("not a spilling driver context of this test: " + sibling);
+    }
+
+    /**
+     * The context of a driver in another compute of the query {@code other} belongs to. Each compute has a scope of its
+     * own, this one with its own {@code minSpillBytes}, over the query's one block factory, so that the two read one
+     * count of what the query holds and what one passes to the other stays in one account.
+     */
+    protected DriverContext spillingDriverContext(DriverContext other, long minSpillBytes) {
+        for (SpillingScope spilling : spillingScopes) {
+            QueryScope theirs = spilling.scope();
+            if (theirs == other.queryScope()) {
+                return spillingDriverContext(
+                    theirs.blockFactory(),
+                    ByteSizeValue.ofBytes(theirs.budgetBytes()),
+                    minSpillBytes,
+                    spilling.store(),
+                    theirs.codecExecutor()
+                );
+            }
+        }
+        throw new IllegalArgumentException("not a spilling driver context of this test: " + other);
     }
 
     private static DriverContext newSpillingDriverContext(SpillingScope spilling) {

@@ -80,7 +80,7 @@ public class QueryScopeTests extends ComputeTestCase {
         assertThat(scope.spillScope(), sameInstance(scope.spillScope()));
         assertThat(store.liveScopes(), equalTo(1));
         lease.close();
-        assertThat("the registry hook runs before the backend is asked", closing, equalTo(List.of(scope)));
+        assertThat("the closing hook runs before the backend is asked", closing, equalTo(List.of(scope)));
         assertFalse("the backend has not deleted yet", closed(scope));
         store.releaseAll();
         assertTrue(closed(scope));

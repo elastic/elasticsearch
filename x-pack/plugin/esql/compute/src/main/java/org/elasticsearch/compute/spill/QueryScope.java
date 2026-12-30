@@ -27,16 +27,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * One query on one node: its spill budget and, when spilling is on, its spilled data. The scope counts nothing itself:
+ * One compute of a query on one node: its spill budget and, when spilling is on, its spilled data. It counts nothing itself:
  * its breaker, block factory and {@link BigArrays} are the query's own on this node, and what the query holds is read
  * from where that breaker is counted, through {@link Memory}. It owns the lazily created {@link SpillScope}.
  * <p>
- * The scope lives as long as any lease on it does: each compute of the query on this node holds one for as long as it
- * runs, and computes that overlap share the scope. When the last lease goes, the scope closes asynchronously: its
- * spilled data is deleted and, once no backend worker touches it any more, {@link #addCloseListener} subscribers run. A
- * scope that has started closing hands out no further leases; the registry then creates a fresh one for the same query,
- * which is correct because nothing spilled has to survive the gap. Memory may outlive the scope, a page still buffered
- * in an exchange for one: it is released against the query's breaker, which needs no scope.
+ * A scope belongs to one compute of the query: the computes of a query that overlap on a node each have their own and
+ * share only the query's memory count, so nothing has to find a scope but the drivers it was handed to. It lives as
+ * long as any lease on it does; the compute holds one for as long as it runs. When the last lease goes, the scope closes
+ * asynchronously: its spilled data is deleted and, once no backend worker touches it any more,
+ * {@link #addCloseListener} subscribers run. A scope that has started closing hands out no further leases. Memory may
+ * outlive the scope, a page still buffered in an exchange for one: it is released against the query's breaker, which
+ * needs no scope.
  */
 public final class QueryScope {
 
@@ -57,11 +58,11 @@ public final class QueryScope {
     private final String queryId;
     private final BlockFactory blockFactory;
     private final Memory memory;
-    private volatile long budgetBytes;
+    private final long budgetBytes;
     @Nullable
     private final SpillStore store;
     private final Executor codecExecutor;
-    private volatile long minSpillBytes;
+    private final long minSpillBytes;
     private final Consumer<QueryScope> onClosing;
     private final AtomicInteger leases = new AtomicInteger();
     private final AtomicBoolean closeStarted = new AtomicBoolean();
@@ -96,12 +97,14 @@ public final class QueryScope {
      *                     request breaker; it is the scope's factory and the parent of every driver factory, so that
      *                     everything is the query's memory and a block passed to another driver releases against it
      * @param memory reads what the query holds on this node
-     * @param budgetBytes the soft limit: what the query may hold on this node before its operators are asked to spill
-     * @param minSpillBytes the own-state minimum below which an operator never spills, see {@link #shouldSpill}
+     * @param budgetBytes the soft limit: what the query may hold on this node before the operators of this scope are
+     *                    asked to spill; fixed for the scope's life
+     * @param minSpillBytes the own-state minimum below which an operator never spills, see {@link #shouldSpill}; fixed
+     *                      as well
      * @param store the backend, or null when spilling is off
      * @param codecExecutor where the query's run writers serialize, a pool a codec task may wait on an append in
-     * @param onClosing called once, when the last lease is released and before the asynchronous close starts; the
-     *                  registry uses it to drop the entry, so that a new scope may be created while this one closes
+     * @param onClosing called once, when the last lease is released and before the asynchronous close starts; the node's
+     *                  count of open scopes uses it
      */
     public static QueryScope create(
         String queryId,
@@ -195,14 +198,6 @@ public final class QueryScope {
     }
 
     /**
-     * Replaces the budget for the rest of the query: the test pragma's value, applied by every compute of the query on
-     * the node before any of its drivers runs.
-     */
-    public void setBudgetBytes(long budgetBytes) {
-        this.budgetBytes = budgetBytes;
-    }
-
-    /**
      * The bytes the query holds on this node now, reservations included. Not free: for a decision use
      * {@link #wouldCrossBudget} or {@link #halfWayToBudget}.
      */
@@ -230,13 +225,6 @@ public final class QueryScope {
      */
     public long minSpillBytes() {
         return minSpillBytes;
-    }
-
-    /**
-     * Replaces the own-state minimum for the rest of the query: the test pragma's value.
-     */
-    public void setMinSpillBytes(long minSpillBytes) {
-        this.minSpillBytes = minSpillBytes;
     }
 
     /**

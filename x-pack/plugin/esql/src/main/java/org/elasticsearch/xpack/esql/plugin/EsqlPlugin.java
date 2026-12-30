@@ -57,7 +57,6 @@ import org.elasticsearch.compute.operator.lookup.EnrichQuerySourceOperator;
 import org.elasticsearch.compute.operator.lookup.LookupQueryOperator;
 import org.elasticsearch.compute.operator.topn.GroupedTopNOperatorStatus;
 import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.compute.spill.spi.SpillStore;
 import org.elasticsearch.compute.spill.spi.SpillStoreProvider;
 import org.elasticsearch.compute.spill.spi.SpillStoreServices;
@@ -831,11 +830,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             inventoryCounters
         );
 
-        // The query scopes of this node, keyed by the query's id. Behind the esql_spill flag the factory builds a scope
-        // from the spill settings snapshot of the moment and the store, over the block factory of the query's compute;
-        // without the flag, with spilling off or without a store it returns null, and the query runs on its pre-feature
-        // paths.
-        QueryScopeRegistry queryScopes = new QueryScopeRegistry(spillScopeFactory(services));
+        // What gives each compute its scope. Behind the esql_spill flag it builds one from the spill settings snapshot of
+        // the moment and the store, over the block factory of the query's compute; without the flag, with spilling off or
+        // without a store there is none, and the compute runs on its pre-feature paths.
+        SpillScopes spillScopes = spillScopes(services);
         exchangeService.set(
             new ExchangeService(
                 services.clusterService().getSettings(),
@@ -869,8 +867,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             ),
             datasetWarmingService,
             exchangeService.get(),
-            queryScopes,
-            new SpillStats(spillStore, queryScopes),
+            spillScopes,
+            new SpillStats(spillStore, spillScopes),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
             new ReplicaSelectionStats(
                 new ResponseCollectorService(services.clusterService()),
@@ -904,9 +902,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
     }
 
-    private QueryScopeRegistry.ScopeFactory spillScopeFactory(PluginServices services) {
+    private SpillScopes spillScopes(PluginServices services) {
         if (SpillSettings.ESQL_SPILL_FEATURE_FLAG.isEnabled() == false) {
-            return (queryId, queryFactory, memory, onClosing) -> null;
+            return SpillScopes.disabled();
         }
         SpillSettings.Holder spillSettings = new SpillSettings.Holder(services.clusterService());
         spillStore = SpillStores.create(
@@ -919,7 +917,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 services.threadPool().executor(ESQL_SPILL_IO_THREAD_POOL_NAME)
             )
         );
-        return SpillScopes.factory(spillSettings, spillStore, services.threadPool().executor(ESQL_SPILL_CODEC_THREAD_POOL_NAME));
+        return new SpillScopes(spillSettings, spillStore, services.threadPool().executor(ESQL_SPILL_CODEC_THREAD_POOL_NAME));
     }
 
     @Override

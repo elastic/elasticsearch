@@ -7,50 +7,99 @@
 
 package org.elasticsearch.xpack.esql.spill;
 
+import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.spill.QueryScope;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.compute.spill.spi.SpillStore;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The registry's scope factory: a scope from the settings snapshot of the moment and the store, or null when spilling is
- * off or there is no store, in which case the query runs on its pre-feature paths with its own block factory alone. The
- * scope allocates through the query's block factory on the node, so its memory is the query's, and its budget is a share
- * of that factory's breaker limit, which is the request breaker's. The snapshot is read once per scope, here, when the
- * first holder on this node creates it: turning the switch off never touches a scope that exists, so a query that
- * spills keeps spilling. A null is not remembered by the registry, so turning the switch on may give a scope to a later
- * compute of a query that started without one; that is harmless, since every holder of a lease is independent and does
- * without one, as the nodes of a query may disagree anyway while a settings update reaches them.
+ * Gives each compute of a query on this node its scope: one from the settings snapshot of the moment and the store, or
+ * none when spilling is off or there is no store, in which case the compute runs on its pre-feature paths with the
+ * query's block factory alone.
+ * <p>
+ * A scope belongs to one compute and nothing finds it but that compute's drivers, so there is no registry and no race
+ * to create one. The computes of a query that overlap on a node still decide on one figure: each scope allocates
+ * through the query's block factory, so its memory is the query's, and compares what the whole query holds on the node
+ * with a budget that is a share of that factory's breaker limit, which is the request breaker's. What they do not share
+ * is spilled data: a backend scope, and so a directory, is created per compute, on its first spill.
+ * <p>
+ * The snapshot is read once per scope: turning the switch off never touches a scope that exists, so a compute that
+ * spills keeps spilling, and the computes of one query may differ, as its nodes may anyway while a settings update
+ * reaches them.
  */
 public final class SpillScopes {
 
-    private SpillScopes() {}
+    @Nullable
+    private final SpillSettings.Holder settings;
+    @Nullable
+    private final SpillStore store;
+    private final Executor codecExecutor;
+    private final AtomicInteger open = new AtomicInteger();
 
     /**
-     * @param codecExecutor where the query's run writers serialize, the plugin's codec pool
+     * @param store the node's store, or null when none is installed: no compute gets a scope then
+     * @param codecExecutor where the run writers of a scope serialize, the plugin's codec pool
      */
-    public static QueryScopeRegistry.ScopeFactory factory(
-        SpillSettings.Holder settings,
-        @Nullable SpillStore store,
-        Executor codecExecutor
-    ) {
-        return (queryId, queryFactory, memory, onClosing) -> {
-            SpillSettings current = settings.get();
-            if (current.enabled() == false || store == null) {
-                return null;
-            }
-            return QueryScope.create(
-                queryId.toString(),
-                queryFactory,
-                memory,
-                current.budgetBytes(queryFactory.breaker()),
-                SpillSettings.MIN_SPILL_BYTES,
-                store,
-                codecExecutor,
-                onClosing
-            );
-        };
+    public SpillScopes(SpillSettings.Holder settings, @Nullable SpillStore store, Executor codecExecutor) {
+        this.settings = settings;
+        this.store = store;
+        this.codecExecutor = codecExecutor;
+    }
+
+    /**
+     * For a node without the feature: no setting is read and no compute gets a scope.
+     */
+    public static SpillScopes disabled() {
+        return new SpillScopes(null, null, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+    }
+
+    /**
+     * The scope of a compute that starts now, as the lease the compute holds until it completes, or null when spilling
+     * is off for it. Off costs one read of the settings and allocates nothing.
+     *
+     * @param queryId the query's id, its coordinator's task, which names the scope and finds the query's memory
+     * @param queryFactory the query's block factory on this node, which the scope allocates through
+     * @param scheduler where the query's memory on this node is counted
+     * @param pragmas the query's pragmas: the test ones replace the setting's budget and the own-state minimum
+     */
+    @Nullable
+    public QueryScope.Lease open(TaskId queryId, BlockFactory queryFactory, QueryScheduler scheduler, QueryPragmas pragmas) {
+        if (store == null || settings == null) {
+            return null;
+        }
+        SpillSettings current = settings.get();
+        if (current.enabled() == false) {
+            return null;
+        }
+        long pragmaBudget = pragmas.spillBudget().getBytes();
+        long pragmaMinimum = pragmas.spillMinBytes().getBytes();
+        QueryScope scope = QueryScope.create(
+            queryId.toString(),
+            queryFactory,
+            () -> scheduler.memoryBytes(queryId),
+            pragmaBudget >= 0 ? pragmaBudget : current.budgetBytes(queryFactory.breaker()),
+            pragmaMinimum >= 0 ? pragmaMinimum : SpillSettings.MIN_SPILL_BYTES,
+            store,
+            codecExecutor,
+            closing -> open.decrementAndGet()
+        );
+        open.incrementAndGet();
+        QueryScope.Lease lease = scope.tryAcquire();
+        assert lease != null : "a fresh scope hands out its first lease";
+        return lease;
+    }
+
+    /**
+     * The scopes open on this node now: those whose last lease has not been released.
+     */
+    public int openScopes() {
+        return open.get();
     }
 }

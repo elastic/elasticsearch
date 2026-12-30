@@ -44,7 +44,6 @@ import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
 import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
 import org.elasticsearch.compute.operator.exchange.RemoteSink;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -111,6 +110,7 @@ import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeListener;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -1662,7 +1662,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
                     null,
                     null,
                     null,
-                    new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
+                    SpillScopes.disabled()
                 ),
                 null,
                 null,
@@ -1924,7 +1924,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             null,
             null,
             null,
-            new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
+            SpillScopes.disabled()
         );
         return new ComputeService(
             actionServices,

@@ -15,7 +15,6 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -24,6 +23,7 @@ import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 
 public record TransportActionServices(
     Client client,
@@ -42,5 +42,5 @@ public record TransportActionServices(
     CrossProjectModeDecider crossProjectModeDecider,
     BatchIndexingEnabled batchIndexingEnabled,
     NamedWriteableRegistry namedWriteableRegistry,
-    QueryScopeRegistry queryScopes
+    SpillScopes spillScopes
 ) {}

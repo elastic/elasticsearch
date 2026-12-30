@@ -34,7 +34,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PlanProfile;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.compute.test.FakeCpuClock;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Nullable;
@@ -149,6 +148,7 @@ import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 
@@ -2532,7 +2532,7 @@ public class EsqlSessionTests extends ESTestCase {
                     CrossProjectModeDecider.NOOP,
                     null,
                     null,
-                    new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
+                    SpillScopes.disabled()
                 );
                 EsqlSession session = new EsqlSession(
                     "test-session",

@@ -24,7 +24,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
@@ -101,6 +100,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 
 import java.io.InputStream;
 import java.time.Instant;
@@ -678,7 +678,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             null,
             null,
             null,
-            new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
+            SpillScopes.disabled()
         );
         return new ComputeService(
             transport,

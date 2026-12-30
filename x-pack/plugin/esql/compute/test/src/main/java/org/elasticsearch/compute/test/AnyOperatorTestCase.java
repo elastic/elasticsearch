@@ -273,6 +273,11 @@ public abstract class AnyOperatorTestCase extends ComputeTestCase {
         return registerDriverContext(super.spillingDriverContext(sibling));
     }
 
+    @Override
+    protected final DriverContext spillingDriverContext(DriverContext other, long minSpillBytes) {
+        return registerDriverContext(super.spillingDriverContext(other, minSpillBytes));
+    }
+
     private DriverContext registerDriverContext(DriverContext driverContext) {
         driverContexts.add(driverContext);
         return driverContext;

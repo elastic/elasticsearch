@@ -215,8 +215,8 @@ public class DriverContext {
     }
 
     /**
-     * The query's scope on this node, with its budget, its root account and its spilled data; null when spilling is off
-     * for the query, in which case operators take their pre-feature paths.
+     * The scope of the driver's compute, with the query's budget and account on this node and the compute's spilled data;
+     * null when spilling is off for it, in which case operators take their pre-feature paths.
      */
     @Nullable
     public QueryScope queryScope() {

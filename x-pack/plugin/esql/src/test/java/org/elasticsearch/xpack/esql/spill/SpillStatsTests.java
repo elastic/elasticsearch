@@ -8,16 +8,21 @@
 package org.elasticsearch.xpack.esql.spill;
 
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.spill.QueryScope;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -26,10 +31,10 @@ import static org.hamcrest.Matchers.not;
 
 public class SpillStatsTests extends ESTestCase {
     /**
-     * The figures come from the store and the registry as they stand when asked: a scope open counts, a closed one no
+     * The figures come from the store and the scopes as they stand when asked: a scope open counts, a closed one no
      * longer; the store's limit and use as the store reports them.
      */
-    public void testFiguresFollowTheStoreAndTheRegistry() throws Exception {
+    public void testFiguresFollowTheStoreAndTheScopes() throws Exception {
         long limit = between(1, 1_000_000);
         MemorySpillStore store = new MemorySpillStore(
             MemorySpillStore.Completion.INLINE,
@@ -38,18 +43,12 @@ public class SpillStatsTests extends ESTestCase {
             "test.spill",
             new Random(randomLong())
         );
-        QueryScopeRegistry registry = new QueryScopeRegistry(
-            (queryId, queryFactory, memory, onClosing) -> QueryScope.create(
-                queryId.toString(),
-                queryFactory,
-                1024,
-                0,
-                store,
-                EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                onClosing
-            )
+        ClusterSettings clusterSettings = new ClusterSettings(
+            Settings.builder().put(SpillSettings.ENABLED.getKey(), true).build(),
+            Set.of(SpillSettings.ENABLED, SpillSettings.QUERY_BUDGET, SpillSettings.STORE)
         );
-        SpillStats stats = new SpillStats(store, registry);
+        SpillScopes scopes = new SpillScopes(new SpillSettings.Holder(clusterSettings), store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        SpillStats stats = new SpillStats(store, scopes);
         Counters before = new Counters();
         stats.populate(before);
         assertThat(before.get(SpillStats.SCOPES), equalTo(0L));
@@ -57,7 +56,13 @@ public class SpillStatsTests extends ESTestCase {
         assertThat(before.get(SpillStats.BYTES_IN_USE), equalTo(0L));
         assertThat(before.get(SpillStats.CLEANUP_DEBT_BYTES), equalTo(0L));
 
-        QueryScope.Lease lease = registry.acquire(new TaskId("coordinator", 1), TestBlockFactory.getNonBreakingInstance(), () -> 0);
+        BlockFactory node = TestBlockFactory.getNonBreakingInstance();
+        QueryScope.Lease lease = scopes.open(
+            new TaskId("coordinator", 1),
+            node,
+            new QueryScheduler(System::nanoTime, node.breaker()),
+            new QueryPragmas(Settings.EMPTY)
+        );
         Counters open = new Counters();
         stats.populate(open);
         assertThat(open.get(SpillStats.SCOPES), equalTo(1L));
@@ -78,7 +83,7 @@ public class SpillStatsTests extends ESTestCase {
      * Without a store there is nothing to report, so the stats carry no spill entry at all.
      */
     public void testWithoutAStoreNothingIsReported() {
-        SpillStats stats = new SpillStats(null, new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null));
+        SpillStats stats = new SpillStats(null, SpillScopes.disabled());
         Counters counters = new Counters();
         stats.populate(counters);
         assertThat(counters.toNestedMap(), not(hasKey("spill")));

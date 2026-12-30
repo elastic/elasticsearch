@@ -30,7 +30,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.logging.HeaderWarning;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -57,7 +56,6 @@ import org.elasticsearch.compute.operator.exchange.RemoteSink;
 import org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.spill.QueryScope;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
@@ -169,6 +167,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
@@ -403,7 +402,7 @@ public class ComputeService {
     private final BigArrays bigArrays;
     private final BlockFactory blockFactory;
     private final TransportRequestOptions planRequestOptions;
-    private final QueryScopeRegistry queryScopes;
+    private final SpillScopes spillScopes;
 
     private final TransportService transportService;
     private final DriverTaskRunner driverRunner;
@@ -469,7 +468,7 @@ public class ComputeService {
         this.bigArrays = bigArrays.withCircuitBreaking();
         this.blockFactory = blockFactory;
         this.planRequestOptions = TransportRequestOptions.of(null, TransportRequestOptions.Type.REG, blockFactory.breaker());
-        this.queryScopes = transportActionServices.queryScopes();
+        this.spillScopes = transportActionServices.spillScopes();
         this.searchExecutor = threadPool.executor(ThreadPool.Names.SEARCH);
         this.computeExecutor = computeExecutor;
         this.threadPool = threadPool;
@@ -3316,34 +3315,19 @@ public class ComputeService {
         try {
             BigArrays queryBigArrays = computePart.bigArrays(bigArrays);
             BlockFactory queryBlockFactory = blockFactory.newQueryFactory(computePart.breaker(), queryBigArrays);
-            // One lease per compute, on a scope over the query's factory, so that what the scope allocates is charged to
-            // the query like the rest of the compute; the computes of a query that overlap on this node share the scope.
-            // Every path from here on completes the wrapped listener, which releases the lease.
-            final QueryScheduler queryScheduler = searchService.queryScheduler();
-            final TaskId queryId = context.queryId();
-            final QueryScope.Lease computeLease = queryScopes.acquire(
-                queryId,
+            // The compute's own scope, over the query's factory, so that what it allocates is charged to the query like the
+            // rest of the compute; null unless spilling is on. The test pragmas replace the setting's budget and the
+            // own-state minimum. Every path from here on completes the wrapped listener, which releases the lease.
+            final QueryScope.Lease computeLease = spillScopes.open(
+                context.queryId(),
                 queryBlockFactory,
-                () -> queryScheduler.memoryBytes(queryId)
+                searchService.queryScheduler(),
+                context.configuration().pragmas()
             );
             if (computeLease != null) {
                 listener = ActionListener.runAfter(listener, computeLease::close);
             }
             final QueryScope queryScope = computeLease == null ? null : computeLease.scope();
-            if (queryScope != null) {
-                // the test pragmas replace the setting's budget and the own-state minimum for this query: applied by every
-                // compute of the query on this node before any of its drivers runs, so that an operator's safe point sees
-                // them
-                QueryPragmas pragmas = context.configuration().pragmas();
-                ByteSizeValue pragmaBudget = pragmas.spillBudget();
-                if (pragmaBudget.getBytes() >= 0) {
-                    queryScope.setBudgetBytes(pragmaBudget.getBytes());
-                }
-                ByteSizeValue pragmaMinimum = pragmas.spillMinBytes();
-                if (pragmaMinimum.getBytes() >= 0) {
-                    queryScope.setMinSpillBytes(pragmaMinimum.getBytes());
-                }
-            }
             var workerThreadPool = transportService.getThreadPool();
             int esqlWorkerPoolSize = workerThreadPool.info(EsqlPlugin.computePool()).getMax();
 

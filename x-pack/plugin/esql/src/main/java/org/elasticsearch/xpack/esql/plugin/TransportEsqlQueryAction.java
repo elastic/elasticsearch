@@ -35,7 +35,6 @@ import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
-import org.elasticsearch.compute.spill.QueryScopeRegistry;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -99,6 +98,7 @@ import org.elasticsearch.xpack.esql.querylog.EsqlQueryMetricsSink;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.spill.SpillScopes;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.io.IOException;
@@ -176,7 +176,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         EscfBulkService escfBulkService,
         SearchTransportService searchTransportService,
         ReplicaSelectionStats replicaSelectionStats,
-        QueryScopeRegistry queryScopes
+        SpillScopes spillScopes
     ) {
         super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, threadPool.executor(ThreadPool.Names.SEARCH));
         this.threadPool = threadPool;
@@ -259,7 +259,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             crossProjectModeDecider,
             new BatchIndexingEnabled(clusterService.getClusterSettings()),
             registry,
-            queryScopes
+            spillScopes
         );
 
         var dataSourceModule = planExecutor.dataSourceModule();

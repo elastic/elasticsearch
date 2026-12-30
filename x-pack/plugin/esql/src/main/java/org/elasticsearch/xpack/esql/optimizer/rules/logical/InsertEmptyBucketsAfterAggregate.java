@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -102,7 +103,9 @@ public final class InsertEmptyBucketsAfterAggregate extends OptimizerRules.Optim
                 continue;
             }
             Expression aggFn = Alias.unwrap(aggregateExpression);
-            Object value = (aggFn instanceof Count) || (aggFn instanceof CountDistinct) ? 0L : null;
+            Object value = (aggFn instanceof Count) || (aggFn instanceof CountDistinct) || (aggFn instanceof CountDistinctExact)
+                ? 0L
+                : null;
             defaultValues.put(attribute, new DefaultValue(PlannerUtils.toElementType(attribute.dataType()), value));
         }
         return defaultValues.build();

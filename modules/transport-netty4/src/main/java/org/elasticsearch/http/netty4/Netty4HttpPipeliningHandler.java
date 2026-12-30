@@ -51,6 +51,7 @@ import java.util.ArrayDeque;
 import java.util.Comparator;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Implements HTTP pipelining ordering, ensuring that responses are completely served in the same order as their corresponding requests.
@@ -71,6 +72,8 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
      */
     @Nullable
     private ChunkedWrite currentChunkedWrite;
+    /** Whether a resume of the chunked write is already scheduled on the event loop. */
+    private boolean flushScheduled;
 
     /**
      * HTTP request content stream for current request, it's null if there is no current request or request is fully-aggregated
@@ -371,9 +374,40 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
     public void channelWritabilityChanged(ChannelHandlerContext ctx) throws IOException {
         if (ctx.channel().isWritable()) {
-            doFlush(ctx);
+            if (currentChunkedWrite != null) {
+                scheduleFlush(ctx);
+            } else {
+                doFlush(ctx);
+            }
         }
         ctx.fireChannelWritabilityChanged();
+    }
+
+    /**
+     * Resumes a chunked write on a later pass of the event loop instead of in the current one, so that a response does not keep rendering
+     * chunks while the other channels on the loop wait. A scheduled task, unlike one passed to {@code execute}, is only picked up when the
+     * loop next collects its due tasks, which is after it has gone round again.
+     */
+    private void scheduleFlush(ChannelHandlerContext ctx) {
+        if (flushScheduled == false) {
+            flushScheduled = true;
+            ctx.executor().schedule(() -> {
+                flushScheduled = false;
+                // Tracked like the writability callback of the write throttling handler, so that the watchdog sees a render that stops
+                // making
+                // progress.
+                final boolean startedActivity = activityTracker.maybeStartActivity();
+                try {
+                    doFlush(ctx);
+                } catch (IOException e) {
+                    exceptionCaught(ctx, e);
+                } finally {
+                    if (startedActivity) {
+                        activityTracker.stopActivity();
+                    }
+                }
+            }, 0, TimeUnit.NANOSECONDS);
+        }
     }
 
     @Override

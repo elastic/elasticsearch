@@ -1,0 +1,5 @@
+area: Network
+issues: []
+pr: 171814
+summary: Resume chunked HTTP writes on the next event loop turn
+type: enhancement

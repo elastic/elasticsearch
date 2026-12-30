@@ -25,10 +25,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static org.hamcrest.Matchers.both;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 public class DocumentFieldRamUsageEstimatorTests extends ESTestCase {
 
@@ -46,6 +50,32 @@ public class DocumentFieldRamUsageEstimatorTests extends ESTestCase {
         long largeEstimate = DocumentFieldRamUsageEstimator.estimate(large);
         long expectedCharPayload = (long) largeValue.length() * Character.BYTES;
         assertThat(largeEstimate - smallEstimate, greaterThanOrEqualTo(expectedCharPayload - 16L));
+    }
+
+    public void testExactStringsCountsLatin1AtOneByteAtAnyDepth() {
+        int length = between(10_000, 100_000);
+        long overhead = 1024;
+        String latin1 = "\u00e9".repeat(length);
+        String utf16 = latin1 + "\u20ac";
+        List<Function<String, DocumentField>> shapes = List.of(
+            s -> new DocumentField("f", List.of(s)),
+            s -> new DocumentField("f", List.of(), List.of(s)),
+            s -> new DocumentField("f", List.of(Map.of("", s))),
+            s -> new DocumentField("f", List.of(List.of(s))),
+            s -> new DocumentField("f", List.of((Object) new Object[] { s }))
+        );
+        for (Function<String, DocumentField> shape : shapes) {
+            long exact = DocumentFieldRamUsageEstimator.estimateWithExactStrings(shape.apply(latin1));
+            assertThat(exact, both(greaterThan((long) length)).and(lessThan(length + overhead)));
+            assertThat(DocumentFieldRamUsageEstimator.estimate(shape.apply(latin1)), equalTo(exact + length));
+            // One character outside Latin-1 makes the whole string take 2 bytes per character
+            DocumentField wide = shape.apply(utf16);
+            assertThat(DocumentFieldRamUsageEstimator.estimateWithExactStrings(wide), greaterThan(2L * length));
+            assertThat(
+                DocumentFieldRamUsageEstimator.estimateWithExactStrings(wide),
+                equalTo(DocumentFieldRamUsageEstimator.estimate(wide))
+            );
+        }
     }
 
     public void testEstimateGrowsWithCollectionSize() {

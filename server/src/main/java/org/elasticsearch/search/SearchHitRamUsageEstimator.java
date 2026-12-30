@@ -13,6 +13,7 @@ import org.apache.lucene.search.Explanation;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.document.DocumentField;
+import org.elasticsearch.common.document.DocumentFieldRamUsageEstimator;
 import org.elasticsearch.common.lucene.RamUsageEstimates;
 import org.elasticsearch.search.fetch.subphase.highlight.HighlightField;
 import org.elasticsearch.xcontent.Text;
@@ -72,8 +73,12 @@ public final class SearchHitRamUsageEstimator {
      * hits are charged by the nested fetch and transferred to the parent context by {@code InnerHitsPhase}.
      */
     public static long estimateSubPhaseOutput(SearchHit hit) {
-        long size = estimateFields(hit.getDocumentFields());
-        size += estimateFields(hit.getMetadataFields());
+        return estimateSubPhaseOutput(hit, false);
+    }
+
+    private static long estimateSubPhaseOutput(SearchHit hit, boolean exactStrings) {
+        long size = estimateFields(hit.getDocumentFields(), exactStrings);
+        size += estimateFields(hit.getMetadataFields(), exactStrings);
         size += estimateHighlightFields(hit.getHighlightFields());
         size += estimateExplanation(hit.getExplanation());
         size += estimateMatchedQueries(hit.getMatchedQueriesAndScores());
@@ -93,6 +98,14 @@ public final class SearchHitRamUsageEstimator {
     }
 
     /**
+     * Like {@link #estimateWithoutSources}, but counts the strings in document and metadata fields at the size they are stored with, for
+     * a hit charged while the bytes it was read from are still charged. Counting them at two bytes per character would reject what fits.
+     */
+    static long estimateRead(SearchHit hit) {
+        return estimate(hit, Coverage.READ);
+    }
+
+    /**
      * Like {@link #estimate}, but only the part {@code FetchPhase} doesn't charge, at every level of inner hits: what every hit
      * costs, its sort values, and the inner hit containers. A caller that takes over the charge of the fetch that built
      * {@code hit} adds this to cover all of it.
@@ -105,23 +118,26 @@ public final class SearchHitRamUsageEstimator {
      * The parts of a hit an estimate covers, at every level of inner hits, on top of what every hit costs.
      */
     private enum Coverage {
-        ALL(true, true),
-        WITHOUT_SOURCES(false, true),
-        NOT_CHARGED_BY_FETCH(false, false);
+        ALL(true, true, false),
+        WITHOUT_SOURCES(false, true, false),
+        READ(false, true, true),
+        NOT_CHARGED_BY_FETCH(false, false, false);
 
         private final boolean sources;
         private final boolean subPhaseOutput;
+        private final boolean exactStrings;
 
-        Coverage(boolean sources, boolean subPhaseOutput) {
+        Coverage(boolean sources, boolean subPhaseOutput, boolean exactStrings) {
             this.sources = sources;
             this.subPhaseOutput = subPhaseOutput;
+            this.exactStrings = exactStrings;
         }
     }
 
     private static long estimate(SearchHit hit, Coverage coverage) {
         long size = BASE_BYTES + (coverage.sources ? hit.rawSourceLength() : 0);
         if (coverage.subPhaseOutput) {
-            size += estimateSubPhaseOutput(hit);
+            size += estimateSubPhaseOutput(hit, coverage.exactStrings);
         }
         size += estimateSortValues(hit.getSortValues()) + estimateSortValues(hit.getRawSortValues());
         Map<String, SearchHits> innerHits = hit.getInnerHits();
@@ -141,14 +157,14 @@ public final class SearchHitRamUsageEstimator {
         return size;
     }
 
-    private static long estimateFields(Map<String, DocumentField> fields) {
+    private static long estimateFields(Map<String, DocumentField> fields, boolean exactStrings) {
         if (fields == null || fields.isEmpty()) {
             return 0L;
         }
         long size = RamUsageEstimates.HASH_MAP_SHALLOW_SIZE + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) fields.size()
             * (HASH_MAP_NODE_SIZE + RamUsageEstimator.NUM_BYTES_OBJECT_REF);
         for (DocumentField field : fields.values()) {
-            size += field.ramBytesUsedEstimate();
+            size += exactStrings ? DocumentFieldRamUsageEstimator.estimateWithExactStrings(field) : field.ramBytesUsedEstimate();
         }
         return size;
     }

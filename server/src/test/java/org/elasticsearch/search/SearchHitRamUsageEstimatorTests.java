@@ -199,6 +199,28 @@ public class SearchHitRamUsageEstimatorTests extends ESTestCase {
         }
     }
 
+    public void testEstimateReadCountsLatin1StringsOnceAtEveryLevel() {
+        String innerValue = randomAlphaOfLength(between(1, 1000));
+        SearchHit inner = new SearchHit(1, "inner");
+        inner.sourceRef(new BytesArray(randomAlphaOfLength(between(1, 1000))));
+        inner.setDocumentField(new DocumentField("tag", List.of(innerValue)));
+        String value = randomAlphaOfLength(between(1, 1000));
+        SearchHit hit = new SearchHit(0, "outer");
+        hit.sourceRef(new BytesArray(randomAlphaOfLength(between(1, 1000))));
+        hit.setDocumentField(new DocumentField("tag", List.of(value, "\u20ac".repeat(between(1, 100)))));
+        String metaValue = randomAlphaOfLength(between(1, 1000));
+        hit.addDocumentFields(Map.of(), Map.of("_meta", new DocumentField("_meta", List.of(metaValue))));
+        hit.setInnerHits(Map.of("inner", new SearchHits(new SearchHit[] { inner }, new TotalHits(1, Relation.EQUAL_TO), 1f)));
+        try {
+            assertEquals(
+                value.length() + metaValue.length() + innerValue.length(),
+                SearchHitRamUsageEstimator.estimateWithoutSources(hit) - SearchHitRamUsageEstimator.estimateRead(hit)
+            );
+        } finally {
+            hit.decRef();
+        }
+    }
+
     public void testEstimateNotChargedByFetchLeavesOutWhatTheFetchChargesAtEveryLevel() {
         SearchHit inner = new SearchHit(1, "inner");
         inner.sourceRef(new BytesArray(randomAlphaOfLength(between(1, 1000))));

@@ -646,10 +646,10 @@ public abstract class AbstractTSDBDocValuesConsumer extends XDocValuesConsumer {
         @Override
         public boolean addRawBlock(RawBinaryBlock raw) throws IOException {
             // The payload is only interchangeable if the target would hand it to the same
-            // decompressor. Vacuous today (COMPRESSED_ZSTD_LEVEL_1 is the only compressed mode, and
-            // NO_COMPRESS sources route through getUncompressedBinary, which never produces a raw
-            // block), but the algorithm identity lives in the per-field meta byte, not in the
-            // per-block header, so this check keeps the copy honest when a second mode lands.
+            // decompressor. NO_COMPRESS sources route through getUncompressedBinary, which never
+            // produces a raw block, but there is more than one compressed mode, and the algorithm
+            // identity lives in the per-field meta byte, not in the per-block header, so this check
+            // keeps the copy honest.
             //
             // This if statement is a policy gate, not a correctness one — the reader dispatches per-block,
             // so a mixed stream is readable. Requiring equality means the verbatim-copied block is

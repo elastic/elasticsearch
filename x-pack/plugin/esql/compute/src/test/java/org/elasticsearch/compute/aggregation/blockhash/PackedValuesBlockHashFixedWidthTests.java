@@ -16,16 +16,20 @@ import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.ReleasableIterator;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.swisshash.SwissHashFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -207,5 +211,253 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
             }
         }
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testVectorPathMatchesMultivalueAddWorkForLongBooleanAndTenColumns() {
+        assumeTrue("Vector API required", SwissHashFactory.getInstance() != null);
+        // [LONG, LONG]
+        assertVectorMatchesMvAddWork(
+            List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.LONG)),
+            false
+        );
+        // [BOOLEAN, INT]
+        assertVectorMatchesMvAddWork(
+            List.of(new BlockHash.GroupSpec(0, ElementType.BOOLEAN), new BlockHash.GroupSpec(1, ElementType.INT)),
+            false
+        );
+        // 10 columns (> 8) exercises long null mask on both paths.
+        assertVectorMatchesMvAddWork(
+            List.of(
+                new BlockHash.GroupSpec(0, ElementType.LONG),
+                new BlockHash.GroupSpec(1, ElementType.INT),
+                new BlockHash.GroupSpec(2, ElementType.BOOLEAN),
+                new BlockHash.GroupSpec(3, ElementType.INT),
+                new BlockHash.GroupSpec(4, ElementType.BOOLEAN),
+                new BlockHash.GroupSpec(5, ElementType.LONG),
+                new BlockHash.GroupSpec(6, ElementType.INT),
+                new BlockHash.GroupSpec(7, ElementType.BOOLEAN),
+                new BlockHash.GroupSpec(8, ElementType.INT),
+                new BlockHash.GroupSpec(9, ElementType.BOOLEAN)
+            ),
+            true
+        );
+    }
+
+    private void assertVectorMatchesMvAddWork(List<BlockHash.GroupSpec> specs, boolean expectLongNullMask) {
+        final int n = 16;
+        final int cols = specs.size();
+        final LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(16));
+        final BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        final Block[] vecBlocks = new Block[cols];
+        final Block[] mvBlocks = new Block[cols];
+        try (
+            PackedValuesBlockHash vecHash = new PackedValuesBlockHash(specs, factory, 64);
+            PackedValuesBlockHash mvHash = new PackedValuesBlockHash(specs, factory, 64)
+        ) {
+            assertThat(vecHash.fixedLongsHash, notNullValue());
+            assertThat(mvHash.fixedLongsHash, notNullValue());
+            assertThat(vecHash.fixedLongsHash.useLongNullMask(), equalTo(expectLongNullMask));
+            assertThat(mvHash.fixedLongsHash.useLongNullMask(), equalTo(expectLongNullMask));
+
+            for (int c = 0; c < cols; c++) {
+                final int col = c;
+                switch (specs.get(c).elementType()) {
+                    case LONG -> {
+                        try (
+                            LongBlock.Builder vb = factory.newLongBlockBuilder(n);
+                            LongBlock.Builder mb = factory.newLongBlockBuilder(n + 1)
+                        ) {
+                            for (int i = 0; i < n; i++) {
+                                if ((i + col) % 5 == 0) {
+                                    vb.appendNull();
+                                    mb.appendNull();
+                                } else {
+                                    long val = (i % 7) * 1_000_000_000L + col;
+                                    vb.appendLong(val);
+                                    mb.appendLong(val);
+                                }
+                            }
+                            if (col == 0) {
+                                mb.beginPositionEntry().appendLong(99L).appendLong(100L).endPositionEntry();
+                            } else {
+                                mb.appendLong(col);
+                            }
+                            vecBlocks[c] = vb.build();
+                            mvBlocks[c] = mb.build();
+                        }
+                    }
+                    case INT -> {
+                        try (IntBlock.Builder vb = factory.newIntBlockBuilder(n); IntBlock.Builder mb = factory.newIntBlockBuilder(n + 1)) {
+                            for (int i = 0; i < n; i++) {
+                                if ((i + col) % 5 == 0) {
+                                    vb.appendNull();
+                                    mb.appendNull();
+                                } else {
+                                    int val = (i % 7) * 100 + col;
+                                    vb.appendInt(val);
+                                    mb.appendInt(val);
+                                }
+                            }
+                            if (col == 0) {
+                                mb.beginPositionEntry().appendInt(99).appendInt(100).endPositionEntry();
+                            } else {
+                                mb.appendInt(col);
+                            }
+                            vecBlocks[c] = vb.build();
+                            mvBlocks[c] = mb.build();
+                        }
+                    }
+                    case BOOLEAN -> {
+                        try (
+                            BooleanBlock.Builder vb = factory.newBooleanBlockBuilder(n);
+                            BooleanBlock.Builder mb = factory.newBooleanBlockBuilder(n + 1)
+                        ) {
+                            for (int i = 0; i < n; i++) {
+                                if ((i + col) % 5 == 0) {
+                                    vb.appendNull();
+                                    mb.appendNull();
+                                } else {
+                                    boolean val = ((i + col) & 1) == 0;
+                                    vb.appendBoolean(val);
+                                    mb.appendBoolean(val);
+                                }
+                            }
+                            if (col == 0) {
+                                mb.beginPositionEntry().appendBoolean(false).appendBoolean(true).endPositionEntry();
+                            } else {
+                                mb.appendBoolean(true);
+                            }
+                            vecBlocks[c] = vb.build();
+                            mvBlocks[c] = mb.build();
+                        }
+                    }
+                    default -> throw new AssertionError("unexpected type: " + specs.get(c).elementType());
+                }
+            }
+
+            final int[] vecIds = addAndCapture(vecHash, new Page(vecBlocks), n);
+            final List<Integer> mvIds = new ArrayList<>(n + 2);
+            mvHash.add(new Page(mvBlocks), new GroupingAggregatorFunction.AddInput() {
+                @Override
+                public void add(int positionOffset, IntArrayBlock groupIds) {
+                    for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                        mvIds.add(groupIds.getInt(i));
+                    }
+                }
+
+                @Override
+                public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                    fail("unexpected big block");
+                }
+
+                @Override
+                public void add(int positionOffset, IntVector groupIds) {
+                    for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                        mvIds.add(groupIds.getInt(i));
+                    }
+                }
+
+                @Override
+                public void close() {}
+            });
+
+            // All single-valued positions must receive identical group ids on vector and FixedLongsAddWork paths.
+            for (int i = 0; i < n; i++) {
+                assertThat("group id mismatch at row " + i + " for " + specs, mvIds.get(i), equalTo(vecIds[i]));
+            }
+            // The trailing MV row contributes two distinct keys beyond the single-valued keys.
+            assertThat(mvIds.size(), equalTo(n + 2));
+
+            // Cross-hash getKeys round-trip matches for every key produced by the vector path.
+            try (IntVector sel = vecHash.nonEmpty()) {
+                final Block[] vk = vecHash.getKeys(sel);
+                final Block[] mk = mvHash.getKeys(sel);
+                try {
+                    assertThat(vk.length, equalTo(cols));
+                    assertThat(mk.length, equalTo(cols));
+                    for (int c = 0; c < cols; c++) {
+                        for (int r = 0; r < sel.getPositionCount(); r++) {
+                            assertThat("null mismatch col=" + c + " row=" + r, mk[c].isNull(r), equalTo(vk[c].isNull(r)));
+                            if (vk[c].isNull(r) == false) {
+                                switch (specs.get(c).elementType()) {
+                                    case LONG -> assertThat(((LongBlock) mk[c]).getLong(r), equalTo(((LongBlock) vk[c]).getLong(r)));
+                                    case INT -> assertThat(((IntBlock) mk[c]).getInt(r), equalTo(((IntBlock) vk[c]).getInt(r)));
+                                    case BOOLEAN -> assertThat(
+                                        ((BooleanBlock) mk[c]).getBoolean(r),
+                                        equalTo(((BooleanBlock) vk[c]).getBoolean(r))
+                                    );
+                                    default -> throw new AssertionError("unexpected type: " + specs.get(c).elementType());
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    Releasables.close(vk);
+                    Releasables.close(mk);
+                }
+            }
+
+            // Re-adding the MV page into vecHash must reuse the exact same group ids for the first n rows.
+            final int[] readded = new int[n + 2];
+            final int[] pos = { 0 };
+            vecHash.add(new Page(mvBlocks), new GroupingAggregatorFunction.AddInput() {
+                @Override
+                public void add(int positionOffset, IntArrayBlock groupIds) {
+                    for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                        readded[pos[0]++] = groupIds.getInt(i);
+                    }
+                }
+
+                @Override
+                public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                    fail("unexpected big block");
+                }
+
+                @Override
+                public void add(int positionOffset, IntVector groupIds) {
+                    for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                        readded[pos[0]++] = groupIds.getInt(i);
+                    }
+                }
+
+                @Override
+                public void close() {}
+            });
+            for (int i = 0; i < n; i++) {
+                assertThat("re-add group id mismatch at row " + i, readded[i], equalTo(vecIds[i]));
+            }
+        } finally {
+            Releasables.close(vecBlocks);
+            Releasables.close(mvBlocks);
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private static int[] addAndCapture(PackedValuesBlockHash hash, Page page, int n) {
+        final int[] captured = new int[n];
+        hash.add(page, new GroupingAggregatorFunction.AddInput() {
+            @Override
+            public void add(int positionOffset, IntArrayBlock groupIds) {
+                for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                    captured[positionOffset + i] = groupIds.getInt(i);
+                }
+            }
+
+            @Override
+            public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                fail("unexpected big block");
+            }
+
+            @Override
+            public void add(int positionOffset, IntVector groupIds) {
+                for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                    captured[positionOffset + i] = groupIds.getInt(i);
+                }
+            }
+
+            @Override
+            public void close() {}
+        });
+        return captured;
     }
 }

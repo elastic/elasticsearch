@@ -518,14 +518,22 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         assertBusy(() -> assertThat("the store holds an operation", store.heldOperations(), greaterThan(0)));
         op.close();
         ctx.finish();
+        awaitQuiet(ctx, store);
+        assertThat(store.liveScopes(), equalTo(1));
+    }
+
+    /**
+     * Waits for the driver's async actions, releasing what the store holds for as long as it waits: an operation the
+     * driver waits on may be issued after the wait starts, from the codec thread as well as from this one.
+     */
+    static void awaitQuiet(DriverContext ctx, MemorySpillStore store) throws Exception {
         PlainActionFuture<Void> quiet = new PlainActionFuture<>();
         ctx.waitForAsyncActions(quiet);
-        for (int i = 0; i < 1000 && quiet.isDone() == false; i++) {
+        assertBusy(() -> {
             store.releaseAll();
-            Thread.yield();
-        }
-        quiet.get(30, TimeUnit.SECONDS);
-        assertThat(store.liveScopes(), equalTo(1));
+            assertTrue("the driver's async actions are done", quiet.isDone());
+        }, 30, TimeUnit.SECONDS);
+        quiet.get();
     }
 
     /** Shard references that count what is taken and given back: what a source hands its doc vectors. */
@@ -813,26 +821,21 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             output.forEach(Page::releaseBlocks);
         }
         ctx.finish();
-        PlainActionFuture<Void> quiet = new PlainActionFuture<>();
-        ctx.waitForAsyncActions(quiet);
-        for (int i = 0; i < 100_000 && quiet.isDone() == false; i++) {
-            store.releaseAll();
-            Thread.yield();
-        }
-        quiet.get(30, TimeUnit.SECONDS);
-        // an abort completes before the store delivers what it had in flight, which holds its chunk until then
+        awaitQuiet(ctx, store);
+        // an abort completes before the store delivers what it had in flight, which holds its chunk until then, and the
+        // codec thread gives back the parts of a routed page once it has serialized them, which the driver doesn't wait for
         assertBusy(() -> {
             store.releaseAll();
             assertThat("the store has nothing in flight", store.pendingOperations(), equalTo(0));
+            assertThat("every run is gone", store.bytesInUse(), equalTo(0L));
+            // the driver's local breaker keeps up to its over-reservation until its allocation closes; the breakers are
+            // checked to be empty after that, when the test's scopes close
+            assertThat(
+                "the windows, frames and buffers are back",
+                ctx.queryScope().rootView().getUsed(),
+                lessThanOrEqualTo(ByteSizeValue.ofKb(16).getBytes())
+            );
         });
-        assertThat("every run is gone", store.bytesInUse(), equalTo(0L));
-        // the driver's local breaker keeps up to its over-reservation until its allocation closes; the breakers are
-        // checked to be empty after that, when the test's scopes close
-        assertThat(
-            "the windows, frames and buffers are back",
-            ctx.queryScope().rootView().getUsed(),
-            lessThanOrEqualTo(ByteSizeValue.ofKb(16).getBytes())
-        );
     }
 
     /**

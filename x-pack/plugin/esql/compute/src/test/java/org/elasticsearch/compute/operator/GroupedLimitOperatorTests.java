@@ -342,6 +342,77 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * A sequence number next to each key: the rows kept for a key are its first {@code limit} in arrival order, the
+     * streamed ones and the replayed ones alike, across a freeze part way through the input and, half the time, replays
+     * that freeze again because the budget stays crossed.
+     */
+    public void testFirstRowsOfAKeyInArrivalOrder() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        int limit = between(1, 4);
+        int pages = between(4, 12);
+        int freezeAt = between(1, pages - 1);
+        boolean replaysFreeze = randomBoolean();
+        Map<Long, List<Long>> expected = new HashMap<>();
+        List<Page> output = new ArrayList<>();
+        long seq = 0;
+        GroupedLimitOperator.Factory factory = new GroupedLimitOperator.Factory(
+            limit,
+            List.of(0),
+            List.of(ElementType.LONG, ElementType.LONG)
+        );
+        try (GroupedLimitOperator op = factory.get(ctx)) {
+            for (int p = 0; p < pages; p++) {
+                if (p == freezeAt) {
+                    pastBudget(ctx, true);
+                }
+                int n = between(50, 300);
+                long[] keys = new long[n];
+                long[] seqs = new long[n];
+                for (int i = 0; i < n; i++) {
+                    // later pages bring new keys and more rows of the old ones
+                    keys[i] = between(0, 40 * (p + 1));
+                    seqs[i] = seq++;
+                    List<Long> first = expected.computeIfAbsent(keys[i], k -> new ArrayList<>());
+                    if (first.size() < limit) {
+                        first.add(seqs[i]);
+                    }
+                }
+                op.addInput(
+                    new Page(blockFactory.newLongArrayVector(keys, n).asBlock(), blockFactory.newLongArrayVector(seqs, n).asBlock())
+                );
+                Page streamed = op.getOutput();
+                if (streamed != null) {
+                    output.add(streamed);
+                }
+            }
+            if (replaysFreeze == false) {
+                pastBudget(ctx, false);
+            }
+            output.addAll(drain(op));
+            assertThat(op.status().rowsSpilled(), greaterThan(0L));
+            if (replaysFreeze) {
+                assertThat("the replays froze again", op.status().spill().spillRuns(), greaterThan(1));
+            }
+            Map<Long, List<Long>> kept = new HashMap<>();
+            for (Page page : output) {
+                List<Long> pageKeys = longs(page, 0);
+                List<Long> pageSeqs = longs(page, 1);
+                for (int i = 0; i < pageKeys.size(); i++) {
+                    kept.computeIfAbsent(pageKeys.get(i), k -> new ArrayList<>()).add(pageSeqs.get(i));
+                }
+            }
+            kept.values().forEach(Collections::sort);
+            assertThat("the first rows of each key in arrival order", kept, equalTo(expected));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
      * Multivalued, null and large keys, under a budget that makes every operator freeze at once, so the replay freezes
      * again and partitions with another seed, down to the depth where it stops spilling: the output is what the
      * resident operator produces, as a multiset, and it comes in several pages.
@@ -465,13 +536,15 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         awaitHeld(store);
         op.close();
         ctx.finish();
+        // the driver's wait may need operations issued after it starts, from the codec thread as well: release them
+        // for as long as it waits
         PlainActionFuture<Void> quiet = new PlainActionFuture<>();
         ctx.waitForAsyncActions(quiet);
-        for (int i = 0; i < 1000 && quiet.isDone() == false; i++) {
+        assertBusy(() -> {
             store.releaseAll();
-            Thread.yield();
-        }
-        quiet.get(30, TimeUnit.SECONDS);
+            assertTrue("the driver's async actions are done", quiet.isDone());
+        }, 30, TimeUnit.SECONDS);
+        quiet.get();
         assertThat(store.liveScopes(), equalTo(1));
     }
 

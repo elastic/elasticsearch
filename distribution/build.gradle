@@ -9,8 +9,6 @@
 
 
 import org.elasticsearch.gradle.VersionProperties
-import org.elasticsearch.gradle.internal.ConcatFilesTask
-import org.elasticsearch.gradle.internal.DependenciesInfoPlugin
 import org.elasticsearch.gradle.internal.NoticeTask
 import org.elasticsearch.gradle.internal.distribution.BundledJdkPlatforms
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin
@@ -20,18 +18,11 @@ import static org.elasticsearch.gradle.internal.toolchain.EarlyAccessCatalogJdkT
 plugins {
   id 'base'
   id 'elasticsearch.distro'
+  id 'elasticsearch.dependencies-report'
 }
 
 configurations {
   log4jConfig
-  dependencyInfos {
-    attributes {
-      attribute(Category.CATEGORY_ATTRIBUTE, project.getObjects().named(Category.class, Category.DOCUMENTATION))
-    }
-    attributes {
-      attribute(Usage.USAGE_ATTRIBUTE, project.getObjects().named(Usage.class, DependenciesInfoPlugin.USAGE_ATTRIBUTE))
-    }
-  }
   featuresMetadata {
     attributes {
       attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ClusterFeaturesMetadataPlugin.FEATURES_METADATA_TYPE)
@@ -41,48 +32,6 @@ configurations {
 
 dependencies {
   featuresMetadata project(':server')
-}
-
-def thisProj = project
-rootProject.allprojects { proj ->
-  proj.plugins.withType(DependenciesInfoPlugin) {
-    thisProj.dependencies.add("dependencyInfos", project.dependencies.project(path: proj.path))
-  }
-}
-
-/*****************************************************************************
- *                  Third party dependencies report                          *
- *****************************************************************************/
-
-// Concatenates the dependencies CSV files into a single file
-tasks.register("generateDependenciesReport", ConcatFilesTask) {
-  files = configurations.dependencyInfos
-  headerLine = "name,version,url,license,sourceURL"
-  target = new File(
-    providers.systemProperty('csv')
-      .orElse("${project.buildDir}/reports/dependencies/es-dependencies.csv")
-      .get()
-  )
-  // explicitly add our dependency on the JDK
-  String jdkVersion = VersionProperties.versions.get('bundled_jdk').split('@')[0]
-  String jdkMajorVersion = jdkVersion.split('[+.]')[0]
-  String sourceUrl = "https://github.com/openjdk/jdk${jdkMajorVersion}u/archive/refs/tags/jdk-${jdkVersion}.tar.gz"
-  additionalLines << "OpenJDK,${jdkVersion},https://openjdk.java.net/,GPL-2.0-with-classpath-exception,${sourceUrl}".toString()
-
-  // Explicitly add the dependency on the RHEL UBI Docker base image
-  String[] rhelUbiFields = [
-    'Red Hat Universal Base Image minimal',
-    '9',
-    'https://catalog.redhat.com/software/containers/ubi9-minimal/61832888c0d15aff4912fe0d',
-    'Custom;https://www.redhat.com/licenses/EULA_Red_Hat_Universal_Base_Image_English_20190422.pdf',
-    'https://oss-dependencies.elastic.co/red-hat-universal-base-image-minimal/9/ubi-minimal-9-source.tar.gz'
-  ]
-  additionalLines << rhelUbiFields.join(',')
-  doLast {
-    if(target.text.readLines().size() < 100) {
-      throw new GradleException("Suspiciously low number of dependencies. Double check.")
-    }
-  }
 }
 
 /*****************************************************************************

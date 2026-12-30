@@ -1,4 +1,4 @@
-area: "ES|QL, Security"
+area: ES|QL
 issues: []
 pr: 171934
 summary: Upgrade `OpenTelemetry` API to 1.67.0 in plugins

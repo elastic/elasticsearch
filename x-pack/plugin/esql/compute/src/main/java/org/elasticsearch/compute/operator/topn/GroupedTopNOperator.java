@@ -11,17 +11,24 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.compute.aggregation.blockhash.RowKeyHash;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocOriginTable;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -34,6 +41,18 @@ import java.util.List;
  * Unlike {@link TopNOperator}, this operator does not support sorted input optimization
  * or {@link SharedMinCompetitive} tracking, as these optimizations are not applicable
  * to grouped top-N.
+ * <p>
+ * Spilling, when the driver's query has a scope that spills and the output is {@link OutputOrdering#NOT_SORTED}: the
+ * operator freezes its key set as {@code LIMIT BY} does (see {@link KeyedSpill}), when the query would cross its budget
+ * or when the breaker trips while a page is added. From the freeze on, a row of a group whose queue is full keeps
+ * competing in memory, which allocates nothing new; a row of a group whose queue is not full goes to the runs and so do,
+ * at the end of the input, the rows that group holds, so that its top rows are taken once, in the replay; a row of any
+ * other group goes to the runs. Memory stops growing at the freeze, but for a row wider than the one it replaces, and
+ * a trip on that sends the group to the runs too. Each run is replayed through a fresh operator.
+ * <p>
+ * Output sorted across groups, the coordinator's final stage, can't be assembled from runs replayed one at a time
+ * without a merge of sorted runs, so that stage stays in memory: a query whose key set doesn't fit there still fails,
+ * even when the data nodes and the node-level reduce spilled. Its status says so.
  */
 public class GroupedTopNOperator implements Operator, Accountable {
 
@@ -80,7 +99,10 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 groupKeys.stream().mapToInt(Integer::intValue).toArray(),
                 maxPageSize,
                 jumboPageBytes,
-                outputOrdering
+                outputOrdering,
+                driverContext,
+                0,
+                0
             );
         }
 
@@ -135,6 +157,20 @@ public class GroupedTopNOperator implements Operator, Accountable {
     private long rowsReceived;
     private long rowsEmitted;
 
+    /**
+     * Everything spilling needs, present only when the driver's query has a scope that spills and the output is not
+     * sorted across groups: without it every path is the resident one.
+     */
+    @Nullable
+    private final Spill spill;
+    /**
+     * Whether the query spills but this operator doesn't, since its output is sorted across groups.
+     */
+    private final boolean sortedOutputResident;
+
+    /**
+     * An operator outside any query scope: nothing spills.
+     */
     public GroupedTopNOperator(
         BlockFactory blockFactory,
         CircuitBreaker breaker,
@@ -147,6 +183,50 @@ public class GroupedTopNOperator implements Operator, Accountable {
         long jumboPageBytes,
         OutputOrdering outputOrdering
     ) {
+        this(
+            blockFactory,
+            breaker,
+            topCount,
+            elementTypes,
+            encoders,
+            sortOrders,
+            groupKeys,
+            maxPageSize,
+            jumboPageBytes,
+            outputOrdering,
+            null,
+            0,
+            0
+        );
+    }
+
+    /**
+     * @param driverContext the driver's context, whose query scope decides whether this operator may spill
+     * @param depth how many freezes this operator's input went through already; zero for the planned operator
+     * @param seed changes the partition routing at each depth, so a partition that freezes again splits differently
+     */
+    @SuppressWarnings("this-escape")
+    GroupedTopNOperator(
+        BlockFactory blockFactory,
+        CircuitBreaker breaker,
+        int topCount,
+        List<ElementType> elementTypes,
+        List<TopNEncoder> encoders,
+        List<TopNOperator.SortOrder> sortOrders,
+        int[] groupKeys,
+        int maxPageSize,
+        long jumboPageBytes,
+        OutputOrdering outputOrdering,
+        @Nullable DriverContext driverContext,
+        int depth,
+        int seed
+    ) {
+        boolean spills = KeyedSpill.applies(driverContext) && topCount > 0;
+        this.sortedOutputResident = spills && outputOrdering == OutputOrdering.SORTED;
+        spills &= outputOrdering == OutputOrdering.NOT_SORTED;
+        List<TopNEncoder> plannedEncoders = encoders;
+        // spilling, the rows and queues charge through a counter, so the own size needs no walk over the groups
+        breaker = spills ? new CountingBreaker(breaker) : breaker;
         RowKeyHash keys = null;
         GroupedQueue inputQueue = null;
         DocOriginTable originTable = null;
@@ -178,15 +258,29 @@ public class GroupedTopNOperator implements Operator, Accountable {
         for (TopNOperator.SortOrder so : sortOrders) {
             channelInKey[so.channel()] = true;
         }
+        Spill spill = null;
+        if (spills) {
+            try {
+                spill = new Spill(driverContext, plannedEncoders, depth, seed);
+            } catch (RuntimeException e) {
+                Releasables.closeExpectNoException(keys, inputQueue, originTable);
+                throw e;
+            }
+        }
+        this.spill = spill;
     }
 
     @Override
     public boolean needsInput() {
-        return output == null;
+        return output == null && (spill == null || spill.needsInput());
     }
 
     @Override
     public void addInput(Page page) {
+        if (spill != null) {
+            spill.addInput(page);
+            return;
+        }
         long start = System.nanoTime();
         try {
             if (this.topCount <= 0) {
@@ -230,6 +324,11 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public void finish() {
+        if (spill != null && spill.frozen()) {
+            spill.inputFinished = true;
+            spill.flushSplitGroups();
+            return;
+        }
         if (output == null) {
             long start = System.nanoTime();
             output = buildResult();
@@ -239,16 +338,34 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public boolean isFinished() {
+        if (spill != null && spill.frozen()) {
+            return spill.isFinished();
+        }
         return output != null && output.hasNext() == false;
     }
 
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
+        if (spill != null && spill.frozen()) {
+            return spill.inputFinished || spill.holdsPage();
+        }
         return output != null && output.hasNext();
     }
 
     @Override
+    public IsBlockedResult isBlocked() {
+        // nothing to wait for before the freeze: no append, no held page and no replay exist yet
+        if (spill == null || spill.frozen() == false) {
+            return NOT_BLOCKED;
+        }
+        return spill.blocked();
+    }
+
+    @Override
     public Page getOutput() {
+        if (spill != null && spill.frozen()) {
+            return spill.getOutput();
+        }
         if (output == null || output.hasNext() == false) {
             return null;
         }
@@ -260,7 +377,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public void close() {
-        Releasables.closeExpectNoException(spare, inputQueue, output, keys, originTable);
+        Releasables.closeExpectNoException(spare, inputQueue, output, keys, originTable, spill);
         inputQueue = null;
         output = null;
     }
@@ -287,11 +404,38 @@ public class GroupedTopNOperator implements Operator, Accountable {
         if (originTable != null) {
             size += originTable.ramBytesUsed();
         }
+        if (spill != null) {
+            size += spill.ramBytesUsed();
+        }
         return size;
+    }
+
+    /**
+     * This operator's spill counters with those of its replay operators, gone and current.
+     */
+    SpillStatus spillStatus() {
+        return spill == null ? SpillStatus.NONE : spill.spillStatus();
     }
 
     @Override
     public Status status() {
+        if (spill != null || sortedOutputResident) {
+            return new GroupedTopNOperatorStatus(
+                receiveNanos,
+                emitNanos,
+                inputQueue != null ? inputQueue.size() : 0,
+                keys != null ? keys.numKeys() : 0,
+                ramBytesUsed(),
+                pagesReceived,
+                pagesEmitted,
+                rowsReceived,
+                rowsEmitted,
+                spill == null ? 0 : spill.rowsSpilled(),
+                spill == null ? 0 : spill.partitionsReplayed(),
+                spillStatus(),
+                sortedOutputResident
+            );
+        }
         return new GroupedTopNOperatorStatus(
             receiveNanos,
             emitNanos,
@@ -423,6 +567,403 @@ public class GroupedTopNOperator implements Operator, Accountable {
             if (values.length != 0) {
                 throw new IllegalArgumentException("didn't read all values");
             }
+        }
+    }
+
+    /**
+     * The spilling side of the operator: when to freeze, which rows stay in memory, the rows of groups that give up
+     * memory, and the replay operators; the routing and the replay are {@link KeyedSpill}'s. Every field is touched by
+     * the driver thread only.
+     */
+    private final class Spill extends KeyedSpill {
+        /** The encoders the operator was planned with, before {@code _doc} columns were bound to its origin table. */
+        private final List<TopNEncoder> plannedEncoders;
+        /**
+         * The groups that went to the runs after the freeze although they hold rows in memory: a row arrived that the
+         * queue had room for, or a row too wide for the memory left. Sized at the freeze to every group with a queue.
+         */
+        @Nullable
+        private BitArray split;
+        /** Fills rows from the page being routed, between {@link #beginRoute} and {@link #endRoute}. */
+        @Nullable
+        private TopNOperator.RowFiller routeFiller;
+        /** Whether the rows of split groups went to the runs, which happens once the input ended and no page is held. */
+        private boolean flushed;
+        /** What the operator emits once frozen; see {@link FrozenOutput}. */
+        private final FrozenOutput frozenOutput = new ArrivalOrder();
+        private boolean inputFinished;
+
+        Spill(DriverContext driverContext, List<TopNEncoder> plannedEncoders, int depth, int seed) {
+            super(driverContext, groupKeys, elementTypes, "grouped-topn", depth, seed);
+            this.plannedEncoders = plannedEncoders;
+        }
+
+        void addInput(Page page) {
+            long start = System.nanoTime();
+            int positionCount = page.getPositionCount();
+            // the page is the operator's from here on: a throw before it was admitted, routed or held releases it
+            boolean handedOver = false;
+            try {
+                if (frozen()) {
+                    // only an append fails spilling, and appends start at the freeze
+                    checkSpillFailure();
+                    handedOver = true;
+                    routeOrHold(page);
+                    return;
+                }
+                if (acquireHeadroom()) {
+                    long own = ownBytes();
+                    if (shouldSpill(own, estimateFor(own, page))) {
+                        freeze("the query would cross its budget");
+                        handedOver = true;
+                        routeOrHold(page);
+                        return;
+                    }
+                }
+                handedOver = true;
+                admitOrFreeze(page);
+            } catch (RuntimeException e) {
+                if (handedOver == false) {
+                    page.releaseBlocks();
+                }
+                throw e;
+            } finally {
+                pagesReceived++;
+                rowsReceived += positionCount;
+                receiveNanos += System.nanoTime() - start;
+            }
+        }
+
+        /**
+         * The resident path, except that a breaker trip is the freeze when the headroom is in hand. A trip while the keys
+         * are added comes before any row is offered, and the page goes through the frozen path whole. A trip at a row
+         * comes before that row touched its queue, since every allocation precedes the queue's change: the rows before
+         * it stay offered, as an eviction can't be undone, and the row and the rest of the page go through the frozen
+         * path, so no row is offered twice or lost.
+         */
+        private void admitOrFreeze(Page page) {
+            boolean routed = false;
+            try {
+                TopNOperator.RowFiller rowFiller = new TopNOperator.RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
+                int[] groupIds;
+                try {
+                    groupIds = keys.add(page);
+                } catch (CircuitBreakingException e) {
+                    if (mayFreeze() == false) {
+                        throw e;
+                    }
+                    freeze("the breaker tripped while adding the keys of a page");
+                    routed = true;
+                    routeOrHold(page);
+                    return;
+                }
+                int positionCount = page.getPositionCount();
+                int position = 0;
+                try {
+                    for (; position < positionCount; position++) {
+                        processRow(rowFiller, position, groupIds[position]);
+                    }
+                } catch (CircuitBreakingException e) {
+                    if (mayFreeze() == false) {
+                        throw e;
+                    }
+                    freeze("the breaker tripped while adding the rows of a page");
+                    if (position == 0) {
+                        routed = true;
+                        routeOrHold(page);
+                    } else {
+                        int[] rest = new int[positionCount - position];
+                        for (int i = 0; i < rest.length; i++) {
+                            rest[i] = position + i;
+                        }
+                        routeOrHold(page.filter(false, rest, 0, rest.length));
+                    }
+                }
+            } finally {
+                if (routed == false) {
+                    page.releaseBlocks();
+                }
+            }
+        }
+
+        /**
+         * An upper bound of what the page may add to the operator's state when its groups exist already: the key bytes
+         * and a row per position, at most a copy of the page. The queues of new groups are left to the breaker.
+         */
+        private long estimateFor(long own, Page page) {
+            long keyBytes = 0;
+            for (int channel : groupKeys) {
+                keyBytes += page.getBlock(channel).ramBytesUsed();
+            }
+            return own + keyBytes + page.ramBytesUsedByBlocks();
+        }
+
+        private void freeze(String reason) {
+            long groups = inputQueue.groupSlots();
+            split = new BitArray(Math.max(1, groups), blockFactory.bigArrays());
+            freeze(reason, groups);
+        }
+
+        @Override
+        protected int[] lookup(Page page) {
+            return keys.lookup(page);
+        }
+
+        @Override
+        protected void beginRoute(Page page) {
+            routeFiller = new TopNOperator.RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
+        }
+
+        /**
+         * A row of a group whose queue is full competes there, replacing the top or dropped, as without spilling; that
+         * allocates nothing but for a wider row. Any other row goes to the runs; a row of a group that holds rows splits
+         * it, and the group's rows follow at the end of the input.
+         */
+        @Override
+        protected boolean keep(Page page, int position, int groupId) {
+            if (groupId < 0) {
+                return false;
+            }
+            TopNQueue queue = inputQueue.queueOrNull(groupId);
+            if (queue == null || split.get(groupId)) {
+                return false;
+            }
+            if (queue.size() < queue.topCount) {
+                split.set(groupId);
+                return false;
+            }
+            try {
+                if (spare == null) {
+                    spare = new TopNRow(breaker, routeFiller.preAllocatedKeysSize(), routeFiller.preAllocatedValueSize());
+                } else {
+                    spare.clear();
+                }
+                routeFiller.writeKey(position, spare);
+                if (queue.lessThan(queue.top(), spare)) {
+                    routeFiller.writeValues(position, spare);
+                    TopNRow nextSpare = queue.top();
+                    queue.updateTop(spare);
+                    spare = nextSpare;
+                }
+                return true;
+            } catch (CircuitBreakingException e) {
+                // the queue is untouched: the group gives up memory, as one with room would
+                split.set(groupId);
+                return false;
+            }
+        }
+
+        @Override
+        protected void endRoute(Page page) {
+            routeFiller = null;
+        }
+
+        boolean isFinished() {
+            return inputFinished && holdsPage() == false && flushed && frozenOutput.isFinished();
+        }
+
+        /**
+         * Once the input ended and no page is held for the writer: the rows the split groups hold go to the runs, and
+         * the run is finished. Their appends queue at the writer at once, as the finish needs them all; they are rows
+         * the operator held already, released as their pages are built.
+         */
+        void flushSplitGroups() {
+            if (flushed || inputFinished == false || holdsPage()) {
+                return;
+            }
+            flushed = true;
+            try (Result rows = takeSplitRows()) {
+                while (rows.hasNext()) {
+                    spill(rows.next());
+                }
+            }
+            maybeStartFinishing(true);
+        }
+
+        /**
+         * The output once frozen: nothing before the input ended and the split groups went to the runs; then the
+         * groups held to the end, and then the replay.
+         */
+        Page getOutput() {
+            checkSpillFailure();
+            if (routeHeldPage() == false) {
+                return null;
+            }
+            flushSplitGroups();
+            if (flushed == false) {
+                return null;
+            }
+            Page out = frozenOutput.next();
+            if (out != null) {
+                pagesEmitted++;
+                rowsEmitted += out.getPositionCount();
+            }
+            return out;
+        }
+
+        private Result takeSplitRows() {
+            List<TopNRow> rows = new ArrayList<>();
+            long slots = inputQueue.groupSlots();
+            for (long group = split.nextSetBit(0); group < slots; group = split.nextSetBit(group + 1)) {
+                inputQueue.popGroupInto(group, rows);
+            }
+            return new Result(rows);
+        }
+
+        @Override
+        protected long ownBytes() {
+            CountingBreaker counting = (CountingBreaker) breaker;
+            return counting.counted + (keys == null ? 0 : keys.ramBytesUsed()) + (inputQueue == null ? 0 : inputQueue.slotBytes());
+        }
+
+        @Override
+        protected Operator newReplay(int depth, int seed) {
+            return new GroupedTopNOperator(
+                blockFactory,
+                driverContext.breaker(),
+                topCount,
+                elementTypes,
+                plannedEncoders,
+                sortOrders,
+                groupKeys,
+                maxPageSize,
+                jumboPageBytes,
+                outputOrdering,
+                driverContext,
+                depth,
+                seed
+            );
+        }
+
+        @Override
+        protected void releaseFrozenState() {
+            Releasables.close(spare, inputQueue, keys, split);
+            spare = null;
+            inputQueue = null;
+            keys = null;
+            split = null;
+        }
+
+        @Override
+        protected SpillStatus spillStatusOf(Operator replayOperator) {
+            return ((GroupedTopNOperator) replayOperator).spillStatus();
+        }
+
+        @Override
+        public void close() {
+            Releasables.closeExpectNoException(super::close, split, frozenOutput);
+            split = null;
+        }
+
+        /**
+         * The one seam through which a frozen operator's output leaves it. It has two sources: the rows of the groups
+         * held to the end, and the pages of each replayed partition's operator, one partition after the other. A
+         * {@code NOT_SORTED} stage takes them in arrival order. A {@code SORTED} stage will instead hand each source,
+         * sorted, to a run, and read the runs back through a merge that stops at its limit; that implementation of this
+         * interface is the only change its output needs.
+         */
+        private interface FrozenOutput extends Releasable {
+            /**
+             * The next page, or {@code null} when there's none now. Called only once the input ended and the rows of the
+             * split groups went to the runs.
+             */
+            @Nullable
+            Page next();
+
+            /** Whether every source is drained. */
+            boolean isFinished();
+        }
+
+        /** The sources in arrival order: the held groups' rows first, then each replayed partition's pages as emitted. */
+        private final class ArrivalOrder implements FrozenOutput {
+            @Nullable
+            private ReleasableIterator<Page> held;
+
+            @Override
+            public Page next() {
+                if (held == null) {
+                    long start = System.nanoTime();
+                    held = buildResult();
+                    emitNanos += System.nanoTime() - start;
+                }
+                return held.hasNext() ? held.next() : replayOutput();
+            }
+
+            @Override
+            public boolean isFinished() {
+                return held != null && held.hasNext() == false && replayDone();
+            }
+
+            @Override
+            public void close() {
+                Releasables.close(held);
+                held = null;
+            }
+        }
+    }
+
+    /**
+     * Counts what a spilling operator's rows and queues charge, so that its own size is known per page without a walk
+     * over its groups: one addition per charge, which comes with a new row, a grown row or a new queue, not per row.
+     */
+    private static final class CountingBreaker implements CircuitBreaker {
+        private final CircuitBreaker delegate;
+        private long counted;
+
+        CountingBreaker(CircuitBreaker delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            delegate.circuitBreak(fieldName, bytesNeeded);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            delegate.addEstimateBytesAndMaybeBreak(bytes, label);
+            counted += bytes;
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            delegate.addWithoutBreaking(bytes);
+            counted += bytes;
+        }
+
+        @Override
+        public long getUsed() {
+            return delegate.getUsed();
+        }
+
+        @Override
+        public long getLimit() {
+            return delegate.getLimit();
+        }
+
+        @Override
+        public double getOverhead() {
+            return delegate.getOverhead();
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return delegate.getTrippedCount();
+        }
+
+        @Override
+        public String getName() {
+            return delegate.getName();
+        }
+
+        @Override
+        public Durability getDurability() {
+            return delegate.getDurability();
+        }
+
+        @Override
+        public void setLimitAndOverhead(long limit, double overhead) {
+            delegate.setLimitAndOverhead(limit, overhead);
         }
     }
 }

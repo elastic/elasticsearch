@@ -66,6 +66,39 @@ class GroupedQueue implements Accountable, Releasable {
     }
 
     /**
+     * The queue of {@code groupId}, or {@code null} if the group has none. Allocates nothing.
+     */
+    TopNQueue queueOrNull(long groupId) {
+        return groupId < queues.size() ? queues.get(groupId) : null;
+    }
+
+    /**
+     * One past the largest group id that may have a queue.
+     */
+    long groupSlots() {
+        return queues.size();
+    }
+
+    /**
+     * What the array of queues holds, without the queues and their rows: those are charged to the queues' breaker.
+     */
+    long slotBytes() {
+        return queues.ramBytesUsed();
+    }
+
+    /**
+     * Removes the rows of {@code groupId} into {@code target} and closes its queue, if it has one.
+     */
+    void popGroupInto(long groupId, List<TopNRow> target) {
+        TopNQueue queue = queueOrNull(groupId);
+        if (queue != null) {
+            queue.popAllInto(target);
+            queue.close();
+            queues.set(groupId, null);
+        }
+    }
+
+    /**
      * Removes and returns all rows from all per-group queues.
      * When {@code outputOrdering} is {@link GroupedTopNOperator.OutputOrdering#SORTED}, rows are sorted by sort key across all groups.
      * For an ascending order, the first element will be the min element (or last in the

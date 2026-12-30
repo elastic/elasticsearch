@@ -1083,6 +1083,36 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "rows_spilled" : {
+          "type" : "integer"
+        },
+        "partitions_replayed" : {
+          "type" : "integer"
+        },
+        "sorted_output_resident" : {
+          "type" : "boolean"
+        },
+        "spilled_bytes" : {
+          "type" : "integer"
+        },
+        "spilled" : {
+          "type" : "string"
+        },
+        "read_back_bytes" : {
+          "type" : "integer"
+        },
+        "read_back" : {
+          "type" : "string"
+        },
+        "spill_runs" : {
+          "type" : "integer"
+        },
+        "spill_nanos" : {
+          "type" : "integer"
+        },
+        "spill_time" : {
+          "type" : "string"
         }
       },
       "required" : [

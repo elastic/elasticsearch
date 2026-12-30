@@ -1,0 +1,641 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.compute.operator.topn;
+
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.test.BlockTestUtils;
+import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.compute.test.spill.MemorySpillStore;
+import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.junit.After;
+import org.junit.Before;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
+
+/**
+ * Spilling of {@link GroupedTopNOperator}: the groups held at the freeze keep competing in memory, the others come back
+ * from the replay, and the output is the resident operator's as a multiset.
+ * <p>
+ * Every test sorts by a column of distinct values, so that a group's top rows are one set whatever the order the rows
+ * arrive in, and puts the group key in channel 1.
+ */
+public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
+    /** The budget of a query whose tests put it half way and past: well below the test breaker's limit. */
+    private static final ByteSizeValue BUDGET = ByteSizeValue.ofMb(64);
+    private static final List<ElementType> TYPES = List.of(ElementType.LONG, ElementType.LONG);
+    private static final List<TopNEncoder> ENCODERS = List.of(TopNEncoder.DEFAULT_SORTABLE, TopNEncoder.DEFAULT_UNSORTABLE);
+    private static final List<TopNOperator.SortOrder> ASC = List.of(new TopNOperator.SortOrder(0, true, false));
+
+    private TestThreadPool threadPool;
+
+    @Before
+    public void startCodecPool() {
+        threadPool = new TestThreadPool(getTestName());
+    }
+
+    @After
+    public void stopCodecPool() throws Exception {
+        pastBudget.forEach((ctx, bytes) -> ctx.queryScope().breaker().addWithoutBreaking(-bytes));
+        pastBudget.clear();
+        // the scopes complete their close on this pool, so they go before it
+        closeSpillingScopes();
+        ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
+    }
+
+    /** What {@link #pastBudget} charged to each query, as the rest of it. */
+    private final Map<DriverContext, Long> pastBudget = new IdentityHashMap<>();
+
+    /**
+     * Puts the query of {@code ctx} past its budget, or half way to it, as the rest of the query would: half way arms
+     * its operators, see {@code QueryScope#mayArm}, and past it they spill. What the query holds is the count of its
+     * block factory's breaker, so the rest of the query is a charge to it.
+     */
+    private void pastBudget(DriverContext ctx, boolean past) {
+        long budget = ctx.queryScope().budgetBytes();
+        long target = past ? budget : budget / 2;
+        long held = pastBudget.getOrDefault(ctx, 0L);
+        ctx.queryScope().breaker().addWithoutBreaking(target - held);
+        pastBudget.put(ctx, target);
+    }
+
+    private MemorySpillStore store(MemorySpillStore.Completion completion) {
+        return new MemorySpillStore(completion, threadPool.generic(), Long.MAX_VALUE, "test.spill", new Random(randomLong()));
+    }
+
+    /** The codec pool, apart from the pool the store completes on. */
+    private Executor codec() {
+        return threadPool.executor(ThreadPool.Names.SEARCH);
+    }
+
+    private static GroupedTopNOperator.GroupedTopNOperatorFactory factory(int limit, GroupedTopNOperator.OutputOrdering ordering) {
+        return new GroupedTopNOperator.GroupedTopNOperatorFactory(limit, TYPES, ENCODERS, ASC, List.of(1), 100, Long.MAX_VALUE, ordering);
+    }
+
+    private static GroupedTopNOperator.GroupedTopNOperatorFactory factory(int limit) {
+        return factory(limit, GroupedTopNOperator.OutputOrdering.NOT_SORTED);
+    }
+
+    /** A page of {@code (sort, group)} rows. */
+    private static Page page(BlockFactory blockFactory, long[] sorts, long[] groups) {
+        return new Page(
+            blockFactory.newLongArrayVector(sorts, sorts.length).asBlock(),
+            blockFactory.newLongArrayVector(groups, groups.length).asBlock()
+        );
+    }
+
+    /**
+     * Runs {@code input} through a resident operator: what the spilling one must give, as a multiset.
+     */
+    private List<String> resident(int limit, List<Page> input) {
+        BlockFactory blockFactory = blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(limit).get(new DriverContext(blockFactory.bigArrays(), blockFactory, null))) {
+            for (Page page : input) {
+                op.addInput(page);
+            }
+            op.finish();
+            while (op.isFinished() == false) {
+                Page page = op.getOutput();
+                if (page != null) {
+                    output.add(page);
+                }
+            }
+            return rows(output);
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    private static List<Page> copy(List<Page> pages) {
+        return BlockTestUtils.deepCopyOf(pages, TestBlockFactory.getNonBreakingInstance());
+    }
+
+    /** The rows of {@code pages}, each as one string of its values, sorted: the output as a multiset. */
+    private static List<String> rows(List<Page> pages) {
+        List<String> rows = new ArrayList<>();
+        for (Page page : pages) {
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                StringBuilder row = new StringBuilder();
+                for (int b = 0; b < page.getBlockCount(); b++) {
+                    row.append(BlockTestUtils.valuesAtPositions(page.getBlock(b), p, p + 1)).append('|');
+                }
+                rows.add(row.toString());
+            }
+        }
+        Collections.sort(rows);
+        return rows;
+    }
+
+    /** The sort values of each group in {@code pages}, sorted. */
+    private static Map<Long, List<Long>> byGroup(List<Page> pages) {
+        Map<Long, List<Long>> byGroup = new HashMap<>();
+        for (Page page : pages) {
+            LongBlock sorts = page.getBlock(0);
+            LongBlock groups = page.getBlock(1);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                byGroup.computeIfAbsent(groups.getLong(p), k -> new ArrayList<>()).add(sorts.getLong(p));
+            }
+        }
+        byGroup.values().forEach(Collections::sort);
+        return byGroup;
+    }
+
+    private static List<Page> drain(GroupedTopNOperator op) {
+        op.finish();
+        List<Page> output = new ArrayList<>();
+        for (int i = 0; i < 100_000 && op.isFinished() == false; i++) {
+            Page page = op.getOutput();
+            if (page != null) {
+                output.add(page);
+            }
+        }
+        assertTrue(op.isFinished());
+        return output;
+    }
+
+    /**
+     * Pages of distinct sort values and group keys with nulls and, rarely, multivalues; later pages bring new groups, so
+     * that some are seen on both sides of a freeze, and some held groups get rows after it with room in their queue.
+     */
+    private List<Page> randomPages(BlockFactory blockFactory) {
+        List<Long> sorts = new ArrayList<>();
+        int pages = between(3, 10);
+        int[] sizes = new int[pages];
+        for (int i = 0; i < pages; i++) {
+            sizes[i] = between(20, 200);
+            for (int p = 0; p < sizes[i]; p++) {
+                sorts.add((long) sorts.size());
+            }
+        }
+        Collections.shuffle(sorts, random());
+        List<Page> input = new ArrayList<>();
+        int next = 0;
+        for (int i = 0; i < pages; i++) {
+            try (
+                LongBlock.Builder sort = blockFactory.newLongBlockBuilder(sizes[i]);
+                LongBlock.Builder group = blockFactory.newLongBlockBuilder(sizes[i])
+            ) {
+                for (int p = 0; p < sizes[i]; p++) {
+                    sort.appendLong(sorts.get(next++));
+                    if (rarely()) {
+                        group.appendNull();
+                    } else if (rarely()) {
+                        group.beginPositionEntry();
+                        group.appendLong(between(0, 5));
+                        group.appendLong(between(0, 5));
+                        group.endPositionEntry();
+                    } else {
+                        group.appendLong(between(0, 20 * (i + 1)));
+                    }
+                }
+                input.add(new Page(sort.build(), group.build()));
+            }
+        }
+        return input;
+    }
+
+    /**
+     * A freeze part way through the input: the groups held keep competing in memory, a held group whose queue has room
+     * when a row comes gives up memory and takes its top rows in the replay, new groups replay, multivalued and null
+     * keys included, and the output is the resident operator's.
+     */
+    public void testFrozenGroupsKeepCompetingAndNewGroupsReplay() {
+        int limit = between(1, 4);
+        List<Page> input = randomPages(blockFactory());
+        List<String> expected = resident(limit, copy(input));
+        long inputRows = input.stream().mapToInt(Page::getPositionCount).sum();
+        int freezeAt = between(1, input.size() - 1);
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(limit).get(ctx)) {
+            for (int i = 0; i < input.size(); i++) {
+                if (i == freezeAt) {
+                    pastBudget(ctx, true);
+                }
+                op.addInput(input.get(i));
+                assertThat("nothing is emitted before the end of the input", op.getOutput(), equalTo(null));
+            }
+            // the replay runs with the whole budget back
+            pastBudget(ctx, false);
+            output.addAll(drain(op));
+            assertThat(rows(output), equalTo(expected));
+            GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
+            assertThat(status.rowsReceived(), equalTo(inputRows));
+            assertThat("the pages after the freeze held new groups", status.rowsSpilled(), greaterThan(0L));
+            assertThat(status.partitionsReplayed(), greaterThan(0));
+            assertThat(status.rowsEmitted(), equalTo((long) output.stream().mapToInt(Page::getPositionCount).sum()));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * The three kinds of rows after the freeze, one by one: a row of a full held group competes in memory, a row of a
+     * held group with room sends it to the runs with the rows it holds, and a row of a new group goes to the runs.
+     */
+    public void testHeldGroupsCompeteSplitOrStay() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(3).get(ctx)) {
+            // group 1 holds two rows, room for one more; group 2 is full
+            op.addInput(page(blockFactory, new long[] { 10, 20, 1, 2, 3 }, new long[] { 1, 1, 2, 2, 2 }));
+            pastBudget(ctx, true);
+            // 5 splits group 1, 0 beats group 2's worst and 9 doesn't, 7 starts group 3
+            op.addInput(page(blockFactory, new long[] { 5, 0, 9, 7 }, new long[] { 1, 2, 2, 3 }));
+            pastBudget(ctx, false);
+            GroupedTopNOperatorStatus frozen = (GroupedTopNOperatorStatus) op.status();
+            assertThat("the rows of groups 1 and 3", frozen.rowsSpilled(), equalTo(2L));
+            output.addAll(drain(op));
+            assertThat(byGroup(output), equalTo(Map.of(1L, List.of(5L, 10L, 20L), 2L, List.of(0L, 1L, 2L), 3L, List.of(7L))));
+            GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
+            assertThat("and the two rows group 1 held, at the end of the input", status.rowsSpilled(), equalTo(4L));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * With the budget gone, every replay freezes again with another seed, down to the deepest level, which stays in memory:
+     * the output is still the resident operator's.
+     */
+    public void testReplaysFreezeAgainDownToTheDeepestLevel() {
+        int limit = between(1, 3);
+        List<Page> input = randomPages(blockFactory());
+        List<String> expected = resident(limit, copy(input));
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(limit).get(ctx)) {
+            for (Page page : input) {
+                op.addInput(page);
+            }
+            output.addAll(drain(op));
+            assertThat(rows(output), equalTo(expected));
+            assertThat("runs at more than one level", op.spillStatus().spillRuns(), greaterThan(1));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * A breaker trip at a row is the freeze, in the middle of a page: the rows before it are in their queues and stay
+     * there, the row that tripped and the rest of the page go through the frozen path. Each group has two rows in each
+     * of two pages, so a row offered twice, or lost, shows in the groups' top rows. The query's budget is never crossed.
+     */
+    public void testATripAtARowFreezesInTheMiddleOfThePage() {
+        int limit = between(1, 3);
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        // the query's other drivers hold half its budget, which arms the operator; the budget is far from crossed, so
+        // only the trip freezes
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        long otherDrivers = ByteSizeValue.ofMb(512).getBytes();
+        ctx.queryScope().breaker().addEstimateBytesAndMaybeBreak(otherDrivers, "other drivers");
+        BlockFactory blockFactory = ctx.blockFactory();
+        TrippingBreaker breaker = new TrippingBreaker(ctx.breaker());
+        int half = 50;
+        int pages = 10;
+        List<Long> sorts = new ArrayList<>();
+        for (long s = 0; s < pages * 2L * half; s++) {
+            sorts.add(s);
+        }
+        Collections.shuffle(sorts, random());
+        Map<Long, List<Long>> expected = new HashMap<>();
+        List<Page> output = new ArrayList<>();
+        int trippedAt = between(2, pages - 2);
+        long rows = 0;
+        try (
+            GroupedTopNOperator op = new GroupedTopNOperator(
+                blockFactory,
+                breaker,
+                limit,
+                TYPES,
+                ENCODERS,
+                ASC,
+                new int[] { 1 },
+                100,
+                Long.MAX_VALUE,
+                GroupedTopNOperator.OutputOrdering.NOT_SORTED,
+                ctx,
+                0,
+                0
+            )
+        ) {
+            int next = 0;
+            for (int p = 0; p < pages; p++) {
+                // the second half of the last page's groups and as many new ones, each twice
+                long[] groups = new long[2 * half];
+                long[] values = new long[2 * half];
+                for (int i = 0; i < 2 * half; i++) {
+                    groups[i] = (long) p * half / 2 + (i % half);
+                    values[i] = sorts.get(next++);
+                    expected.computeIfAbsent(groups[i], k -> new ArrayList<>()).add(values[i]);
+                }
+                rows += groups.length;
+                if (p == trippedAt) {
+                    // the page's own allocations come first: trip a few rows in
+                    breaker.tripAt = between(1, 20);
+                }
+                op.addInput(page(blockFactory, values, groups));
+            }
+            assertThat("the breaker tripped", breaker.tripped, equalTo(true));
+            GroupedTopNOperatorStatus frozen = (GroupedTopNOperatorStatus) op.status();
+            assertThat("and froze the operator", frozen.rowsSpilled(), greaterThan(0L));
+            output.addAll(drain(op));
+            Map<Long, List<Long>> emitted = byGroup(output);
+            for (List<Long> values : expected.values()) {
+                Collections.sort(values);
+                values.subList(Math.min(limit, values.size()), values.size()).clear();
+            }
+            assertThat(emitted, equalTo(expected));
+            assertThat(op.status().toString(), ((GroupedTopNOperatorStatus) op.status()).rowsReceived(), equalTo(rows));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+            ctx.queryScope().breaker().addWithoutBreaking(-otherDrivers);
+        }
+    }
+
+    /**
+     * Charges the driver's breaker, and trips at the {@link #tripAt}-th charge once that's set: a trip at a chosen row,
+     * with memory to spare for what the frozen path allocates. The operator's own state is what it charges here.
+     */
+    private static final class TrippingBreaker implements CircuitBreaker {
+        private final CircuitBreaker delegate;
+        private int tripAt = -1;
+        private boolean tripped;
+
+        TrippingBreaker(CircuitBreaker delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            delegate.circuitBreak(fieldName, bytesNeeded);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (tripAt >= 0 && tripAt-- == 0) {
+                tripped = true;
+                throw new CircuitBreakingException("tripped", bytes, Long.MAX_VALUE, Durability.TRANSIENT);
+            }
+            delegate.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            delegate.addWithoutBreaking(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return delegate.getUsed();
+        }
+
+        @Override
+        public long getLimit() {
+            return delegate.getLimit();
+        }
+
+        @Override
+        public double getOverhead() {
+            return delegate.getOverhead();
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return delegate.getTrippedCount();
+        }
+
+        @Override
+        public String getName() {
+            return delegate.getName();
+        }
+
+        @Override
+        public Durability getDurability() {
+            return delegate.getDurability();
+        }
+
+        @Override
+        public void setLimitAndOverhead(long limit, double overhead) {
+            delegate.setLimitAndOverhead(limit, overhead);
+        }
+    }
+
+    /**
+     * With a store that completes later, the operator waits for it rather than spinning: it holds the page while the
+     * writer is created, and every operation after that blocks it until the store completes it.
+     */
+    public void testADelayedStoreBlocksTheOperator() throws Exception {
+        MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(1).get(ctx)) {
+            op.addInput(page(blockFactory, new long[] { 3, 2, 1 }, new long[] { 1, 2, 1 }));
+            assertFalse("the page waits for the writer", op.needsInput());
+            assertFalse(op.isBlocked().listener().isDone());
+            assertThat(store.releaseAll(), greaterThan(0));
+            assertTrue(op.isBlocked().listener().isDone());
+            assertThat(op.getOutput(), equalTo(null));
+            op.finish();
+            int rounds = 0;
+            while (op.isFinished() == false) {
+                assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(10_000));
+                if (op.isBlocked().listener().isDone() == false) {
+                    // what the operator waits for is either held already or on its way from the codec thread
+                    assertBusy(() -> assertThat("the store holds an operation", store.heldOperations(), greaterThan(0)));
+                    assertTrue("blocked on a held completion", store.releaseRandom());
+                    continue;
+                }
+                Page page = op.getOutput();
+                if (page != null) {
+                    output.add(page);
+                }
+            }
+            assertThat(byGroup(output), equalTo(Map.of(1L, List.of(1L), 2L, List.of(2L))));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Closed with a write in flight, as a cancelled driver closes it: the pending operations complete, the driver's wait
+     * ends and everything borrowed goes back.
+     */
+    public void testCloseWithAPendingWriteReleasesEverything() throws Exception {
+        MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        BlockFactory blockFactory = ctx.blockFactory();
+        GroupedTopNOperator op = factory(1).get(ctx);
+        op.addInput(page(blockFactory, new long[] { 1, 2, 3 }, new long[] { 1, 2, 3 }));
+        assertThat("the writer is being created", store.releaseAll(), greaterThan(0));
+        assertThat(op.getOutput(), equalTo(null));
+        assertBusy(() -> assertThat("the store holds an operation", store.heldOperations(), greaterThan(0)));
+        op.close();
+        ctx.finish();
+        PlainActionFuture<Void> quiet = new PlainActionFuture<>();
+        ctx.waitForAsyncActions(quiet);
+        for (int i = 0; i < 1000 && quiet.isDone() == false; i++) {
+            store.releaseAll();
+            Thread.yield();
+        }
+        quiet.get(30, TimeUnit.SECONDS);
+        assertThat(store.liveScopes(), equalTo(1));
+    }
+
+    /** Shard references that count what is taken and given back: what a source hands its doc vectors. */
+    private static final class CountingShards implements IndexedByShardId<RefCounted> {
+        final List<AbstractRefCounted> shards = new ArrayList<>();
+
+        CountingShards(int count) {
+            for (int i = 0; i < count; i++) {
+                shards.add(AbstractRefCounted.of(() -> {}));
+            }
+        }
+
+        @Override
+        public RefCounted get(int shardId) {
+            return shards.get(shardId);
+        }
+
+        @Override
+        public Iterable<? extends RefCounted> iterable() {
+            return shards;
+        }
+
+        @Override
+        public int size() {
+            return shards.size();
+        }
+
+        @Override
+        public <S> IndexedByShardId<S> map(Function<RefCounted, S> mapper) {
+            throw new UnsupportedOperationException();
+        }
+
+        int references(int shard) {
+            return shards.get(shard).refCount();
+        }
+    }
+
+    /**
+     * Rows that reference documents and that a split group held in memory: they are rebuilt into pages at the end of
+     * the input and spilled, and their shards stay referenced from the spill to the output, then all go back.
+     */
+    public void testDocumentsOfASplitGroupKeepTheirShardsPinned() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        CountingShards shards = new CountingShards(2);
+        List<Page> output = new ArrayList<>();
+        GroupedTopNOperator.GroupedTopNOperatorFactory factory = new GroupedTopNOperator.GroupedTopNOperatorFactory(
+            2,
+            List.of(ElementType.LONG, ElementType.LONG, ElementType.DOC),
+            List.of(TopNEncoder.DEFAULT_SORTABLE, TopNEncoder.DEFAULT_UNSORTABLE, new DocVectorEncoder(shards)),
+            ASC,
+            List.of(1),
+            100,
+            Long.MAX_VALUE,
+            GroupedTopNOperator.OutputOrdering.NOT_SORTED
+        );
+        try (GroupedTopNOperator op = factory.get(ctx)) {
+            // group 1 holds one row, on shard 0, with room for another
+            op.addInput(docPage(blockFactory, shards, new long[] { 10 }, new long[] { 1 }, new int[] { 0 }));
+            pastBudget(ctx, true);
+            // a row with room splits the group: its own row goes to the runs now, the row in memory at the end
+            op.addInput(docPage(blockFactory, shards, new long[] { 5 }, new long[] { 1 }, new int[] { 1 }));
+            pastBudget(ctx, false);
+            output.addAll(drain(op));
+            assertThat(output.stream().mapToInt(Page::getPositionCount).sum(), equalTo(2));
+            assertThat("the output holds its shards", shards.references(0), greaterThan(1));
+            assertThat(shards.references(1), greaterThan(1));
+            assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(2L));
+        } finally {
+            Releasables.close(() -> output.forEach(Page::releaseBlocks));
+        }
+        assertThat("everything went back", shards.references(0), equalTo(1));
+        assertThat(shards.references(1), equalTo(1));
+    }
+
+    private static Page docPage(BlockFactory blockFactory, CountingShards shards, long[] sorts, long[] groups, int[] shardOfRow) {
+        int size = sorts.length;
+        DocVector vector = new DocVector(
+            shards,
+            blockFactory.newIntArrayVector(shardOfRow, size),
+            blockFactory.newIntArrayVector(new int[size], size),
+            blockFactory.newIntArrayVector(new int[size], size),
+            DocVector.config()
+        );
+        Block[] blocks = new Block[] {
+            blockFactory.newLongArrayVector(sorts, size).asBlock(),
+            blockFactory.newLongArrayVector(groups, size).asBlock(),
+            vector.asBlock() };
+        return new Page(blocks);
+    }
+
+    /**
+     * Output sorted across groups, the coordinator's stage, stays in memory under a query that spills, and says so.
+     */
+    public void testSortedOutputStaysResident() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(1, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
+            op.addInput(page(blockFactory, new long[] { 3, 2, 1 }, new long[] { 1, 2, 1 }));
+            output.addAll(drain(op));
+            assertThat(byGroup(output), equalTo(Map.of(1L, List.of(1L), 2L, List.of(2L))));
+            GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
+            assertThat(status.rowsSpilled(), equalTo(0L));
+            assertTrue("the status says why it didn't spill", status.sortedOutputResident());
+            assertThat(store.operationsAccepted(), equalTo(0));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+}

@@ -15,7 +15,9 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
@@ -27,23 +29,24 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
         "groupedtopn",
         GroupedTopNOperatorStatus::new
     );
-    public static final ProfileSchema<GroupedTopNOperatorStatus> PROFILE_SCHEMA = ProfileSchema.of(
-        GroupedTopNOperatorStatus.class,
-        (builder, status, params) -> status.writeProfile(builder)
-    )
-        .required("receive_nanos", ProfileSchema.integer())
-        .optional("receive_time", ProfileSchema.string())
-        .required("emit_nanos", ProfileSchema.integer())
-        .optional("emit_time", ProfileSchema.string())
-        .required("occupied_rows", ProfileSchema.integer())
-        .required("group_count", ProfileSchema.integer())
-        .required("ram_bytes_used", ProfileSchema.integer())
-        .required("ram_used", ProfileSchema.string())
-        .required("pages_received", ProfileSchema.integer())
-        .required("pages_emitted", ProfileSchema.integer())
-        .required("rows_received", ProfileSchema.integer())
-        .required("rows_emitted", ProfileSchema.integer())
-        .build();
+    public static final ProfileSchema<GroupedTopNOperatorStatus> PROFILE_SCHEMA = SpillStatus.addTo(
+        ProfileSchema.of(GroupedTopNOperatorStatus.class, (builder, status, params) -> status.writeProfile(builder))
+            .required("receive_nanos", ProfileSchema.integer())
+            .optional("receive_time", ProfileSchema.string())
+            .required("emit_nanos", ProfileSchema.integer())
+            .optional("emit_time", ProfileSchema.string())
+            .required("occupied_rows", ProfileSchema.integer())
+            .required("group_count", ProfileSchema.integer())
+            .required("ram_bytes_used", ProfileSchema.integer())
+            .required("ram_used", ProfileSchema.string())
+            .required("pages_received", ProfileSchema.integer())
+            .required("pages_emitted", ProfileSchema.integer())
+            .required("rows_received", ProfileSchema.integer())
+            .required("rows_emitted", ProfileSchema.integer())
+            .optional("rows_spilled", ProfileSchema.integer())
+            .optional("partitions_replayed", ProfileSchema.integer())
+            .optional("sorted_output_resident", ProfileSchema.bool())
+    ).build();
 
     private final long receiveNanos;
     private final long emitNanos;
@@ -54,6 +57,10 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
     private final int pagesEmitted;
     private final long rowsReceived;
     private final long rowsEmitted;
+    private final long rowsSpilled;
+    private final int partitionsReplayed;
+    private final SpillStatus spill;
+    private final boolean sortedOutputResident;
 
     public GroupedTopNOperatorStatus(
         long receiveNanos,
@@ -66,6 +73,49 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
         long rowsReceived,
         long rowsEmitted
     ) {
+        this(
+            receiveNanos,
+            emitNanos,
+            occupiedRows,
+            groupCount,
+            ramBytesUsed,
+            pagesReceived,
+            pagesEmitted,
+            rowsReceived,
+            rowsEmitted,
+            0,
+            0,
+            SpillStatus.NONE,
+            false
+        );
+    }
+
+    /**
+     * @param rowsSpilled rows routed to a partition run after the freeze, at every depth
+     * @param partitionsReplayed partitions replayed through a child operator, at every depth
+     * @param spill the shared spill counters, this operator's and its replay operators' together
+     * @param sortedOutputResident whether the operator could have spilled but does not, since its output is sorted
+     *                             across groups: the coordinator's stage, which stays in memory
+     */
+    public GroupedTopNOperatorStatus(
+        long receiveNanos,
+        long emitNanos,
+        int occupiedRows,
+        int groupCount,
+        long ramBytesUsed,
+        int pagesReceived,
+        int pagesEmitted,
+        long rowsReceived,
+        long rowsEmitted,
+        long rowsSpilled,
+        int partitionsReplayed,
+        SpillStatus spill,
+        boolean sortedOutputResident
+    ) {
+        this.rowsSpilled = rowsSpilled;
+        this.partitionsReplayed = partitionsReplayed;
+        this.spill = spill;
+        this.sortedOutputResident = sortedOutputResident;
         this.receiveNanos = receiveNanos;
         this.emitNanos = emitNanos;
         this.occupiedRows = occupiedRows;
@@ -88,6 +138,16 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
         this.pagesEmitted = in.readVInt();
         this.rowsReceived = in.readVLong();
         this.rowsEmitted = in.readVLong();
+        if (in.getTransportVersion().supports(SpillStatus.ESQL_SPILL_STATUS)) {
+            this.rowsSpilled = in.readVLong();
+            this.partitionsReplayed = in.readVInt();
+            this.sortedOutputResident = in.readBoolean();
+        } else {
+            this.rowsSpilled = 0;
+            this.partitionsReplayed = 0;
+            this.sortedOutputResident = false;
+        }
+        this.spill = SpillStatus.readFrom(in);
     }
 
     @Override
@@ -103,6 +163,12 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
         out.writeVInt(pagesEmitted);
         out.writeVLong(rowsReceived);
         out.writeVLong(rowsEmitted);
+        if (out.getTransportVersion().supports(SpillStatus.ESQL_SPILL_STATUS)) {
+            out.writeVLong(rowsSpilled);
+            out.writeVInt(partitionsReplayed);
+            out.writeBoolean(sortedOutputResident);
+        }
+        spill.writeTo(out);
     }
 
     @Override
@@ -146,6 +212,22 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
         return rowsEmitted;
     }
 
+    public long rowsSpilled() {
+        return rowsSpilled;
+    }
+
+    public int partitionsReplayed() {
+        return partitionsReplayed;
+    }
+
+    public SpillStatus spill() {
+        return spill;
+    }
+
+    public boolean sortedOutputResident() {
+        return sortedOutputResident;
+    }
+
     private XContentBuilder writeProfile(XContentBuilder builder) throws IOException {
         builder.startObject();
         builder.field("receive_nanos", receiveNanos);
@@ -164,6 +246,15 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
         builder.field("pages_emitted", pagesEmitted);
         builder.field("rows_received", rowsReceived);
         builder.field("rows_emitted", rowsEmitted);
+        // present by value: an operator that never froze writes none of these
+        if (rowsSpilled > 0 || partitionsReplayed > 0 || spill.isNone() == false) {
+            builder.field("rows_spilled", rowsSpilled);
+            builder.field("partitions_replayed", partitionsReplayed);
+            spill.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        }
+        if (sortedOutputResident) {
+            builder.field("sorted_output_resident", true);
+        }
         return builder.endObject();
     }
 
@@ -186,7 +277,11 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
             && pagesReceived == that.pagesReceived
             && pagesEmitted == that.pagesEmitted
             && rowsReceived == that.rowsReceived
-            && rowsEmitted == that.rowsEmitted;
+            && rowsEmitted == that.rowsEmitted
+            && rowsSpilled == that.rowsSpilled
+            && partitionsReplayed == that.partitionsReplayed
+            && spill.equals(that.spill)
+            && sortedOutputResident == that.sortedOutputResident;
     }
 
     @Override
@@ -200,7 +295,11 @@ public class GroupedTopNOperatorStatus implements Operator.Status {
             pagesReceived,
             pagesEmitted,
             rowsReceived,
-            rowsEmitted
+            rowsEmitted,
+            rowsSpilled,
+            partitionsReplayed,
+            spill,
+            sortedOutputResident
         );
     }
 

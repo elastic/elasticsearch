@@ -18,7 +18,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.reindex.ReindexAction;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
@@ -43,6 +42,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
@@ -110,9 +110,9 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
 
         // Verify listing after relocation preserves original identity
 
-        final TaskInfo taskInfoBeforeListing = getSingleUnadjustedReindexTaskInfo();
+        final TaskInfo taskInfoBeforeListing = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         final Map<String, Object> relocatedTask = getSingleListedReindexTask();
-        final TaskInfo taskInfoAfterListing = getSingleUnadjustedReindexTaskInfo();
+        final TaskInfo taskInfoAfterListing = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
 
         assertThat("both are the same task", taskInfoAfterListing.taskId(), equalTo(taskInfoBeforeListing.taskId()));
         assertThat("original task ID is kept", taskInfoBeforeListing.originalTaskId(), equalTo(originalTaskId));
@@ -151,20 +151,6 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
         final ListReindexResponse response = client().execute(TransportListReindexAction.TYPE, new ListReindexRequest(true)).actionGet();
         final Map<String, Object> responseMap = XContentTestUtils.convertToMap(response);
         return ObjectPath.evaluate(responseMap, "reindex");
-    }
-
-    /// Unadjusted means the task info is read straight from the tasks API, without rewriting it to show the original task's ID and
-    /// start time.
-    private TaskInfo getSingleUnadjustedReindexTaskInfo() {
-        final List<TaskInfo> tasks = clusterAdmin().prepareListTasks()
-            .setActions(ReindexAction.NAME)
-            .get()
-            .getTasks()
-            .stream()
-            .filter(t -> t.parentTaskId().isSet() == false)
-            .toList();
-        assertThat("exactly one reindex task running", tasks, hasSize(1));
-        return tasks.getFirst();
     }
 
     private Map<String, Object> getSingleListedReindexTask() throws IOException {

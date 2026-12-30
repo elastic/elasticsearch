@@ -53,6 +53,8 @@ public class SystemIndexStreamDeleter {
 
     /** The most pages one bulk deletes. TODO make this configurable through cluster settings */
     static final int DELETE_BATCH_SIZE = 1000;
+    /** The documents that the first search for the pages of a stream asks for. A search returns those of the next streams too. */
+    static final int FIRST_PAGE_SEARCH_SIZE = 10;
     /** How often the shard retries the tombstone on a version conflict, the number async search uses for its updates. */
     static final int TOMBSTONE_RETRIES_ON_CONFLICT = 5;
     private final Client storeClient;
@@ -273,7 +275,7 @@ public class SystemIndexStreamDeleter {
                 StreamMetadata.StreamCompletionInfo completion = tombstoned.completionInfo();
                 SubscribableListener.<Void>newForked(pagesDeleted -> {
                     if (completion == null) {
-                        searchAndDeletePages(streamId, METADATA_SEQ, pagesDeleted);
+                        searchAndDeletePages(streamId, METADATA_SEQ, Math.min(FIRST_PAGE_SEARCH_SIZE, deleteBatchSize), pagesDeleted);
                     } else {
                         deletePages(streamId, 0, completion.pages(), pagesDeleted);
                     }
@@ -319,14 +321,15 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Deletes the pages of a stream without a page count, from the one after {@code afterSeq} on: searches for a batch of them, deletes it
-     * and repeats. Fails if a search may have missed a page or a page was not deleted.
+     * Deletes the pages of a stream without a page count, from the one after {@code afterSeq} on: searches for {@code size} of them,
+     * deletes them and repeats, each time with ten times as many, up to a full batch. Fails if a search may have missed a page or a page
+     * was not deleted.
      */
-    private void searchAndDeletePages(String streamId, long afterSeq, ActionListener<Void> listener) {
+    private void searchAndDeletePages(String streamId, long afterSeq, int size, ActionListener<Void> listener) {
         // In the order of the index, from the metadata on, up to the next stream. This is not a term query on the stream id: the field has
         // doc values only, and the query fails when search.allow_expensive_queries is false
         SearchSourceBuilder source = new SearchSourceBuilder().fetchSource(false)
-            .size(deleteBatchSize)
+            .size(size)
             .sort(STREAM_ID_FIELD, SortOrder.ASC)
             .sort(PAGE_SEQ_FIELD, SortOrder.ASC)
             .searchAfter(new Object[] { streamId, afterSeq })
@@ -352,11 +355,11 @@ public class SystemIndexStreamDeleter {
                 l.onResponse(null);
                 return;
             }
-            boolean more = bulk.numberOfActions() == deleteBatchSize;
+            boolean more = bulk.numberOfActions() == size;
             long lastSeq = last;
             deleteBatch(streamId, bulk, first, last + 1, l.delegateFailureAndWrap((next, ignored) -> {
                 if (more) {
-                    searchAndDeletePages(streamId, lastSeq, next);
+                    searchAndDeletePages(streamId, lastSeq, Math.min(size * 10, deleteBatchSize), next);
                 } else {
                     next.onResponse(null);
                 }
@@ -377,7 +380,7 @@ public class SystemIndexStreamDeleter {
                 if (metadata.isExists()) {
                     l.onResponse(false);
                 } else {
-                    searchAndDeletePages(streamId, METADATA_SEQ, l.map(ignored -> true));
+                    searchAndDeletePages(streamId, METADATA_SEQ, Math.min(FIRST_PAGE_SEARCH_SIZE, deleteBatchSize), l.map(ignored -> true));
                 }
             }));
     }

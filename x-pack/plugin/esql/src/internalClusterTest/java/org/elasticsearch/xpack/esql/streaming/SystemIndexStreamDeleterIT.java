@@ -24,6 +24,8 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.delete.DeleteResponse;
 import org.elasticsearch.action.delete.TransportDeleteAction;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.update.TransportUpdateAction;
 import org.elasticsearch.action.update.UpdateRequest;
@@ -50,7 +52,9 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
@@ -719,6 +723,55 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         }
     }
 
+    /** Most streams that are swept are short, and what a search returns after the last page of its stream is read for nothing. */
+    public void testSearchForPagesStartsSmallAndGrows() {
+        record Case(int pages, int batchSize, List<Integer> sizes) {}
+        List<Case> cases = List.of(
+            new Case(1, 1000, List.of(10)),
+            new Case(9, 1000, List.of(10)),
+            new Case(10, 1000, List.of(10, 100)),
+            new Case(110, 1000, List.of(10, 100, 1000)),
+            new Case(130, 50, List.of(10, 50, 50, 50)),
+            new Case(3, 2, List.of(2, 2))
+        );
+        for (Case c : cases) {
+            for (boolean sweep : new boolean[] { true, false }) {
+                String id = createStream(streamId(randomNonNegativeLong())).append(1).id;
+                copyFirstPage(id, c.pages);
+                setExpiration(id, 0);
+                if (sweep) {
+                    storeClient().prepareDelete(INDEX, id).setRouting(id).get();
+                }
+                indicesAdmin().prepareRefresh(INDEX).get();
+                List<Integer> sizes = Collections.synchronizedList(new ArrayList<>());
+                SystemIndexStreamDeleter deleter = streamDeleter(new FilterClient(client(nodeName)) {
+                    @Override
+                    protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                        ActionType<Response> action,
+                        Request request,
+                        ActionListener<Response> listener
+                    ) {
+                        if (request instanceof SearchRequest search) {
+                            sizes.add(search.source().size());
+                        }
+                        super.doExecute(action, request, listener);
+                    }
+                }, c.batchSize);
+
+                assertThat(safeAwait((ActionListener<Boolean> l) -> {
+                    if (sweep) {
+                        deleter.sweep(id, l);
+                    } else {
+                        deleter.reap(id, 1, l);
+                    }
+                }), is(true));
+
+                assertThat(c + ", sweep: " + sweep, sizes, equalTo(c.sizes));
+                assertThat(storedDocuments(id), equalTo(0L));
+            }
+        }
+    }
+
     public void testSweepLeavesStreamWithMetadata() {
         String id = completedStream(2);
 
@@ -872,6 +925,20 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         List<BulkRequest> bulks() {
             return requests().stream().filter(BulkRequest.class::isInstance).map(BulkRequest.class::cast).toList();
         }
+    }
+
+    /** Stores the first page of a stream again as each of the next ones, so that it has {@code pages} pages. */
+    private void copyFirstPage(String id, int pages) {
+        if (pages == 1) {
+            return;
+        }
+        Map<String, Object> page = new HashMap<>(storeClient().prepareGet(INDEX, pageId(id, 0)).setRouting(id).get().getSourceAsMap());
+        BulkRequest bulk = new BulkRequest();
+        for (int seq = 1; seq < pages; seq++) {
+            page.put(PAGE_SEQ_FIELD, seq);
+            bulk.add(new IndexRequest(INDEX).id(pageId(id, seq)).routing(id).source(page));
+        }
+        assertNoFailures(storeClient().bulk(bulk).actionGet(SAFE_AWAIT_TIMEOUT));
     }
 
     /** A deleter whose client is scoped the way the stream delete scopes it. */

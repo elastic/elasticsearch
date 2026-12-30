@@ -52,6 +52,7 @@ public class SearchEngineReshardWarmingTests extends AbstractEngineTestCase {
             sharedBlobCacheService,
             clusterSettings,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            newMergeBlobRegionPrefetchRunner(searchConfig.getThreadPool()),
             new SearchCommitPrefetcherDynamicSettings(clusterSettings),
             newReaderHeapBreaker(),
             StatelessReaderHeapMetrics.NOOP,

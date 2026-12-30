@@ -8,8 +8,10 @@ package org.elasticsearch.xpack.spatial.index.mapper;
 
 import org.apache.lucene.document.ShapeField;
 import org.apache.lucene.index.IndexableField;
-import org.elasticsearch.common.Strings;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.geo.Orientation;
+import org.elasticsearch.geometry.LinearRing;
+import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
@@ -17,17 +19,21 @@ import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
+import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
+import org.elasticsearch.lucene.spatial.CentroidCalculator;
+import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
+import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.test.index.IndexVersionUtils;
-import org.elasticsearch.xcontent.ToXContent;
 import org.junit.AssumptionViolatedException;
 
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -263,6 +269,41 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
         assertFalse(hasDocValues);
     }
 
+    /**
+     * Indices created before {@link IndexVersions#GEOMETRY_DOC_VALUES_V2} keep writing the legacy doc-values format,
+     * so that their on-disk format matches what the index version declares.
+     */
+    public void testDocValuesFormatFollowsIndexVersion() throws IOException {
+        assertDocValuesFormat(
+            IndexVersionUtils.randomPreviousCompatibleWriteVersion(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+            GeometryDocValueFormat.LEGACY
+        );
+        assertDocValuesFormat(IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2), GeometryDocValueFormat.V2);
+    }
+
+    private void assertDocValuesFormat(IndexVersion version, GeometryDocValueFormat expectedFormat) throws IOException {
+        DocumentMapper mapper = createDocumentMapper(version, fieldMapping(b -> {
+            b.field("type", getFieldName());
+            b.field("doc_values", true);
+        }));
+        var fieldType = (AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType<?>) mapper.mappers().getFieldType(FIELD_NAME);
+        assertThat("index version " + version, fieldType.docValueFormat(), equalTo(expectedFormat));
+
+        Polygon polygon = new Polygon(new LinearRing(new double[] { 0, 10, 10, 0, 0 }, new double[] { 0, 0, 10, 10, 0 }));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))")));
+        List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+        List<IndexableField> triangles = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField == false).toList();
+        assertThat(docValues, hasSize(1));
+        CentroidCalculator centroid = new CentroidCalculator();
+        centroid.add(polygon);
+        BytesRef expected = switch (expectedFormat) {
+            case LEGACY -> GeometryDocValueWriter.writeLegacy(triangles, CoordinateEncoder.CARTESIAN, centroid);
+            case V2 -> GeometryDocValueWriter.write(triangles, CoordinateEncoder.CARTESIAN, centroid, List.of(polygon));
+        };
+        assertThat("index version " + version, docValues.getFirst().binaryValue(), equalTo(expected));
+    }
+
     public void testShapeMapperMerge() throws Exception {
         MapperService mapperService = createMapperService(fieldMapping(b -> {
             b.field("type", getFieldName());
@@ -282,19 +323,19 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
     }
 
     public void testSerializeDefaults() throws Exception {
-        DocumentMapper defaultMapper = createDocumentMapper(fieldMapping(this::minimalMapping));
-        String serialized = toXContentString((ShapeFieldMapper) defaultMapper.mappers().getMapper(FIELD_NAME));
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + Orientation.RIGHT + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":true"));
     }
 
     public void testSerializeDocValues() throws IOException {
         boolean docValues = randomBoolean();
-        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
             b.field("type", getFieldName());
             b.field("doc_values", docValues);
         }));
-        String serialized = toXContentString((ShapeFieldMapper) mapper.mappers().getMapper(FIELD_NAME));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + Orientation.RIGHT + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":" + docValues));
     }
@@ -338,6 +379,55 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
         assertWarnings("Adding multifields to [" + getFieldName() + "] mappers has no effect");
     }
 
+    /**
+     * An empty point must not be indexed as a point at (0, 0), and a value that is only an empty point indexes nothing.
+     */
+    public void testEmptyPointIsNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY")));
+        assertThat(doc.rootDoc().getFields(FIELD_NAME), hasSize(0));
+
+        String line = "LINESTRING (10 10, 20 20)";
+        List<IndexableField> lineFields = mapper.parse(source(b -> b.field(FIELD_NAME, line))).rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> fields = mapper.parse(source(b -> b.field(FIELD_NAME, "GEOMETRYCOLLECTION (POINT EMPTY, " + line + ")")))
+            .rootDoc()
+            .getFields(FIELD_NAME);
+        assertThat(fields, hasSize(lineFields.size()));
+    }
+
+    /**
+     * An empty geometry of any type is a null value: it indexes nothing, and without doc values it is not recorded in
+     * {@code _field_names} either.
+     */
+    public void testEmptyGeometryValuesAreNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        DocumentMapper noDocValuesMapper = createDocumentMapper(
+            fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false))
+        );
+        for (String wkt : List.of(
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "BBOX EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        )) {
+            assertThat(wkt, mapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc().getFields(FIELD_NAME), hasSize(0));
+            assertNoFieldNamesField(noDocValuesMapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc());
+        }
+    }
+
+    /**
+     * Without doc values, existence is recorded in {@code _field_names}, which a value with nothing to index must not add to.
+     */
+    public void testEmptyPointWithoutDocValuesIsNotInFieldNames() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false)));
+        assertNoFieldNamesField(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY"))).rootDoc());
+        assertNotNull(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT (10 10)"))).rootDoc().getField(FieldNamesFieldMapper.NAME));
+    }
+
     public void testSelfIntersectPolygon() throws IOException {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         DocumentParsingException ex = expectThrows(
@@ -347,17 +437,8 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
         assertThat(ex.getCause().getMessage(), containsString("Polygon self-intersection at lat=0.5 lon=0.5"));
     }
 
-    public String toXContentString(AbstractShapeGeometryFieldMapper<?> mapper, boolean includeDefaults) {
-        if (includeDefaults) {
-            ToXContent.Params params = new ToXContent.MapParams(Collections.singletonMap("include_defaults", "true"));
-            return Strings.toString(mapper, params);
-        } else {
-            return Strings.toString(mapper);
-        }
-    }
-
-    public String toXContentString(AbstractShapeGeometryFieldMapper<?> mapper) {
-        return toXContentString(mapper, true);
+    public String toXContentString(MapperService mapperService) throws IOException {
+        return fieldMappingToString(mapperService, FIELD_NAME, INCLUDE_DEFAULTS);
     }
 
     @Override
@@ -379,5 +460,11 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
     @Override
     protected List<SortShortcutSupport> getSortShortcutSupport() {
         return List.of();
+    }
+
+    @Override
+    protected boolean supportsDynamicallyAddedMultiFields() {
+        // multi-fields have no effect on a shape field, and adding one is only warned about
+        return false;
     }
 }

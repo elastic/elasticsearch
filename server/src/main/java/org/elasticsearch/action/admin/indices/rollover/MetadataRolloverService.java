@@ -53,11 +53,12 @@ import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.snapshots.SnapshotInProgressException;
 import org.elasticsearch.snapshots.SnapshotsServiceUtils;
 import org.elasticsearch.telemetry.TelemetryProvider;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
+import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.time.Instant;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -97,7 +98,8 @@ public class MetadataRolloverService {
     private final SystemIndices systemIndices;
     private final WriteLoadForecaster writeLoadForecaster;
     private final ClusterService clusterService;
-    private final MeterRegistry meterRegistry;
+
+    private final Map<AutoShardingType, LongCounter> autoShardingCounters = new EnumMap<>(AutoShardingType.class);
 
     @Inject
     public MetadataRolloverService(
@@ -115,13 +117,12 @@ public class MetadataRolloverService {
         this.systemIndices = systemIndices;
         this.writeLoadForecaster = writeLoadForecaster;
         this.clusterService = clusterService;
-        this.meterRegistry = telemetryProvider.getMeterRegistry();
 
         for (var entry : AUTO_SHARDING_METRIC_NAMES.entrySet()) {
             final AutoShardingType type = entry.getKey();
             final String metricName = entry.getValue();
             final String description = String.format(Locale.ROOT, "auto-sharding %s counter", type.name().toLowerCase(Locale.ROOT));
-            meterRegistry.registerLongCounter(metricName, description, "unit");
+            autoShardingCounters.put(type, telemetryProvider.getMeterRegistry().registerLongCounter(metricName, description, "unit"));
         }
     }
 
@@ -366,9 +367,9 @@ public class MetadataRolloverService {
             );
         } else {
             if (autoShardingResult != null) {
-                final String metricName = AUTO_SHARDING_METRIC_NAMES.get(autoShardingResult.type());
-                if (metricName != null) {
-                    meterRegistry.getLongCounter(metricName).increment();
+                final LongCounter counter = autoShardingCounters.get(autoShardingResult.type());
+                if (counter != null) {
+                    counter.increment();
                 }
             }
 
@@ -410,6 +411,7 @@ public class MetadataRolloverService {
                 createIndexRequest.settings(settingsWithAutoSharding);
             }
 
+            final ComposableIndexTemplate rolloverTemplate = templateForNextBackingIndex(metadata, dataStream, templateV2);
             var createIndexClusterStateRequest = prepareDataStreamCreateIndexRequest(
                 projectState.projectId(),
                 dataStreamName,
@@ -418,7 +420,7 @@ public class MetadataRolloverService {
                 systemDataStreamDescriptor,
                 now
             );
-            createIndexClusterStateRequest.setMatchingTemplate(templateV2);
+            createIndexClusterStateRequest.setMatchingTemplate(rolloverTemplate);
             newState = createIndexService.applyCreateIndexRequest(
                 projectState.cluster(),
                 createIndexClusterStateRequest,
@@ -462,6 +464,30 @@ public class MetadataRolloverService {
         );
 
         return new RolloverResult(newWriteIndexName, isLazyCreation ? NON_EXISTENT_SOURCE : originalWriteIndex.getName(), newState);
+    }
+
+    /**
+     * {@link DataStream#templateForNextBackingIndex}, logging when the result does not follow the template.
+     */
+    private static ComposableIndexTemplate templateForNextBackingIndex(
+        ProjectMetadata metadata,
+        DataStream dataStream,
+        ComposableIndexTemplate template
+    ) {
+        final ComposableIndexTemplate rolloverTemplate = DataStream.templateForNextBackingIndex(metadata, dataStream, template);
+        if (rolloverTemplate != template) {
+            logger.info(
+                "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] from the index template, to match the current "
+                    + "write index. Create a new data stream to use the template values",
+                dataStream.getName(),
+                IndexSettings.SLICE_ENABLED.getKey(),
+                IndexSettings.SLICE_ENABLED.get(
+                    MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates())
+                ),
+                IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()))
+            );
+        }
+        return rolloverTemplate;
     }
 
     /**

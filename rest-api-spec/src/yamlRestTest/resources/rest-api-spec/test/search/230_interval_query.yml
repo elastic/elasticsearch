@@ -526,3 +526,185 @@ setup:
                         lte: ouu
   - match: { hits.total.value: 3 }
 
+
+---
+"Test any_of over a text field that indexes no positions":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+        - method: POST
+          path: /_search
+          capabilities: [ positional_queries_on_text_without_positions ]
+      reason: "A text field indexing no positions answers positional queries from the values it keeps"
+
+  # The wildcard rule has every document of the segment as a candidate, and the last of them ("c d") holds no
+  # match. The any_of keeps its sub-iterators once they are spent and goes on asking them for intervals, which
+  # must not fail for a rule whose last candidate did not match.
+  - do:
+      indices.create:
+        index: test_no_positions
+        body:
+          settings:
+            index.mode: columnar
+            index.number_of_shards: 1
+          mappings:
+            properties:
+              body:
+                type: text
+                index_options: docs
+
+  - do:
+      bulk:
+        index: test_no_positions
+        refresh: true
+        body:
+          - '{"index": {"_id": "1"}}'
+          - '{"body": "quick brown"}'
+          - '{"index": {"_id": "2"}}'
+          - '{"body": "a b"}'
+          - '{"index": {"_id": "3"}}'
+          - '{"body": "c d"}'
+
+  - do:
+      search:
+        index: test_no_positions
+        body:
+          query:
+            intervals:
+              body:
+                any_of:
+                  intervals:
+                    - wildcard:
+                        pattern: "qu*k"
+                    - match:
+                        query: "brown"
+
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"Test between":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ intervals_between_rule ]
+      test_runner_features: capabilities
+      reason: "Support for the between intervals rule required"
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                between:
+                  end_position: 2
+                  intervals:
+                    match:
+                      query: cold
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                between:
+                  start_position: 2
+                  end_position: 4
+                  intervals:
+                    match:
+                      query: cold
+  - match: { hits.total.value: 2 }
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                all_of:
+                  ordered: true
+                  intervals:
+                    - between:
+                        end_position: 1
+                        intervals:
+                          prefix:
+                            prefix: out
+                    - match:
+                        query: cold
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+
+---
+"Test between on a field with multiple values":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ intervals_between_rule ]
+      test_runner_features: capabilities
+      reason: "Support for the between intervals rule required"
+  - do:
+      index:
+        index: test
+        id: "7"
+        refresh: true
+        body:
+          text: [ "red fox", "quick brown fox" ]
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                between:
+                  end_position: 1
+                  intervals:
+                    match:
+                      query: red
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+
+  # positions keep counting across values, so the second value does not start at position 0
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                between:
+                  end_position: 3
+                  intervals:
+                    match:
+                      query: quick
+  - match: { hits.total.value: 0 }
+
+  # the second value starts after "red fox" (positions 0 and 1) and the default position_increment_gap of 100
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                between:
+                  start_position: 102
+                  end_position: 103
+                  intervals:
+                    match:
+                      query: quick
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }

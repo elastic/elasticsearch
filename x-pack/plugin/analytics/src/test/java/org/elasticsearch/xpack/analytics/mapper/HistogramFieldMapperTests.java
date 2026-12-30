@@ -29,6 +29,7 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
+import org.elasticsearch.xpack.core.analytics.mapper.HistogramEscfSchema;
 import org.junit.AssumptionViolatedException;
 
 import java.io.IOException;
@@ -92,6 +93,32 @@ public class HistogramFieldMapperTests extends MapperTestCase {
             source(b -> b.startObject("field").field("values", new double[] { 2, 3 }).field("counts", new int[] { 0, 4 }).endObject())
         );
         assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** {@link HistogramEscfSchema} writes histograms without this mapper, so its field names must be the ones this mapper parses. */
+    public void testParseEscfSchemaFieldNames() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(
+            source(
+                b -> b.startObject("field")
+                    .field(HistogramEscfSchema.VALUES_FIELD, new double[] { 2, 3 })
+                    .field(HistogramEscfSchema.COUNTS_FIELD, new int[] { 0, 4 })
+                    .endObject()
+            )
+        );
+        assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** What {@link HistogramEscfSchema#write} writes is a histogram for this mapper, wherever it was written to. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        // The arrays are longer than the histogram
+        long[] valueBits = { Double.doubleToRawLongBits(2), Double.doubleToRawLongBits(3.5), 99 };
+        long[] counts = { 1, 4, 99 };
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> HistogramEscfSchema.write(sink, valueBits, counts, 2))) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field"), notNullValue());
+        }
     }
 
     public void testParseArrayValue() throws Exception {

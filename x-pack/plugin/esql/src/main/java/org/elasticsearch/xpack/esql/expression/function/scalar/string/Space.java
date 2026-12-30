@@ -15,6 +15,7 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -39,7 +40,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.Param
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 
-public class Space extends UnaryScalarFunction {
+public class Space extends UnaryScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Space", Space::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Space.class).unary(Space::new).name("space");
 
@@ -50,6 +51,8 @@ public class Space extends UnaryScalarFunction {
         returnType = "keyword",
         briefSummary = "Returns a string made of the specified number of spaces.",
         description = "Returns a string made of `number` spaces.",
+        note = "If `number` is greater than 1048576, `SPACE` returns `null` and emits a warning. "
+            + "If `number` is a constant above that limit, the query fails instead.",
         examples = @Example(file = "string", tag = "space")
     )
     public Space(

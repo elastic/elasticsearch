@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
+import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
@@ -41,6 +42,7 @@ public class TestRoutingAllocationFactory {
         private SnapshotShardSizeInfo shardSizeInfo = SnapshotShardSizeInfo.EMPTY;
         private long currentNanoTime = System.nanoTime();
         private RoutingChangesObserver shardChangesObserver = RoutingChangesObserver.NOOP;
+        private boolean preserveDecisionLabels = true;
 
         private Builder(ClusterState clusterState) {
             this.clusterState = clusterState;
@@ -76,6 +78,11 @@ public class TestRoutingAllocationFactory {
             return this;
         }
 
+        public Builder preserveDecisionLabels(boolean preserveDecisionLabels) {
+            this.preserveDecisionLabels = preserveDecisionLabels;
+            return this;
+        }
+
         public Builder shardChangesObserver(RoutingChangesObserver shardChangesObserver) {
             this.shardChangesObserver = shardChangesObserver;
             return this;
@@ -93,7 +100,14 @@ public class TestRoutingAllocationFactory {
          */
         public RoutingAllocation immutable() {
             assert routingNodes == null : "Attempted to specify RoutingNodes for an immutable RoutingAllocation";
-            return new ImmutableRoutingAllocation(allocationDeciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime);
+            return new ImmutableRoutingAllocation(
+                allocationDeciders,
+                clusterState,
+                clusterInfo,
+                shardSizeInfo,
+                currentNanoTime,
+                preserveDecisionLabels
+            );
         }
 
         /**
@@ -108,7 +122,9 @@ public class TestRoutingAllocationFactory {
                 shardSizeInfo,
                 currentNanoTime,
                 false,
-                shardChangesObserver
+                shardChangesObserver,
+                preserveDecisionLabels,
+                RestoreService.RestoreInProgressUpdater.NOOP
             );
         }
     }

@@ -230,14 +230,14 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
             var g1 = groups.get(0);
             var g2 = groups.get(1);
             if (g1.elementType == ElementType.LONG && g2.elementType == ElementType.INT) {
-                return new LongIntAdaptiveBlockHash(groups, blockFactory, emitBatchSize, false);
+                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, false);
             } else if (g1.elementType == ElementType.INT && g2.elementType == ElementType.LONG) {
-                return new LongIntAdaptiveBlockHash(groups, blockFactory, emitBatchSize, true);
+                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, true);
             }
             if (g1.elementType() == ElementType.LONG && g2.elementType() == ElementType.BYTES_REF) {
-                return new LongBytesRefAdaptiveBlockHash(groups, blockFactory, emitBatchSize, false);
+                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, false);
             } else if (g1.elementType() == ElementType.BYTES_REF && g2.elementType() == ElementType.LONG) {
-                return new LongBytesRefAdaptiveBlockHash(groups, blockFactory, emitBatchSize, true);
+                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, true);
             }
             // TODO: wire (LONG, LONG) with adaptive
             if (allowBrokenOptimizations) {
@@ -252,7 +252,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
     /**
      * Temporary method to build a {@link PackedValuesBlockHash}.
      */
-    public static BlockHash buildPackedValuesBlockHash(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize) {
+    public static PackedValuesBlockHash buildPackedValuesBlockHash(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize) {
         return new PackedValuesBlockHash(groups, blockFactory, emitBatchSize);
     }
 
@@ -285,14 +285,17 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
      * Creates a specialized hash table that maps a {@link Block} of the given input element type to ids.
      */
     private static BlockHash newForElementType(int channel, ElementType type, BlockFactory blockFactory) {
+        // Exhaustive so a new element type does not compile until it has a grouping hash.
         return switch (type) {
             case NULL -> new NullBlockHash(channel, blockFactory);
             case BOOLEAN -> new BooleanBlockHash(channel, blockFactory);
             case INT -> new IntBlockHash(channel, blockFactory);
             case LONG -> new LongBlockHash(channel, blockFactory);
             case DOUBLE -> new DoubleBlockHash(channel, blockFactory);
+            case DOUBLE_RANGE -> new DoubleRangeBlockHash(channel, blockFactory);
             case BYTES_REF -> new BytesRefBlockHash(channel, blockFactory);
-            default -> throw new IllegalArgumentException("unsupported grouping element type [" + type + "]");
+            case FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE ->
+                throw new IllegalArgumentException("unsupported grouping element type [" + type + "]");
         };
     }
 
@@ -316,5 +319,14 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
      */
     public static long hashOrdToGroupNullReserved(long ord) {
         return hashOrdToGroup(ord) + 1;
+    }
+
+    /**
+     * Optionally hints to the blockhash to ensure the given capacity.
+     * The blockhash may ignore the hint or resize upfront as an optimization
+     * to avoid multiple resizes as the capacity is reached.
+     */
+    public void ensureCapacity(int size) {
+
     }
 }

@@ -15,6 +15,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
@@ -199,7 +200,7 @@ public final class HighlightBuilder extends AbstractHighlighterBuilder<Highlight
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject();
-        innerXContent(builder);
+        innerXContent(builder, params);
         builder.endObject();
         return builder;
     }
@@ -240,11 +241,28 @@ public final class HighlightBuilder extends AbstractHighlighterBuilder<Highlight
                 fieldOptionsBuilder.matchedFields(matchedFields);
             }
             transferOptions(field, fieldOptionsBuilder, context);
-            fieldOptions.add(
-                new SearchHighlightContext.Field(field.name(), fieldOptionsBuilder.merge(globalOptionsBuilder.build()).build())
-            );
+            final FieldOptions options = fieldOptionsBuilder.merge(globalOptionsBuilder.build()).build();
+            validateNumberOfFragments(field.name(), options.numberOfFragments(), context.getIndexSettings());
+            fieldOptions.add(new SearchHighlightContext.Field(field.name(), options));
         }
         return new SearchHighlightContext(fieldOptions);
+    }
+
+    private static void validateNumberOfFragments(String fieldName, int numberOfFragments, IndexSettings indexSettings) {
+        final int maxNumberOfFragments = indexSettings.getHighlightMaxNumberOfFragments();
+        if (numberOfFragments > maxNumberOfFragments) {
+            throw new IllegalArgumentException(
+                "The number of fragments requested for highlighting field ["
+                    + fieldName
+                    + "] is ["
+                    + numberOfFragments
+                    + "] but the maximum allowed is ["
+                    + maxNumberOfFragments
+                    + "]. This maximum can be set by changing the ["
+                    + IndexSettings.MAX_NUMBER_OF_FRAGMENTS_SETTING.getKey()
+                    + "] index level setting."
+            );
+        }
     }
 
     /**
@@ -321,9 +339,9 @@ public final class HighlightBuilder extends AbstractHighlighterBuilder<Highlight
     }
 
     @Override
-    public void innerXContent(XContentBuilder builder) throws IOException {
+    public void innerXContent(XContentBuilder builder, Params params) throws IOException {
         // first write common options
-        commonOptionsToXContent(builder);
+        commonOptionsToXContent(builder, params);
         // special options for top-level highlighter
         if (fields.size() > 0) {
             if (useExplicitFieldOrder) {
@@ -335,7 +353,7 @@ public final class HighlightBuilder extends AbstractHighlighterBuilder<Highlight
                 if (useExplicitFieldOrder) {
                     builder.startObject();
                 }
-                field.innerXContent(builder);
+                field.innerXContent(builder, params);
                 if (useExplicitFieldOrder) {
                     builder.endObject();
                 }
@@ -437,10 +455,10 @@ public final class HighlightBuilder extends AbstractHighlighterBuilder<Highlight
         }
 
         @Override
-        public void innerXContent(XContentBuilder builder) throws IOException {
+        public void innerXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject(name);
             // write common options
-            commonOptionsToXContent(builder);
+            commonOptionsToXContent(builder, params);
             // write special field-highlighter options
             if (fragmentOffset != -1) {
                 builder.field(FRAGMENT_OFFSET_FIELD.getPreferredName(), fragmentOffset);

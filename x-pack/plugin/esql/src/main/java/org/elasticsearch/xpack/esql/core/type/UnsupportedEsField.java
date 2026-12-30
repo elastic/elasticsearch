@@ -68,6 +68,12 @@ public class UnsupportedEsField extends EsField {
     }
 
     @Override
+    public EsField withProperties(Map<String, EsField> newProperties) {
+        // Preserve the original types (and inherited marker) so a rebuilt parent still reports as unsupported, not a plain field.
+        return new UnsupportedEsField(getName(), originalTypes, inherited, newProperties, getTimeSeriesFieldType());
+    }
+
+    @Override
     public void writeContent(StreamOutput out) throws IOException {
         ((PlanStreamOutput) out).writeCachedString(getName());
         if (out.getTransportVersion().supports(ESQL_REPORT_ORIGINAL_TYPES)) {
@@ -86,6 +92,15 @@ public class UnsupportedEsField extends EsField {
 
     public List<String> getOriginalTypes() {
         return originalTypes;
+    }
+
+    /**
+     * The parent of an index's nested objects where a node does not know the nested type yet. A field whose types merely include
+     * nested, such as a column that is nested in one subquery and a value in another, is a type conflict and not a collection.
+     */
+    @Override
+    public boolean isCollection() {
+        return inherited == null && originalTypes.equals(List.of(DataType.NESTED.esType()));
     }
 
     public String getInherited() {

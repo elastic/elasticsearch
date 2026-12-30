@@ -14,9 +14,11 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterName;
@@ -24,6 +26,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -50,11 +53,14 @@ import org.elasticsearch.search.fetch.subphase.highlight.HighlightField;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.suggest.SortBy;
 import org.elasticsearch.search.suggest.Suggest;
+import org.elasticsearch.search.suggest.completion.CompletionSuggestion;
 import org.elasticsearch.search.suggest.term.TermSuggestion;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.threadpool.DefaultBuiltInExecutorBuilders;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportService;
@@ -73,13 +79,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.common.lucene.Lucene.writeExplanation;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -91,7 +98,7 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         Settings settings = Settings.builder().put("node.name", TransportMultiSearchActionTests.class.getSimpleName()).build();
         ActionFilters actionFilters = mock(ActionFilters.class);
         when(actionFilters.filters()).thenReturn(new ActionFilter[0]);
-        ThreadPool threadPool = new ThreadPool(settings, MeterRegistry.NOOP, new DefaultBuiltInExecutorBuilders());
+        ThreadPool threadPool = new TestThreadPool(TransportMultiSearchActionTests.class.getSimpleName());
         try {
             TransportService transportService = new TransportService(
                 Settings.EMPTY,
@@ -143,7 +150,7 @@ public class TransportMultiSearchActionTests extends ESTestCase {
                 System::nanoTime,
                 client,
                 DefaultProjectResolver.INSTANCE,
-                new NoopCircuitBreaker("test")
+                NoopCircuitBreaker.INSTANCE
             );
 
             PlainActionFuture<MultiSearchResponse> future = new PlainActionFuture<>();
@@ -160,7 +167,7 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         Settings settings = Settings.builder().put("node.name", TransportMultiSearchActionTests.class.getSimpleName()).build();
         ActionFilters actionFilters = mock(ActionFilters.class);
         when(actionFilters.filters()).thenReturn(new ActionFilter[0]);
-        ThreadPool threadPool = new ThreadPool(settings, MeterRegistry.NOOP, new DefaultBuiltInExecutorBuilders());
+        ThreadPool threadPool = new TestThreadPool(TransportMultiSearchActionTests.class.getSimpleName());
         TransportService transportService = new TransportService(
             Settings.EMPTY,
             mock(Transport.class),
@@ -206,15 +213,7 @@ public class TransportMultiSearchActionTests extends ESTestCase {
                 final Executor executorService = rarely() ? rarelyExecutor : commonExecutor;
                 executorService.execute(() -> {
                     counter.decrementAndGet();
-                    var response = SearchResponseUtils.emptyWithTotalHits(
-                        null,
-                        0,
-                        0,
-                        0,
-                        0L,
-                        ShardSearchFailure.EMPTY_ARRAY,
-                        SearchResponse.Clusters.EMPTY
-                    );
+                    var response = SearchResponseUtils.emptyWithTotalHits(null, 0, 0, 0, 0L, List.of(), SearchResponse.Clusters.EMPTY);
                     try {
                         listener.onResponse(response);
                     } finally {
@@ -237,7 +236,7 @@ public class TransportMultiSearchActionTests extends ESTestCase {
             System::nanoTime,
             client,
             DefaultProjectResolver.INSTANCE,
-            new NoopCircuitBreaker("test")
+            NoopCircuitBreaker.INSTANCE
         );
 
         // Execute the multi search api and fail if we find an error after executing:
@@ -498,6 +497,20 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         }
     }
 
+    public void testEstimateHitsSkippedWhenCoordinatorFetchChargePresent() throws Exception {
+        SearchHit hit = new SearchHit(0, "id");
+        hit.sourceRef(new BytesArray(new byte[5120]));
+        SearchResponse response = responseWithCoordinatorFetchCharge(hit);
+        try {
+            assertThat(
+                TransportMultiSearchAction.estimateActualBytes(response),
+                equalTo(TransportMultiSearchAction.BASE_RESPONSE_OVERHEAD)
+            );
+        } finally {
+            response.decRef();
+        }
+    }
+
     public void testEstimateShardFailures() throws Exception {
         RuntimeException cause = new RuntimeException("shard failure message");
         ShardSearchFailure failure = new ShardSearchFailure(cause);
@@ -549,6 +562,112 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         // +4 per frame for the array ref slot in StackTraceElement[]
         long expectedFrameDelta = (long) (longTrace.length - shortTrace.length) * (TransportMultiSearchAction.PER_STACK_FRAME_BYTES + 4);
         assertThat(deepBytes - shallowBytes, equalTo(expectedFrameDelta));
+    }
+
+    public void testEstimateFailureBytesIncludesShardFailures() {
+        RuntimeException bare = new RuntimeException("bare failure, no shard detail");
+        long bareBytes = TransportMultiSearchAction.estimateFailureBytes(bare);
+
+        SearchPhaseExecutionException fewFailures = searchPhaseExecutionExceptionWithShardFailures(4);
+        long fewFailuresBytes = TransportMultiSearchAction.estimateFailureBytes(fewFailures);
+        assertThat(fewFailuresBytes, greaterThan(bareBytes));
+
+        SearchPhaseExecutionException manyFailures = searchPhaseExecutionExceptionWithShardFailures(28);
+        long manyFailuresBytes = TransportMultiSearchAction.estimateFailureBytes(manyFailures);
+        assertThat("estimate should scale with shard failure count", manyFailuresBytes, greaterThan(fewFailuresBytes));
+    }
+
+    public void testEstimateFailureBytesIsAtLeastActualHeap() {
+        SearchPhaseExecutionException failure = searchPhaseExecutionExceptionWithShardFailures(5);
+        long estimate = TransportMultiSearchAction.estimateFailureBytes(failure);
+        long measured = RamUsageEstimator.sizeOfObject(failure);
+        assertTrue(
+            "estimateFailureBytes (" + estimate + ") must not under-count RamUsageEstimator (" + measured + ")",
+            estimate >= measured
+        );
+    }
+
+    public void testEstimateSuggestLeavesOutCompletionOptionHitsCoveredByTheFetchCharge() throws Exception {
+        Suggest suggest = completionSuggestWithOptionHit(5120);
+        SearchHit optionHit = suggest.collectCompletionOptionHits(false).getFirst();
+
+        SearchResponse uncharged = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).suggest(suggest).build();
+        SearchResponse charged = responseWithCoordinatorFetchCharge(suggest, SearchResponse.Clusters.EMPTY);
+        SearchResponse withoutSuggest = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).build();
+        try {
+            long hitBytes;
+            try (CountingStreamOutput out = new CountingStreamOutput()) {
+                out.setTransportVersion(TransportVersion.current());
+                optionHit.writeTo(out);
+                hitBytes = out.position();
+            }
+            long unchargedBytes = TransportMultiSearchAction.estimateActualBytes(uncharged);
+            long chargedBytes = TransportMultiSearchAction.estimateActualBytes(charged);
+            // The fetch charge covers the option hit, so only the rest of the suggestion is counted.
+            assertThat(unchargedBytes - chargedBytes, equalTo(TransportMultiSearchAction.SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * hitBytes));
+            assertThat(chargedBytes, greaterThan(TransportMultiSearchAction.estimateActualBytes(withoutSuggest)));
+        } finally {
+            uncharged.decRef();
+            charged.decRef();
+            withoutSuggest.decRef();
+        }
+    }
+
+    public void testEstimateSuggestCountsCompletionOptionHitsWhenCrossClusterMinimizesRoundtrips() throws Exception {
+        // The charge of a cross-cluster search that minimizes roundtrips covers only its top-level hits.
+        assertCrossClusterOptionHitsCounted(true);
+    }
+
+    public void testEstimateSuggestLeavesOutCompletionOptionHitsWhenCrossClusterRunsTheFetchPhase() throws Exception {
+        // Without minimizing roundtrips, this node runs the fetch phase, whose charge covers the option hits.
+        assertCrossClusterOptionHitsCounted(false);
+    }
+
+    private static void assertCrossClusterOptionHitsCounted(boolean ccsMinimizeRoundtrips) throws Exception {
+        Suggest suggest = completionSuggestWithOptionHit(5120);
+        SearchResponse.Clusters clusters = new SearchResponse.Clusters(
+            null,
+            Map.of("remote", new OriginalIndices(new String[] { "index" }, IndicesOptions.strictExpandOpen())),
+            ccsMinimizeRoundtrips,
+            alias -> false
+        );
+        SearchResponse uncharged = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS)
+            .suggest(suggest)
+            .clusters(clusters)
+            .build();
+        SearchResponse charged = responseWithCoordinatorFetchCharge(suggest, clusters);
+        try {
+            long hitBytes;
+            try (CountingStreamOutput out = new CountingStreamOutput()) {
+                out.setTransportVersion(TransportVersion.current());
+                suggest.collectCompletionOptionHits(false).getFirst().writeTo(out);
+                hitBytes = out.position();
+            }
+            long leftOut = ccsMinimizeRoundtrips ? 0L : TransportMultiSearchAction.SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * hitBytes;
+            assertThat(
+                TransportMultiSearchAction.estimateActualBytes(uncharged) - TransportMultiSearchAction.estimateActualBytes(charged),
+                equalTo(leftOut)
+            );
+        } finally {
+            uncharged.decRef();
+            charged.decRef();
+        }
+    }
+
+    public void testEstimateSuggestWithoutCompletionOptionsIsTheSameWhenCharged() {
+        // Suggest sorts the list in-place, so it must be mutable.
+        Suggest suggest = new Suggest(new ArrayList<>(List.of(new TermSuggestion("my-suggest", 5, SortBy.SCORE))));
+        SearchResponse uncharged = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).suggest(suggest).build();
+        SearchResponse charged = responseWithCoordinatorFetchCharge(suggest, SearchResponse.Clusters.EMPTY);
+        try {
+            assertThat(
+                TransportMultiSearchAction.estimateActualBytes(charged),
+                equalTo(TransportMultiSearchAction.estimateActualBytes(uncharged))
+            );
+        } finally {
+            uncharged.decRef();
+            charged.decRef();
+        }
     }
 
     public void testEstimateSuggest() throws Exception {
@@ -735,13 +854,21 @@ public class TransportMultiSearchActionTests extends ESTestCase {
 
     public void testBreakerReleasedOnSubSearchFailure() throws Exception {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1);
-        AtomicInteger call = new AtomicInteger();
+        Exception failure = searchPhaseExecutionExceptionWithShardFailures(5);
+        long failureBytes = TransportMultiSearchAction.estimateFailureBytes(failure);
         SearchResponse emptyResponse = SearchResponse.emptyResponseBuilder().tookInMillis(1L).build();
         try {
             long perResponseBytes = TransportMultiSearchAction.estimateActualBytes(emptyResponse);
-            runMsearchWithBreaker(breaker, 2, () -> SearchResponse.emptyResponseBuilder().tookInMillis(1L).build(), call);
+            runMsearchWithBreaker(
+                breaker,
+                2,
+                () -> SearchResponse.emptyResponseBuilder().tookInMillis(1L).build(),
+                index -> index == 0,
+                () -> failure,
+                null
+            );
             assertThat(breaker.getUsed(), equalTo(0L));
-            assertThat(breaker.totalReserved(), equalTo(perResponseBytes));
+            assertThat(breaker.totalReserved(), equalTo(perResponseBytes + failureBytes));
         } finally {
             emptyResponse.decRef();
         }
@@ -773,20 +900,34 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         assertThat(breaker.totalReserved(), equalTo(incrementalBytes));
     }
 
+    public void testBreakerSkipsHitsHeldByCoordinatorFetchCharge() throws Exception {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1);
+        int numRequests = 3;
+        runMsearchWithBreaker(breaker, numRequests, () -> {
+            SearchHit hit = new SearchHit(0, "id");
+            hit.sourceRef(new BytesArray(new byte[5120]));
+            return responseWithCoordinatorFetchCharge(hit);
+        });
+        // The fetch charge already covers the hits, so only the response overhead is reserved.
+        assertThat(breaker.totalReserved(), equalTo(TransportMultiSearchAction.BASE_RESPONSE_OVERHEAD * numRequests));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     public void testBreakerReleasesHandoffOnCircuitBreak() throws Exception {
         long handoffBytes = 1024L;
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(1); // CBE on the first reservation call
         // Simulate query-phase agg bytes already on the breaker before the response arrives.
         breaker.addWithoutBreaking(handoffBytes);
 
-        runMsearchWithBreaker(breaker, 1, () -> {
+        AtomicReference<CancellableTask> msearchTask = new AtomicReference<>();
+        expectThrows(CircuitBreakingException.class, () -> runMsearchWithBreaker(breaker, 1, () -> {
             SearchResponse r = SearchResponse.emptyResponseBuilder().tookInMillis(1L).build();
             r.setQueryPhaseAggregationBreakerBytes(handoffBytes);
             return r;
-        });
+        }, null, null, null, msearchTask::set));
 
-        // The CBE path must release the pre-reserved handoff bytes; releaseAll() is a no-op (nothing accumulated).
         assertThat(breaker.getUsed(), equalTo(0L));
+        assertTrue(msearchTask.get().isCancelled());
     }
 
     public void testBreakerReleasesHandoffOnUnexpectedException() throws Exception {
@@ -807,37 +948,101 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    public void testBreakerTripDuringExecution() throws Exception {
+    public void testBreakerTripDuringExecutionAbortsMsearch() throws Exception {
         int tripOn = 2;
         int numRequests = 3;
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(tripOn);
-        // The mock client completes searches synchronously, so all three sub-searches run sequentially
-        // via the recursive executeSearch chain (not the outer concurrent for-loop). Reservation call 1
-        // succeeds (slot 0), call 2 trips (slot 1), call 3 succeeds (slot 2).
-        boolean[] failures = new boolean[numRequests];
-        Exception[] failureExceptions = new Exception[numRequests];
+        AtomicReference<CancellableTask> msearchTask = new AtomicReference<>();
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> runMsearchWithBreaker(
+                breaker,
+                numRequests,
+                () -> SearchResponse.emptyResponseBuilder().tookInMillis(1L).build(),
+                null,
+                null,
+                null,
+                msearchTask::set
+            )
+        );
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertTrue(msearchTask.get().isCancelled());
+    }
+
+    public void testBreakerAccountsFailureItems() throws Exception {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1);
+        int numRequests = 4;
         MultiSearchResponse.Item[] items = new MultiSearchResponse.Item[numRequests];
+        AtomicLong usedWhilePending = new AtomicLong(-1);
         runMsearchWithBreaker(
             breaker,
             numRequests,
             () -> SearchResponse.emptyResponseBuilder().tookInMillis(1L).build(),
-            null,
-            (captured) -> {
-                for (int i = 0; i < captured.length; i++) {
-                    items[i] = captured[i];
-                    failures[i] = captured[i].isFailure();
-                    failureExceptions[i] = captured[i].getFailure();
-                }
+            index -> true,
+            () -> searchPhaseExecutionExceptionWithShardFailures(3),
+            captured -> {
+                System.arraycopy(captured, 0, items, 0, numRequests);
+                usedWhilePending.set(breaker.getUsed());
             }
         );
-        assertFalse(failures[0]);
-        assertThat(items[0].getResponse(), not(nullValue()));
-        assertTrue(failures[1]);
-        assertThat(items[1].getResponse(), nullValue());
-        assertThat(failureExceptions[1], instanceOf(CircuitBreakingException.class));
-        assertFalse(failures[2]);
-        assertThat(items[2].getResponse(), not(nullValue()));
+        long expectedTotal = 0;
+        for (MultiSearchResponse.Item item : items) {
+            assertTrue(item.isFailure());
+            expectedTotal += TransportMultiSearchAction.estimateFailureBytes(item.getFailure());
+        }
+        assertThat(usedWhilePending.get(), equalTo(expectedTotal));
         assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(breaker.totalReserved(), equalTo(expectedTotal));
+    }
+
+    public void testFailureItemTripAbortsMsearch() throws Exception {
+        int numRequests = 20;
+        int numFailuresThatFit = 2;
+        long originalFailureBytes = TransportMultiSearchAction.estimateFailureBytes(searchPhaseExecutionExceptionWithShardFailures(10));
+        long byteLimit = numFailuresThatFit * originalFailureBytes;
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(byteLimit);
+        AtomicReference<CancellableTask> msearchTask = new AtomicReference<>();
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> runMsearchWithBreaker(
+                breaker,
+                numRequests,
+                () -> SearchResponse.emptyResponseBuilder().tookInMillis(1L).build(),
+                index -> true,
+                () -> searchPhaseExecutionExceptionWithShardFailures(10),
+                null,
+                msearchTask::set
+            )
+        );
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertTrue(msearchTask.get().isCancelled());
+    }
+
+    public void testOversizedFailureItemAbortsMsearch() throws Exception {
+        long largeFailureBytes = TransportMultiSearchAction.estimateFailureBytes(searchPhaseExecutionExceptionWithShardFailures(50));
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(largeFailureBytes - 1);
+        AtomicReference<CancellableTask> msearchTask = new AtomicReference<>();
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> runMsearchWithBreaker(
+                breaker,
+                1,
+                () -> SearchResponse.emptyResponseBuilder().tookInMillis(1L).build(),
+                index -> true,
+                () -> searchPhaseExecutionExceptionWithShardFailures(50),
+                null,
+                msearchTask::set
+            )
+        );
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertTrue(msearchTask.get().isCancelled());
+    }
+
+    private static SearchPhaseExecutionException searchPhaseExecutionExceptionWithShardFailures(int numShardFailures) {
+        List<ShardSearchFailure> failures = IntStream.range(0, numShardFailures)
+            .mapToObj(i -> new ShardSearchFailure(new RuntimeException("simulated shard failure " + i)))
+            .toList();
+        return new SearchPhaseExecutionException("query", "all shards failed", failures);
     }
 
     private static SearchResponse responseWithHits(SearchHit... hits) {
@@ -847,55 +1052,99 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         return response;
     }
 
+    /**
+     * A completion suggestion with one option whose hit has a source of {@code sourceLength} bytes.
+     */
+    private static Suggest completionSuggestWithOptionHit(int sourceLength) {
+        SearchHit optionHit = SearchHit.unpooled(0, "id");
+        optionHit.sourceRef(new BytesArray(new byte[sourceLength]));
+        CompletionSuggestion.Entry.Option option = new CompletionSuggestion.Entry.Option(0, new Text("suggested"), 1f, Map.of());
+        option.setHit(optionHit);
+        CompletionSuggestion.Entry entry = new CompletionSuggestion.Entry(new Text("sug"), 0, 3);
+        entry.addOption(option);
+        CompletionSuggestion completionSuggestion = new CompletionSuggestion("my-completion", 5, false);
+        completionSuggestion.addTerm(entry);
+        // Suggest sorts the list in-place, so it must be mutable.
+        return new Suggest(new ArrayList<>(List.of(completionSuggestion)));
+    }
+
+    private static SearchResponse responseWithCoordinatorFetchCharge(SearchHit... hits) {
+        return responseWithCoordinatorFetchCharge(null, SearchResponse.Clusters.EMPTY, hits);
+    }
+
+    private static SearchResponse responseWithCoordinatorFetchCharge(Suggest suggest, SearchResponse.Clusters clusters, SearchHit... hits) {
+        SearchHits searchHits = new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 1f);
+        SearchResponseSections sections = new SearchResponseSections(searchHits, null, suggest, false, null, null, 1, null);
+        sections.adoptCoordinatorFetchCharge(() -> {});
+        try {
+            return new SearchResponse(sections, null, 1, 1, 0, 0, List.of(), List.of(), clusters, null, null, null);
+        } finally {
+            sections.close();
+        }
+    }
+
     private void runMsearchWithBreaker(TrackingCircuitBreaker breaker, int numRequests, Supplier<SearchResponse> responseSupplier)
         throws Exception {
-        runMsearchWithBreaker(breaker, numRequests, responseSupplier, null, null);
+        runMsearchWithBreaker(breaker, numRequests, responseSupplier, null, null, null);
     }
 
     private void runMsearchWithBreaker(
         TrackingCircuitBreaker breaker,
         int numRequests,
         Supplier<SearchResponse> responseSupplier,
-        AtomicInteger failFirstSearch
-    ) throws Exception {
-        runMsearchWithBreaker(breaker, numRequests, responseSupplier, failFirstSearch, null);
-    }
-
-    private void runMsearchWithBreaker(
-        TrackingCircuitBreaker breaker,
-        int numRequests,
-        Supplier<SearchResponse> responseSupplier,
-        AtomicInteger failFirstSearch,
+        IntPredicate failSearch,
         Consumer<MultiSearchResponse.Item[]> responseItemsConsumer
     ) throws Exception {
+        runMsearchWithBreaker(breaker, numRequests, responseSupplier, failSearch, null, responseItemsConsumer);
+    }
+
+    private void runMsearchWithBreaker(
+        TrackingCircuitBreaker breaker,
+        int numRequests,
+        Supplier<SearchResponse> responseSupplier,
+        IntPredicate failSearch,
+        Supplier<Exception> failureSupplier,
+        Consumer<MultiSearchResponse.Item[]> responseItemsConsumer
+    ) throws Exception {
+        runMsearchWithBreaker(breaker, numRequests, responseSupplier, failSearch, failureSupplier, responseItemsConsumer, null);
+    }
+
+    private void runMsearchWithBreaker(
+        TrackingCircuitBreaker breaker,
+        int numRequests,
+        Supplier<SearchResponse> responseSupplier,
+        IntPredicate failSearch,
+        Supplier<Exception> failureSupplier,
+        Consumer<MultiSearchResponse.Item[]> responseItemsConsumer,
+        Consumer<CancellableTask> onTaskRegistered
+    ) {
         Settings settings = Settings.builder().put("node.name", "msearch-breaker-test").build();
         ActionFilters actionFilters = mock(ActionFilters.class);
         when(actionFilters.filters()).thenReturn(new ActionFilter[0]);
-        ThreadPool threadPool = new ThreadPool(settings, MeterRegistry.NOOP, new DefaultBuiltInExecutorBuilders());
+        ThreadPool threadPool = new TestThreadPool(TransportMultiSearchActionTests.class.getSimpleName());
+        MockTransportService transportService = MockTransportService.createNewService(
+            Settings.EMPTY,
+            VersionInformation.CURRENT,
+            TransportVersion.current(),
+            threadPool
+        );
         try {
-            TransportService transportService = new TransportService(
-                Settings.EMPTY,
-                mock(Transport.class),
-                threadPool,
-                TransportService.NOOP_TRANSPORT_INTERCEPTOR,
-                boundAddress -> DiscoveryNodeUtils.builder(UUIDs.randomBase64UUID())
-                    .applySettings(settings)
-                    .address(boundAddress.publishAddress())
-                    .build(),
-                null,
-                Collections.emptySet()
-            );
+            transportService.getTaskManager().setTaskCancellationService(new TaskCancellationService(transportService));
+            transportService.start();
+            transportService.acceptIncomingRequests();
             ClusterService clusterService = mock(ClusterService.class);
             when(clusterService.state()).thenReturn(ClusterState.builder(new ClusterName("test")).build());
             MultiSearchRequest multiSearchRequest = new MultiSearchRequest();
             for (int i = 0; i < numRequests; i++) {
                 multiSearchRequest.add(new SearchRequest());
             }
+            AtomicInteger callIndex = new AtomicInteger();
             NodeClient client = new NodeClient(settings, threadPool, TestProjectResolvers.alwaysThrow()) {
                 @Override
                 public void search(SearchRequest request, ActionListener<SearchResponse> listener) {
-                    if (failFirstSearch != null && failFirstSearch.getAndIncrement() == 0) {
-                        listener.onFailure(new RuntimeException("simulated failure"));
+                    if (failSearch != null && failSearch.test(callIndex.getAndIncrement())) {
+                        Exception failure = failureSupplier != null ? failureSupplier.get() : new RuntimeException("simulated failure");
+                        listener.onFailure(failure);
                         return;
                     }
                     SearchResponse response = responseSupplier.get();
@@ -908,7 +1157,7 @@ public class TransportMultiSearchActionTests extends ESTestCase {
 
                 @Override
                 public String getLocalNodeId() {
-                    return "local";
+                    return transportService.getLocalNode().getId();
                 }
             };
             TransportMultiSearchAction action = new TransportMultiSearchAction(
@@ -921,17 +1170,27 @@ public class TransportMultiSearchActionTests extends ESTestCase {
                 DefaultProjectResolver.INSTANCE,
                 breaker
             );
+            CancellableTask task = (CancellableTask) transportService.getTaskManager()
+                .register("transport", TransportMultiSearchAction.TYPE.name(), multiSearchRequest);
+            if (onTaskRegistered != null) {
+                onTaskRegistered.accept(task);
+            }
             PlainActionFuture<MultiSearchResponse> future = new PlainActionFuture<>();
-            action.execute(
-                multiSearchRequest.createTask(0, "type", "action", null, Map.of()),
-                multiSearchRequest,
-                responseItemsConsumer == null ? future : future.delegateFailureAndWrap((l, response) -> {
-                    responseItemsConsumer.accept(response.getResponses());
-                    l.onResponse(response);
-                })
-            );
-            future.get();
+            try {
+                action.execute(
+                    task,
+                    multiSearchRequest,
+                    responseItemsConsumer == null ? future : future.delegateFailureAndWrap((l, response) -> {
+                        responseItemsConsumer.accept(response.getResponses());
+                        l.onResponse(response);
+                    })
+                );
+                future.actionGet();
+            } finally {
+                transportService.getTaskManager().unregister(task);
+            }
         } finally {
+            transportService.close();
             assertTrue(ESTestCase.terminate(threadPool));
         }
     }
@@ -941,16 +1200,26 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         private final AtomicLong totalReserved = new AtomicLong();
         private final AtomicInteger reservationCalls = new AtomicInteger();
         private final int tripOnCall;
+        private final long byteLimit;
 
         private final RuntimeException reservationRuntimeException;
 
         TrackingCircuitBreaker(int tripOnCall) {
-            this(tripOnCall, null);
+            this(tripOnCall, null, -1L);
         }
 
         TrackingCircuitBreaker(int tripOnCall, RuntimeException reservationRuntimeException) {
+            this(tripOnCall, reservationRuntimeException, -1L);
+        }
+
+        TrackingCircuitBreaker(long byteLimit) {
+            this(-1, null, byteLimit);
+        }
+
+        private TrackingCircuitBreaker(int tripOnCall, RuntimeException reservationRuntimeException, long byteLimit) {
             this.tripOnCall = tripOnCall;
             this.reservationRuntimeException = reservationRuntimeException;
+            this.byteLimit = byteLimit;
         }
 
         @Override
@@ -962,6 +1231,9 @@ public class TransportMultiSearchActionTests extends ESTestCase {
                 throw reservationRuntimeException;
             }
             if (tripOnCall >= 0 && reservationCalls.incrementAndGet() == tripOnCall) {
+                throw new CircuitBreakingException("tripped", getDurability());
+            }
+            if (byteLimit >= 0 && used.get() + bytes > byteLimit) {
                 throw new CircuitBreakingException("tripped", getDurability());
             }
             used.addAndGet(bytes);

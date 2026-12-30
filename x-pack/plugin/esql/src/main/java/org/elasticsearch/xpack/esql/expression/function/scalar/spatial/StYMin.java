@@ -19,6 +19,7 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.geometry.utils.SpatialEnvelopeVisitor.CartesianPointVisitor;
 import org.elasticsearch.geometry.utils.SpatialEnvelopeVisitor.GeoPointVisitor;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -48,7 +49,7 @@ import static org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes.GEO;
  * The function `st_ymin` is defined in the <a href="https://www.ogc.org/standard/sfs/">OGC Simple Feature Access</a> standard.
  * Alternatively, it is well described in PostGIS documentation at <a href="https://postgis.net/docs/ST_YMIN.html">PostGIS:ST_YMIN</a>.
  */
-public class StYMin extends SpatialUnaryDocValuesFunction {
+public class StYMin extends SpatialUnaryDocValuesFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "StYMin", StYMin::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(StYMin.class).unary(StYMin::new).name("st_ymin");
 
@@ -99,15 +100,13 @@ public class StYMin extends SpatialUnaryDocValuesFunction {
             ? new SpatialEnvelopeResults.Factory<DoubleBlock.Builder>(GEO, () -> new GeoPointVisitor(WRAP))
             : new SpatialEnvelopeResults.Factory<DoubleBlock.Builder>(CARTESIAN, CartesianPointVisitor::new);
         var spatial = toEvaluator.apply(spatialField());
-        if (spatialDocValues) {
-            if (isSpatialPoint(spatialField().dataType())) {
-                // Both use linear optimization with different decode functions
-                return isSpatialGeo(spatialField().dataType())
-                    ? new StYMinFromGeoDocValuesEvaluator.Factory(source(), spatial, resultsBuilder::get)
-                    : new StYMinFromCartesianDocValuesEvaluator.Factory(source(), spatial, resultsBuilder::get);
-            }
-            throw new IllegalArgumentException("Cannot use doc values for type " + spatialField().dataType());
+        if (spatialDocValues && isSpatialPoint(spatialField().dataType())) {
+            // Both use linear optimization with different decode functions
+            return isSpatialGeo(spatialField().dataType())
+                ? new StYMinFromGeoDocValuesEvaluator.Factory(source(), spatial, resultsBuilder::get)
+                : new StYMinFromCartesianDocValuesEvaluator.Factory(source(), spatial, resultsBuilder::get);
         }
+        // spatialDocValues for shapes is provided as WKB
         return new StYMinFromWKBEvaluator.Factory(source(), spatial, resultsBuilder::get);
     }
 

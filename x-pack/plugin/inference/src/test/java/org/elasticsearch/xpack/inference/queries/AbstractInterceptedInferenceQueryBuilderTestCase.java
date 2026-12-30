@@ -15,16 +15,17 @@ import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.RemoteClusterClient;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.InferenceFieldMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.CheckedSupplier;
-import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -37,14 +38,15 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryRewriteContextTestUtils;
 import org.elasticsearch.index.query.Rewriteable;
+import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceResults;
-import org.elasticsearch.inference.MinimalServiceSettings;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.plugins.internal.rewriter.QueryRewriteInterceptor;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -52,11 +54,15 @@ import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.core.ml.inference.MlInferenceNamedXContentProvider;
+import org.elasticsearch.xpack.core.ml.inference.results.ErrorInferenceResults;
 import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
+import org.elasticsearch.xpack.inference.InferenceException;
 import org.elasticsearch.xpack.inference.InferencePlugin;
+import org.elasticsearch.xpack.inference.Utils;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper;
 import org.elasticsearch.xpack.inference.registry.ModelRegistry;
 import org.junit.AfterClass;
@@ -69,6 +75,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -85,11 +92,11 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
 public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends AbstractQueryBuilder<T>> extends MapperServiceTestCase {
-    private static TestThreadPool threadPool;
+    protected static TestThreadPool threadPool;
     private static ModelRegistry modelRegistry;
 
     protected static final String SPARSE_INFERENCE_ID = "sparse-inference-id";
-    protected static final MinimalServiceSettings SPARSE_INFERENCE_ID_SETTINGS = new MinimalServiceSettings(
+    protected static final EndpointClusterState SPARSE_INFERENCE_ID_SETTINGS = new EndpointClusterState(
         null,
         TaskType.SPARSE_EMBEDDING,
         null,
@@ -98,7 +105,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
     );
 
     protected static final String DENSE_INFERENCE_ID = "dense-inference-id";
-    protected static final MinimalServiceSettings DENSE_INFERENCE_ID_SETTINGS = new MinimalServiceSettings(
+    protected static final EndpointClusterState DENSE_INFERENCE_ID_SETTINGS = new EndpointClusterState(
         null,
         TaskType.TEXT_EMBEDDING,
         256,
@@ -107,7 +114,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
     );
 
     protected static final String EMBEDDING_INFERENCE_ID = "embedding-inference-id";
-    protected static final MinimalServiceSettings EMBEDDING_INFERENCE_ID_SETTINGS = new MinimalServiceSettings(
+    protected static final EndpointClusterState EMBEDDING_INFERENCE_ID_SETTINGS = new EndpointClusterState(
         null,
         TaskType.EMBEDDING,
         256,
@@ -115,7 +122,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
         DenseVectorFieldMapper.ElementType.FLOAT
     );
 
-    private static final Map<String, MinimalServiceSettings> INFERENCE_ENDPOINT_MAP = Map.of(
+    private static final Map<String, EndpointClusterState> INFERENCE_ENDPOINT_MAP = Map.of(
         SPARSE_INFERENCE_ID,
         SPARSE_INFERENCE_ID_SETTINGS,
         DENSE_INFERENCE_ID,
@@ -206,7 +213,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
 
     protected void ccsSerializationWithMinimizeRoundTripsFalseTestCase(TaskType taskType, String queryName) throws Exception {
         final String inferenceId;
-        final MinimalServiceSettings serviceSettings;
+        final EndpointClusterState serviceSettings;
         switch (taskType) {
             case SPARSE_EMBEDDING:
                 inferenceId = SPARSE_INFERENCE_ID;
@@ -266,19 +273,34 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
             false,
             Map.of(preCcsRemoteClusterAlias, preCcsRemoteClusterConfig)
         );
+        String unsupportedRemote = "One or more remote clusters do not support "
+            + queryName
+            + " against a [semantic_text] field in cross-cluster search. Please update all clusters to at least "
+            + GET_INFERENCE_FIELDS_ACTION_AS_INDICES_ACTION_TV.toReleaseVersion()
+            + ".";
+
         assertRewriteAndSerializeOnInferenceField(
             inferenceFieldQuery,
             preCcsRemoteClusterContext,
-            new IllegalArgumentException(
-                "One or more remote clusters do not support "
-                    + queryName
-                    + " query cross-cluster search when"
-                    + " [ccs_minimize_roundtrips] is false. Please update all clusters to at least "
-                    + GET_INFERENCE_FIELDS_ACTION_AS_INDICES_ACTION_TV.toReleaseVersion()
-            ),
+            // A search request can turn the setting back on, so it is offered the alternative.
+            new IllegalArgumentException(unsupportedRemote + " Alternatively, set [ccs_minimize_roundtrips] to true."),
             null
         );
         assertRewriteAndSerializeOnNonInferenceField(nonInferenceFieldQuery, preCcsRemoteClusterContext);
+
+        // A caller that leaves the setting unset - ES|QL - has no such alternative and is not offered one.
+        QueryRewriteContext esqlStyleContext = createQueryRewriteContext(
+            localIndexInferenceFields,
+            TransportVersion.current(),
+            null,
+            Map.of(preCcsRemoteClusterAlias, preCcsRemoteClusterConfig)
+        );
+        assertRewriteAndSerializeOnInferenceField(
+            inferenceFieldQuery,
+            esqlStyleContext,
+            new IllegalArgumentException(unsupportedRemote),
+            null
+        );
     }
 
     public void testCcsBwCSerialization() throws Exception {
@@ -386,7 +408,15 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
         return entries;
     }
 
-    protected abstract T createQueryBuilder(String field);
+    protected T createQueryBuilder(String field) {
+        return createQueryBuilder(field, true);
+    }
+
+    /**
+     * Creates a query for the given field. When {@code explicitInferenceId} is {@code false}, the query must not specify an inference
+     * ID, so that its input is forwarded to the field's inference endpoint. Query types that have no inference ID ignore the flag.
+     */
+    protected abstract T createQueryBuilder(String field, boolean explicitInferenceId);
 
     protected abstract InterceptedInferenceQueryBuilder<T> createInterceptedQueryBuilder(
         T originalQuery,
@@ -440,6 +470,68 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
         assertRewriteAndSerializeOnNonInferenceField(originalText, queryRewriteContext);
     }
 
+    public void testCoordinatorNodeRewrite_RemoteInferenceError() throws Exception {
+        final String inferenceId = randomAlphaOfLength(8);
+        final String field = randomAlphaOfLength(8);
+        final String remoteClusterAlias = randomAlphaOfLength(8);
+
+        // The generator below fails every request, so the settings of the endpoint don't matter
+        Map<String, EndpointClusterState> remoteEndpoints = Map.of(inferenceId, EMBEDDING_INFERENCE_ID_SETTINGS);
+        var remoteConfig = new MockInferenceRemoteClusterClient.RemoteClusterConfig(
+            remoteEndpoints,
+            List.of(new MockInferenceRemoteClusterClient.RemoteIndexConfig(randomAlphaOfLength(8), Map.of(field, inferenceId))),
+            TransportVersion.current()
+        );
+
+        // Without an explicit inference ID, the query input is forwarded to the field's inference endpoint, on the remote cluster
+        T query = createQueryBuilder(field, false);
+
+        CheckedBiConsumer<Exception, RestStatus, Exception> assertRemoteError = (cause, expectedStatus) -> {
+            MockInferenceGenerator remoteGenerator = new MockInferenceGenerator(remoteEndpoints) {
+                @Override
+                public InferenceResults generate(String requestedInferenceId, String input) {
+                    assertThat(requestedInferenceId, equalTo(inferenceId));
+                    return new ErrorInferenceResults(cause);
+                }
+            };
+            var remoteClient = new MockInferenceRemoteClusterClient(remoteConfig, remoteGenerator);
+            var remoteClusterConfigs = Map.of(remoteClusterAlias, remoteConfig);
+
+            // MockInferenceClient creates its own remote cluster clients from the configs, so swap in the one with the failing generator
+            var client = new MockInferenceClient(threadPool, Map.of(), remoteClusterConfigs) {
+                @Override
+                public RemoteClusterClient getRemoteClusterClient(
+                    String clusterAlias,
+                    Executor responseExecutor,
+                    RemoteClusterService.DisconnectedStrategy disconnectedStrategy
+                ) {
+                    return remoteClient;
+                }
+            };
+
+            // Remote inference is only requested when the coordinator node does not minimize round trips
+            QueryRewriteContext queryRewriteContext = createQueryRewriteContext(
+                Map.of(),
+                TransportVersion.current(),
+                false,
+                remoteClusterConfigs,
+                client
+            );
+
+            InferenceException e = assertThrows(InferenceException.class, () -> rewriteAndFetch(query, queryRewriteContext));
+
+            // The message names the remote cluster that the inference ID was resolved on
+            assertThat(e.getMessage(), equalTo("Inference ID [" + remoteClusterAlias + ":" + inferenceId + "] query inference error"));
+            assertThat(e.getCause(), instanceOf(cause.getClass()));
+            assertThat(e.getCause().getMessage(), equalTo(cause.getMessage()));
+            assertThat(e.status(), equalTo(expectedStatus));
+        };
+
+        // The status of the failure is taken from the remote error
+        assertRemoteError.accept(new IllegalArgumentException(randomAlphaOfLength(10)), RestStatus.BAD_REQUEST);
+        assertRemoteError.accept(new IllegalStateException(randomAlphaOfLength(10)), RestStatus.INTERNAL_SERVER_ERROR);
+    }
+
     protected QueryRewriteContext createQueryRewriteContext(
         List<TestIndex> testIndices,
         Map<String, String> remoteIndexNames,
@@ -482,6 +574,22 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
         TransportVersion minTransportVersion,
         Boolean ccsMinimizeRoundTrips,
         Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs
+    ) {
+        return createQueryRewriteContext(
+            localIndexInferenceFields,
+            minTransportVersion,
+            ccsMinimizeRoundTrips,
+            remoteClusterConfigs,
+            new MockInferenceClient(threadPool, INFERENCE_ENDPOINT_MAP, remoteClusterConfigs)
+        );
+    }
+
+    protected QueryRewriteContext createQueryRewriteContext(
+        Map<String, Map<String, String>> localIndexInferenceFields,
+        TransportVersion minTransportVersion,
+        Boolean ccsMinimizeRoundTrips,
+        Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs,
+        MockInferenceClient inferenceClient
     ) {
         Map<Index, IndexMetadata> indexMetadata = new HashMap<>();
         for (var indexEntry : localIndexInferenceFields.entrySet()) {
@@ -530,7 +638,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
 
         return new QueryRewriteContext(
             null,
-            new MockInferenceClient(threadPool, INFERENCE_ENDPOINT_MAP, remoteClusterConfigs),
+            inferenceClient,
             null,
             minTransportVersion,
             RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
@@ -573,7 +681,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
             for (var entry : semanticFields.entrySet()) {
                 String fieldName = entry.getKey();
                 String inferenceId = entry.getValue();
-                MinimalServiceSettings modelSettings = INFERENCE_ENDPOINT_MAP.get(inferenceId);
+                EndpointClusterState modelSettings = INFERENCE_ENDPOINT_MAP.get(inferenceId);
                 if (modelSettings == null) {
                     throw new IllegalArgumentException("No model settings for inference ID [" + inferenceId + "]");
                 }
@@ -746,7 +854,9 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
 
     private static ModelRegistry createModelRegistry(ThreadPool threadPool) {
         ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
-        ModelRegistry modelRegistry = spy(new ModelRegistry(clusterService, new NoOpClient(threadPool), new FeatureService(List.of())));
+        ModelRegistry modelRegistry = spy(
+            new ModelRegistry(clusterService, new NoOpClient(threadPool), Utils.noopInferenceIndexMappingManager())
+        );
         modelRegistry.clusterChanged(new ClusterChangedEvent("init", clusterService.state(), clusterService.state()) {
             @Override
             public boolean localNodeMaster() {
@@ -756,12 +866,12 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
 
         doAnswer(i -> {
             String inferenceId = i.getArgument(0);
-            MinimalServiceSettings settings = INFERENCE_ENDPOINT_MAP.get(inferenceId);
+            EndpointClusterState settings = INFERENCE_ENDPOINT_MAP.get(inferenceId);
             if (settings == null) {
                 throw new ResourceNotFoundException(inferenceId + " does not exist");
             }
             return settings;
-        }).when(modelRegistry).getMinimalServiceSettings(anyString());
+        }).when(modelRegistry).getEndpointClusterState(anyString());
 
         return modelRegistry;
     }

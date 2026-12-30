@@ -12,6 +12,8 @@ import org.elasticsearch.compute.data.UninitializedArrays;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.PrimitiveIterator;
 
 /**
  * Represents a set of selected row ranges within a row group as sorted, non-overlapping
@@ -304,6 +306,57 @@ final class RowRanges {
         long runEnd = Math.min(ends[rangeIdx], windowEnd);
         int length = (int) (runEnd - first);
         return new Run(skipBefore, length);
+    }
+
+    /**
+     * The first {@code count} selected rows at or after {@code from}, as offsets from it.
+     *
+     * @throws IllegalStateException if fewer rows are selected there
+     */
+    int[] positionsFrom(long from, int count) {
+        int[] positions = UninitializedArrays.newIntArray(count);
+        int found = 0;
+        int idx = Arrays.binarySearch(ends, from);
+        // The first range ending after from.
+        for (int r = idx >= 0 ? idx + 1 : -idx - 1; r < starts.length && found < count; r++) {
+            for (long row = Math.max(from, starts[r]); row < ends[r] && found < count; row++) {
+                positions[found++] = (int) (row - from);
+            }
+        }
+        if (found < count) {
+            throw new IllegalStateException("only [" + found + "] of [" + count + "] rows selected from row [" + from + "] in " + this);
+        }
+        return positions;
+    }
+
+    /**
+     * Returns a fresh iterator over every selected row index in ascending order.
+     */
+    PrimitiveIterator.OfLong rowIndexes() {
+        return new PrimitiveIterator.OfLong() {
+            private int rangeIndex;
+            private long next = starts.length == 0 ? 0 : starts[0];
+
+            @Override
+            public boolean hasNext() {
+                return rangeIndex < starts.length;
+            }
+
+            @Override
+            public long nextLong() {
+                if (hasNext() == false) {
+                    throw new NoSuchElementException();
+                }
+                long result = next++;
+                if (next == ends[rangeIndex]) {
+                    rangeIndex++;
+                    if (rangeIndex < starts.length) {
+                        next = starts[rangeIndex];
+                    }
+                }
+                return result;
+            }
+        };
     }
 
     record Run(int skipBefore, int length) {}

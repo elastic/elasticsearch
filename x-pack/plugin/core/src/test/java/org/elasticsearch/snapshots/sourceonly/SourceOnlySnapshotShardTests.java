@@ -30,8 +30,6 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
-import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
@@ -75,6 +73,7 @@ import org.elasticsearch.repositories.FinalizeSnapshotContext.UpdatedShardGenera
 import org.elasticsearch.repositories.IndexId;
 import org.elasticsearch.repositories.LocalPrimarySnapshotShardContext;
 import org.elasticsearch.repositories.Repository;
+import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.ShardSnapshotResult;
@@ -95,6 +94,7 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
@@ -120,7 +120,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
             .primaryTerm(0, primaryTerm)
             .putMapping("{\"_source\":{\"enabled\": false}}")
             .build();
-        IndexShard shard = newShard(shardRouting, metadata, null, new InternalEngineFactory());
+        IndexShard shard = newShard(shardRouting, null, metadata, null, new InternalEngineFactory());
         recoverShardFromStore(shard);
 
         for (int i = 0; i < 1; i++) {
@@ -179,7 +179,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
             .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), "synthetic")
             .build();
         IndexMetadata metadata = IndexMetadata.builder(shardRouting.getIndexName()).settings(settings).primaryTerm(0, primaryTerm).build();
-        IndexShard shard = newShard(shardRouting, metadata, null, new InternalEngineFactory());
+        IndexShard shard = newShard(shardRouting, null, metadata, null, new InternalEngineFactory());
         recoverShardFromStore(shard);
         SnapshotId snapshotId = new SnapshotId("test", "test");
         IndexId indexId = new IndexId(shard.shardId().getIndexName(), shard.shardId().getIndex().getUUID());
@@ -237,7 +237,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
                 .settings(settings)
                 .primaryTerm(0, primaryTerm)
                 .build();
-            IndexShard shard = newShard(shardRouting, metadata, null, new InternalEngineFactory());
+            IndexShard shard = newShard(shardRouting, null, metadata, null, new InternalEngineFactory());
             recoverShardFromStore(shard);
             SnapshotId snapshotId = new SnapshotId("test", "test");
             IndexId indexId = new IndexId(shard.shardId().getIndexName(), shard.shardId().getIndex().getUUID());
@@ -450,6 +450,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
                 );
                 future.actionGet();
                 final CountDownLatch finishedLatch = new CountDownLatch(2);
+                final var publishedData = new AtomicReference<RepositoryData>();
                 final ShardGenerations shardGenerations = ShardGenerations.builder()
                     .put(indexId, 0, indexShardSnapshotStatus.generation())
                     .build();
@@ -476,11 +477,14 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
                             Collections.emptyMap()
                         ),
                         IndexVersion.current(),
+                        publishedData::set,
                         ActionTestUtils.assertNoFailureListener(ignored -> finishedLatch.countDown()),
                         finishedLatch::countDown
                     )
                 );
                 safeAwait(finishedLatch);
+                assertNotNull(publishedData.get());
+                assertTrue(publishedData.get().getSnapshotIds().contains(snapshotId));
             });
             IndexShardSnapshotStatus.Copy copy = indexShardSnapshotStatus.asCopy();
             assertEquals(copy.getTotalFileCount(), copy.getIncrementalFileCount());
@@ -508,18 +512,18 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
         );
         IndexShard restoredShard = newShard(
             shardRouting,
+            null,
             metadata,
             null,
             SourceOnlySnapshotRepository.getEngineFactory(),
             NOOP_GCP_SYNCER,
             RetentionLeaseSyncer.EMPTY
         );
-        DiscoveryNode discoveryNode = DiscoveryNodeUtils.create("node_g");
-        restoredShard.markAsRecovering("test from snap", new RecoveryState(restoredShard.routingEntry(), discoveryNode, null));
+        restoredShard.markAsRecovering("test from snap");
         runAsSnapshot(shard.getThreadPool(), () -> {
-            final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            final PlainActionFuture<Void> future = new PlainActionFuture<>();
             restoredShard.restoreFromRepository(repository, future);
-            assertTrue(future.actionGet());
+            future.actionGet(); // Fail test on throw
         });
         assertEquals(restoredShard.recoveryState().getStage(), RecoveryState.Stage.DONE);
         assertEquals(restoredShard.recoveryState().getTranslog().recoveredOperations(), 0);
@@ -534,7 +538,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
         SeqNoStats seqNoStats = restoredShard.seqNoStats();
         assertEquals(seqNoStats.getMaxSeqNo(), seqNoStats.getLocalCheckpoint());
         final IndexShard targetShard;
-        try (Engine.Searcher searcher = restoredShard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = restoredShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertEquals(searcher.getIndexReader().maxDoc(), seqNoStats.getLocalCheckpoint());
             TopDocs search = searcher.search(Queries.ALL_DOCS_INSTANCE, Integer.MAX_VALUE);
             assertEquals(searcher.getIndexReader().numDocs(), search.totalHits.value());
@@ -596,7 +600,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
             .settings(settings)
             .primaryTerm(0, primaryTerm);
         metadata.putMapping(mapping);
-        IndexShard targetShard = newShard(targetShardRouting, metadata.build(), null, new InternalEngineFactory());
+        IndexShard targetShard = newShard(targetShardRouting, null, metadata.build(), null, new InternalEngineFactory());
         boolean success = false;
         try {
             recoverShardFromStore(targetShard);

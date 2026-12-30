@@ -23,7 +23,6 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -94,17 +93,16 @@ public class TransportReshardSplitAction extends TransportAction<TransportReshar
     }
 
     @Override
-    protected void doExecute(Task task, SplitRequest request, ActionListener<ActionResponse> listener) {
-        SplitTargetService.Split split = request.split;
+    protected void doExecute(Task task, SplitRequest splitRequest, ActionListener<ActionResponse> listener) {
         Request childRequest = new Request(
-            split.shardId(),
-            split.sourceNode(),
-            split.targetNode(),
-            split.sourcePrimaryTerm(),
-            split.targetPrimaryTerm()
+            splitRequest.shardId,
+            splitRequest.sourceNode,
+            splitRequest.targetNode,
+            splitRequest.sourcePrimaryTerm,
+            splitRequest.targetPrimaryTerm
         );
         transportService.sendChildRequest(
-            split.sourceNode(),
+            splitRequest.sourceNode,
             START_SPLIT_ACTION_NAME,
             childRequest,
             task,
@@ -120,7 +118,7 @@ public class TransportReshardSplitAction extends TransportAction<TransportReshar
     private void handleStartSplitOnSource(Task task, Request request, ActionListener<ActionResponse.Empty> listener) {
         assert task instanceof CancellableTask : "not cancellable";
 
-        SubscribableListener.<Releasable>newForked(
+        SubscribableListener.<SplitSourceService.HandoffPreparation>newForked(
             l -> splitSourceService.setupTargetShard(
                 (CancellableTask) task,
                 request.shardId,
@@ -128,7 +126,7 @@ public class TransportReshardSplitAction extends TransportAction<TransportReshar
                 request.targetPrimaryTerm,
                 l
             )
-        ).<ActionResponse>andThen((l, releasable) -> {
+        ).<ActionResponse>andThen((l, handoffPreparation) -> {
             /*
              Install a cluster state observer to observe handoff or source/target shard primary term change and
              complete the listener accordingly. The retryable action below, retries requests for HANDOFF until this
@@ -146,10 +144,12 @@ public class TransportReshardSplitAction extends TransportAction<TransportReshar
             AtomicBoolean shouldRetry = new AtomicBoolean(true);  // should retry until cluster state converges
             splitSourceService.waitForHandoffSuccessOrFailure(
                 request.shardId,
+                handoffPreparation.sourceShardId(),
                 request.targetPrimaryTerm,
                 request.sourcePrimaryTerm,
+                handoffPreparation.historyUuid(),
                 shouldRetry,
-                releasable,
+                handoffPreparation.permits(),
                 l
             );
 
@@ -206,11 +206,24 @@ public class TransportReshardSplitAction extends TransportAction<TransportReshar
     }
 
     public static class SplitRequest extends ActionRequest {
+        private final ShardId shardId;
+        private final DiscoveryNode sourceNode;
+        private final DiscoveryNode targetNode;
+        private final long sourcePrimaryTerm;
+        private final long targetPrimaryTerm;
 
-        private final SplitTargetService.Split split;
-
-        public SplitRequest(SplitTargetService.Split split) {
-            this.split = split;
+        public SplitRequest(
+            ShardId shardId,
+            DiscoveryNode sourceNode,
+            DiscoveryNode targetNode,
+            long sourcePrimaryTerm,
+            long targetPrimaryTerm
+        ) {
+            this.shardId = shardId;
+            this.sourceNode = sourceNode;
+            this.targetNode = targetNode;
+            this.sourcePrimaryTerm = sourcePrimaryTerm;
+            this.targetPrimaryTerm = targetPrimaryTerm;
         }
 
         @Override

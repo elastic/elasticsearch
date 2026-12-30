@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
@@ -61,7 +63,7 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
     }
 
     public void testBuildSuccessResponseBodyShape() throws Exception {
-        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(List.of("prometheus", "node_exporter"), 0)
+        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(List.of("prometheus", "node_exporter"), 0, List.of())
             .content()
             .utf8ToString();
         assertThat(body, containsString("\"status\":\"success\""));
@@ -70,21 +72,21 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
     }
 
     public void testBuildSuccessResponseEmptyData() throws Exception {
-        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(List.of(), 0).content().utf8ToString();
+        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(List.of(), 0, List.of()).content().utf8ToString();
         assertThat(body, containsString("\"status\":\"success\""));
         assertThat(body, containsString("\"data\":[]"));
     }
 
     public void testNoTruncationWarningWhenRowsBelowLimitPlusOne() throws Exception {
         // 2 rows, limit=5 → limit+1=6, no truncation
-        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(List.of("a", "b"), 5).content().utf8ToString();
+        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(List.of("a", "b"), 5, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
     }
 
     public void testTruncationWarningWhenRowsEqualLimitPlusOne() throws Exception {
         // 6 rows returned (limit+1 sentinel), limit=5 → truncated
         List<String> values = List.of("a", "b", "c", "d", "e", "f");
-        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(values, 5).content().utf8ToString();
+        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(values, 5, List.of()).content().utf8ToString();
         assertThat(body, containsString("warnings"));
         assertThat(body, containsString("results truncated due to limit"));
         // last value should be dropped
@@ -94,7 +96,7 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
 
     public void testTruncationOutputContainsExactlyLimitValues() throws Exception {
         List<String> values = List.of("a", "b", "c", "d", "e", "f"); // 6 = limit+1
-        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(values, 5).content().utf8ToString();
+        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(values, 5, List.of()).content().utf8ToString();
         // "a" through "e" should be present, "f" absent
         assertThat(body, containsString("\"a\""));
         assertThat(body, containsString("\"e\""));
@@ -103,7 +105,7 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
 
     public void testNoTruncationWhenLimitIsZero() throws Exception {
         List<String> values = List.of("a", "b", "c");
-        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(values, 0).content().utf8ToString();
+        String body = PrometheusLabelValuesResponseListener.buildSuccessResponse(values, 0, List.of()).content().utf8ToString();
         assertThat(body, not(containsString("warnings")));
         assertThat(body, containsString("\"c\""));
     }
@@ -111,7 +113,11 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
     public void testOnFailureBadRequest() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(channel, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(
+            channel,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("bad selector syntax", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);
@@ -123,7 +129,11 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
     public void testOnFailureInternalError() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(channel, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(
+            channel,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         listener.onFailure(new RuntimeException("something went wrong"));
 
@@ -134,7 +144,11 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
     public void testOnFailureResponseBodyContainsBadDataErrorType() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(channel, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(
+            channel,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         ElasticsearchStatusException ex = new ElasticsearchStatusException("invalid parameter", RestStatus.BAD_REQUEST);
         listener.onFailure(ex);
@@ -148,7 +162,11 @@ public class PrometheusLabelValuesResponseListenerTests extends ESTestCase {
     public void testOnFailureTimeoutReturnsExecutionErrorType() {
         FakeRestRequest fakeRequest = new FakeRestRequest();
         FakeRestChannel channel = new FakeRestChannel(fakeRequest, true);
-        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(channel, 0);
+        ActionListener<EsqlQueryResponse> listener = PrometheusLabelValuesResponseListener.create(
+            channel,
+            0,
+            new ThreadContext(Settings.EMPTY)
+        );
 
         // Generic RuntimeException does not trigger timeout — errorType is "execution"
         listener.onFailure(new RuntimeException("query failed"));

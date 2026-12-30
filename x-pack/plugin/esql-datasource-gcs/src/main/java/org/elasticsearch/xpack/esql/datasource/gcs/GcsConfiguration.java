@@ -29,7 +29,7 @@ import static org.elasticsearch.xpack.esql.datasources.spi.DataSourceConfigDefin
  *       (and optionally {@code service_account_impersonation_url}, and {@code jwt_audience})</li>
  *   <li>{@code auth=anonymous} — anonymous access to public buckets</li>
  *   <li>{@code auth=managed_identity} — the node's own GCE/GKE metadata-server credentials,
- *       gated by the {@code esql.datasource.managed_identity.enabled} cluster setting</li>
+ *       gated by the {@code esql.external.managed_identity.enabled} cluster setting</li>
  * </ul>
  * Apart from {@code auth=managed_identity}, a data source must carry its own credentials, since the node may run
  * in a different cloud than the bucket it targets. {@code auth=managed_identity} is the deliberate exception: it
@@ -79,12 +79,24 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         }
     }
 
+    /** Names of credential (secret) settings accepted on a data source PUT, derived from the field definitions. */
+    public static Set<String> secretFieldNames() {
+        return secretFieldNamesFrom(FIELDS);
+    }
+
+    /** Names of every storage configuration setting consumed by {@link #fromQueryConfig(Map)}. */
+    public static Set<String> queryFieldNames() {
+        return FIELDS.keySet();
+    }
+
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static GcsConfiguration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new GcsConfiguration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static GcsConfiguration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new GcsConfiguration(raw, preexistingSecretKeys);
+        return new GcsConfiguration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -194,13 +206,15 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         return hasStoredSecret(CREDENTIALS.name()) || hasStoredSecret(ACCESS_TOKEN.name());
     }
 
+    static final String UNRESOLVED_AUTH_MESSAGE = "GCS data source requires credentials: set credentials (a service-account JSON key) "
+        + "or access_token for short-lived OAuth credentials; "
+        + "set auth=anonymous for public buckets; "
+        + "set auth=managed_identity to use the node's metadata-server credentials "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with sts_audience";
+
     @Override
     public String unresolvedAuthMessage() {
-        return "GCS data source requires credentials: set credentials (a service-account JSON key) "
-            + "or access_token for short-lived OAuth credentials; "
-            + "set auth=anonymous for public buckets; "
-            + "set auth=managed_identity to use the node's metadata-server credentials "
-            + "(requires the esql.datasource.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with sts_audience";
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 }

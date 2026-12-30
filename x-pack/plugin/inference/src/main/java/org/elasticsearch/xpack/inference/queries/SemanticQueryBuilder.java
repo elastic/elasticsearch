@@ -219,6 +219,14 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
         this.ccsRequest = ccsRequest;
     }
 
+    /**
+     * Returns inference results keyed by cluster and inference endpoint.
+     * The returned map is an unmodifiable view.
+     */
+    public Map<FullyQualifiedInferenceId, InferenceResults> getInferenceResults() {
+        return inferenceResultsMap == null ? Map.of() : Collections.unmodifiableMap(inferenceResultsMap);
+    }
+
     @Override
     public String getWriteableName() {
         return NAME;

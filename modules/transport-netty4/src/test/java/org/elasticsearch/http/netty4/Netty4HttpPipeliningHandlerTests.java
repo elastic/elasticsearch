@@ -13,6 +13,7 @@ import io.netty.buffer.ByteBufHolder;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -56,6 +57,7 @@ import org.elasticsearch.transport.netty4.SharedGroupFactory;
 import org.elasticsearch.transport.netty4.TLSConfig;
 import org.junit.After;
 
+import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -67,6 +69,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -92,12 +95,11 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
     private final ThreadPool threadPool = new TestThreadPool("pipelining test");
 
     @After
-    public void tearDown() throws Exception {
+    public void cleanup() throws Exception {
         waitingRequests.keySet().forEach(this::finishRequest);
         terminateExecutorService(handlerService);
         terminateExecutorService(eventLoopService);
         threadPool.shutdownNow();
-        super.tearDown();
     }
 
     private void terminateExecutorService(ExecutorService executorService) throws InterruptedException {
@@ -325,6 +327,220 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         assertChunkedMessageAtIndex(messagesSeen, 0, chunks, chunk);
     }
 
+    /**
+     * The writability callback runs inside the flush that has just written a chunk, so the next chunk must not be rendered there: it would
+     * let one response render chunk after chunk without returning to the event loop.
+     */
+    public void testChunkedWriteResumesOutsideTheWritabilityCallback() {
+        final List<Object> messagesSeen = new ArrayList<>();
+        final AtomicInteger rendered = new AtomicInteger();
+        final List<Integer> renderedWhenWritable = new ArrayList<>();
+        // After the pipelining handler in the pipeline, so it sees the event once that handler has dealt with it.
+        final var writabilityRecorder = new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+                if (ctx.channel().isWritable()) {
+                    renderedWhenWritable.add(rendered.get());
+                }
+                super.channelWritabilityChanged(ctx);
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(
+            capturingHandler(messagesSeen),
+            getTestHttpHandler(),
+            writabilityRecorder
+        );
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        // Above the high watermark, so the channel is not writable after each chunk.
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        final int chunks = randomIntBetween(2, 10);
+        final ChunkedRestResponseBodyPart counting = countingBody(getRepeatedChunkResponseBody(chunks, chunk), rendered, Integer.MAX_VALUE);
+        final ChannelPromise promise = embeddedChannel.newPromise();
+        embeddedChannel.write(request.createResponse(RestStatus.OK, counting), promise);
+        assertThat(rendered.get(), equalTo(1));
+        assertFalse(promise.isDone());
+
+        embeddedChannel.flush();
+
+        assertThat("the channel became writable again", renderedWhenWritable, not(empty()));
+        assertThat("the next chunk was rendered inside the writability callback", renderedWhenWritable.getFirst(), equalTo(1));
+        assertTrue(promise.isDone());
+        assertThat(rendered.get(), equalTo(chunks));
+        assertThat(messagesSeen, hasSize(chunks + 1));
+    }
+
+    /**
+     * The resume must be a scheduled task and not one passed to {@code execute}. The event loop collects its due scheduled tasks once per
+     * pass, so a resume that is scheduled again by the task it ran waits for the next pass. An executed task is picked up in the same
+     * pass, and the loop only checks its time budget every 64 tasks, so the chain could run for a long time.
+     */
+    public void testResumeIsScheduledOnTheEventLoop() {
+        final AtomicInteger rendered = new AtomicInteger();
+        final AtomicInteger renderedWhenWritable = new AtomicInteger(-1);
+        final AtomicInteger renderedAfterScheduledTasks = new AtomicInteger(-1);
+        // After the pipelining handler in the pipeline, so by the time it sees the event the resume has been scheduled. The pending tasks
+        // of an EmbeddedChannel are not run until the outermost flush returns, so running only its scheduled tasks here tells which kind of
+        // task the resume is: one passed to execute would not run.
+        final var runScheduledTasks = new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+                if (ctx.channel().isWritable() && renderedWhenWritable.get() == -1) {
+                    renderedWhenWritable.set(rendered.get());
+                    ((EmbeddedChannel) ctx.channel()).runScheduledPendingTasks();
+                    renderedAfterScheduledTasks.set(rendered.get());
+                }
+                super.channelWritabilityChanged(ctx);
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(getTestHttpHandler(), runScheduledTasks);
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        final ChunkedRestResponseBodyPart body = countingBody(
+            getRepeatedChunkResponseBody(randomIntBetween(3, 10), chunk),
+            rendered,
+            Integer.MAX_VALUE
+        );
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), embeddedChannel.newPromise());
+        assertThat(rendered.get(), equalTo(1));
+
+        embeddedChannel.flush();
+
+        assertThat("the next chunk was rendered inside the writability callback", renderedWhenWritable.get(), equalTo(1));
+        assertThat("the resume did not run as a scheduled task", renderedAfterScheduledTasks.get(), greaterThan(1));
+    }
+
+    /**
+     * The watchdog must see a chunk that is rendered by the resumed write, as it did when the resume ran inside the writability callback
+     * of the write throttling handler.
+     */
+    public void testResumedRenderIsTrackedByTheWatchdog() {
+        final var watchdog = new ThreadWatchdog();
+        final var activityTracker = watchdog.getActivityTrackerForCurrentThread();
+        final var handler = new Netty4HttpPipeliningHandler(Integer.MAX_VALUE, httpServerTransport(), activityTracker, "http") {
+            @Override
+            protected void handlePipelinedRequest(ChannelHandlerContext ctx, Netty4HttpRequest pipelinedRequest) {
+                ctx.fireChannelRead(pipelinedRequest);
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(handler);
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        final ChunkedRestResponseBodyPart repeated = getRepeatedChunkResponseBody(randomIntBetween(3, 10), chunk);
+        final AtomicInteger rendered = new AtomicInteger();
+        // The names of the threads that the watchdog finds stuck, checked twice as a thread is only stuck if it made no progress in
+        // between.
+        final List<List<String>> stuckAtFirstCheck = new ArrayList<>();
+        final List<List<String>> stuckAtSecondCheck = new ArrayList<>();
+        final ChunkedRestResponseBodyPart body = new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                return repeated.isPartComplete();
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return repeated.isLastPart();
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                repeated.getNextPart(listener);
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+                if (rendered.incrementAndGet() == 2) {
+                    // The first chunk after the one of the first write, so it is rendered by the resumed write. Only this one is checked:
+                    // the
+                    // watchdog keeps what it observed, so the next chunk of the same activity would be reported as stuck at the first
+                    // check.
+                    stuckAtFirstCheck.add(ThreadWatchdogHelper.getStuckThreadNames(watchdog));
+                    stuckAtSecondCheck.add(ThreadWatchdogHelper.getStuckThreadNames(watchdog));
+                }
+                return repeated.encodeChunk(sizeHint, recycler);
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return repeated.getResponseContentTypeString();
+            }
+        };
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), embeddedChannel.newPromise());
+        embeddedChannel.flush();
+
+        assertThat("the resumed write rendered a chunk", stuckAtSecondCheck, not(empty()));
+        for (var stuck : stuckAtFirstCheck) {
+            assertThat(stuck, empty());
+        }
+        for (var stuck : stuckAtSecondCheck) {
+            assertThat("the thread is active while the resumed write renders", stuck, equalTo(List.of(Thread.currentThread().getName())));
+        }
+        // thread is idle again
+        assertThat(ThreadWatchdogHelper.getStuckThreadNames(watchdog), empty());
+        assertThat(ThreadWatchdogHelper.getStuckThreadNames(watchdog), empty());
+    }
+
+    /** The resume is scheduled when the channel becomes writable, and the channel can close before it runs. */
+    public void testChannelClosedWhileResumeIsPending() {
+        final List<Object> messagesSeen = new ArrayList<>();
+        final AtomicInteger rendered = new AtomicInteger();
+        // After the pipelining handler in the pipeline, so by the time it sees the event the resume has been scheduled.
+        final var closer = new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+                if (ctx.channel().isWritable()) {
+                    // Through the context, as EmbeddedChannel#close would first run the pending tasks, which a real event loop does not.
+                    ctx.close();
+                }
+                super.channelWritabilityChanged(ctx);
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(capturingHandler(messagesSeen), getTestHttpHandler(), closer);
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        final ChunkedRestResponseBodyPart body = countingBody(
+            getRepeatedChunkResponseBody(randomIntBetween(2, 10), chunk),
+            rendered,
+            Integer.MAX_VALUE
+        );
+        final ChannelPromise promise = embeddedChannel.newPromise();
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), promise);
+        assertThat(rendered.get(), equalTo(1));
+
+        embeddedChannel.flush();
+        embeddedChannel.runPendingTasks();
+
+        assertFalse(embeddedChannel.isOpen());
+        assertDoneWithClosedChannel(promise);
+        assertThat("no chunk is rendered once the channel is closed", rendered.get(), equalTo(1));
+    }
+
+    public void testEncodeFailureWhenResumed() {
+        final List<Object> messagesSeen = new ArrayList<>();
+        final AtomicInteger rendered = new AtomicInteger();
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(capturingHandler(messagesSeen), getTestHttpHandler());
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        // The second chunk is encoded by the resumed write, not by the first write.
+        final ChunkedRestResponseBodyPart body = countingBody(getRepeatedChunkResponseBody(randomIntBetween(3, 10), chunk), rendered, 2);
+        final ChannelPromise promise = embeddedChannel.newPromise();
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), promise);
+        assertThat(rendered.get(), equalTo(1));
+        assertFalse(promise.isDone());
+
+        embeddedChannel.flush();
+
+        assertThat(rendered.get(), equalTo(2));
+        assertTrue(promise.isDone());
+        assertFalse(promise.isSuccess());
+        assertFalse(embeddedChannel.isOpen());
+    }
+
     public void testResumesAfterChunkedMessage() {
         final List<Object> messagesSeen = new ArrayList<>();
         final EmbeddedChannel embeddedChannel = new EmbeddedChannel(capturingHandler(messagesSeen), getTestHttpHandler());
@@ -513,6 +729,130 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         assertThat(messagesSeen.get(1), instanceOf(DefaultHttpContent.class));
     }
 
+    public void testReleasesEncodedChunkIfWriteSetupFails() {
+        final List<Object> messagesSeen = new ArrayList<>();
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(capturingHandler(messagesSeen), getTestHttpHandler());
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final AtomicBoolean encoded = new AtomicBoolean();
+        final List<ReleasableBytesReference> chunks = new ArrayList<>();
+        final AtomicBoolean released = new AtomicBoolean();
+        final ChunkedRestResponseBodyPart body = new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                // Fails once the chunk is encoded, before the handler has written it.
+                if (encoded.get()) {
+                    throw new IllegalStateException("simulated failure after encoding");
+                }
+                return false;
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return true;
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                fail("no continuations here");
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) {
+                assertTrue(encoded.compareAndSet(false, true));
+                final var chunk = new ReleasableBytesReference(
+                    new BytesArray(randomByteArrayOfLength(between(1, 1024))),
+                    () -> released.set(true)
+                );
+                // An extra reference, so that a second release by the handler would release the chunk.
+                chunk.mustIncRef();
+                chunks.add(chunk);
+                return chunk;
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return "application/octet-stream";
+            }
+        };
+        final ChannelPromise promise = embeddedChannel.newPromise();
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), promise);
+        embeddedChannel.flush();
+        embeddedChannel.runPendingTasks();
+
+        assertThat(chunks, hasSize(1));
+        assertTrue(promise.isDone());
+        assertFalse(promise.isSuccess());
+        assertFalse(embeddedChannel.isOpen());
+        assertFalse("the handler released the chunk more than once", released.get());
+
+        // Dropping the extra reference releases the chunk only if the handler released its own.
+        chunks.getFirst().decRef();
+        assertTrue("the handler never released the chunk", released.get());
+    }
+
+    public void testReleasesPendingChunkOnceWhenChannelCloses() {
+        final List<Object> messagesSeen = new ArrayList<>();
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(capturingHandler(messagesSeen), getTestHttpHandler());
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        // Above the high watermark, so the channel is not writable after the first chunk and no other chunk is encoded.
+        final int chunkSize = embeddedChannel.config().getWriteBufferHighWaterMark() + 1;
+        final List<ReleasableBytesReference> chunks = new ArrayList<>();
+        final AtomicInteger released = new AtomicInteger();
+        final ChunkedRestResponseBodyPart body = new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                return false;
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return true;
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                fail("no continuations here");
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) {
+                final var chunk = new ReleasableBytesReference(
+                    new BytesArray(randomByteArrayOfLength(chunkSize)),
+                    released::incrementAndGet
+                );
+                chunks.add(chunk);
+                return chunk;
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return "application/octet-stream";
+            }
+        };
+        final ChannelPromise promise = embeddedChannel.newPromise();
+        // Written but not flushed, so the chunk's write is pending.
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), promise);
+        assertThat(chunks, hasSize(1));
+        assertEquals("the chunk must not be released while its write is pending", 0, released.get());
+        assertFalse(promise.isDone());
+
+        // An extra reference, so that a second release by the handler would release the chunk.
+        final ReleasableBytesReference chunk = chunks.getFirst();
+        chunk.mustIncRef();
+
+        // Closing the channel fails the pending write, which releases the chunk.
+        embeddedChannel.close().syncUninterruptibly();
+        assertThat(chunks, hasSize(1));
+        assertDoneWithClosedChannel(promise);
+        assertEquals("the handler released the chunk more than once", 0, released.get());
+
+        // Dropping the extra reference releases the chunk only if the handler released its own.
+        chunk.decRef();
+        assertEquals("the handler never released the chunk", 1, released.get());
+    }
+
     public void testActivityTracking() {
         final var watchdog = new ThreadWatchdog();
         final var activityTracker = watchdog.getActivityTrackerForCurrentThread();
@@ -562,6 +902,41 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
             @Override
             protected void handlePipelinedRequest(ChannelHandlerContext ctx, Netty4HttpRequest pipelinedRequest) {
                 ctx.fireChannelRead(pipelinedRequest);
+            }
+        };
+    }
+
+    /**
+     * Wraps {@code inner} to count the chunks that are encoded, and to fail the encoding of the {@code failOnRender}th one.
+     */
+    private static ChunkedRestResponseBodyPart countingBody(ChunkedRestResponseBodyPart inner, AtomicInteger rendered, int failOnRender) {
+        return new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                return inner.isPartComplete();
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return inner.isLastPart();
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                inner.getNextPart(listener);
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+                if (rendered.incrementAndGet() == failOnRender) {
+                    throw new IllegalStateException("simulated failure to encode a chunk");
+                }
+                return inner.encodeChunk(sizeHint, recycler);
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return inner.getResponseContentTypeString();
             }
         };
     }

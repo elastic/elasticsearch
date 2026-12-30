@@ -239,6 +239,12 @@ public enum TextFormat implements MediaType {
             for (int i = 0; i < value.length(); i++) {
                 char c = value.charAt(i);
                 switch (c) {
+                    // escape the backslash too, so that "\t" and "\n" can only mean a tab and a newline
+                    case '\\' -> {
+                        writer.append(value, remainderStart, i);
+                        writer.write("\\\\");
+                        remainderStart = i + 1;
+                    }
                     case '\n' -> {
                         writer.append(value, remainderStart, i);
                         writer.write("\\n");
@@ -391,7 +397,7 @@ public enum TextFormat implements MediaType {
     private static final String VENDOR_CONTENT_TYPE_TSV = "text/vnd.elasticsearch+tab-separated-values";
     private static final String CONTENT_TYPE_MD = "text/markdown";
     private static final String VENDOR_CONTENT_TYPE_MD = "text/vnd.elasticsearch+markdown";
-    private static final String URL_PARAM_HEADER = "header";
+    public static final String URL_PARAM_HEADER = "header";
     private static final String PARAM_HEADER_ABSENT = "absent";
     private static final String PARAM_HEADER_PRESENT = "present";
     /*

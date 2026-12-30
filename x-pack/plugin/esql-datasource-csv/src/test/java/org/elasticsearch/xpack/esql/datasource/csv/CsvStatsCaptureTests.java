@@ -14,11 +14,16 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.junit.After;
@@ -33,6 +38,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 /**
  * Capture-on-close gate for CSV. The close hook publishes a flat {@code _stats.*} contribution to the
  * thread-bound {@link ExternalStatsCapture} sink (the only sink now — the legacy JVM-static cache was
@@ -45,7 +52,7 @@ public class CsvStatsCaptureTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() throws Exception {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /** SKIP_ROW emits HeaderWarning; drop the context so ensureNoWarnings sees an empty list. */
@@ -103,16 +110,31 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals(3L, SplitStats.of(c).rowCount());
     }
 
-    /** SKIP_ROW drops a malformed row, but the stats over the surviving rows are exact (fingerprint pins error_mode), so they commit. */
-    public void testSkipRowWithDroppedRowsCommitsStatsOverSurvivors() throws Exception {
+    /**
+     * SKIP_ROW plus a coercion failure of a PROJECTED column: the survivor set is a function of the query's
+     * projection, which the cache identity cannot carry. A COUNT(*) scan of this same file coerces nothing, drops
+     * nothing and answers 3 where this scan measured 2, and both scans carry the same identity -- so the whole
+     * publish, row count and column statistics alike, must be suppressed.
+     */
+    public void testSkipRowCoercionDropSuppressesPublish() throws Exception {
         ErrorPolicy skipRowQuiet = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 10, 1.0, false);
         StorageObject o = obj("id:integer,n:integer\n1,10\nnot-an-integer,20\n3,30\n");
         Map<String, Object> published = capture(o, FormatReadContext.builder().batchSize(10).errorPolicy(skipRowQuiet).build());
-        assertNotNull("SKIP_ROW now commits the stats over surviving rows instead of publishing nothing", published);
+        assertNull("a projection-dependent (coercion) drop must suppress the publish", published);
+    }
+
+    /**
+     * SKIP_ROW plus a STRUCTURAL drop (a wrong-width row): detected while tokenising, before and independently of
+     * the projection, so every scan shape drops the same row. The statistics over the survivors are exact for every
+     * query carrying this identity and must commit -- the suppression above is scoped to coercion drops, not to
+     * drops.
+     */
+    public void testSkipRowStructuralDropCommitsStatsOverSurvivors() throws Exception {
+        ErrorPolicy skipRowQuiet = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 10, 1.0, false);
+        StorageObject o = obj("id:integer,n:integer\n1,10\n2,20,extra\n3,30\n");
+        Map<String, Object> published = capture(o, FormatReadContext.builder().batchSize(10).errorPolicy(skipRowQuiet).build());
+        assertNotNull("a structural drop is projection-independent; survivors must commit", published);
         SplitStats stats = SplitStats.of(published);
-        assertNotNull(stats);
-        // The cache fingerprint pins error_mode, so a full scan drops the SAME row -- every statistic over the
-        // survivors (id in {1,3}, 2 rows) is exact vs that scan, so all commit and serve.
         assertEquals("row count over survivors", 2L, stats.rowCount());
         assertEquals(1, ((Number) stats.columnMin("id")).intValue());
         assertEquals(3, ((Number) stats.columnMax("id")).intValue());
@@ -210,10 +232,10 @@ public class CsvStatsCaptureTests extends ESTestCase {
         // File a: untyped header, 3 valid integer col values. Reconciled/anchor schema col:INTEGER pushed as readSchema.
         ErrorPolicy nullField = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 1.0, false);
         StorageObject fileA = obj("id,col,note\n1,123,alpha\n2,456,gamma\n3,789,delta\n");
-        List<org.elasticsearch.xpack.esql.core.expression.Attribute> readSchema = List.of(
-            attr("id", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("col", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("note", org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            attr("id", DataType.INTEGER),
+            attr("col", DataType.INTEGER),
+            attr("note", DataType.KEYWORD)
         );
         FormatReadContext ctx = FormatReadContext.builder()
             .batchSize(10)
@@ -243,15 +265,31 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals("control col value_count", 3L, stats.columnValueCount("col"));
     }
 
-    private static org.elasticsearch.xpack.esql.core.expression.Attribute attr(
-        String name,
-        org.elasticsearch.xpack.esql.core.type.DataType type
-    ) {
-        return new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-            org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-            name,
-            type
+    /**
+     * The CSV whole-file publish reaches {@code TextFormatStats} through {@code publishToCaptureSink}.
+     */
+    public void testTheWidthSettingReachesTheWholeFilePublish() throws Exception {
+        String csv = "a:integer,k:keyword\n1,alpha\n2,bravo\n";
+
+        Map<String, Object> atDefault = capture(
+            obj(csv),
+            FormatReadContext.builder().batchSize(10).projectedColumns(List.of("a", "k")).build()
         );
+        assertNotNull("the default publishes a contribution", atDefault);
+        assertEquals("a five-byte extremum publishes under the default", new BytesRef("alpha"), SplitStats.of(atDefault).columnMin("k"));
+
+        Map<String, Object> narrowed = capture(
+            obj(csv),
+            FormatReadContext.builder().batchSize(10).projectedColumns(List.of("a", "k")).statsMaxExtremumBytes(4).build()
+        );
+        assertNotNull("the narrowed read still publishes", narrowed);
+        assertNull("four bytes withholds it", SplitStats.of(narrowed).columnMin("k"));
+        assertNull("four bytes withholds it", SplitStats.of(narrowed).columnMax("k"));
+        assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
+    }
+
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     /** Binds a capture sink, drains the reader to EOF, returns the single contribution for the path (or null). */
@@ -300,13 +338,23 @@ public class CsvStatsCaptureTests extends ESTestCase {
         Instant fixedMtime = Instant.now();
         return new StorageObject() {
             @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return AbstractTestStorageObject.NOOP;
+            }
+
+            @Override
             public InputStream newStream() {
                 return new ByteArrayInputStream(bytes);
             }
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override

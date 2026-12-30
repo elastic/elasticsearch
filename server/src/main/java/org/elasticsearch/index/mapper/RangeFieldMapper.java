@@ -9,6 +9,10 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.FilterBinaryDocValues;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BytesRef;
@@ -18,19 +22,24 @@ import org.elasticsearch.common.Explicit;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Setting;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.time.DateMathParser;
 import org.elasticsearch.common.util.LocaleUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.features.NodeFeature;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.FieldDataContext;
+import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
+import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.plain.BinaryDVLeafFieldData;
 import org.elasticsearch.index.fielddata.plain.BinaryIndexFieldData;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
 import org.elasticsearch.index.mapper.blockloader.docvalues.DateRangeDocValuesLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.DoubleRangeDocValuesLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.search.DocValueFormat;
@@ -43,9 +52,11 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -59,12 +70,11 @@ import static org.elasticsearch.index.query.RangeQueryBuilder.LT_FIELD;
 
 /** A {@link FieldMapper} for indexing numeric and date ranges, and creating queries */
 public class RangeFieldMapper extends FieldMapper {
-    public static final NodeFeature DATE_RANGE_INDEXING_FIX = new NodeFeature("mapper.range.date_range_indexing_fix");
-
     public static final boolean DEFAULT_INCLUDE_UPPER = true;
     public static final boolean DEFAULT_INCLUDE_LOWER = true;
 
     public static final TransportVersion ESQL_LONG_RANGES = TransportVersion.fromName("esql_long_ranges");
+    public static final TransportVersion ESQL_DOUBLE_RANGES = TransportVersion.fromName("esql_double_ranges");
 
     public static class Defaults {
         public static final DateFormatter DATE_FORMATTER = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER;
@@ -74,43 +84,35 @@ public class RangeFieldMapper extends FieldMapper {
     // this is private since it has a different default
     static final Setting<Boolean> COERCE_SETTING = Setting.boolSetting("index.mapping.coerce", true, Setting.Property.IndexScope);
 
-    private static RangeFieldMapper toType(FieldMapper in) {
-        return (RangeFieldMapper) in;
-    }
-
     public static class Builder extends FieldMapper.Builder {
 
-        private final Parameter<Boolean> index = Parameter.indexParam(m -> toType(m).index, true);
-        private final Parameter<Boolean> hasDocValues = Parameter.docValuesParam(m -> toType(m).hasDocValues, true);
-        private final Parameter<Boolean> store = Parameter.storeParam(m -> toType(m).store, false);
+        private final Parameter<Boolean> index = Parameter.indexParam(true);
+        private final Parameter<Boolean> hasDocValues = Parameter.docValuesParam(true);
+        private final Parameter<Boolean> store = Parameter.storeParam(false);
         private final Parameter<Explicit<Boolean>> coerce;
-        private final Parameter<String> format = Parameter.stringParam(
-            "format",
-            false,
-            m -> toType(m).format,
-            Defaults.DATE_FORMATTER.pattern()
-        );
+        private final Parameter<String> format = Parameter.stringParam("format", false, Defaults.DATE_FORMATTER.pattern());
         private final Parameter<Locale> locale = new Parameter<>(
             "locale",
             false,
             () -> Defaults.LOCALE,
             (n, c, o) -> LocaleUtils.parse(o.toString()),
-            m -> toType(m).locale,
             (xContentBuilder, n, v) -> xContentBuilder.field(n, v.toString()),
             Objects::toString
         );
         private final Parameter<Map<String, String>> meta = Parameter.metaParam();
 
         private final RangeType type;
+        private final boolean keepArrayOrder;
 
-        public Builder(String name, RangeType type, Settings settings) {
-            this(name, type, COERCE_SETTING.get(settings));
+        public Builder(String name, RangeType type, IndexSettings indexSettings) {
+            this(name, type, COERCE_SETTING.get(indexSettings.getSettings()), keepsArrayOrder(indexSettings));
         }
 
-        public Builder(String name, RangeType type, boolean coerceByDefault) {
+        public Builder(String name, RangeType type, boolean coerceByDefault, boolean keepArrayOrder) {
             super(name);
             this.type = type;
-            this.coerce = Parameter.explicitBoolParam("coerce", true, m -> toType(m).coerce, coerceByDefault);
+            this.keepArrayOrder = keepArrayOrder;
+            this.coerce = Parameter.explicitBoolParam("coerce", true, coerceByDefault);
             if (this.type != RangeType.DATE) {
                 format.neverSerialize();
                 locale.neverSerialize();
@@ -150,6 +152,7 @@ public class RangeFieldMapper extends FieldMapper {
                     store.getValue(),
                     DateFormatter.forPattern(format.getValue()).withLocale(locale.getValue()),
                     coerce.getValue().value(),
+                    keepArrayOrder,
                     meta.getValue()
                 );
             }
@@ -160,6 +163,7 @@ public class RangeFieldMapper extends FieldMapper {
                     store.getValue(),
                     Defaults.DATE_FORMATTER,
                     coerce.getValue().value(),
+                    keepArrayOrder,
                     meta.getValue()
                 );
             }
@@ -169,6 +173,7 @@ public class RangeFieldMapper extends FieldMapper {
                 IndexType.points(index.get(), hasDocValues.get()),
                 store.getValue(),
                 coerce.getValue().value(),
+                keepArrayOrder,
                 meta.getValue()
             );
         }
@@ -185,23 +190,43 @@ public class RangeFieldMapper extends FieldMapper {
         }
     }
 
+    /**
+     * Strict columnar indices keep a document's ranges in source order. This reads the index settings rather than
+     * {@link MapperBuilderContext#isStrictColumnar()}, which is false inside nested objects.
+     */
+    static boolean keepsArrayOrder(IndexSettings indexSettings) {
+        return indexSettings.getMode().isStrictColumnar()
+            && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER);
+    }
+
     public static final class RangeFieldType extends MappedFieldType {
         protected final RangeType rangeType;
         protected final DateFormatter dateTimeFormatter;
         protected final DateMathParser dateMathParser;
         protected final boolean coerce;
+        /** Whether the doc values hold a document's ranges in source order, duplicates included, rather than sorted and deduplicated. */
+        private final boolean keepArrayOrder;
 
-        public RangeFieldType(String name, RangeType type, IndexType indexType, boolean stored, boolean coerce, Map<String, String> meta) {
+        public RangeFieldType(
+            String name,
+            RangeType type,
+            IndexType indexType,
+            boolean stored,
+            boolean coerce,
+            boolean keepArrayOrder,
+            Map<String, String> meta
+        ) {
             super(name, indexType, stored, meta);
             assert type != RangeType.DATE;
             this.rangeType = Objects.requireNonNull(type);
             dateTimeFormatter = null;
             dateMathParser = null;
             this.coerce = coerce;
+            this.keepArrayOrder = keepArrayOrder;
         }
 
         public RangeFieldType(String name, RangeType type) {
-            this(name, type, IndexType.points(true, true), false, false, Collections.emptyMap());
+            this(name, type, IndexType.points(true, true), false, false, false, Collections.emptyMap());
         }
 
         public RangeFieldType(
@@ -210,6 +235,7 @@ public class RangeFieldMapper extends FieldMapper {
             boolean stored,
             DateFormatter formatter,
             boolean coerce,
+            boolean keepArrayOrder,
             Map<String, String> meta
         ) {
             super(name, indexType, stored, meta);
@@ -217,10 +243,15 @@ public class RangeFieldMapper extends FieldMapper {
             this.dateTimeFormatter = Objects.requireNonNull(formatter);
             this.dateMathParser = dateTimeFormatter.toDateMathParser();
             this.coerce = coerce;
+            this.keepArrayOrder = keepArrayOrder;
         }
 
         public RangeFieldType(String name, DateFormatter formatter) {
-            this(name, IndexType.points(true, true), false, formatter, false, Collections.emptyMap());
+            this(name, IndexType.points(true, true), false, formatter, false, false, Collections.emptyMap());
+        }
+
+        boolean keepArrayOrder() {
+            return keepArrayOrder;
         }
 
         public RangeType rangeType() {
@@ -234,6 +265,33 @@ public class RangeFieldMapper extends FieldMapper {
                 @Override
                 public BinaryIndexFieldData build(IndexFieldDataCache cache, CircuitBreakerService breakerService) {
                     return new BinaryIndexFieldData(name(), CoreValuesSourceType.RANGE) {
+                        @Override
+                        public BinaryDVLeafFieldData load(LeafReaderContext context) {
+                            return new BinaryDVLeafFieldData(context.reader(), getFieldName()) {
+                                /**
+                                 * The ranges sorted and deduplicated, so aggregations and scripts see the same bytes for the same
+                                 * ranges in every index. Other indices already store numeric ranges that way, but store
+                                 * {@code ip_range} ranges in hash set order, so those are sorted here too.
+                                 */
+                                @Override
+                                public SortableBinaryDocValues getBytesValues() {
+                                    SortableBinaryDocValues values = super.getBytesValues();
+                                    if (keepArrayOrder == false && rangeType != RangeType.IP) {
+                                        return values;
+                                    }
+                                    return FieldData.singleton(
+                                        new SortedRangesBinaryDocValues(FieldData.unwrapSingleton(values), rangeType)
+                                    );
+                                }
+
+                                /** The ranges as stored, which is source order in a strict columnar index. */
+                                @Override
+                                public FormattedDocValues getFormattedValues(DocValueFormat format) {
+                                    return new RangeFormattedDocValues(super.getBytesValues(), rangeType, format);
+                                }
+                            };
+                        }
+
                         @Override
                         public SortField sortField(
                             @Nullable Object missingValue,
@@ -358,10 +416,13 @@ public class RangeFieldMapper extends FieldMapper {
             if (hasDocValues() == false) {
                 return ConstantNull.INSTANCE;
             }
-            if (rangeType != RangeType.DATE) {
-                throw new UnsupportedOperationException("loading blocks is only supported for date fields");
-            }
-            return new DateRangeDocValuesLoader(name());
+            return switch (rangeType) {
+                case DATE -> new DateRangeDocValuesLoader(name());
+                case DOUBLE -> new DoubleRangeDocValuesLoader(name());
+                case INTEGER, LONG, FLOAT, IP -> throw new UnsupportedOperationException(
+                    "loading blocks is not supported for [" + rangeType.typeName() + "] fields"
+                );
+            };
         }
     }
 
@@ -370,10 +431,6 @@ public class RangeFieldMapper extends FieldMapper {
     private final boolean hasDocValues;
     private final boolean store;
     private final Explicit<Boolean> coerce;
-    private final String format;
-    private final Locale locale;
-
-    private final boolean coerceByDefault;
 
     private RangeFieldMapper(
         String simpleName,
@@ -388,18 +445,10 @@ public class RangeFieldMapper extends FieldMapper {
         this.hasDocValues = builder.hasDocValues.getValue();
         this.store = builder.store.getValue();
         this.coerce = builder.coerce.getValue();
-        this.format = builder.format.getValue();
-        this.locale = builder.locale.getValue();
-        this.coerceByDefault = builder.coerce.getDefaultValue().value();
     }
 
     boolean coerce() {
         return coerce.value();
-    }
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName(), type, coerceByDefault).init(this);
     }
 
     @Override
@@ -425,7 +474,10 @@ public class RangeFieldMapper extends FieldMapper {
         }
 
         Range range = parseRange(parser);
-        context.doc().addAll(fieldType().rangeType.createFields(context, fullPath(), range, index, hasDocValues, store));
+        context.doc()
+            .addAll(
+                fieldType().rangeType.createFields(context, fullPath(), range, index, hasDocValues, store, fieldType().keepArrayOrder())
+            );
 
         if (hasDocValues == false && (index || store)) {
             context.addToFieldNames(fieldType().name());
@@ -526,6 +578,66 @@ public class RangeFieldMapper extends FieldMapper {
         return super.syntheticSourceSupport();
     }
 
+    /** Reads binary encoded ranges sorted and deduplicated, whatever order the index stored them in. */
+    private static final class SortedRangesBinaryDocValues extends FilterBinaryDocValues {
+        private final RangeType rangeType;
+
+        SortedRangesBinaryDocValues(BinaryDocValues in, RangeType rangeType) {
+            super(in);
+            this.rangeType = rangeType;
+        }
+
+        @Override
+        public BytesRef binaryValue() throws IOException {
+            return BinaryRangeUtil.sortAndDedupEncodedRanges(in.binaryValue(), rangeType.lengthType);
+        }
+    }
+
+    /**
+     * Formats the binary encoded ranges of a document as one {@code {"gte": ..., "lte": ...}} map per range, which is what
+     * {@code docvalue_fields} returns for range fields.
+     */
+    private static final class RangeFormattedDocValues implements FormattedDocValues {
+        private final SortableBinaryDocValues values;
+        private final RangeType rangeType;
+        private final DocValueFormat format;
+        private List<Range> ranges = List.of();
+        private int index;
+
+        RangeFormattedDocValues(SortableBinaryDocValues values, RangeType rangeType, DocValueFormat format) {
+            this.values = values;
+            this.rangeType = rangeType;
+            this.format = format;
+        }
+
+        @Override
+        public boolean advanceExact(int docId) throws IOException {
+            if (values.advanceExact(docId) == false) {
+                return false;
+            }
+            // Range fields store all ranges of a document in a single binary doc value.
+            assert values.docValueCount() == 1 : "expected a single binary doc value per document";
+            ranges = rangeType.decodeRanges(values.nextValue());
+            index = 0;
+            return true;
+        }
+
+        @Override
+        public int docValueCount() {
+            return ranges.size();
+        }
+
+        @Override
+        public Object nextValue() {
+            return ranges.get(index++).toDocValueMap(format);
+        }
+
+        @Override
+        public DocIdSetIterator docIdIterator() {
+            return values.docIdIterator();
+        }
+    }
+
     /** Class defining a range */
     public static class Range {
         RangeType type;
@@ -584,6 +696,28 @@ public class RangeFieldMapper extends FieldMapper {
             return to;
         }
 
+        /**
+         * Renders this range as returned by {@code docvalue_fields}: a map with {@code gte} and {@code lte} keys, matching the object
+         * form used in {@code _source} and synthetic source. An unbounded side is rendered as {@code null}, like {@link #toXContent}.
+         * Ranges decoded from doc values are always inclusive on both sides, which is why only {@code gte} and {@code lte} are used.
+         * Bound values go through {@link RangeType#formatValue} so they have the same types as the {@code fields} API returns; dates
+         * are formatted with the {@link DocValueFormat} so that the {@code format} of a {@code docvalue_fields} request is honoured.
+         */
+        public Map<String, Object> toDocValueMap(DocValueFormat format) {
+            assert includeFrom && includeTo : "ranges decoded from doc values are always inclusive";
+            Map<String, Object> map = new LinkedHashMap<>(2);
+            map.put("gte", from.equals(type.minValue()) ? null : formatDocValueBound(from, format));
+            map.put("lte", to.equals(type.maxValue()) ? null : formatDocValueBound(to, format));
+            return map;
+        }
+
+        private Object formatDocValueBound(Object value, DocValueFormat format) {
+            if (type == RangeType.DATE) {
+                return format.format((long) value);
+            }
+            return type.formatValue(value, null);
+        }
+
         public XContentBuilder toXContent(XContentBuilder builder, DateFormatter dateFormatter) throws IOException {
             builder.startObject();
 
@@ -630,28 +764,74 @@ public class RangeFieldMapper extends FieldMapper {
         }
     }
 
-    static class BinaryRangesDocValuesField extends CustomDocValuesField {
+    /** All the ranges of a document's range field, encoded into a single binary doc value. */
+    abstract static class BinaryRangesDocValuesField extends CustomDocValuesField {
 
-        private final Set<Range> ranges;
-        private final RangeType rangeType;
+        protected final RangeType rangeType;
 
-        BinaryRangesDocValuesField(String name, Range range, RangeType rangeType) {
+        private BinaryRangesDocValuesField(String name, RangeType rangeType) {
             super(name);
             this.rangeType = rangeType;
-            ranges = new HashSet<>();
-            add(range);
         }
 
-        void add(Range range) {
-            ranges.add(range);
+        /**
+         * A field holding {@code range}, which keeps the ranges added later in source order with duplicates when
+         * {@code keepArrayOrder} is set, and otherwise sorts and deduplicates them.
+         */
+        static BinaryRangesDocValuesField create(String name, Range range, RangeType rangeType, boolean keepArrayOrder) {
+            BinaryRangesDocValuesField field = keepArrayOrder ? new InOrder(name, rangeType) : new Unique(name, rangeType);
+            field.add(range);
+            return field;
         }
+
+        abstract void add(Range range);
+
+        protected abstract BytesRef encode() throws IOException;
 
         @Override
         public BytesRef binaryValue() {
             try {
-                return rangeType.encodeRanges(ranges);
+                return encode();
             } catch (IOException e) {
                 throw new ElasticsearchException("failed to encode ranges", e);
+            }
+        }
+
+        /** Sorts and deduplicates the ranges, as every index other than a strict columnar one stores them. */
+        private static final class Unique extends BinaryRangesDocValuesField {
+            private final Set<Range> ranges = new HashSet<>();
+
+            Unique(String name, RangeType rangeType) {
+                super(name, rangeType);
+            }
+
+            @Override
+            void add(Range range) {
+                ranges.add(range);
+            }
+
+            @Override
+            protected BytesRef encode() throws IOException {
+                return rangeType.encodeRanges(ranges);
+            }
+        }
+
+        /** Keeps the ranges in source order with duplicates, as strict columnar indices store them. */
+        private static final class InOrder extends BinaryRangesDocValuesField {
+            private final List<Range> ranges = new ArrayList<>();
+
+            InOrder(String name, RangeType rangeType) {
+                super(name, rangeType);
+            }
+
+            @Override
+            void add(Range range) {
+                ranges.add(range);
+            }
+
+            @Override
+            protected BytesRef encode() throws IOException {
+                return rangeType.encodeRangesInOrder(ranges);
             }
         }
     }

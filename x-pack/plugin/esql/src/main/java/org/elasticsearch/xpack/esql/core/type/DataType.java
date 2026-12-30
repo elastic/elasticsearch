@@ -12,6 +12,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
@@ -26,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLast
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
@@ -35,15 +37,18 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.stream.Collectors.toMap;
+import static org.elasticsearch.index.mapper.RangeFieldMapper.ESQL_DOUBLE_RANGES;
 import static org.elasticsearch.index.mapper.RangeFieldMapper.ESQL_LONG_RANGES;
 import static org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison.areTypesCompatible;
 
@@ -95,8 +100,8 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  *         of the {@code switch} statements that required the new type. You'll remove
  *         those as part of this process. But it's important that the code can compile.</li>
  *     <li>
- *         New tests using the type will require a new {@code EsqlCapabilities} entry,
- *         otherwise bwc tests will fail (even in SNAPSHOT builds) because old nodes don't
+ *         New yaml or csv-spec tests using the type will require a new {@code EsqlCapabilities}
+ *         entry, otherwise bwc tests will fail (even in SNAPSHOT builds) because old nodes don't
  *         know about the new type. This capability needs to be SNAPSHOT-only as long as
  *         the type is under construction.</li>
  *     <li>
@@ -117,11 +122,6 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  *         At this point, the CSV tests should fail with a sensible ES|QL error
  *         message. Make sure they're failing in ES|QL, not in the test
  *         framework.</li>
- *     <li>
- *         Add the new data type to this enum. This will cause a bunch of
- *         compile errors for switch statements throughout the code.  Resolve those
- *         as appropriate. That is the main way in which the new type will be tied
- *         into the framework.</li>
  *     <li>
  *         Add typed data generators to TestCaseSupplier, and make sure all
  *         functions that support the new type have tests for it.</li>
@@ -158,6 +158,17 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  *         {@link EsqlDataTypeConverter#commonType}, individual function type checking,
  *         the verifier rules, or other places. We suggest starting with CSV tests and
  *         seeing where they fail.</li>
+ *     <li> Consider how the type will interact with
+ *         {@link org.elasticsearch.xpack.esql.plan.QuerySettings#UNMAPPED_FIELDS}.
+ *         The {@code LOAD} and {@code LOAD_ALL} modes lode unmapped fields from
+ *         {@code _source} as keyword fields, and this must not be broken (which
+ *         generally shouldn't be a problem). The important case is that of partially
+ *         unmapped non-keyword fields (PUNKs), where values loaded from {@code _source}
+ *         get autocast to the mapped type (from their keyword representation).
+ *         This needs good testing to ensure the right behavior of PUNKs. If
+ *         autocasting is not possible or sensible, we can keep emitting nulls for
+ *         indices where the field is unmapped, but should also emit a warning;
+ *         like for {@link DataType#AGGREGATE_METRIC_DOUBLE}.</li>
  *     <li>
  *         Ensure the new type doesn't break {@code FROM idx | KEEP *} queries by
  *         updating AllSupportedFieldsTestCase. Make sure to run this test in bwc
@@ -188,6 +199,10 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  *     <li>
  *         If appropriate, remove the type from the ESQL limitations list of
  *         unsupported types.</li>
+ *     <li>
+ *         Decide whether the type can be a grouping key and declare it via
+ *         {@link Builder#groupable()}; see {@link #isGroupable()} for the contract.
+ *         Without it, STATS BY, LIMIT BY and DEDUP reject the type.</li>
  * </ul>
  */
 public enum DataType implements Writeable {
@@ -200,11 +215,11 @@ public enum DataType implements Writeable {
      * Fields that are always {@code null}, usually created with constant
      * {@code null} values.
      */
-    NULL(builder().esType("null").estimatedSize(0).supportedOnAllNodes()),
+    NULL(builder().esType("null").estimatedSize(0).groupable().supportedOnAllNodes()),
     /**
      * Fields that can either be {@code true} or {@code false}.
      */
-    BOOLEAN(builder().esType("boolean").estimatedSize(1).supportedOnAllNodes()),
+    BOOLEAN(builder().esType("boolean").estimatedSize(1).groupable().supportedOnAllNodes()),
 
     /**
      * 64-bit signed numbers labeled as metric counters in time-series indices.
@@ -237,22 +252,41 @@ public enum DataType implements Writeable {
     /**
      * 64-bit signed numbers loaded as a java {@code long}.
      */
-    LONG(builder().esType("long").estimatedSize(Long.BYTES).wholeNumber().docValues().counter(COUNTER_LONG).supportedOnAllNodes()),
+    LONG(
+        builder().esType("long").estimatedSize(Long.BYTES).wholeNumber().docValues().counter(COUNTER_LONG).groupable().supportedOnAllNodes()
+    ),
     /**
      * 32-bit signed numbers loaded as a java {@code int}.
      */
     INTEGER(
-        builder().esType("integer").estimatedSize(Integer.BYTES).wholeNumber().docValues().counter(COUNTER_INTEGER).supportedOnAllNodes()
+        builder().esType("integer")
+            .estimatedSize(Integer.BYTES)
+            .wholeNumber()
+            .docValues()
+            .counter(COUNTER_INTEGER)
+            .groupable()
+            .supportedOnAllNodes()
     ),
     /**
-     * 64-bit unsigned numbers packed into a java {@code long}.
+     * 64-bit unsigned numbers packed into a java {@code long}. ESQL stores {@code unsigned_long} inside a signed {@code LongBlock}
+     * with the sign bit flipped. This allows signed-long ordering to match unsigned ordering. The
+     * {@link org.elasticsearch.xpack.esql.core.util.NumericUtils}
+     * class provides conversion and calculation utilities for this encoding.
+     *
+     * @see org.elasticsearch.xpack.esql.core.util.NumericUtils#unsignedLongAsNumber(long)
      */
-    UNSIGNED_LONG(builder().esType("unsigned_long").estimatedSize(Long.BYTES).wholeNumber().docValues().supportedOnAllNodes()),
+    UNSIGNED_LONG(builder().esType("unsigned_long").estimatedSize(Long.BYTES).wholeNumber().docValues().groupable().supportedOnAllNodes()),
     /**
      * 64-bit floating point number loaded as a java {@code double}.
      */
     DOUBLE(
-        builder().esType("double").estimatedSize(Double.BYTES).rationalNumber().docValues().counter(COUNTER_DOUBLE).supportedOnAllNodes()
+        builder().esType("double")
+            .estimatedSize(Double.BYTES)
+            .rationalNumber()
+            .docValues()
+            .counter(COUNTER_DOUBLE)
+            .groupable()
+            .supportedOnAllNodes()
     ),
 
     /**
@@ -308,7 +342,7 @@ public enum DataType implements Writeable {
      * Generally ESQL uses {@code keyword} fields as raw strings. So things like
      * {@code TO_STRING} will make a {@code keyword} field.
      */
-    KEYWORD(builder().esType("keyword").estimatedSize(50).docValues().supportedOnAllNodes()),
+    KEYWORD(builder().esType("keyword").estimatedSize(50).docValues().groupable().supportedOnAllNodes()),
     /**
      * String fields that are analyzed when the document is received and may be
      * cut into more than one token. Generally ESQL only sees {@code text} fields
@@ -316,15 +350,15 @@ public enum DataType implements Writeable {
      * <strong>without</strong> analysis. The {@code MATCH} operator can be used
      * to query these fields with analysis.
      */
-    TEXT(builder().esType("text").estimatedSize(1024).supportedOnAllNodes()),
+    TEXT(builder().esType("text").estimatedSize(1024).groupable().supportedOnAllNodes()),
     /**
      * Millisecond precision date, stored as a 64-bit signed number.
      */
-    DATETIME(builder().esType("date").typeName("DATETIME").estimatedSize(Long.BYTES).docValues().supportedOnAllNodes()),
+    DATETIME(builder().esType("date").typeName("DATETIME").estimatedSize(Long.BYTES).docValues().groupable().supportedOnAllNodes()),
     /**
      * Nanosecond precision date, stored as a 64-bit signed number.
      */
-    DATE_NANOS(builder().esType("date_nanos").estimatedSize(Long.BYTES).docValues().supportedOnAllNodes()),
+    DATE_NANOS(builder().esType("date_nanos").estimatedSize(Long.BYTES).docValues().groupable().supportedOnAllNodes()),
     /**
      * Represents a half-inclusive range between two dates.
      */
@@ -335,27 +369,37 @@ public enum DataType implements Writeable {
             .supportedSince(ESQL_LONG_RANGES, DataTypesTransportVersions.ESQL_DATE_RANGE_TECH_PREVIEW)
     ),
     /**
+     * Represents a half-open range between two double-precision floating-point numbers.
+     */
+    DOUBLE_RANGE(
+        builder().esType("double_range")
+            .estimatedSize(2 * Double.BYTES)
+            .docValues()
+            .groupable()
+            .supportedSince(DataTypesTransportVersions.ESQL_DOUBLE_RANGE_UNDER_CONSTRUCTION, ESQL_DOUBLE_RANGES)
+    ),
+    /**
      * IP addresses. IPv4 address are always
      * <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5">embedded</a>
      * in IPv6. These flow through the compute engine as fixed length, 16 byte
      * {@link BytesRef}s.
      */
-    IP(builder().esType("ip").estimatedSize(16).docValues().supportedOnAllNodes()),
+    IP(builder().esType("ip").estimatedSize(16).docValues().groupable().supportedOnAllNodes()),
     /**
      * A version encoded in a way that sorts using semver.
      */
     // 8.15.2-SNAPSHOT is 15 bytes, most are shorter, some can be longer
-    VERSION(builder().esType("version").estimatedSize(15).docValues().supportedOnAllNodes()),
+    VERSION(builder().esType("version").estimatedSize(15).docValues().groupable().supportedOnAllNodes()),
     OBJECT(builder().esType("object").estimatedSize(1024).supportedOnAllNodes()),
-    SOURCE(builder().esType(SourceFieldMapper.NAME).estimatedSize(10 * 1024).supportedOnAllNodes()),
+    SOURCE(builder().esType(SourceFieldMapper.NAME).estimatedSize(10 * 1024).groupable().supportedOnAllNodes()),
     DATE_PERIOD(builder().typeName("DATE_PERIOD").estimatedSize(3 * Integer.BYTES).supportedOnAllNodes()),
     TIME_DURATION(builder().typeName("TIME_DURATION").estimatedSize(Integer.BYTES + Long.BYTES).supportedOnAllNodes()),
     // WKB for points is typically 21 bytes.
-    GEO_POINT(builder().esType("geo_point").estimatedSize(21).docValues().supportedOnAllNodes()),
-    CARTESIAN_POINT(builder().esType("cartesian_point").estimatedSize(21).docValues().supportedOnAllNodes()),
+    GEO_POINT(builder().esType("geo_point").estimatedSize(21).docValues().groupable().supportedOnAllNodes()),
+    CARTESIAN_POINT(builder().esType("cartesian_point").estimatedSize(21).docValues().groupable().supportedOnAllNodes()),
     // wild estimate for size, based on some test data (airport_city_boundaries)
-    CARTESIAN_SHAPE(builder().esType("cartesian_shape").estimatedSize(200).docValues().supportedOnAllNodes()),
-    GEO_SHAPE(builder().esType("geo_shape").estimatedSize(200).docValues().supportedOnAllNodes()),
+    CARTESIAN_SHAPE(builder().esType("cartesian_shape").estimatedSize(200).docValues().groupable().supportedOnAllNodes()),
+    GEO_SHAPE(builder().esType("geo_shape").estimatedSize(200).docValues().groupable().supportedOnAllNodes()),
     // We use INDEX_SOURCE because it's already on Serverless at the time of writing, and it's not in stateful versions before 9.2.0.
     // NOTE: If INDEX_SOURCE somehow gets backported to a version that doesn't actually support these types, we'll be missing validation for
     // mixed/multi clusters with remotes that don't support these types. This is low-ish risk because these types require specific
@@ -364,18 +408,21 @@ public enum DataType implements Writeable {
         builder().esType("geohash")
             .typeName("GEOHASH")
             .estimatedSize(Long.BYTES)
+            .groupable()
             .supportedSince(DataTypesTransportVersions.INDEX_SOURCE, DataTypesTransportVersions.INDEX_SOURCE)
     ),
     GEOTILE(
         builder().esType("geotile")
             .typeName("GEOTILE")
             .estimatedSize(Long.BYTES)
+            .groupable()
             .supportedSince(DataTypesTransportVersions.INDEX_SOURCE, DataTypesTransportVersions.INDEX_SOURCE)
     ),
     GEOHEX(
         builder().esType("geohex")
             .typeName("GEOHEX")
             .estimatedSize(Long.BYTES)
+            .groupable()
             .supportedSince(DataTypesTransportVersions.INDEX_SOURCE, DataTypesTransportVersions.INDEX_SOURCE)
     ),
 
@@ -404,7 +451,25 @@ public enum DataType implements Writeable {
         builder().esType("_tsid")
             .estimatedSize(Long.BYTES * 2)
             .docValues()
+            .groupable()
             .supportedSince(DataTypesTransportVersions.INDEX_SOURCE, DataTypesTransportVersions.INDEX_SOURCE)
+    ),
+    /**
+     * Dynamically loaded label container: a label dictionary that PromQL manipulates internally. Never reaches a response: PromQL
+     * hands the user its keyword JSON form.
+     */
+    TIME_SERIES_METADATA_DATA_TYPE(
+        builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
+    ),
+    /**
+     * The parent of a mapped {@code nested} object, or a dataset's list of structs, as a column. It stands for the nested documents,
+     * or the elements, of a row and holds no value yet, so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it
+     * and nothing else may read it. It is a column of nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
+     */
+    NESTED(
+        builder().esType("nested")
+            .estimatedSize(0)
+            .underFeatureFlag(() -> EsqlPlugin.NESTED_FEATURE_FLAG, DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
     ),
     PARTIAL_AGG(
         builder().esType("partial_agg")
@@ -445,6 +510,7 @@ public enum DataType implements Writeable {
         builder().esType("histogram")
             .estimatedSize(16 * 160)// guess 160 buckets (OTEL default for positive values only histograms) with 16 bytes per bucket
             .docValues()
+            .groupable()
             .supportedSince(DataTypesTransportVersions.ESQL_HISTOGRAM_DATATYPE, DataTypesTransportVersions.ESQL_HISTOGRAM_DATATYPE_RELEASE)
     ),
 
@@ -454,6 +520,7 @@ public enum DataType implements Writeable {
     DENSE_VECTOR(
         builder().esType("dense_vector")
             .estimatedSize(4096)
+            .groupable()
             .supportedSince(
                 DataTypesTransportVersions.ML_INFERENCE_SAGEMAKER_CHAT_COMPLETION,
                 DataTypesTransportVersions.ESQL_DENSE_VECTOR_CREATED_VERSION
@@ -491,6 +558,7 @@ public enum DataType implements Writeable {
         builder().esType("flattened")
             .estimatedSize(1024)
             .docValues()
+            .groupable()
             .supportedSince(DataTypesTransportVersions.ESQL_FLATTENED_DATATYPE, DataTypesTransportVersions.ESQL_FLATTENED_DATATYPE_RELEASE)
     );
 
@@ -527,6 +595,11 @@ public enum DataType implements Writeable {
     private final boolean isCounter;
 
     /**
+     * {@code true} if values of this type can be a grouping key, {@code false} otherwise.
+     */
+    private final boolean isGroupable;
+
+    /**
      * If this is a "small" numeric type this contains the type ESQL will
      * widen it into, otherwise this is {@code null}.
      */
@@ -553,6 +626,7 @@ public enum DataType implements Writeable {
         this.isRationalNumber = builder.isRationalNumber;
         this.docValues = builder.docValues;
         this.isCounter = builder.isCounter;
+        this.isGroupable = builder.groupable;
         this.widenSmallNumeric = builder.widenSmallNumeric;
         this.counter = builder.counter;
         assert (builder.supportedVersion != null) : "version from when a data type is supported is required";
@@ -804,22 +878,41 @@ public enum DataType implements Writeable {
         }
     }
 
+    private static final EnumSet<DataType> NON_REPRESENTABLE_OUTPUT_TYPES = EnumSet.of(
+        OBJECT,
+        DATE_PERIOD,
+        TIME_DURATION,
+        BYTE,
+        SHORT,
+        FLOAT,
+        SCALED_FLOAT,
+        HALF_FLOAT,
+        PARTIAL_AGG,
+        DOC_DATA_TYPE,
+        TIME_SERIES_METADATA_DATA_TYPE,
+        NESTED
+    );
+
     /**
-     * Supported types that can be contained in a block.
+     * Types that can appear in user-visible result columns and therefore require an output formatter.
+     * Includes counters and {@code _source}. Internal types such as Lucene document IDs and types promoted before
+     * execution must not escape into responses.
      */
-    public static boolean isRepresentable(DataType t) {
-        return t != OBJECT
-            && t != UNSUPPORTED
-            && t != DATE_PERIOD
-            && t != TIME_DURATION
-            && t != BYTE
-            && t != SHORT
-            && t != FLOAT
-            && t != SCALED_FLOAT
+    public static boolean isRepresentableInOutput(DataType t) {
+        return NON_REPRESENTABLE_OUTPUT_TYPES.contains(t) == false;
+    }
+
+    /**
+     * Types permitted as general-purpose values by expression validation. Individual functions may impose further
+     * restrictions. Counters and {@code _source} require special handling in expressions rather than being accepted
+     * wherever a representable value is expected. A typed label container never reaches a response but is an ordinary
+     * value inside the plan.
+     */
+    public static boolean isRepresentableInExpression(DataType t) {
+        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE || t == NESTED)
+            && t.isCounter() == false
             && t != SOURCE
-            && t != HALF_FLOAT
-            && t != PARTIAL_AGG
-            && t.isCounter() == false;
+            && t != UNSUPPORTED;
     }
 
     public static boolean isCounter(DataType t) {
@@ -859,12 +952,15 @@ public enum DataType implements Writeable {
     }
 
     public static boolean isSortable(DataType t) {
-        return false == (t == SOURCE
+        return false == (t == TIME_SERIES_METADATA_DATA_TYPE
+            || t == NESTED
+            || t == SOURCE
             || isCounter(t)
             || isSpatialOrGrid(t)
             || t == AGGREGATE_METRIC_DOUBLE
             || t == DATE_PERIOD
             || t == DATE_RANGE
+            || t == DOUBLE_RANGE
             || t == FLATTENED
             || t == HISTOGRAM
             || t == TIME_DURATION
@@ -892,10 +988,10 @@ public enum DataType implements Writeable {
     }
 
     /**
-     * The name we give to types on the response.
+     * The name we give to types on the response. A {@link #NESTED} column holds no value yet, so it is shown as unsupported.
      */
     public String outputType() {
-        return esType == null ? "unsupported" : esType;
+        return esType == null || this == NESTED ? "unsupported" : esType;
     }
 
     /**
@@ -958,6 +1054,55 @@ public enum DataType implements Writeable {
      */
     public boolean isCounter() {
         return isCounter;
+    }
+
+    /**
+     * Whether values of this type can be a grouping key.
+     * <p>
+     * <b>Guarantees.</b> For an ordinary scalar, grouping agrees with {@code ==}: two keys land in the same
+     * group exactly when {@code ==} is true. A groupable type supports {@code ==}, apart from the exceptions
+     * below. {@code STATS BY} splits a multivalue into one group per value. {@code LIMIT BY} and {@code DEDUP}
+     * compare a multivalue value by value, in order, so {@code [1, 2]} and {@code [2, 1]} are different keys.
+     * Group keys compare encoded values, so every path that produces a value of a groupable type (block
+     * loaders, evaluators, conversions, deserialization) must encode equal values as identical bits.
+     * {@code _source}, {@code _tsid} and spatial shapes compare by those encoded bytes, not by a logical form
+     * that {@code ==} does not use.
+     * <p>
+     * <b>Exceptions.</b> Existing behaviour that does not follow that rule:
+     * <ul>
+     *     <li>{@code null} is groupable and nulls share a group, but {@code null == null} is null, by design.
+     *         {@code _source} and {@code _tsid} are groupable and have no {@code ==} evaluator;</li>
+     *     <li>all {@code NaN}s are one group for single-key {@code STATS}, like nulls, even though
+     *         {@code NaN == NaN} is false. Multi-key {@code STATS}, {@code LIMIT BY} and {@code DEDUP} still
+     *         split {@code NaN}s by bit pattern, and {@code 0.0} and {@code -0.0} can land in different groups.
+     *         A {@code double_range} bound's {@code ==} uses {@link Double#compare(double, double)}, which treats
+     *         every {@code NaN} as equal and {@code 0.0} as equal to {@code -0.0}. Single-key {@code STATS} uses
+     *         {@link Double#doubleToLongBits(double)}, which canonicalizes {@code NaN} only, so it matches
+     *         {@code ==} on {@code NaN} and not on a signed zero. The raw-bit hashes can still split distinct
+     *         {@code NaN} payloads that those two treat as one value. Tracked by
+     *         <a href="https://github.com/elastic/elasticsearch/issues/167086">#167086</a>.</li>
+     * </ul>
+     * <p>
+     * <b>Limitations.</b> Returning true does not mean every grouping implementation or command accepts the
+     * type. Callers must check command-specific restrictions and transport compatibility themselves:
+     * <ul>
+     *     <li>{@code dense_vector} is groupable, but not in {@code STATS} or {@code INLINE STATS}, because
+     *         {@code BlockHash} cannot group it. {@code ==} compares its elements in order with floating-point
+     *         equality. A vector is one value. {@code LIMIT BY} and {@code DEDUP} encode those elements in
+     *         order and keep the raw bits, so a {@code NaN} element and a signed zero follow the same
+     *         exceptions as a {@code double} key;</li>
+     *     <li>{@code ==} does not imply groupable. {@code date_range}, {@code exponential_histogram} and
+     *         {@code tdigest} compare and are not groupable. Their siblings {@code double_range} and
+     *         {@code histogram} are groupable;</li>
+     *     <li>returning false does not reject every counter expression. A counter reached indirectly, a
+     *         renamed field or {@code BY c = <counter>}, is still accepted;</li>
+     *     <li>new types reject grouping until this is deliberately enabled. Since {@code LIMIT BY} is GA, the
+     *         set of groupable types can only grow, and a type that becomes groupable later needs a transport
+     *         version gate when its key encoding is new, so a key never reaches a node that cannot encode it.</li>
+     * </ul>
+     */
+    public boolean isGroupable() {
+        return isGroupable;
     }
 
     /**
@@ -1050,6 +1195,13 @@ public enum DataType implements Writeable {
         return supportedVersion;
     }
 
+    /**
+     * The cast to suggest for a column whose indices map it to {@code originalTypes}, given by name.
+     */
+    public static DataType suggestedCastOfTypeNames(Collection<String> originalTypes) {
+        return suggestedCast(originalTypes.stream().map(DataType::fromTypeName).filter(Objects::nonNull).collect(Collectors.toSet()));
+    }
+
     public static DataType suggestedCast(Set<DataType> originalTypes) {
         if (originalTypes.isEmpty() || originalTypes.contains(UNSUPPORTED)) {
             return null;
@@ -1103,6 +1255,11 @@ public enum DataType implements Writeable {
          * {@code true} if this is a TSDB counter, {@code false} otherwise.
          */
         private boolean isCounter;
+
+        /**
+         * {@code true} if values of this type can be a grouping key, {@code false} otherwise.
+         */
+        private boolean groupable;
 
         /**
          * If this is a "small" numeric type this contains the type ESQL will
@@ -1163,6 +1320,11 @@ public enum DataType implements Writeable {
             return this;
         }
 
+        Builder groupable() {
+            this.groupable = true;
+            return this;
+        }
+
         /**
          * If this is a "small" numeric type this contains the type ESQL will
          * widen it into, otherwise this is {@code null}. "Small" numeric types
@@ -1194,6 +1356,15 @@ public enum DataType implements Writeable {
 
         Builder supportedOnAllNodes() {
             this.supportedVersion = SupportedVersion.SUPPORTED_ON_ALL_NODES;
+            return this;
+        }
+
+        /**
+         * Marks a type that is usable only where {@code flag} is on, starting with the given version. The flag is looked up
+         * lazily, so that loading {@link DataType} does not load the class that defines the flag.
+         */
+        Builder underFeatureFlag(Supplier<FeatureFlag> flag, TransportVersion createdVersion) {
+            this.supportedVersion = SupportedVersion.underFeatureFlag(flag, createdVersion);
             return this;
         }
 
@@ -1285,5 +1456,18 @@ public enum DataType implements Writeable {
          * Tech preview transport version for date_range field type support.
          */
         public static final TransportVersion ESQL_DATE_RANGE_TECH_PREVIEW = TransportVersion.fromName("esql_date_range_tech_preview");
+
+        /**
+         * Development version for double_range field type support.
+         */
+        public static final TransportVersion ESQL_DOUBLE_RANGE_UNDER_CONSTRUCTION = TransportVersion.fromName(
+            "esql_double_range_tech_preview"
+        );
+
+        /**
+         * Development version for the {@link #NESTED} type. {@code NESTED_EXPAND} and {@code NESTED_ANY} over an index require it on
+         * every node, as they find the collection through its column of this type.
+         */
+        public static final TransportVersion ESQL_NESTED_DATA_TYPE = TransportVersion.fromName("esql_nested_data_type");
     }
 }

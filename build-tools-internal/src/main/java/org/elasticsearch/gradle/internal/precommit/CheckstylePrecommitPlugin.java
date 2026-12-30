@@ -39,7 +39,7 @@ public class CheckstylePrecommitPlugin extends PrecommitPlugin {
         // file. If the resources are located in a jar, Gradle will fail when it tries to turn the URL into a file
         URL checkstyleConfUrl = CheckstylePrecommitPlugin.class.getResource("/checkstyle.xml");
         URL checkstyleSuppressionsUrl = CheckstylePrecommitPlugin.class.getResource("/checkstyle_suppressions.xml");
-        File checkstyleDir = new File(project.getBuildDir(), "checkstyle");
+        File checkstyleDir = project.getLayout().getBuildDirectory().dir("checkstyle").get().getAsFile();
         File checkstyleSuppressions = new File(checkstyleDir, "checkstyle_suppressions.xml");
         File checkstyleConf = new File(checkstyleDir, "checkstyle.xml");
         TaskProvider<CopyCheckStyleConfTask> copyCheckstyleConf = project.getTasks()
@@ -104,7 +104,7 @@ public class CheckstylePrecommitPlugin extends PrecommitPlugin {
 
         project.getTasks().withType(Checkstyle.class).configureEach(t -> {
             t.dependsOn(copyCheckstyleConf);
-            t.getMaxHeapSize().set("1g");
+            t.getMaxHeapSize().set("2g");
             t.reports(r -> r.getHtml().getRequired().set(false));
         });
 

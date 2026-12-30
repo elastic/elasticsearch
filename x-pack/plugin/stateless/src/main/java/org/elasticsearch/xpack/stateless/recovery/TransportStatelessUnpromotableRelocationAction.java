@@ -26,6 +26,7 @@ import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportAction;
+import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
@@ -45,6 +46,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
+import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -61,7 +63,8 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.stateless.StatelessComponents;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -117,6 +120,7 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
     private final PITRelocationService pitRelocationService;
     private final ObjectStoreService objectStoreService;
     private final PitRelocationMetrics pitRelocationMetrics;
+    private final SharedBlobCacheWarmingService warmingService;
 
     private static final Logger logger = LogManager.getLogger(TransportStatelessUnpromotableRelocationAction.class);
 
@@ -131,7 +135,8 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
         SearchService searchService,
         PITRelocationService pitRelocationService,
         StatelessComponents statelessComponents,
-        PitRelocationMetrics pitRelocationMetrics
+        PitRelocationMetrics pitRelocationMetrics,
+        SharedBlobCacheWarmingService warmingService
     ) {
         super(TYPE.name(), actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.transportService = transportService;
@@ -142,6 +147,7 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
         this.peerRecoveryTargetService = peerRecoveryTargetService;
         this.objectStoreService = statelessComponents.getObjectStoreService();
         this.pitRelocationMetrics = pitRelocationMetrics;
+        this.warmingService = warmingService;
         var threadPool = transportService.getThreadPool();
         this.recoveryExecutor = threadPool.generic();
         this.threadContext = threadPool.getThreadContext();
@@ -185,14 +191,29 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 indexShard.preRecovery(l);
             }).andThenApply(unused -> {
                 logger.trace("{} preparing unpromotable shard for recovery", recoveryTarget.shardId());
+                // Must stay after preRecovery, which waits on warming: once the wait ends because the recovery was cancelled,
+                // SearchBlobByteRangeWarmer and ShardWarmer stop warming early, so without this check the shard would go on to start with
+                // a partially warmed cache.
                 indexShard.ensureRecoveryNotCancelled();
                 indexShard.prepareForIndexRecovery();
                 // Skip unnecessary intermediate stages
                 recoveryState.setStage(RecoveryState.Stage.VERIFY_INDEX);
                 recoveryState.setStage(RecoveryState.Stage.TRANSLOG);
+                // By design, if opening the engine or another step here fails before awaitSearchRecoveryOfflineWarming, we do not
+                // explicitly abort offline warming: recovery failure closes the shard which is detected by the warmer.
                 indexShard.openEngineAndSkipTranslogRecovery();
                 recoveryState.getIndex().setFileDetailsComplete();
                 recoveryState.setStage(RecoveryState.Stage.FINALIZE);
+                if (warmingService.isOpenEngineDuringWarmingEnabled()) {
+                    // Notify the listeners early. The call is idempotent, so no need to coordinate with other downstream callers.
+                    indexShard.notifyEngineOpenedForUnpromotableRecovery();
+                }
+                return null;
+            }).<Void>andThen(l -> warmingService.awaitSearchRecoveryOfflineWarming(indexShard, l)).andThenApply(unused -> {
+                // Must stay after awaiting offline warming (same reason as after preRecovery above).
+                indexShard.ensureRecoveryNotCancelled();
+                // Keep this after the initial cache warming, so we are more likely to hit warm data.
+                enableReshardReaderWarming(indexShard);
                 return null;
             })
                 .<RelocationHandoffResponse>andThen(l -> maybeSendStartHandoffRequest(indexShard, task, request, l))
@@ -200,6 +221,18 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 .andThenApply(unused -> Empty.INSTANCE)
                 .addListener(listener);
         }
+    }
+
+    private static void enableReshardReaderWarming(IndexShard indexShard) {
+        indexShard.withEngine(engine -> {
+            switch (engine) {
+                case SearchEngine searchEngine -> searchEngine.enableReshardReaderWarming();
+                case NoOpEngine ignored -> {
+                }
+                default -> throw new AssertionError("unexpected engine type: " + engine);
+            }
+            return null;
+        });
     }
 
     private void maybeSendStartHandoffRequest(
@@ -319,7 +352,15 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
 
                         @Override
                         public void onFailure(Exception e) {
-                            logger.warn("Failed to create new readerContext after PIT transfer for shard " + shardId, e);
+                            // Not recreating the reader context after a PIT relocation handoff is not fatal: the recovery still
+                            // succeeds and the PIT is reconstructed lazily on a later search. When the failure is only due to the
+                            // shard being closed/relocated away concurrently (an expected race) log at DEBUG to avoid noise;
+                            // anything else is unexpected and stays at WARN.
+                            if (TransportActions.isShardNotAvailableException(e)) {
+                                logger.debug("Failed to create new readerContext after PIT transfer for shard " + shardId, e);
+                            } else {
+                                logger.warn("Failed to create new readerContext after PIT transfer for shard " + shardId, e);
+                            }
                             // we don't want to fail the whole recovery because of a PIT context relocation issue
                             listener.onResponse(null);
                         }
@@ -328,7 +369,11 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 return null;
             });
         } catch (Exception e) {
-            logger.warn("Unexpected exception while acquiring searcher after PIT transfer for shard " + shardId, e);
+            if (TransportActions.isShardNotAvailableException(e)) {
+                logger.debug("Exception while acquiring searcher after PIT transfer for shard " + shardId, e);
+            } else {
+                logger.warn("Unexpected exception while acquiring searcher after PIT transfer for shard " + shardId, e);
+            }
             // we don't want to fail the whole recovery because of a PIT context relocation issue
             listener.onResponse(null);
         }
@@ -435,7 +480,7 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
             final var luceneCommitPointMetadata = searchDirectory.getBlobFileRangesForFile(indexCommit.getSegmentsFileName());
             assert luceneCommitPointMetadata != null : "commit point [" + indexCommit + "] not found in search directory";
             final var bccTermAndGen = luceneCommitPointMetadata.getBatchedCompoundCommitTermAndGeneration();
-            final var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(bccTermAndGen.generation());
+            final var bccBlobName = BccBlob.blobNameFromGeneration(bccTermAndGen.generation());
             final var metadataFromSearchDirectory = searchDirectory.getBlobFileRangesForFiles(indexCommit.getFileNames());
 
             recoveryExecutor.execute(ActionRunnable.wrap(listener, (innerListener) -> {

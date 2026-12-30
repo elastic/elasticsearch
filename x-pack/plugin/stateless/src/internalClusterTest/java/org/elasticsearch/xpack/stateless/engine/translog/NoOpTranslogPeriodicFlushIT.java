@@ -25,11 +25,12 @@ import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
-import org.elasticsearch.xpack.stateless.commits.CommitBCCResolver;
+import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
+import org.elasticsearch.xpack.stateless.engine.IndexEngineDynamicSettings;
 import org.elasticsearch.xpack.stateless.engine.RefreshManagerService;
 import org.elasticsearch.xpack.stateless.reshard.ReshardIndexService;
 
@@ -142,7 +143,8 @@ public class NoOpTranslogPeriodicFlushIT extends AbstractStatelessPluginIntegTes
             RefreshManagerService refreshManagerService,
             ReshardIndexService reshardIndexService,
             DocumentParsingProvider documentParsingProvider,
-            IndexEngine.EngineMetrics engineMetrics
+            IndexEngine.EngineMetrics engineMetrics,
+            IndexEngineDynamicSettings indexEngineDynamicSettings
         ) {
             return new FailingSearcherIndexEngine(
                 engineConfig,
@@ -153,9 +155,10 @@ public class NoOpTranslogPeriodicFlushIT extends AbstractStatelessPluginIntegTes
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
                 documentParsingProvider,
                 engineMetrics,
+                indexEngineDynamicSettings,
                 shardId -> {
                     final var indexShard = getIndicesService().getShardOrNull(shardId);
                     return indexShard == null || indexShard.routingEntry().relocating();
@@ -181,9 +184,10 @@ public class NoOpTranslogPeriodicFlushIT extends AbstractStatelessPluginIntegTes
             SharedBlobCacheWarmingService cacheWarmingService,
             RefreshManagerService refreshManagerService,
             ReshardIndexService reshardIndexService,
-            CommitBCCResolver commitBCCResolver,
+            CommitBlobsDependenciesResolver commitBlobsDependenciesResolver,
             DocumentParsingProvider documentParsingProvider,
             IndexEngine.EngineMetrics metrics,
+            IndexEngineDynamicSettings indexEngineDynamicSettings,
             Predicate<ShardId> shouldSkipMerges,
             ShardLocalReadersTracker shardLocalReadersTracker
         ) {
@@ -196,9 +200,10 @@ public class NoOpTranslogPeriodicFlushIT extends AbstractStatelessPluginIntegTes
                 cacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                commitBCCResolver,
+                commitBlobsDependenciesResolver,
                 documentParsingProvider,
                 metrics,
+                indexEngineDynamicSettings,
                 shouldSkipMerges,
                 shardLocalReadersTracker
             );

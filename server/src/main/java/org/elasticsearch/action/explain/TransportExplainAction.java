@@ -30,7 +30,9 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.get.GetResult;
+import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
@@ -99,30 +101,26 @@ public class TransportExplainAction extends TransportSingleShardAction<ExplainRe
             request.nowInMillis
         );
 
-        ActionListener<QueryBuilder> rewriteListener = listener.delegateFailureAndWrap((l, rewrittenQuery) -> {
-            request.query(rewrittenQuery);
-            super.doExecute(task, request, l);
-        });
-
         // Set cluster alias to null because this request targets a single shard and thus there cannot be any multi-cluster resource
         // conflicts. This is also consistent with the cluster alias value set downstream in the SearchExecutionContext used in this
         // code path.
         // Set CCS minimize round-trips to false because this transport implementation runs coordinator rewrite only on the local cluster.
         assert request.query() != null;
         LongSupplier timeProvider = () -> request.nowInMillis;
-        Rewriteable.rewriteAndFetch(
-            request.query(),
-            searchService.getRewriteContext(
-                timeProvider,
-                clusterService.state().getMinTransportVersion(),
-                null,
-                resolvedIndices,
-                null,
-                false
-            ),
-            threadPool.executor(ThreadPool.Names.GET),
-            rewriteListener
+        QueryRewriteContext rewriteContext = searchService.getRewriteContext(
+            timeProvider,
+            clusterService.state().getMinTransportVersion(),
+            null,
+            resolvedIndices,
+            null,
+            false
         );
+        ActionListener<QueryBuilder> rewriteListener = rewriteContext.holdLookupsUntilCompleted(listener)
+            .delegateFailureAndWrap((l, rewrittenQuery) -> {
+                request.query(rewrittenQuery);
+                super.doExecute(task, request, l);
+            });
+        Rewriteable.rewriteAndFetch(request.query(), rewriteContext, threadPool.executor(ThreadPool.Names.GET), rewriteListener);
     }
 
     @Override
@@ -144,9 +142,6 @@ public class TransportExplainAction extends TransportSingleShardAction<ExplainRe
     }
 
     private static void requireSliceRoutingWhenEnabled(ProjectState state, ExplainRequest request, String concreteIndex) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return;
-        }
         final boolean sliceEnabled = Optional.ofNullable(state.metadata().index(concreteIndex))
             .map(metadata -> IndexSettings.SLICE_ENABLED.get(metadata.getSettings()))
             .orElse(false);
@@ -181,14 +176,16 @@ public class TransportExplainAction extends TransportSingleShardAction<ExplainRe
             request.filteringAlias(),
             null,
             request.getSplitShardCountSummary(),
-            // Provide the _slice routing to the search request for downstream filter application
+            // Provide the slice routing to the search request for downstream filter application
             request.isRoutingFromSlice() ? request.routing() : null
         );
         SearchContext context = searchService.createSearchContext(shardSearchLocalRequest, SearchService.NO_TIMEOUT);
         Engine.GetResult result = null;
         try {
-            // No need to check the type, IndexShard#get does it for us
-            result = context.indexShard().get(new Engine.Get(false, false, request.id()), request.getSplitShardCountSummary());
+            // No need to check the type, IndexShard#get does it for us. For slice indices the routing is the slice
+            // (validated upstream), so the uid is the compound identity term.
+            final Uid uid = Uid.create(context.indexShard().indexSettings().isSliceEnabled(), request.id(), request.routing());
+            result = context.indexShard().get(new Engine.Get(false, false, uid), request.getSplitShardCountSummary());
             if (result.exists() == false) {
                 return new ExplainResponse(shardId.getIndexName(), request.id(), false);
             }

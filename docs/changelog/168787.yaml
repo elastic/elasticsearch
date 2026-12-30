@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168787
+summary: Introduce infra for coordinating query admission
+type: enhancement

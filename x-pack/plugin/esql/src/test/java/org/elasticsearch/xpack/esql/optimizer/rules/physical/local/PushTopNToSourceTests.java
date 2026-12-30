@@ -14,6 +14,7 @@ import org.elasticsearch.geometry.utils.GeometryValidator;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -78,6 +79,20 @@ public class PushTopNToSourceTests extends ESTestCase {
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
     }
 
+    public void testSimpleScoreSortFieldAscending() {
+        // FROM index METADATA _score | SORT _score ASC | LIMIT 10
+        var query = from("index").metadata("_score", DOUBLE, false).scoreSort(Order.OrderDirection.ASC).limit(10);
+        assertPushdownSort(query);
+        assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    public void testScoreSortAscendingAndField() {
+        // FROM index METADATA _score | SORT _score ASC, field | LIMIT 10
+        var query = from("index").metadata("_score", DOUBLE, false).scoreSort(Order.OrderDirection.ASC).sort("field").limit(10);
+        assertPushdownSort(query);
+        assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
     public void testSimpleSortMultipleFields() {
         // FROM index | SORT field, integer, double | LIMIT 10
         var query = from("index").sort("field").sort("integer").sort("double").limit(10);
@@ -104,6 +119,13 @@ public class PushTopNToSourceTests extends ESTestCase {
         var query = from("index").metadata("_score", DOUBLE, false).eval("x", e -> e.i(1)).sort("field").scoreSort().limit(10);
         assertPushdownSort(query, List.of(EvalExec.class, EsQueryExec.class));
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    public void testSortSearchableMetadataAndEvalIsNotPushedAsScore() {
+        // FROM index METADATA _index | EVAL x = 1 | SORT _index | LIMIT 10
+        // A searchable metadata attribute that is not _score must not be turned into a score sort.
+        var query = from("index").metadata("_index", KEYWORD, true).eval("x", e -> e.i(1)).metadataSort("_index").limit(10);
+        assertNoPushdownSort(query, "on a metadata attribute that is not _score");
     }
 
     public void testSimpleSortFieldWithAlias() {
@@ -202,8 +224,11 @@ public class PushTopNToSourceTests extends ESTestCase {
     public void testPartiallyPushableSort() {
         // FROM index | EVAL sum = 1 + integer | SORT integer, sum, field | LIMIT 10
         var query = from("index").eval("sum", b -> b.add(b.i(1), b.field("integer"))).sort("integer").sort("sum").sort("field").limit(10);
-        // Both integer and field can be pushed down, but we can only push down the leading sortable fields, so the 'sum' blocks 'field'
-        assertPushdownSort(query, List.of(query.orders.get(0)), null, List.of(EvalExec.class, EsQueryExec.class));
+        // 'integer' and 'field' are pushable but the non-pushable 'sum' sits between them. Pushing only the leading 'integer'
+        // sort together with the limit would let Lucene truncate to 10 documents ordered by 'integer' alone, dropping documents
+        // that the full 'integer, sum, field' sort would rank into the top-10 whenever 'integer' ties straddle the limit. Since
+        // the sort keys are not fully pushable, nothing is pushed and the compute-layer TopN stays authoritative.
+        assertNoPushdownSort(query, "when a non-pushable sort key prevents full sort pushdown");
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
     }
 
@@ -243,6 +268,21 @@ public class PushTopNToSourceTests extends ESTestCase {
         // The pushed-down sort will use the underlying field 'location', not the sorted reference field 'distance'
         assertPushdownSort(query, Map.of("distance", "location"), List.of(EvalExec.class, EsQueryExec.class));
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    /**
+     * A sort on a metadata attribute that is not {@code _score} must keep the whole sort in the compute engine. If it were
+     * pushed as a score sort, Lucene would truncate each shard to the limit by relevance, and a document that belongs in the
+     * result could be dropped when the attribute varies per document, as {@code _ignored} does.
+     */
+    public void testSortGeoDistanceFunctionAndSearchableMetadataIsNotPushed() {
+        // FROM index METADATA _ignored | EVAL distance = ST_DISTANCE(location, POINT(1 2)) | SORT distance, _ignored | LIMIT 10
+        var query = from("index").metadata("_ignored", KEYWORD, true)
+            .eval("distance", b -> b.distance("location", "POINT(1 2)"))
+            .sort("distance", Order.OrderDirection.ASC)
+            .metadataSort("_ignored")
+            .limit(10);
+        assertNoPushdownSort(query, "when a sort key is a metadata attribute that is not _score");
     }
 
     public void testSortGeoDistanceFunctionInverted() {
@@ -583,6 +623,8 @@ public class PushTopNToSourceTests extends ESTestCase {
                 assertThat("Expect sort[" + i + "] name to match", fieldName, is(sortName(name, fieldMap)));
             }
             assertThat("Expect sort[" + i + "] direction to match", sort.direction(), is(expectedSorts.get(i).direction()));
+            SortOrder expectedOrder = expectedSorts.get(i).direction() == Order.OrderDirection.ASC ? SortOrder.ASC : SortOrder.DESC;
+            assertThat("Expect sort[" + i + "] Lucene sort order to match", sort.sortBuilder().order(), is(expectedOrder));
         }
     }
 
@@ -702,6 +744,15 @@ public class PushTopNToSourceTests extends ESTestCase {
 
         public TestPhysicalPlanBuilder scoreSort() {
             return scoreSort(Order.OrderDirection.DESC);
+        }
+
+        public TestPhysicalPlanBuilder metadataSort(String name) {
+            MetadataAttribute attr = metadata.get(name);
+            if (attr == null) {
+                throw new IllegalArgumentException("Metadata attribute not found: " + name);
+            }
+            orders.add(new Order(Source.EMPTY, attr, Order.OrderDirection.ASC, Order.NullsPosition.LAST));
+            return this;
         }
 
         public TestPhysicalPlanBuilder sort(String field, Order.OrderDirection direction) {

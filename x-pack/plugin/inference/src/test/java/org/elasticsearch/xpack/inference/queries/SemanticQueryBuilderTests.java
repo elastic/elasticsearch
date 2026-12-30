@@ -34,7 +34,6 @@ import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.InferenceMetadataFieldsMapper;
@@ -48,9 +47,9 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.search.ESToParentBlockJoinQuery;
+import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InputType;
-import org.elasticsearch.inference.MinimalServiceSettings;
 import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
@@ -75,6 +74,7 @@ import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults
 import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
 import org.elasticsearch.xpack.inference.FakeMlPlugin;
 import org.elasticsearch.xpack.inference.InferencePlugin;
+import org.elasticsearch.xpack.inference.Utils;
 import org.elasticsearch.xpack.inference.mapper.SemanticInferenceMetadataFieldsMapperTests;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextField;
 import org.elasticsearch.xpack.inference.model.TestModel;
@@ -101,8 +101,10 @@ import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.INF
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_QUERY_MULTIPLE_INFERENCE_IDS_TV;
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_SEARCH_CCS_SUPPORT;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQueryBuilder> {
@@ -152,7 +154,7 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
     public static void startModelRegistry() {
         threadPool = new TestThreadPool(SemanticQueryBuilderTests.class.getName());
         var clusterService = ClusterServiceUtils.createClusterService(threadPool);
-        modelRegistry = new ModelRegistry(clusterService, new NoOpClient(threadPool), new FeatureService(List.of()));
+        modelRegistry = new ModelRegistry(clusterService, new NoOpClient(threadPool), Utils.noopInferenceIndexMappingManager());
         modelRegistry.clusterChanged(new ClusterChangedEvent("init", clusterService.state(), clusterService.state()) {
             @Override
             public boolean localNodeMaster() {
@@ -166,10 +168,8 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         IOUtils.closeWhileHandlingException(threadPool);
     }
 
-    @Override
     @Before
-    public void setUp() throws Exception {
-        super.setUp();
+    public void resetQueryTokenCount() throws Exception {
         queryTokenCount = null;
     }
 
@@ -230,7 +230,7 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         );
         if (sourceToParse != null) {
             ParsedDocument parsedDocument = mapperService.documentMapper().parse(sourceToParse);
-            mapperService.merge("_doc", parsedDocument.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_UPDATE);
+            mapperService.merge("_doc", parsedDocument.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_AUTO_UPDATE);
         }
     }
 
@@ -563,6 +563,20 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         }
     }
 
+    public void testCaptureCoordinatorInferenceResults() {
+        assumeTrue("requires an inference endpoint", inferenceResultType != InferenceResultType.NONE);
+        var original = new SemanticQueryBuilder(SEMANTIC_TEXT_FIELD, "query text");
+        assertThat(original.getInferenceResults().keySet(), empty());
+        var rewritten = (SemanticQueryBuilder) rewriteAndFetch(original, createQueryRewriteContext());
+        assertThat(rewritten.getInferenceResults().keySet(), not(empty()));
+        assertThat(original.getInferenceResults().keySet(), empty());
+        // Capture consumers cannot modify the query builder's own map
+        expectThrows(UnsupportedOperationException.class, () -> rewritten.getInferenceResults().clear());
+        expectThrows(UnsupportedOperationException.class, () -> original.getInferenceResults().clear());
+        // Logging still uses the query text; capture consumers access the inference results directly.
+        assertEquals(original.toString(), rewritten.toString());
+    }
+
     public void testToXContent() throws IOException {
         QueryBuilder queryBuilder = new SemanticQueryBuilder("foo", "bar");
         checkGeneratedJson("""
@@ -620,14 +634,14 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         return sourceToParse;
     }
 
-    private static MinimalServiceSettings getModelSettingsForInferenceResultType(
+    private static EndpointClusterState getModelSettingsForInferenceResultType(
         InferenceResultType inferenceResultType,
         @Nullable DenseVectorFieldMapper.ElementType denseVectorElementType
     ) {
         return switch (inferenceResultType) {
             case NONE -> null;
-            case SPARSE_EMBEDDING -> new MinimalServiceSettings("my-service", TaskType.SPARSE_EMBEDDING, null, null, null);
-            case TEXT_EMBEDDING -> new MinimalServiceSettings(
+            case SPARSE_EMBEDDING -> new EndpointClusterState("my-service", TaskType.SPARSE_EMBEDDING, null, null, null);
+            case TEXT_EMBEDDING -> new EndpointClusterState(
                 "my-service",
                 TaskType.TEXT_EMBEDDING,
                 TEXT_EMBEDDING_DIMENSION_COUNT,
@@ -635,7 +649,7 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
                 denseVectorElementType == DenseVectorFieldMapper.ElementType.BIT ? SimilarityMeasure.L2_NORM : SimilarityMeasure.COSINE,
                 denseVectorElementType
             );
-            case EMBEDDING -> new MinimalServiceSettings(
+            case EMBEDDING -> new EndpointClusterState(
                 "my-service",
                 TaskType.EMBEDDING,
                 TEXT_EMBEDDING_DIMENSION_COUNT,

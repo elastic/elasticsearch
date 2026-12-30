@@ -18,11 +18,13 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
+import java.util.Objects;
 
 /**
  * Attribute based on a reference to an expression.
  */
-public final class ReferenceAttribute extends TypedAttribute {
+public sealed class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression permits DatasetNestedAttribute,
+    IndexNestedAttribute {
     static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Attribute.class,
         "ReferenceAttribute",
@@ -30,6 +32,9 @@ public final class ReferenceAttribute extends TypedAttribute {
     );
 
     private static final TransportVersion ESQL_QUALIFIERS_IN_ATTRIBUTES = TransportVersion.fromName("esql_qualifiers_in_attributes");
+    private static final TransportVersion ESQL_TO_TEXT_VALUES_ANALYZER = TransportVersion.fromName("esql_to_text_values_analyzer");
+
+    private final String valuesAnalyzer;
 
     @Deprecated
     /**
@@ -52,7 +57,33 @@ public final class ReferenceAttribute extends TypedAttribute {
         @Nullable NameId id,
         boolean synthetic
     ) {
+        this(source, qualifier, name, dataType, nullability, id, synthetic, null);
+    }
+
+    /**
+     * @param valuesAnalyzer the values (index-time) analyzer declared for the referenced runtime text column via
+     *                       {@code TO_TEXT}'s {@code analyzer} option, or {@code null} when none was declared. Plays
+     *                       the role the mapping's {@code analyzer} plays for an indexed text field, so full-text
+     *                       functions consuming the reference analyze its values consistently.
+     */
+    public ReferenceAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        DataType dataType,
+        Nullability nullability,
+        @Nullable NameId id,
+        boolean synthetic,
+        @Nullable String valuesAnalyzer
+    ) {
         super(source, qualifier, name, dataType, nullability, id, synthetic);
+        this.valuesAnalyzer = valuesAnalyzer;
+    }
+
+    @Override
+    @Nullable
+    public String valuesAnalyzer() {
+        return valuesAnalyzer;
     }
 
     @Override
@@ -66,9 +97,24 @@ public final class ReferenceAttribute extends TypedAttribute {
                 // We used to always serialize a null qualifier here, so do the same for bwc.
                 out.writeOptionalString(null);
             }
-            out.writeEnum(nullable());
+            nullable().writeTo(out);
             id().writeTo(out);
             out.writeBoolean(synthetic());
+            if (out.getTransportVersion().supports(ESQL_TO_TEXT_VALUES_ANALYZER)) {
+                out.writeOptionalString(valuesAnalyzer);
+            } else if (valuesAnalyzer != null) {
+                // Writing the reference without its analyzer would silently change how the column's values are
+                // analyzed. IllegalArgumentException returns a 400 to the user, which is what we want here.
+                throw new IllegalArgumentException(
+                    "["
+                        + name()
+                        + "] with a values analyzer is not supported in peer node's version ["
+                        + out.getTransportVersion()
+                        + "]. Upgrade to version ["
+                        + ESQL_TO_TEXT_VALUES_ANALYZER
+                        + "] or newer."
+                );
+            }
         }
     }
 
@@ -85,11 +131,12 @@ public final class ReferenceAttribute extends TypedAttribute {
         if (in.getTransportVersion().supports(ESQL_QUALIFIERS_IN_ATTRIBUTES) == false) {
             in.readOptionalString();
         }
-        Nullability nullability = in.readEnum(Nullability.class);
+        Nullability nullability = Nullability.readFrom(in);
         NameId id = NameId.readFrom((PlanStreamInput) in);
         boolean synthetic = in.readBoolean();
+        String valuesAnalyzer = in.getTransportVersion().supports(ESQL_TO_TEXT_VALUES_ANALYZER) ? in.readOptionalString() : null;
 
-        return new ReferenceAttribute(source, qualifier, name, dataType, nullability, id, synthetic);
+        return new ReferenceAttribute(source, qualifier, name, dataType, nullability, id, synthetic, valuesAnalyzer);
     }
 
     @Override
@@ -107,12 +154,35 @@ public final class ReferenceAttribute extends TypedAttribute {
         NameId id,
         boolean synthetic
     ) {
-        return new ReferenceAttribute(source, qualifier, name, dataType, nullability, id, synthetic);
+        // clone's signature is fixed by Attribute, so the values analyzer is always carried over from this instance;
+        // the withName/withId/... helpers routing through clone cannot silently drop it.
+        return new ReferenceAttribute(source, qualifier, name, dataType, nullability, id, synthetic, valuesAnalyzer);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, ReferenceAttribute::new, qualifier(), name(), dataType(), nullable(), id(), synthetic());
+        return NodeInfo.create(
+            this,
+            ReferenceAttribute::new,
+            qualifier(),
+            name(),
+            dataType(),
+            nullable(),
+            id(),
+            synthetic(),
+            valuesAnalyzer
+        );
+    }
+
+    @Override
+    protected int innerHashCode(boolean ignoreIds) {
+        return Objects.hash(super.innerHashCode(ignoreIds), valuesAnalyzer);
+    }
+
+    @Override
+    protected boolean innerEquals(Object o, boolean ignoreIds) {
+        var other = (ReferenceAttribute) o;
+        return super.innerEquals(other, ignoreIds) && Objects.equals(valuesAnalyzer, other.valuesAnalyzer);
     }
 
     @Override
@@ -128,5 +198,14 @@ public final class ReferenceAttribute extends TypedAttribute {
     @Override
     public boolean isMetric() {
         return false;
+    }
+
+    /**
+     * A copy of a collection column, or a column of a merge of such columns, no longer has the field that says so, and is a collection
+     * by its nested type. The nested columns, which carry their field, ask it instead.
+     */
+    @Override
+    public boolean isCollection() {
+        return dataType() == DataType.NESTED;
     }
 }

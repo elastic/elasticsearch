@@ -9,7 +9,7 @@ package org.elasticsearch.xpack.inference.services.ai21.request;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.xcontent.XContentHelper;
-import org.elasticsearch.inference.UnifiedCompletionRequest;
+import org.elasticsearch.inference.UnifiedCompletionRequestBody;
 import org.elasticsearch.inference.completion.ContentString;
 import org.elasticsearch.inference.completion.Message;
 import org.elasticsearch.test.ESTestCase;
@@ -33,7 +33,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-model",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -51,7 +50,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-model",
-                "n": 1,
                 "stream": false
             }
             """);
@@ -65,7 +63,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -82,7 +79,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }
             """);
@@ -93,7 +89,7 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
         var messageList = new ArrayList<Message>();
         messageList.add(message);
 
-        var unifiedRequest = UnifiedCompletionRequest.of(messageList);
+        var unifiedRequest = UnifiedCompletionRequestBody.of(messageList);
 
         UnifiedChatInput unifiedChatInput = new UnifiedChatInput(unifiedRequest, isStreaming);
 

@@ -15,9 +15,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
-import org.elasticsearch.xpack.esql.datasources.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.cache.ColumnStatsAccumulator;
@@ -27,16 +25,22 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.cache.TextFormatStats;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.ByteRegionInputStream;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
+import org.elasticsearch.xpack.esql.datasources.spi.TextObjectCheck;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -78,19 +82,27 @@ final class NdJsonPageIterator extends BufferingPageIterator {
     private final long byteArrayBytesRead;
 
     /**
-     * Storage objects up to this size are eagerly slurped into a {@code byte[]} so the decoder can
-     * use Jackson's {@code createParser(byte[])} fast path instead of the {@code InputStream}
-     * dispatch. Streaming-parallel chunks are ~1 MiB, single-file reads are usually well under
-     * this; very large files fall back to streaming so they do not pin a multi-hundred-MiB array.
+     * Storage objects up to this size use Jackson's {@code createParser(byte[])} fast path.
+     * {@link ByteRegionInputStream} chunks wrap in place; other streams still copy via
+     * {@code readAllBytes()}. Streaming-parallel chunks are ~1 MiB, single-file reads are usually
+     * well under this; very large files fall back to streaming so they do not pin a
+     * multi-hundred-MiB array.
      */
     static final int BYTE_ARRAY_FAST_PATH_MAX_SIZE = 16 * 1024 * 1024;
 
     /** Pinned at iterator open; closes the open-vs-close mtime-race window for the cache key. */
     private final long pinnedMtimeMillis;
     /** Computes the cache fingerprint from the FULL file schema at close time — must match {@code metadata()}'s input. */
-    private final Function<List<Attribute>, String> fingerprinter;
+    private final Function<List<DatasetField>, String> fingerprinter;
+    /** Identity of how THIS file is read; stamped beside the config fingerprint. Empty when unknown. */
+    private final String readConfig;
+    /**
+     * Whether this read's error policy makes its row count independent of the resolved read configuration (FAIL_FAST only). Derived at
+     * construction because the policy itself is consumed while opening the stream and is not retained.
+     */
+    private final boolean rowCountReadConfigIndependent;
     /** Full file schema as passed by the planner. Non-null on the wholeFileRead path; used for fingerprint at close. */
-    private final List<Attribute> fingerprintSchema;
+    private final List<DatasetField> fingerprintSchema;
     private final String sourceLocation;
     /** True for parallel-parsing chunks — close-time publish carries the partial-chunk marker. */
     private final boolean chunkMode;
@@ -102,6 +114,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
      * page-capping needed.
      */
     private final long statsStripeSize;
+    private final int statsMaxExtremumBytes;
     /**
      * The file-global offset of the FIRST byte the decoder actually reads, i.e. this chunk's absolute
      * first-byte offset plus any leading partial record dropped by {@code skipFirstLine}. Both the per-record offset
@@ -137,7 +150,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
      */
     private final int harvestOutputColumnCount;
     /** The full file schema the ALL-scope accumulator is keyed to; {@code null} unless ALL-scope harvest is on. */
-    private final List<Attribute> harvestFileSchema;
+    private final List<DatasetField> harvestFileSchema;
     /**
      * For each decoded block index, the index into {@link #harvestFileSchema} of the file column it carries,
      * or {@code -1} for a non-file column (the synthetic {@code _rowPosition}, a NULL-typed missing column).
@@ -162,12 +175,12 @@ final class NdJsonPageIterator extends BufferingPageIterator {
      * projection ("read every column") and an empty projection ({@code COUNT(*)}) both reduce to "the full
      * file schema"; the leading-block count is captured separately by the caller.
      */
-    private static List<String> computeAllColumnDecodeProjection(List<String> projectedColumns, List<Attribute> fileSchema) {
+    private static List<String> computeAllColumnDecodeProjection(List<String> projectedColumns, List<DatasetField> fileSchema) {
         LinkedHashSet<String> ordered = new LinkedHashSet<>();
         if (projectedColumns != null) {
             ordered.addAll(projectedColumns);
         }
-        for (Attribute a : fileSchema) {
+        for (DatasetField a : fileSchema) {
             ordered.add(a.name());
         }
         return new ArrayList<>(ordered);
@@ -178,7 +191,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
      * carries within {@code fileSchema}, or {@code -1} when the block is not a file column (a synthetic such
      * as {@code _rowPosition}). Drives {@link #harvestAllColumns}'s feed of the file-schema accumulator.
      */
-    private static int[] mapDecodeBlocksToFileColumns(List<String> decodeColumns, List<Attribute> fileSchema) {
+    private static int[] mapDecodeBlocksToFileColumns(List<String> decodeColumns, List<DatasetField> fileSchema) {
         Map<String, Integer> fileIndexByName = new HashMap<>(fileSchema.size() * 2);
         for (int i = 0; i < fileSchema.size(); i++) {
             fileIndexByName.putIfAbsent(fileSchema.get(i).name(), i);
@@ -200,14 +213,16 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         int rowLimit,
         BlockFactory blockFactory,
         boolean skipFirstLine,
+        boolean firstSplit,
         boolean trimLastPartialLine,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         StorageObject cacheableObject,
         long pinnedMtimeMillis,
-        Function<List<Attribute>, String> fingerprinter,
+        Function<List<DatasetField>, String> fingerprinter,
+        String readConfig,
         boolean chunkMode,
-        NdJsonReaderCounters counters,
+        @Nullable NdJsonReaderCounters counters,
         long splitStartByte,
         int maxRecordBytes,
         DateFormatter datetimeFormatter,
@@ -216,17 +231,23 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         long statsStripeSize,
         boolean statsFileFinal,
         StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
+        @Nullable StripeStatsSink statsStripeSink,
         @Nullable Consumer<String> warningSink
     ) throws IOException {
         Check.isTrue(errorPolicy != null, "errorPolicy must not be null");
-        Check.isTrue(counters != null, "counters must not be null");
         this.cacheableObject = cacheableObject;
         this.pinnedMtimeMillis = pinnedMtimeMillis;
         this.fingerprinter = fingerprinter;
+        this.readConfig = readConfig == null ? "" : readConfig;
+        this.rowCountReadConfigIndependent = errorPolicy.isStrict();
         this.fingerprintSchema = resolvedAttributes;
         this.sourceLocation = object.path().toString();
+        // sourceLocation keys stats, so it stays verbatim; user-facing messages name only the object.
+        String messageLocation = object.path().objectName();
         this.chunkMode = chunkMode;
         this.statsColumnScope = statsColumnScope != null ? statsColumnScope : StripeColumnScope.PROJECTED;
+        this.statsMaxExtremumBytes = statsMaxExtremumBytes;
         // Per-stripe stats capture is for the chunk-parallel paths (recordAligned); a whole-file read
         // (parallelism=1) keeps the simpler authoritative WholeFile contribution. NONE scope disables
         // stripe harvest entirely (the warm aggregate then always re-scans). A rowLimit slice truncates a
@@ -237,8 +258,20 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             ? statsStripeSize
             : -1L;
         this.statsFileFinal = statsFileFinal;
-        this.stripeHarvester = this.statsStripeSize > 0 ? new StripeStatsHarvester(this.statsStripeSize, statsFileFinal) : null;
+        this.stripeHarvester = this.statsStripeSize > 0
+            ? new StripeStatsHarvester(this.statsStripeSize, statsFileFinal, statsStripeSink, statsMaxExtremumBytes)
+            : null;
         InputStream inputStream = object.newStream();
+        if (firstSplit) {
+            // The split that owns the object's first bytes learns that it is not text, which a declared-mapping read,
+            // never having sampled the body, would otherwise not. Later splits can start inside a multi-byte sequence.
+            try {
+                inputStream = TextObjectCheck.require(inputStream, StandardCharsets.UTF_8, object.path(), "NDJSON", false);
+            } catch (IOException | RuntimeException e) {
+                IOUtils.close(e, inputStream);
+                throw e;
+            }
+        }
         NdJsonRecordSplitter recordSplitter = new NdJsonRecordSplitter(maxRecordBytes);
         // File-global byte offset of the first byte the decoder will read. When this split starts
         // mid-record (skipFirstLine), the leading partial record is dropped here, so the first full
@@ -252,7 +285,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         // mutually exclusive. The fold-in is kept as a correctness invariant for any future overlap.
         this.statsStripeBaseOffset = statsBaseOffset + skipped;
         if (trimLastPartialLine) {
-            inputStream = trimLastPartialLine(inputStream, errorPolicy, sourceLocation, recordSplitter, warningSink);
+            inputStream = trimLastPartialLine(inputStream, errorPolicy, messageLocation, recordSplitter, warningSink);
         }
         this.rowLimit = rowLimit;
         // ALL scope harvests min/max/null for EVERY file column, not just the projected ones. The output
@@ -277,41 +310,48 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             this.harvestFileSchema = null;
             this.harvestBlockToFileColumnIndex = null;
         }
-        // byte[] path keeps record offsets exact across parse-error recovery (streaming resets the
-        // parser baseline on recovery). Capped at BYTE_ARRAY_FAST_PATH_MAX_SIZE for whole-file
-        // reads of huge unsplit NDJSON; above the cap, fall back to streaming and accept a
-        // possible offset shift on lenient-mode recovery rather than risk unbounded allocation.
+        // The byte[] path holds the whole input, capped at BYTE_ARRAY_FAST_PATH_MAX_SIZE for whole-file
+        // reads of huge unsplit NDJSON. Above the cap the decoder streams line-aligned chunks instead,
+        // which recover and keep record offsets exact the same way, without allocating the whole file.
         if (canUseByteArrayFastPath(object)) {
-            // Slurp the bounded (≤16 MiB) segment in one pull. max_record_size is enforced per-record
-            // inside NdJsonPageDecoder on the pass Jackson already makes — no second walk over the buffer
-            // (the pre-#965 strict cap stream / lenient filter both re-scanned every byte before the
-            // decoder re-walked them; see issue 965). Splitter-side enforcement
-            // (NdJsonRecordSplitter.findLastRecordBoundary at split-discovery time) still bounds parallel
-            // chunks; the decoder cap protects whole-file and byte-range macro-split reads that bypass it.
+            // Pooled ByteArrayStorageObject chunks arrive as ByteRegionInputStream; wrap that region
+            // in place after skipToNextLine has advanced position(). Filter wrappers (trim) hide the
+            // type, so those still copy via readAllBytes(). external_max_record_size is enforced
+            // per-record inside NdJsonPageDecoder on the pass Jackson already makes.
             byte[] data;
+            int offset;
+            int length;
             try (InputStream toClose = inputStream) {
-                data = toClose.readAllBytes();
+                if (toClose instanceof ByteRegionInputStream region) {
+                    data = region.array();
+                    offset = region.position();
+                    length = region.limit() - region.position();
+                } else {
+                    data = toClose.readAllBytes();
+                    offset = 0;
+                    length = data.length;
+                }
             }
             this.byteCounter = null;
-            this.byteArrayBytesRead = data.length;
+            this.byteArrayBytesRead = length;
             this.pageDecoder = new NdJsonPageDecoder(
                 data,
-                0,
-                data.length,
+                offset,
+                length,
                 datetimeFormatter,
                 resolvedAttributes,
                 decodeColumns,
                 batchSize,
                 blockFactory,
                 errorPolicy,
-                this.sourceLocation,
+                messageLocation,
                 counters,
                 declaredDateFormats,
                 warningSink
             );
         } else {
             // Streaming/fallback path (object too large for the fast path, unknown length, or a
-            // single-threaded read). max_record_size is enforced per-record by the decoder here too, which
+            // single-threaded read). external_max_record_size is enforced per-record by the decoder here too, which
             // closes the pre-#965 gap where this branch wrapped only a CountingInputStream and parsed
             // oversized records with no cap at all (issue 965 feedback). CountingInputStream still gives
             // close-time bytesRead for stream-only sources (bzip2 / zstd-streamed) whose length() throws.
@@ -326,7 +366,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
                 batchSize,
                 blockFactory,
                 errorPolicy,
-                this.sourceLocation,
+                messageLocation,
                 counters,
                 declaredDateFormats,
                 warningSink
@@ -335,6 +375,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         // _rowPosition / _file.record_ref substrate: file-global per-record start offset.
         this.pageDecoder.setRecordOffsetBase(recordOffsetBase);
         this.pageDecoder.setMaxRecordBytes(maxRecordBytes);
+        this.pageDecoder.setReportAbsentDeclaredColumns(statsFileFinal);
         if (this.statsStripeSize > 0) {
             // Tell the decoder to record each record's own file-global start offset into a per-page array,
             // so the iterator can attribute the page's rows to canonical stripes by the byte-range cover
@@ -346,6 +387,11 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             // page-capping — a page may span stripes.
             this.pageDecoder.enableRecordOffsetTracking(statsStripeBaseOffset);
         }
+    }
+
+    /** Visible for tests: decoder this iterator wraps. */
+    NdJsonPageDecoder decoder() {
+        return pageDecoder;
     }
 
     /**
@@ -394,9 +440,9 @@ final class NdJsonPageIterator extends BufferingPageIterator {
                 // already emitted the client-facing partial-results warning.
                 if (pageDecoder.truncated()) {
                     logger.warn(
-                        "NDJSON read of [{}] truncated at byte [{}]: a record exceeded max_record_size; results are partial",
-                        sourceLocation,
-                        pageDecoder.truncatedAtByte()
+                        "Record at byte [{}] in [{}] exceeds the record limit; results are partial",
+                        pageDecoder.truncatedAtByte(),
+                        sourceLocation
                     );
                 } else {
                     naturallyExhausted = true;
@@ -562,11 +608,11 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             return;
         }
         if (columnStats == null) {
-            List<Attribute> projected = pageDecoder.projectedAttributes();
+            List<DatasetField> projected = pageDecoder.projectedAttributes();
             if (projected == null || projected.isEmpty()) {
                 return;
             }
-            columnStats = ColumnStatsAccumulator.forProjectedAttributes(projected.toArray(new Attribute[0]));
+            columnStats = ColumnStatsAccumulator.forProjectedAttributes(projected.toArray(new DatasetField[0]));
         }
         if (columnStats.isEmpty()) {
             return;
@@ -595,10 +641,10 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             // into acc.allCols off the widened page in harvestAllColumns, so the projected re-harvest is
             // skipped here.
             if (acc.cols == null && statsColumnScope.harvestsColumns() && harvestOutputColumnCount < 0) {
-                List<Attribute> projected = pageDecoder.projectedAttributes();
+                List<DatasetField> projected = pageDecoder.projectedAttributes();
                 acc.cols = (projected == null || projected.isEmpty())
                     ? null
-                    : ColumnStatsAccumulator.forProjectedAttributes(projected.toArray(new Attribute[0]));
+                    : ColumnStatsAccumulator.forProjectedAttributes(projected.toArray(new DatasetField[0]));
             }
             if (acc.cols != null && acc.cols.isEmpty() == false) {
                 boolean wholePage = from == 0 && to == p.getPositionCount();
@@ -637,15 +683,6 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         if (stripeCaptureDisabled) {
             return;
         }
-        if (pageDecoder.offsetBaselineLost()) {
-            // A streaming-path recovery reset the parser byte baseline; every record offset recorded after it is
-            // short by the pre-recovery bytes, so attribution would commit records to EARLIER stripes. forEachRun's
-            // alignment check is count-only and cannot catch value skew, and NDJSON has no emit-time byte tripwire —
-            // safe-miss the whole file. (Recovery happens during decode; this runs after the page returns, so the
-            // flag is set before the first skewed row is accumulated.)
-            stripeCaptureDisabled = true;
-            return;
-        }
         long[] offsets = pageDecoder.lastPageRecordOffsets();
         boolean aligned = stripeHarvester.forEachRun(
             offsets,
@@ -662,24 +699,30 @@ final class NdJsonPageIterator extends BufferingPageIterator {
     protected void closeInternal() throws IOException {
         // Close the decoder even if a stats publish throws — the publish is best-effort caching, the close is not.
         try {
-            // Cache on clean whole-file drain. Runs before closing the decoder so its errorCount is still readable.
-            // A DROPPED line (NDJSON drops the whole line on any parse error) does NOT make the cached stats
-            // wrong: which lines survive is a deterministic function of the file bytes and the error policy
-            // (pinned by the cache fingerprint -- error_mode/max_errors are format-affecting), so every statistic
-            // (row count AND extrema) over the survivors equals what re-running this query computes. So commit
-            // normally. NONE scope suppresses all publishing. A scan cut short mid-way (LIMIT, cancellation, a
-            // chunk exceeding its error budget) leaves naturallyExhausted false or an uncovered stripe, so it
-            // safe-misses rather than serving; the coordinator's whole-file poison covers the non-clean-close case.
+            // Cache on clean whole-file drain. Runs before closing the decoder so its drop flags are still
+            // readable. Which lines survive is a function of the file bytes, the error policy (pinned by the
+            // cache fingerprint), the resolved read configuration (stamped beside it -- a declared type or date
+            // pattern decides which values coerce), and the PROJECTION, since only projected columns are decoded.
+            // The first three are in the identity, so a dropped line does not make these stats wrong for this
+            // read. The fourth cannot be -- it is per-query -- so a drop DECIDED BY the projection (a projected
+            // column's coercion or shape failure under skip_row, or a lazily-validated constraint -- see
+            // projectionDependentDrop) suppresses the whole publish, exactly as the CSV twin does: no identity
+            // downstream can separate this scan's N-1 from a COUNT(*) scan's N. Whole-line drops (malformed or
+            // truncated JSON) are projection-independent and commit. NONE scope
+            // suppresses all publishing. A scan cut short mid-way (LIMIT, cancellation, a chunk exceeding its error
+            // budget) leaves naturallyExhausted false or an uncovered stripe, so it safe-misses rather than
+            // serving; the coordinator's whole-file poison covers the non-clean-close case.
             if (cacheableObject != null
                 && naturallyExhausted
                 && pinnedMtimeMillis >= 0
                 && fingerprinter != null
                 && pageDecoder.capDropped() == false
+                && pageDecoder.projectionDependentDrop() == false
                 && statsColumnScope != StripeColumnScope.NONE) {
                 // Fingerprint must use the FULL file schema for parity with NdJsonFormatReader.metadata().
                 // Prefer the planner-provided schema (resolvedAttributes), fall back to the decoder's
                 // projected attributes only when those equal the full schema (no projection pruning).
-                List<Attribute> fullSchema = fingerprintSchema != null ? fingerprintSchema : pageDecoder.projectedAttributes();
+                List<DatasetField> fullSchema = fingerprintSchema != null ? fingerprintSchema : pageDecoder.projectedAttributes();
                 if (fullSchema != null && fullSchema.isEmpty() == false) {
                     if (statsStripeSize > 0) {
                         // Byte-range cover emit (shared with CSV): one fragment per stripe the chunk's byte range
@@ -696,6 +739,8 @@ final class NdJsonPageIterator extends BufferingPageIterator {
                                 chunkBytes,
                                 pinnedMtimeMillis,
                                 fingerprinter.apply(fullSchema),
+                                readConfig,
+                                rowCountReadConfigIndependent,
                                 fullSchema
                             );
                         }
@@ -713,7 +758,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
      * Whole-chunk / whole-file emission: one authoritative contribution carrying the chunk's full row
      * count and column stats. Used when stripe addressing is off (parallelism=1 whole-file read).
      */
-    private void emitWholeChunk(List<Attribute> fullSchema) {
+    private void emitWholeChunk(List<DatasetField> fullSchema) {
         // PROJECTED/COUNT commit columnStats. ALL commits allFileColumnStats (every file column) instead —
         // the strict superset of what PROJECTED would commit (see StripeStatsHarvester.mergeColumnStats).
         Map<String, ExternalStats.ColumnStats> cols = StripeStatsHarvester.mergeColumnStats(columnStats, allFileColumnStats);
@@ -724,10 +769,22 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         ExternalStats.Stats statsRecord = new ExternalStats.Stats(rowsEmitted, bytesRead, cols);
         // Surface to thread-bound capture sink so the contribution rides back to the
         // coordinator via DriverCompletionInfo for multi-JVM warm-path consumption.
-        SourceStatistics sourceStats = TextFormatStats.build(Optional.of(statsRecord), sizeInBytesFromLength(), fullSchema);
+        SourceStatistics sourceStats = TextFormatStats.build(
+            Optional.of(statsRecord),
+            sizeInBytesFromLength(),
+            fullSchema,
+            statsMaxExtremumBytes
+        );
         Map<String, Object> base = new HashMap<>();
         base.put(ExternalStats.MTIME_MILLIS_KEY, pinnedMtimeMillis);
         base.put(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint);
+        if (readConfig.isEmpty() == false) {
+            base.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
+        }
+        // See CsvFormatReader: only FAIL_FAST makes a committed row count read-config-independent.
+        if (rowCountReadConfigIndependent) {
+            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
+        }
         if (chunkMode) {
             base.put(ExternalStats.PARTIAL_CHUNK_KEY, Boolean.TRUE);
         }

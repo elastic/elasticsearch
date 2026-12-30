@@ -229,7 +229,14 @@ public final class KnnRetrieverBuilder extends RetrieverBuilder {
         assert rankDocs != null : "rankDocs should have been materialized by now";
         var rankDocsQuery = new RankDocsQueryBuilder(
             rankDocs,
-            new QueryBuilder[] { new ExactKnnQueryBuilder(queryVector.get(), field, similarity) },
+            new QueryBuilder[] {
+                // Carry the oversample so the explained score matches the fidelity the kNN search used.
+                new ExactKnnQueryBuilder(
+                    queryVector.get(),
+                    field,
+                    similarity,
+                    rescoreVectorBuilder == null ? null : rescoreVectorBuilder.oversample()
+                ) },
             true
         );
         if (preFilterQueryBuilders.isEmpty()) {
@@ -284,11 +291,11 @@ public final class KnnRetrieverBuilder extends RetrieverBuilder {
         }
 
         if (queryVector != null) {
-            builder.field(QUERY_VECTOR_FIELD.getPreferredName(), queryVector.get());
+            builder.field(QUERY_VECTOR_FIELD.getPreferredName(), queryVector.get(), params);
         }
 
         if (queryVectorBuilder != null) {
-            builder.field(QUERY_VECTOR_BUILDER_FIELD.getPreferredName(), queryVectorBuilder);
+            builder.field(QUERY_VECTOR_BUILDER_FIELD.getPreferredName(), queryVectorBuilder, params);
         }
 
         if (similarity != null) {
@@ -296,7 +303,7 @@ public final class KnnRetrieverBuilder extends RetrieverBuilder {
         }
 
         if (rescoreVectorBuilder != null) {
-            builder.field(RESCORE_VECTOR_FIELD.getPreferredName(), rescoreVectorBuilder);
+            builder.field(RESCORE_VECTOR_FIELD.getPreferredName(), rescoreVectorBuilder, params);
         }
     }
 

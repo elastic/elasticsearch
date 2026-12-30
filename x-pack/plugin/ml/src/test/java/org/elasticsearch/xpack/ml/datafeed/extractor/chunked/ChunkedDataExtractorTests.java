@@ -6,8 +6,8 @@
  */
 package org.elasticsearch.xpack.ml.datafeed.extractor.chunked;
 
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
-import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
@@ -457,7 +458,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         chunkSpan = TimeValue.timeValueSeconds(2);
         DataExtractor extractor = new ChunkedDataExtractor(dataExtractorFactory, createContext(1000L, 2300L));
         when(dataExtractorFactory.newExtractor(1000L, 2300L)).thenThrow(
-            new SearchPhaseExecutionException("search phase 1", "boom", ShardSearchFailure.EMPTY_ARRAY)
+            new SearchPhaseExecutionException("search phase 1", "boom", List.of())
         );
 
         assertThat(extractor.hasNext(), is(true));
@@ -494,6 +495,21 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertThat(result.linkedClusterStates(), equalTo(clusterStates));
     }
 
+    public void testLinkedClusterStatesPropagateWhenSetUpChunkedSearchThrows() {
+        DataExtractor extractor = new ChunkedDataExtractor(dataExtractorFactory, createContext(1000L, 2300L));
+
+        List<LinkedClusterState> skippedStates = List.of(new LinkedClusterState("remote_1", LinkedClusterState.Status.SKIPPED, null, 50L));
+        DataExtractor summaryExtractor = new StubSummaryExtractorThrowingWithClusterStates(skippedStates);
+        when(dataExtractorFactory.newExtractor(1000L, 2300L)).thenReturn(summaryExtractor);
+
+        assertThat(extractor.hasNext(), is(true));
+        expectThrows(ResourceNotFoundException.class, extractor::next);
+
+        // Despite the failure, the skipped cluster states observed by the summary extractor
+        // must be surfaced via getLinkedClusterStates() so that callers can update CCS stats.
+        assertThat(extractor.getLinkedClusterStates(), equalTo(skippedStates));
+    }
+
     public void testNoDataSummaryHasNoData() {
         DataSummary summary = new DataSummary(null, null, 0L);
         assertFalse(summary.hasData());
@@ -516,6 +532,34 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         );
     }
 
+    private void stubSummary(long start, long end, DataSummary summary) {
+        when(dataExtractorFactory.newExtractor(start, end)).thenReturn(new StubSubExtractor(new SearchInterval(start, end), summary));
+    }
+
+    public void testCancelDuringChunkCreationShouldCancelNewChunk() throws IOException {
+        long chunkEnd = 1_000L;
+        long windowEnd = 2_000L;
+        chunkSpan = TimeValue.timeValueMillis(chunkEnd);
+        ChunkedDataExtractor extractor = new ChunkedDataExtractor(dataExtractorFactory, createContext(0L, windowEnd));
+        stubSummary(0L, windowEnd, new DataSummary(0L, windowEnd - 1, 2_000L));
+        AtomicBoolean chunkCancelled = new AtomicBoolean();
+        StubSubExtractor chunk = new StubSubExtractor(new SearchInterval(0L, chunkEnd), mock(InputStream.class)) {
+            @Override
+            public void cancel() {
+                chunkCancelled.set(true);
+            }
+        };
+        // cancel() lands before the first chunk delegate is installed, so there is no delegate for it to reach
+        when(dataExtractorFactory.newExtractor(0L, chunkEnd)).thenAnswer(invocation -> {
+            extractor.cancel();
+            return chunk;
+        });
+
+        extractor.next();
+
+        assertThat(chunkCancelled.get(), is(true));
+    }
+
     private static class StubSubExtractor implements DataExtractor {
 
         private final DataSummary summary;
@@ -533,6 +577,10 @@ public class ChunkedDataExtractorTests extends ESTestCase {
             Collections.addAll(this.streams, streams);
         }
 
+        SearchInterval searchInterval() {
+            return searchInterval;
+        }
+
         @Override
         public DataSummary getSummary() {
             return summary;
@@ -547,9 +595,9 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         public Result next() {
             if (streams.isEmpty()) {
                 hasNext = false;
-                return new Result(searchInterval, Optional.empty(), List.of());
+                return new DataResult(searchInterval, Optional.empty(), List.of());
             }
-            return new Result(searchInterval, Optional.of(streams.remove(0)), List.of());
+            return new DataResult(searchInterval, Optional.of(streams.remove(0)), List.of());
         }
 
         @Override
@@ -588,7 +636,87 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         @Override
         public Result next() {
             Result base = super.next();
-            return new Result(base.searchInterval(), base.data(), linkedClusterStates);
+            return new DataResult(base.searchInterval(), base.data(), linkedClusterStates);
+        }
+    }
+
+    /**
+     * A summary extractor that throws {@link ResourceNotFoundException} from {@link #getSummary()} to simulate
+     * a CCS search where a remote cluster is skipped. The skipped cluster states are available via
+     * {@link #getLinkedClusterStates()} so that callers can capture them before the exception propagates.
+     */
+    private static class StubSummaryExtractorThrowingWithClusterStates implements DataExtractor {
+        private final List<LinkedClusterState> linkedClusterStates;
+
+        StubSummaryExtractorThrowingWithClusterStates(List<LinkedClusterState> linkedClusterStates) {
+            this.linkedClusterStates = linkedClusterStates;
+        }
+
+        @Override
+        public DataSummary getSummary() {
+            throw new ResourceNotFoundException("remote cluster skipped");
+        }
+
+        @Override
+        public List<LinkedClusterState> getLinkedClusterStates() {
+            return linkedClusterStates;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return false;
+        }
+
+        @Override
+        public Result next() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return false;
+        }
+
+        @Override
+        public void cancel() {}
+
+        @Override
+        public void destroy() {}
+
+        @Override
+        public long getEndTime() {
+            return 0;
+        }
+    }
+
+    private static class StubSummaryExtractorWithClusterStates extends StubSubExtractor {
+        private final List<LinkedClusterState> linkedClusterStates;
+
+        StubSummaryExtractorWithClusterStates(DataSummary summary, List<LinkedClusterState> linkedClusterStates) {
+            super(new SearchInterval(0L, 0L), summary);
+            this.linkedClusterStates = linkedClusterStates;
+        }
+
+        @Override
+        public List<LinkedClusterState> getLinkedClusterStates() {
+            return linkedClusterStates;
+        }
+    }
+
+    /** A chunk extractor whose query fails because a remote cluster was skipped. */
+    private static class StubChunkExtractorThrowingWithClusterStates extends StubSummaryExtractorThrowingWithClusterStates {
+        StubChunkExtractorThrowingWithClusterStates(List<LinkedClusterState> linkedClusterStates) {
+            super(linkedClusterStates);
+        }
+
+        @Override
+        public boolean hasNext() {
+            return true;
+        }
+
+        @Override
+        public Result next() {
+            throw new ResourceNotFoundException("remote cluster skipped");
         }
     }
 }

@@ -31,7 +31,7 @@ import static org.elasticsearch.xpack.esql.datasources.spi.DataSourceConfigDefin
  *       and optionally {@code jwt_audience}</li>
  *   <li>{@code auth=anonymous} — anonymous access to public containers</li>
  *   <li>{@code auth=managed_identity} — the node's managed identity via Azure IMDS. Requires the
- *       {@code esql.datasource.managed_identity.enabled} cluster setting.</li>
+ *       {@code esql.external.managed_identity.enabled} cluster setting.</li>
  * </ul>
  */
 public class AzureConfiguration extends FileDataSourceConfiguration {
@@ -77,12 +77,24 @@ public class AzureConfiguration extends FileDataSourceConfiguration {
         }
     }
 
+    /** Names of credential (secret) settings accepted on a data source PUT, derived from the field definitions. */
+    public static Set<String> secretFieldNames() {
+        return secretFieldNamesFrom(FIELDS);
+    }
+
+    /** Names of every storage configuration setting consumed by {@link #fromQueryConfig(Map)}. */
+    public static Set<String> queryFieldNames() {
+        return FIELDS.keySet();
+    }
+
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static AzureConfiguration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new AzureConfiguration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static AzureConfiguration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new AzureConfiguration(raw, preexistingSecretKeys);
+        return new AzureConfiguration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -172,14 +184,16 @@ public class AzureConfiguration extends FileDataSourceConfiguration {
         return hasExplicitCredentials();
     }
 
+    static final String UNRESOLVED_AUTH_MESSAGE = "Azure data source requires credentials: set connection_string, or account and key, "
+        + "or account and sas_token; "
+        + "set auth=anonymous for public containers; "
+        + "set auth=managed_identity to use the node's managed identity "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with tenant_id and client_id";
+
     @Override
     public String unresolvedAuthMessage() {
-        return "Azure data source requires credentials: set connection_string, or account and key, "
-            + "or account and sas_token; "
-            + "set auth=anonymous for public containers; "
-            + "set auth=managed_identity to use the node's managed identity "
-            + "(requires the esql.datasource.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with tenant_id and client_id";
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 
     private boolean hasExplicitCredentials() {

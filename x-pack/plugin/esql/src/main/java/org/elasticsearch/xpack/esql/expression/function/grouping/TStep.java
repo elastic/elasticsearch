@@ -15,6 +15,7 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -64,7 +65,8 @@ public class TStep extends GroupingFunction.EvaluatableGroupingFunction
         TimestampAware,
         TimestampBoundsAware.OfExpression,
         TwoOptionalArguments,
-        ConfigurationFunction {
+        ConfigurationFunction,
+        AnyNullIsNull {
 
     public static final String NAME = "TStep";
 
@@ -220,6 +222,7 @@ public class TStep extends GroupingFunction.EvaluatableGroupingFunction
             step,
             null,
             null,
+            null,
             configuration.withSetting(QuerySettings.TIME_ZONE, ZoneOffset.UTC),
             offsetToLong(ctx),
             Rounding.RoundingConvention.UP
@@ -336,6 +339,18 @@ public class TStep extends GroupingFunction.EvaluatableGroupingFunction
 
     public Configuration configuration() {
         return configuration;
+    }
+
+    public Expression stepOrBuckets() {
+        return stepOrBuckets;
+    }
+
+    public Expression from() {
+        return from;
+    }
+
+    public Expression to() {
+        return to;
     }
 
     @Override

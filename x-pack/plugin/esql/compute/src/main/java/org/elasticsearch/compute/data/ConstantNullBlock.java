@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
+import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 
 import java.io.IOException;
 
@@ -31,6 +32,7 @@ public final class ConstantNullBlock extends AbstractBlockRefCounted
         AggregateMetricDoubleBlock,
         ExponentialHistogramBlock,
         LongRangeBlock,
+        DoubleRangeBlock,
         TDigestBlock {
 
     public static final long RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(ConstantNullBlock.class);
@@ -53,6 +55,11 @@ public final class ConstantNullBlock extends AbstractBlockRefCounted
     }
 
     @Override
+    public long estimateTotalValueBytes() {
+        return 0;
+    }
+
+    @Override
     public ToMask toMask() {
         return new ToMask(blockFactory.newConstantBooleanVector(false, positionCount), false);
     }
@@ -65,6 +72,11 @@ public final class ConstantNullBlock extends AbstractBlockRefCounted
     @Override
     public boolean areAllValuesNull() {
         return true;
+    }
+
+    @Override
+    public int nullValuesCount() {
+        return positionCount;
     }
 
     @Override
@@ -351,9 +363,51 @@ public final class ConstantNullBlock extends AbstractBlockRefCounted
     }
 
     @Override
+    public EncodedTDigest getEncodedTDigest(int valueIndex, EncodedTDigest scratch) {
+        assert false : "null block";
+        throw new UnsupportedOperationException("null block");
+    }
+
+    @Override
     public LongRangeBlockBuilder.LongRange getLongRange(int valueIndex, LongRangeBlockBuilder.LongRange scratch) {
         assert false : "null block";
         throw new UnsupportedOperationException("null block");
+    }
+
+    @Override
+    public DoubleBlock getDoubleFromBlock() {
+        return this;
+    }
+
+    @Override
+    public DoubleBlock getDoubleToBlock() {
+        return this;
+    }
+
+    @Override
+    public DoubleRangeBlockBuilder.DoubleRange getDoubleRange(int valueIndex, DoubleRangeBlockBuilder.DoubleRange scratch) {
+        assert false : "null block";
+        throw new UnsupportedOperationException("null block");
+    }
+
+    @Override
+    public ConstantNullBlock getMinBlock() {
+        return this;
+    }
+
+    @Override
+    public ConstantNullBlock getMaxBlock() {
+        return this;
+    }
+
+    @Override
+    public ConstantNullBlock getSumBlock() {
+        return this;
+    }
+
+    @Override
+    public ConstantNullBlock getCountBlock() {
+        return this;
     }
 
     @Override

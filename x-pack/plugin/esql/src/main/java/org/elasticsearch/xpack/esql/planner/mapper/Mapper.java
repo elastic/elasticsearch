@@ -10,32 +10,51 @@ package org.elasticsearch.xpack.esql.planner.mapper;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -43,6 +62,7 @@ import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.TsInfoExec;
@@ -61,6 +81,26 @@ import java.util.List;
  */
 public class Mapper {
 
+    /* Identifies the match position when a downstream operator needs it. */
+    public static final String JOIN_MARKER_PREFIX = Attribute.rawTemporaryName("_join_marker");
+
+    /** Fresh synthetic INTEGER lookup-ordinal attribute, see {@link #JOIN_MARKER_PREFIX}. */
+    public static ReferenceAttribute newJoinMarker(Source source) {
+        return new ReferenceAttribute(
+            source,
+            null,
+            TemporaryNameGenerator.locallyUniqueTemporaryName(JOIN_MARKER_PREFIX),
+            DataType.INTEGER,
+            Nullability.TRUE,
+            null,
+            true
+        );
+    }
+
+    public static boolean isJoinMarker(Attribute attr) {
+        return attr.name() != null && attr.name().startsWith(JOIN_MARKER_PREFIX);
+    }
+
     public PhysicalPlan map(Versioned<LogicalPlan> versionedPlan) {
         // We ignore the version for now, but it's fine to use later for plans that work
         // differently from some version and up.
@@ -68,23 +108,21 @@ public class Mapper {
     }
 
     private PhysicalPlan mapInner(LogicalPlan p) {
+        PhysicalPlan mapped;
         if (p instanceof LeafPlan leaf) {
-            return mapLeaf(leaf);
+            mapped = mapLeaf(leaf);
+        } else if (p instanceof UnaryPlan unary) {
+            mapped = mapUnary(unary);
+        } else if (p instanceof BinaryPlan binary) {
+            mapped = mapBinary(binary);
+        } else if (p instanceof MergePlan merge) {
+            mapped = mapMergePlan(merge);
+        } else {
+            mapped = MapperUtils.unsupported(p);
         }
-
-        if (p instanceof UnaryPlan unary) {
-            return mapUnary(unary);
-        }
-
-        if (p instanceof BinaryPlan binary) {
-            return mapBinary(binary);
-        }
-
-        if (p instanceof Fork fork) {
-            return mapFork(fork);
-        }
-
-        return MapperUtils.unsupported(p);
+        // Nodes built in this class (FragmentExec, LimitExec, joins, MergeExec) have no origin yet.
+        // MapperUtils translations stamp themselves; stampOrigin leaves those alone.
+        return MapperUtils.stampOrigin(mapped, p);
     }
 
     private PhysicalPlan mapLeaf(LeafPlan leaf) {
@@ -121,6 +159,10 @@ public class Mapper {
         //
         if (unary instanceof Aggregate aggregate) {
             List<Attribute> intermediate = MapperUtils.intermediateAttributes(aggregate);
+
+            if (aggregate instanceof TimeSeriesAggregate timeSeries && timeSeries.singlePass() && mappedChild instanceof FragmentExec) {
+                return new FragmentExec(timeSeries);
+            }
 
             // create both sides of the aggregate (for parallelism purposes), if no fragment is present
             // TODO: might be easier long term to end up with just one node and split if necessary instead of doing that always at this
@@ -192,7 +234,41 @@ public class Mapper {
         // TsInfo: same two-phase pattern as MetricsInfo but per time-series granularity.
         if (unary instanceof TsInfo tsInfo) {
             mappedChild = addExchangeForFragment(tsInfo, mappedChild);
-            return new TsInfoExec(tsInfo.source(), mappedChild, tsInfo.output(), tsInfo.output(), TsInfoExec.Mode.FINAL);
+            return new TsInfoExec(tsInfo.source(), mappedChild, tsInfo.output(), tsInfo.output(), TsInfoExec.Mode.FINAL, tsInfo.limit());
+        }
+
+        // Child documents are read from the parent row, so the command has to stay inside the data-node fragment.
+        if (unary instanceof NestedExpand) {
+            throw new VerificationException(
+                "NESTED_EXPAND must run on the data nodes, so it cannot follow [{}]",
+                unary.child().sourceText()
+            );
+        }
+
+        // A nested predicate reads the elements of each row, so its WHERE or EVAL has to stay inside the data-node fragment.
+        if ((unary instanceof Filter || unary instanceof Eval) && AbstractNestedPredicate.usedBy(unary)) {
+            throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
+        }
+
+        // Into: two-phase WRITE (data nodes, or coordinator when the rows are already there or come from a remote cluster) then
+        // MERGE_STATS (coordinator).
+        if (unary instanceof Into into) {
+            if (mappedChild instanceof FragmentExec && Into.readsRemoteCluster(into.child())) {
+                // The fragment also runs on the remote cluster, where a write would index into that cluster.
+                mappedChild = new ExchangeExec(mappedChild.source(), mappedChild);
+            }
+            PhysicalPlan write = mappedChild instanceof FragmentExec
+                ? addExchangeForFragment(into, mappedChild)
+                : MapperUtils.mapIntoWrite(into, mappedChild);
+            return new IntoExec(
+                into.source(),
+                write,
+                into.destination(),
+                into.options(),
+                List.of(),
+                into.output(),
+                IntoExec.Mode.MERGE_STATS
+            );
         }
 
         //
@@ -202,6 +278,26 @@ public class Mapper {
     }
 
     private PhysicalPlan mapBinary(BinaryPlan bp) {
+        if (bp instanceof HashJoin hashJoin) {
+            PhysicalPlan left = mapInner(bp.left());
+            if (left instanceof FragmentExec) {
+                if (hashJoin.executesOn() != ExecuteLocation.COORDINATOR && bp.right() instanceof LocalRelation) {
+                    // The join runs next to the left side's rows, with its build side's data sent along in the fragment.
+                    return new FragmentExec(bp);
+                }
+                // The join runs on the coordinator: bring the left side's rows here, as for a coordinator LOOKUP JOIN.
+                left = new ExchangeExec(left.source(), left);
+            }
+            PhysicalPlan right = mapInner(bp.right());
+            if (right instanceof LocalSourceExec localData) {
+                return MapperUtils.mapHashJoin(hashJoin, left, localData);
+            }
+            return MapperUtils.unsupported(bp);
+        }
+        if (bp instanceof SubqueryJoin) {
+            // The optimizer replaces it with a HashJoin. Mapped as a plain join, a subquery on a lookup index would run as a LOOKUP JOIN.
+            throw new IllegalStateException("JOIN on a subquery must be replaced with a hash join before mapping");
+        }
         if (bp instanceof Join join) {
             JoinConfig config = join.config();
             if (config.type() != JoinTypes.LEFT) {
@@ -231,14 +327,23 @@ public class Mapper {
             PhysicalPlan right = mapInner(bp.right());
             // if the right is data we can use a hash join directly
             if (right instanceof LocalSourceExec localData) {
-                return new HashJoinExec(
+                boolean inlineStats = join instanceof InlineJoin;
+                List<Attribute> addedFields = join.rightOutputFields();
+                if (inlineStats) {
+                    // Let the INLINE STATS projection drop the match position and move grouping keys last in one pass.
+                    addedFields.addFirst(newJoinMarker(join.source()));
+                }
+                var hashJoin = new HashJoinExec(
                     join.source(),
                     left,
                     localData,
                     config.leftFields(),
                     config.rightFields(),
-                    join.rightOutputFields()
+                    addedFields,
+                    false
                 );
+                // On data nodes ProjectAwayColumns sets the fragment order.
+                return inlineStats ? new ProjectExec(join.source(), hashJoin, join.output()) : hashJoin;
             }
             if (right instanceof FragmentExec fragment) {
                 boolean isIndexModeLookup = isIndexModeLookup(fragment);
@@ -270,27 +375,50 @@ public class Mapper {
         return isIndexModeLookup;
     }
 
-    private PhysicalPlan mapFork(Fork fork) {
+    private PhysicalPlan mapMergePlan(MergePlan merge) {
         // after removing the implicit limit attached to each branch, the branch plan may not have a coordinator plan anymore, however
         // ComputeService.executePlan has trouble with executing plan without coordinator plan, adding exchange solves the issue
-        int childSize = fork.children().size();
+        int childSize = merge.children().size();
+
+        // BranchPlan carries metadata about which branches are view subplans vs bare index relations. View-branch
+        // fragments must not receive the raw Lucene esFilter (integrateEsFilterIntoFragment skips them); we mark
+        // them here so the distinction survives into the physical plan.
+        boolean isBranchPlan = merge instanceof BranchPlan;
 
         List<PhysicalPlan> newChildren = new ArrayList<>(childSize);
+        List<LogicalPlan> logicalChildren = merge.children();
+        BranchPlan vua = isBranchPlan ? (BranchPlan) merge : null;
+        // Use a positional list of keys so we can look up isViewBranch per child index.
+        List<String> viewKeys = isBranchPlan ? vua.namedSubqueries().keySet().stream().toList() : null;
+
         for (int i = 0; i < childSize; i++) {
-            PhysicalPlan child = mapInner(fork.children().get(i));
+            PhysicalPlan child = mapInner(logicalChildren.get(i));
+            if (isBranchPlan && vua.isViewBranch(viewKeys.get(i))) {
+                // Actual view branch: mark every FragmentExec in the subtree so integrateEsFilterIntoFragment skips them.
+                // Bare-index branches (key "main") and literal-subquery branches ("unnamed_view_<hash>") are excluded.
+                child = child.transformDown(FragmentExec.class, FragmentExec::asFromViewBranch);
+            }
             if (child instanceof FragmentExec) {
                 child = new ExchangeExec(child.source(), child);
             }
             newChildren.add(child);
         }
 
-        return new MergeExec(fork.source(), newChildren, fork.output());
+        // BranchPlan extends UnionAll, so it maps as UNION. A new MergePlan sibling fails here
+        // instead of inheriting UNION placement.
+        MergeExec.Kind kind = switch (merge) {
+            case Fork ignored -> MergeExec.Kind.FORK;
+            case UnionAll ignored -> MergeExec.Kind.UNION;
+            default -> throw new IllegalStateException("unexpected MergePlan subclass: " + merge.getClass().getName());
+        };
+        return new MergeExec(merge.source(), newChildren, merge.output(), kind);
     }
 
     /**
      * Wraps a bare {@link FragmentExec} in an {@link ExchangeExec} so that ComputeService routes it to data nodes.
      * Subplans(from IN subquery) that contain only streaming operators (no pipeline breakers like Limit/Aggregate)
-     * map to a bare FragmentExec and need this wrapping before execution.
+     * map to a bare FragmentExec and need this wrapping before execution. So does the main plan of a query that returns
+     * unlimited results, as it has no implicit Limit to make the exchange.
      */
     public static PhysicalPlan ensureExchangeForSubPlan(PhysicalPlan plan) {
         if (plan instanceof FragmentExec) {
@@ -309,4 +437,5 @@ public class Mapper {
         }
         return child;
     }
+
 }

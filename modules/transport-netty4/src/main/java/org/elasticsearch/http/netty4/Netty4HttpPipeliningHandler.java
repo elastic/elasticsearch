@@ -12,7 +12,6 @@ package org.elasticsearch.http.netty4;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
-import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.compression.JdkZlibEncoder;
@@ -52,6 +51,7 @@ import java.util.ArrayDeque;
 import java.util.Comparator;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Implements HTTP pipelining ordering, ensuring that responses are completely served in the same order as their corresponding requests.
@@ -72,6 +72,8 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
      */
     @Nullable
     private ChunkedWrite currentChunkedWrite;
+    /** Whether a resume of the chunked write is already scheduled on the event loop. */
+    private boolean flushScheduled;
 
     /**
      * HTTP request content stream for current request, it's null if there is no current request or request is fully-aggregated
@@ -372,9 +374,40 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
     public void channelWritabilityChanged(ChannelHandlerContext ctx) throws IOException {
         if (ctx.channel().isWritable()) {
-            doFlush(ctx);
+            if (currentChunkedWrite != null) {
+                scheduleFlush(ctx);
+            } else {
+                doFlush(ctx);
+            }
         }
         ctx.fireChannelWritabilityChanged();
+    }
+
+    /**
+     * Resumes a chunked write on a later pass of the event loop instead of in the current one, so that a response does not keep rendering
+     * chunks while the other channels on the loop wait. A scheduled task, unlike one passed to {@code execute}, is only picked up when the
+     * loop next collects its due tasks, which is after it has gone round again.
+     */
+    private void scheduleFlush(ChannelHandlerContext ctx) {
+        if (flushScheduled == false) {
+            flushScheduled = true;
+            ctx.executor().schedule(() -> {
+                flushScheduled = false;
+                // Tracked like the writability callback of the write throttling handler, so that the watchdog sees a render that stops
+                // making
+                // progress.
+                final boolean startedActivity = activityTracker.maybeStartActivity();
+                try {
+                    doFlush(ctx);
+                } catch (IOException e) {
+                    exceptionCaught(ctx, e);
+                } finally {
+                    if (startedActivity) {
+                        activityTracker.stopActivity();
+                    }
+                }
+            }, 0, TimeUnit.NANOSECONDS);
+        }
     }
 
     @Override
@@ -441,17 +474,26 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
         } catch (Exception e) {
             return handleChunkingFailure(ctx, chunkedWrite, e);
         }
-        final ByteBuf content = Netty4Utils.toByteBuf(bytes);
-        final boolean isPartComplete = bodyPart.isPartComplete();
-        final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
-        final ChannelFuture f = ctx.write(isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content));
-        Netty4Utils.addListener(f, ignored -> bytes.close());
-        combiner.add(f);
+        // Register the release first, so the chunk is released even if it is never written. The pipeline fails a promise it has taken
+        // rather than throwing, so an exception below means the write never took it.
+        final ChannelPromise promise = ctx.newPromise();
+        Netty4Utils.addListener(promise, ignored -> bytes.close());
+        final boolean isPartComplete;
+        try {
+            final ByteBuf content = Netty4Utils.toByteBuf(bytes);
+            isPartComplete = bodyPart.isPartComplete();
+            final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
+            ctx.write(isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content), promise);
+        } catch (Exception e) {
+            promise.tryFailure(e);
+            return handleChunkingFailure(ctx, chunkedWrite, e);
+        }
+        combiner.add(promise);
         return isPartComplete;
     }
 
     private boolean handleChunkingFailure(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite, Exception e) {
-        logger.error(Strings.format("caught exception while encoding response chunk, closing connection %s", ctx.channel()), e);
+        logger.error(Strings.format("caught exception while encoding or writing response chunk, closing connection %s", ctx.channel()), e);
         assert currentChunkedWrite == chunkedWrite;
         currentChunkedWrite = null;
         chunkedWrite.combiner().add(ctx.channel().close());

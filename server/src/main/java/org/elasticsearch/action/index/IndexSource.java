@@ -18,9 +18,10 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
-import org.elasticsearch.eirf.EirfRowToXContent;
 import org.elasticsearch.sourcebatch.SourceBatch;
+import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
@@ -105,6 +106,25 @@ public class IndexSource implements Writeable, Releasable {
     }
 
     /**
+     * The batch that {@link #rowIndex} is a row of, or {@code null} if {@link #hasSourceRow()} is false. Lets a
+     * coordinator tell which batch an item belongs to without going through the name of its target.
+     */
+    @Nullable
+    public SourceBatch sourceBatch() {
+        assert isClosed == false;
+        return sourceBatch;
+    }
+
+    /**
+     * Replaces the inline source bytes with an empty reference, records the row index into the shard-level batch,
+     * and sets the content type. Use this overload when no prior {@link #source} call has been made.
+     */
+    public void setSourceRow(SourceBatch batch, int rowIndex, XContentType contentType) {
+        this.contentType = contentType;
+        setSourceRow(batch, rowIndex);
+    }
+
+    /**
      * Replaces the inline source bytes with an empty reference and records the row index into the shard-level batch.
      * The {@link XContentType} is preserved so downstream code can still identify the original content type.
      */
@@ -128,7 +148,7 @@ public class IndexSource implements Writeable, Releasable {
         }
         assert sourceBatch != null : "batch row set but no batch attached";
         try (XContentBuilder xcb = XContentFactory.contentBuilder(contentType)) {
-            EirfRowToXContent.writeRow(sourceBatch.row(rowIndex), sourceBatch.schema(), xcb);
+            SourceRowToXContent.writeRow(sourceBatch.rowCursor().advanceTo(rowIndex), sourceBatch.schema(), xcb);
             this.source = BytesReference.bytes(xcb);
         }
         this.rowIndex = -1;
@@ -175,7 +195,7 @@ public class IndexSource implements Writeable, Releasable {
             builder.map(source);
             source(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source document", e);
         }
     }
 
@@ -186,7 +206,7 @@ public class IndexSource implements Writeable, Releasable {
             builder.map(source, ensureNoSelfReferences);
             source(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source document", e);
         }
     }
 

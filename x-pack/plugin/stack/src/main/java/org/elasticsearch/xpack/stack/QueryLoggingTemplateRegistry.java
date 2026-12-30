@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ClientHelper;
@@ -38,7 +39,22 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     // version 6: fix dynamic_templates to use one array entry per template
     // version 7: params support
     // version 8: params is indexable
-    public static final int INDEX_TEMPLATE_VERSION = 8;
+    // version 9: lower priority
+    // version 10: ES|QL query settings
+    // version 11: view_settings, flattened since its keys are user-chosen view names
+    // version 12: search load
+    // version 13: time_range_filter.from/to dates
+    // version 14: map service.name, process.thread.name, and log.file.path as keyword
+    // version 15: datasets and data_sources
+    // version 16: views
+    // version 17: search load under resources, for every query language
+    // version 18: datasets, data_sources and views move under esql
+    // version 19: time_range_filter and view_settings move under esql
+    // version 20: peak memory under resources
+    // version 21: view_settings under not indexable
+    // version 22: cancelled
+    // version 23: kibana.execution_context, kibana.object
+    public static final int INDEX_TEMPLATE_VERSION = 23;
 
     public static final String QUERY_LOGGING_TEMPLATE_VERSION_VARIABLE = "xpack.stack.querylog.template.version";
 
@@ -63,9 +79,10 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
         ClusterService clusterService,
         ThreadPool threadPool,
         Client client,
-        NamedXContentRegistry xContentRegistry
+        NamedXContentRegistry xContentRegistry,
+        FeatureService featureService
     ) {
-        super(nodeSettings, clusterService, threadPool, client, xContentRegistry);
+        super(nodeSettings, clusterService, threadPool, client, xContentRegistry, featureService);
         this.queryLoggingRegistryEnabled = QUERY_LOGGING_REGISTRY_ENABLED.get(nodeSettings);
     }
 

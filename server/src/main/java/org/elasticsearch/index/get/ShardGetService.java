@@ -14,7 +14,6 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.support.replication.StaleRequestException;
 import org.elasticsearch.cluster.routing.IndexRouting;
@@ -30,8 +29,10 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.fieldvisitor.LeafStoredFieldLoader;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.IgnoredFieldMapper;
@@ -44,6 +45,7 @@ import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
+import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.shard.AbstractIndexShardComponent;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.MultiEngineGet;
@@ -93,30 +95,6 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         );
     }
 
-    @Deprecated
-    public GetResult get(
-        String id,
-        String[] gFields,
-        boolean realtime,
-        long version,
-        VersionType versionType,
-        FetchSourceContext fetchSourceContext,
-        boolean forceSyntheticSource
-    ) throws IOException {
-        return get(
-            id,
-            null,
-            gFields,
-            realtime,
-            version,
-            versionType,
-            fetchSourceContext,
-            forceSyntheticSource,
-            SplitShardCountSummary.UNSET,
-            false
-        );
-    }
-
     public GetResult get(
         String id,
         String routing,
@@ -142,6 +120,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             forceSyntheticSource,
             splitShardCountSummary,
             refresh,
+            true,
             indexShard::get
         );
     }
@@ -172,8 +151,25 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             forceSyntheticSource,
             splitShardCountSummary,
             refresh,
+            true,
             mget::get
         );
+    }
+
+    private Engine.Get newEngineGet(
+        String id,
+        String routing,
+        boolean realtime,
+        long version,
+        VersionType versionType,
+        long ifSeqNo,
+        long ifPrimaryTerm
+    ) {
+        final Uid uid = Uid.create(indexSettings.isSliceEnabled(), id, routing);
+        return new Engine.Get(realtime, realtime, uid).version(version)
+            .versionType(versionType)
+            .setIfSeqNo(ifSeqNo)
+            .setIfPrimaryTerm(ifPrimaryTerm);
     }
 
     private GetResult doGet(
@@ -189,15 +185,13 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         boolean forceSyntheticSource,
         SplitShardCountSummary splitShardCountSummary,
         boolean refresh,
+        boolean includeIgnoredByDefault,
         BiFunction<Engine.Get, SplitShardCountSummary, Engine.GetResult> engineGetOperator
     ) throws IOException {
         currentMetric.inc();
         final long now = System.nanoTime();
         try {
-            var engineGet = new Engine.Get(realtime, realtime, id).version(version)
-                .versionType(versionType)
-                .setIfSeqNo(ifSeqNo)
-                .setIfPrimaryTerm(ifPrimaryTerm);
+            var engineGet = newEngineGet(id, routing, realtime, version, versionType, ifSeqNo, ifPrimaryTerm);
 
             final GetResult getResult;
             try (Engine.GetResult get = engineGetOperator.apply(engineGet, splitShardCountSummary)) {
@@ -222,7 +216,8 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                         gFields,
                         normalizeFetchSourceContent(fetchSourceContext, gFields),
                         get,
-                        forceSyntheticSource
+                        forceSyntheticSource,
+                        includeIgnoredByDefault
                     );
                 }
             }
@@ -274,6 +269,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
 
     public GetResult getFromTranslog(
         String id,
+        String routing,
         String[] gFields,
         boolean realtime,
         long version,
@@ -285,7 +281,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
     ) throws IOException {
         return doGet(
             id,
-            null,
+            routing,
             gFields,
             realtime,
             version,
@@ -296,14 +292,22 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             forceSyntheticSource,
             splitShardCountSummary,
             refresh,
+            true,
             indexShard::getFromTranslog
         );
     }
 
-    public GetResult getForUpdate(String id, long ifSeqNo, long ifPrimaryTerm, FetchSourceContext fetchSourceContext) throws IOException {
+    public GetResult getForUpdate(
+        String id,
+        @Nullable String routing,
+        long ifSeqNo,
+        long ifPrimaryTerm,
+        FetchSourceContext fetchSourceContext,
+        SplitShardCountSummary splitShardCountSummary
+    ) throws IOException {
         return doGet(
             id,
-            null,
+            routing,
             new String[] { RoutingFieldMapper.NAME },
             true,
             Versions.MATCH_ANY,
@@ -312,10 +316,109 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             ifPrimaryTerm,
             fetchSourceContext,
             false,
-            SplitShardCountSummary.UNSET,
+            splitShardCountSummary,
             false,
-            indexShard::get
+            false,
+            (get, summary) -> indexShard.getForUpdate(get)
         );
+    }
+
+    /**
+     * A document pre-resolved by {@link #preResolveForUpdate}, paired with the id and routing it was resolved for.
+     */
+    public interface PreResolved {
+        String id();
+
+        @Nullable
+        String routing();
+
+        /** Returns the pre-resolved engine get result, transferring ownership to the caller. */
+        Engine.GetResult takeGetResult();
+    }
+
+    /**
+     * Variant of {@link #getForUpdate(String, String, long, long, FetchSourceContext, SplitShardCountSummary)} that consumes a pre-resolved
+     * document instead of resolving it at call time, validating the sequence-number conditions against it. The
+     * pre-resolved result is released before returning.
+     */
+    public GetResult getForUpdate(
+        PreResolved preResolved,
+        long ifSeqNo,
+        long ifPrimaryTerm,
+        FetchSourceContext fetchSourceContext,
+        SplitShardCountSummary splitShardCountSummary
+    ) throws IOException {
+        return doGet(
+            preResolved.id(),
+            preResolved.routing(),
+            new String[] { RoutingFieldMapper.NAME },
+            true,
+            Versions.MATCH_ANY,
+            VersionType.INTERNAL,
+            ifSeqNo,
+            ifPrimaryTerm,
+            fetchSourceContext,
+            false,
+            splitShardCountSummary,
+            false,
+            false,
+            // ownership transfers inside doGet's try-with-resources: a throw before this point leaves the get result
+            // with the PreResolved, whose owner releases it
+            (engineGet, summary) -> validatePreResolved(engineGet, preResolved.takeGetResult())
+        );
+    }
+
+    private Engine.GetResult validatePreResolved(Engine.Get get, Engine.GetResult preResolvedGet) {
+        final DocIdAndVersion docIdAndVersion = preResolvedGet.docIdAndVersion();
+        if (get.getIfSeqNo() != UNASSIGNED_SEQ_NO
+            && (get.getIfSeqNo() != docIdAndVersion.seqNo || get.getIfPrimaryTerm() != docIdAndVersion.primaryTerm)) {
+            preResolvedGet.close();
+            throw new VersionConflictEngineException(
+                shardId,
+                get.id(),
+                get.getIfSeqNo(),
+                get.getIfPrimaryTerm(),
+                docIdAndVersion.seqNo,
+                docIdAndVersion.primaryTerm
+            );
+        }
+        return preResolvedGet;
+    }
+
+    /**
+     * Resolves the document targeted by an update ahead of its execution. OCC validation happens on consumption via
+     * {@link #getForUpdate(PreResolved, long, long, FetchSourceContext, SplitShardCountSummary)}. The caller must release the result.
+     */
+    public Engine.GetResult preResolveForUpdate(String id, @Nullable String routing, SplitShardCountSummary splitShardCountSummary) {
+        currentMetric.inc();
+        final long now = System.nanoTime();
+        try {
+            // Must not carry seq_no OCC: a conflict thrown here would abort pre-resolution for the whole bulk;
+            // the conditions are validated per item when the pre-resolved get is consumed.
+            // No special handling to account for resharding is needed here.
+            // This is called in scope of `TransportShardBulkAction` under a primary permit,
+            // meaning that resharding split can not happen concurrently.
+            var engineGet = newEngineGet(
+                id,
+                routing,
+                true,
+                Versions.MATCH_ANY,
+                VersionType.INTERNAL,
+                UNASSIGNED_SEQ_NO,
+                UNASSIGNED_PRIMARY_TERM
+            );
+            final Engine.GetResult getResult = indexShard.getForUpdate(engineGet);
+
+            // counted in addition to the consuming get: the id resolution and the fetch are accounted separately
+            if (getResult.exists()) {
+                existsMetric.inc(System.nanoTime() - now);
+            } else {
+                missingMetric.inc(System.nanoTime() - now);
+            }
+            return getResult;
+        } finally {
+            currentMetric.dec();
+        }
     }
 
     /**
@@ -335,7 +438,7 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         try {
             long now = System.nanoTime();
             fetchSourceContext = normalizeFetchSourceContent(fetchSourceContext, fields);
-            GetResult getResult = innerGetFetch(id, fields, fetchSourceContext, engineGetResult, false);
+            GetResult getResult = innerGetFetch(id, fields, fetchSourceContext, engineGetResult, false, false);
             if (getResult.isExists()) {
                 existsMetric.inc(System.nanoTime() - now);
             } else {
@@ -370,7 +473,8 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         String[] storedFields,
         FetchSourceContext fetchSourceContext,
         Engine.GetResult get,
-        boolean forceSyntheticSource
+        boolean forceSyntheticSource,
+        boolean includeIgnoredByDefault
     ) throws IOException {
         assert get.exists() : "method should only be called if document could be retrieved";
         // check first if stored fields to be loaded don't contain an object field
@@ -410,7 +514,18 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                 mapperMetrics.sourceFieldMetrics(),
                 mappingLookup.getMapping().ignoredSourceFormat()
             )
-            : mappingLookup.newSourceLoader(sourceFilter, mapperMetrics.sourceFieldMetrics());
+            : mappingLookup.newSourceLoader(sourceFilter, mapperMetrics.sourceFieldMetrics(), null);
+        // _ignored is returned like _routing whenever the document has it, matching the default metadata fields of search hits,
+        // so a GET reports the same ignored fields before and after a refresh. A realtime get on a stored-source index that is
+        // served from the translog indexes the operation into an in-memory segment to read it.
+        // Internal callers that never expose it (get-for-update, term vectors) skip it unless it is requested via stored_fields.
+        final boolean includeIgnored = storedFieldSet.contains(IgnoredFieldMapper.NAME) || includeIgnoredByDefault;
+        final boolean supportDocValuesForIgnoredMetaField = indexSettings.getIndexVersionCreated()
+            .onOrAfter(IndexVersions.DOC_VALUES_FOR_IGNORED_META_FIELD);
+        if (includeIgnored && supportDocValuesForIgnoredMetaField == false) {
+            // indices with a created version older than DOC_VALUES_FOR_IGNORED_META_FIELD keep _ignored as a stored field
+            storedFieldSet.add(IgnoredFieldMapper.NAME);
+        }
         StoredFieldLoader storedFieldLoader = buildStoredFieldLoader(storedFieldSet, fetchSourceContext, loader);
         LeafStoredFieldLoader leafStoredFieldLoader = storedFieldLoader.getLoader(docIdAndVersion.reader.getContext(), null);
         try {
@@ -419,9 +534,6 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             throw new ElasticsearchException("Failed to get id [" + id + "]", e);
         }
 
-        final boolean supportDocValuesForIgnoredMetaField = indexSettings.getIndexVersionCreated()
-            .onOrAfter(IndexVersions.DOC_VALUES_FOR_IGNORED_META_FIELD);
-
         // put stored fields into result objects
         if (leafStoredFieldLoader.storedFields().isEmpty() == false) {
             Set<String> needed = new HashSet<>();
@@ -429,6 +541,9 @@ public final class ShardGetService extends AbstractIndexShardComponent {
                 Collections.addAll(needed, storedFields);
             }
             needed.add(RoutingFieldMapper.NAME); // we always return _routing if we see it, even if you don't ask for it.....
+            if (includeIgnored) {
+                needed.add(IgnoredFieldMapper.NAME);
+            }
             documentFields = new HashMap<>();
             metadataFields = new HashMap<>();
             for (Map.Entry<String, List<Object>> entry : leafStoredFieldLoader.storedFields().entrySet()) {
@@ -451,10 +566,9 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             }
         }
 
-        // NOTE: when _ignored is requested via `stored_fields` we need to load it from doc values instead of loading it from stored fields.
-        // The _ignored field used to be stored, but as a result of supporting aggregations on it, it moved from using a stored field to
-        // using doc values.
-        if (supportDocValuesForIgnoredMetaField && storedFields != null && Arrays.asList(storedFields).contains(IgnoredFieldMapper.NAME)) {
+        // Indices created on or after DOC_VALUES_FOR_IGNORED_META_FIELD keep _ignored in doc values (so it can be aggregated on), not
+        // as a stored field.
+        if (includeIgnored && supportDocValuesForIgnoredMetaField) {
             final DocumentField ignoredDocumentField = loadIgnoredMetadataField(docIdAndVersion);
             if (ignoredDocumentField != null) {
                 if (metadataFields == null) {
@@ -464,22 +578,27 @@ public final class ShardGetService extends AbstractIndexShardComponent {
             }
         }
 
-        // For slice-enabled indices, routing is stored as doc values rather than a stored field, so it won't appear
-        // in storedFields() and must be fetched directly from doc values.
-        if (indexSettings.isSliceEnabled() && (metadataFields == null || metadataFields.containsKey(RoutingFieldMapper.NAME) == false)) {
-            SortedDocValues routingDocValues = DocValues.getSorted(docIdAndVersion.reader, RoutingFieldMapper.NAME);
-            if (routingDocValues.advanceExact(docIdAndVersion.docId)) {
-                String routingValue = routingDocValues.lookupOrd(routingDocValues.ordValue()).utf8ToString();
-                if (metadataFields == null) {
-                    metadataFields = new HashMap<>();
+        // A slice-enabled index keeps routing internal: it never exposes _routing and surfaces the slice (stored as
+        // routing doc values, not a stored field) top-level as the _slice metadata field instead, mirroring search.
+        if (indexSettings.isSliceEnabled()) {
+            if (metadataFields == null || metadataFields.containsKey(SliceIndexing.FIELD_NAME) == false) {
+                SortedDocValues routingDocValues = DocValues.getSorted(docIdAndVersion.reader, RoutingFieldMapper.NAME);
+                if (routingDocValues.advanceExact(docIdAndVersion.docId)) {
+                    String sliceValue = routingDocValues.lookupOrd(routingDocValues.ordValue()).utf8ToString();
+                    if (metadataFields == null) {
+                        metadataFields = new HashMap<>();
+                    }
+                    metadataFields.put(SliceIndexing.FIELD_NAME, new DocumentField(SliceIndexing.FIELD_NAME, List.of(sliceValue)));
                 }
-                metadataFields.put(RoutingFieldMapper.NAME, new DocumentField(RoutingFieldMapper.NAME, List.of(routingValue)));
+            }
+            if (metadataFields != null) {
+                metadataFields.remove(RoutingFieldMapper.NAME);
             }
         }
 
         BytesReference sourceBytes = null;
         if (mapperService.mappingLookup().isSourceEnabled() && fetchSourceContext.fetchSource()) {
-            Source source = loader.leaf(docIdAndVersion.reader, new int[] { docIdAndVersion.docId })
+            Source source = loader.leaf(docIdAndVersion.reader.getContext(), new int[] { docIdAndVersion.docId })
                 .source(leafStoredFieldLoader, docIdAndVersion.docId);
 
             SourceFilter filter = fetchSourceContext.filter();
@@ -567,33 +686,40 @@ public final class ShardGetService extends AbstractIndexShardComponent {
         if (shouldExcludeVectorsFromSource(indexSettings, fetchSourceContext) == false) {
             return Tuple.tuple(fetchSourceContext, null);
         }
-        var fetchFieldsAut = fetchFieldsContext != null && fetchFieldsContext.fields().size() > 0
-            ? new CharacterRunAutomaton(
-                Regex.simpleMatchToAutomaton(fetchFieldsContext.fields().stream().map(f -> f.field).toArray(String[]::new))
-            )
-            : null;
-        var inferenceFieldsAut = mappingLookup.inferenceFields().size() > 0
-            ? new CharacterRunAutomaton(
-                Regex.simpleMatchToAutomaton(mappingLookup.inferenceFields().keySet().stream().map(f -> f + "*").toArray(String[]::new))
-            )
+        // Quick check first whether the mapping contains a vector field at all, since there is otherwise nothing to exclude.
+        final Set<String> vectorFields = mappingLookup.vectorEmbeddingFields();
+        if (vectorFields.isEmpty()) {
+            return Tuple.tuple(fetchSourceContext, null);
+        }
+        // The requested patterns are matched one at a time rather than compiled into a single automaton. Compiling only pays off when
+        // many strings are tested against it, and the strings tested here are just the vector fields, of which there are few. The
+        // request, on the other hand, can carry thousands of patterns, which is expensive to compile and can exceed the
+        // determinization limit outright.
+        final String[] fetchFieldsPatterns = fetchFieldsContext == null
+            ? null
+            : fetchFieldsContext.fields().stream().map(f -> f.field).toArray(String[]::new);
+        // The inference field patterns are derived from the mapping rather than the request, so their number is bounded by the number
+        // of semantic text fields. Regex#simpleMatcher picks the cheapest strategy for them.
+        var inferenceFieldsMatcher = mappingLookup.inferenceFields().size() > 0
+            ? Regex.simpleMatcher(mappingLookup.inferenceFields().keySet().stream().map(f -> f + "*").toArray(String[]::new))
             : null;
 
         SourceFilter filter = fetchSourceContext != null ? fetchSourceContext.filter() : null;
 
         List<String> lateExcludes = new ArrayList<>();
-        var excludes = mappingLookup.getFullNameToFieldType().values().stream().filter(MappedFieldType::isVectorEmbedding).filter(f -> {
+        var excludes = vectorFields.stream().filter(f -> {
             // Keep the vector fields that are explicitly included and not explicitly excluded
-            if (filter != null && filter.isExplicitlyIncluded(f.name())) {
-                return filter.isPathFiltered(f.name(), false);
+            if (filter != null && filter.isExplicitlyIncluded(f)) {
+                return filter.isPathFiltered(f, false);
             }
             // Exclude the field specified by the `fields` option
-            if (fetchFieldsAut != null && fetchFieldsAut.run(f.name())) {
-                lateExcludes.add(f.name());
+            if (Regex.simpleMatch(fetchFieldsPatterns, f)) {
+                lateExcludes.add(f);
                 return false;
             }
             // Exclude vectors from semantic text fields, as they are processed separately
-            return inferenceFieldsAut == null || inferenceFieldsAut.run(f.name()) == false;
-        }).map(MappedFieldType::name).toList();
+            return inferenceFieldsMatcher == null || inferenceFieldsMatcher.test(f) == false;
+        }).toList();
 
         var sourceFilter = excludes.isEmpty() ? null : new SourceFilter(new String[] {}, excludes.toArray(String[]::new));
         if (lateExcludes.size() > 0) {

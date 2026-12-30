@@ -29,6 +29,7 @@ import org.elasticsearch.action.admin.indices.stats.ShardStats;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.action.datastreams.GetDataStreamAction;
+import org.elasticsearch.action.explain.ExplainResponse;
 import org.elasticsearch.action.explain.TransportExplainAction;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.MultiGetItemResponse;
@@ -44,6 +45,8 @@ import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.action.support.master.MasterNodeRequestHelper;
 import org.elasticsearch.action.support.replication.StaleRequestException;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
@@ -51,6 +54,11 @@ import org.elasticsearch.action.termvectors.TermVectorsAction;
 import org.elasticsearch.action.termvectors.TermVectorsRequest;
 import org.elasticsearch.action.termvectors.TermVectorsResponse;
 import org.elasticsearch.action.termvectors.TransportShardMultiTermsVectorAction;
+import org.elasticsearch.action.update.TransportUpdateAction;
+import org.elasticsearch.action.update.UpdateResponse;
+import org.elasticsearch.blobcache.BlobCacheMetrics;
+import org.elasticsearch.blobcache.CachePopulationSource;
+import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
@@ -66,9 +74,11 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingState;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
@@ -78,15 +88,18 @@ import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationComman
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ShardsLimitAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.blobstore.support.BlobMetadata;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.Index;
@@ -96,10 +109,12 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardRelocatedException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.indices.InvalidIndexNameException;
+import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.InternalMultiBucketAggregation;
@@ -109,13 +124,16 @@ import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.disruption.BlockMasterServiceOnMaster;
+import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportResponse;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.encryption.EncryptionPlugin;
@@ -125,9 +143,21 @@ import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryPlugin;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
+import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
-import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactory;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryMetricAttributes;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryMetrics;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWaitOutcome;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
+import org.elasticsearch.xpack.stateless.objectstore.gc.ObjectStoreGCTask;
+import org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationHandoffAction;
 import org.hamcrest.Matcher;
 import org.junit.Assert;
 
@@ -150,8 +180,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -168,6 +198,8 @@ import java.util.stream.IntStream;
 import java.util.stream.StreamSupport;
 
 import static org.elasticsearch.action.admin.indices.ResizeIndexTestUtils.resizeRequest;
+import static org.elasticsearch.cluster.metadata.IndexReshardingState.Split.TargetShardState.HANDOFF;
+import static org.elasticsearch.cluster.routing.IndexRoutingTestHelper.makeIdThatRoutesToShard;
 import static org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider.SETTING_ALLOCATION_MAX_RETRY;
 import static org.elasticsearch.common.blobstore.OperationPurpose.INDICES;
 import static org.elasticsearch.index.IndexSettings.INDEX_REFRESH_INTERVAL_SETTING;
@@ -179,23 +211,26 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFa
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertSearchHits;
 import static org.elasticsearch.xpack.stateless.reshard.ReshardingTestHelpers.indexMetadata;
-import static org.elasticsearch.xpack.stateless.reshard.ReshardingTestHelpers.makeIdThatRoutesToShard;
 import static org.elasticsearch.xpack.stateless.reshard.ReshardingTestHelpers.postSplitRouting;
 import static org.elasticsearch.xpack.stateless.reshard.SplitSourceService.RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD;
 import static org.hamcrest.Matchers.both;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
-import static org.junit.Assert.assertFalse;
 
 public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
@@ -549,8 +584,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         final var refresh = client(searchCoordinator).admin().indices().prepareRefresh(indexName).execute();
         final var refreshThread = new Thread(() -> {
             var refreshResponse = refresh.actionGet();
-            assertEquals(Arrays.toString(refreshResponse.getShardFailures()), multiple, refreshResponse.getTotalShards());
-            assertEquals(Arrays.toString(refreshResponse.getShardFailures()), multiple, refreshResponse.getSuccessfulShards());
+            assertEquals(refreshResponse.getShardFailures().toString(), multiple, refreshResponse.getTotalShards());
+            assertEquals(refreshResponse.getShardFailures().toString(), multiple, refreshResponse.getSuccessfulShards());
             // Note that the coordinator does not need to observe SPLIT since refresh requests are resplit.
             var split = getSplit(indexNode, index);
             assertTrue(
@@ -647,8 +682,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         // guarantees that all target shards sent the request to transition to DONE.
         // So this test does not directly exercise search filters, those are covered in other tests.
         var splitRefresh = client(searchCoordinator).admin().indices().prepareRefresh(indexName).get(SAFE_AWAIT_TIMEOUT);
-        assertEquals(Arrays.toString(splitRefresh.getShardFailures()), multiple, splitRefresh.getTotalShards());
-        assertEquals(Arrays.toString(splitRefresh.getShardFailures()), multiple, splitRefresh.getSuccessfulShards());
+        assertEquals(splitRefresh.getShardFailures().toString(), multiple, splitRefresh.getTotalShards());
+        assertEquals(splitRefresh.getShardFailures().toString(), multiple, splitRefresh.getSuccessfulShards());
 
         assertSearchResults(searchCoordinator, indexName, searchTestType, equalTo(multiple), equalTo(allIndexedDocuments.keySet()));
 
@@ -1034,17 +1069,17 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         // briefly (should time out because DONE should wait for notification to be acknowledged). Perform search,
         // check that it doesn't have too many documents (it's still filtering unowned). Release commit block.
 
-        final var deferredNotifications = new LinkedBlockingQueue<CheckedRunnable<Exception>>();
+        final var notificationsUnblocked = new SubscribableListener<Void>();
         final var blockNotification = new AtomicBoolean(false);
         final var notificationBlocked = new CountDownLatch(1);
         MockTransportService.getInstance(searchNode)
             .addRequestHandlingBehavior(TransportNewCommitNotificationAction.NAME + "[u]", (handler, request, channel, task) -> {
                 if (blockNotification.get()) {
                     logger.info("deferring new commit notification {}", request);
-                    deferredNotifications.add(() -> {
+                    notificationsUnblocked.addListener(ActionListener.wrap(ignored -> {
                         logger.info("processing deferred notification {}", request);
                         handler.messageReceived(request, channel, task);
-                    });
+                    }, e -> { throw new AssertionError("deferred commit notification failed", e); }));
                 } else {
                     handler.messageReceived(request, channel, task);
                 }
@@ -1062,7 +1097,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
                         notificationBlocked.countDown();
                     }
                     assert splitStateRequest.getNewTargetShardState() != IndexReshardingState.Split.TargetShardState.DONE
-                        || deferredNotifications.isEmpty() : "all commit notifications should have been processed first";
+                        || notificationsUnblocked.isDone() : "commit notifications should have been unblocked first";
                 }
             }
             connection.sendRequest(requestId, action, request, options);
@@ -1072,25 +1107,104 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
         // once we've started blocking commit notifications, wait a bit before releasing them so that if resharding were going
         // to move to DONE without waiting for the notifications, we'd (probably) catch it here. Maybe there's a better way?
-        // This works reliably on my laptop to catch the failure if the refresh is disabled.
+        // This works reliably on my laptop to catch the failure if waiting for the search shard to see the delete is disabled.
         safeAwait(notificationBlocked);
         // do it in the background so we can start waiting for DONE concurrently and run search immediately afterwards.
         final var unblockThread = new Thread(() -> {
             try {
-                Thread.sleep(100); // allow reshard to reach the refresh-wait in deleteUnownedDocuments
-                blockNotification.set(false);
-                while (deferredNotifications.isEmpty() == false) {
-                    deferredNotifications.take().run();
-                }
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+                Thread.sleep(100); // allow reshard to reach the notification-wait in deleteUnownedDocuments
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
             }
+            notificationsUnblocked.onResponse(null);
         });
         unblockThread.start();
 
         waitForReshardCompletion(indexName);
         assertHitCount(prepareSearchAll(indexName), numDocs);
         safeJoin(unblockThread);
+    }
+
+    // deleteUnownedDocuments used to wait on a refresh, taking a permit and blocking relocation, now it waits on commit notification. Test
+    // a target relocation succeeds while the notification is blocked, source uses same path.
+    public void testPrimaryRelocationDoesNotWaitForSearchShardsToSeeDeleteUnowned() throws Exception {
+        // separate from the master node to create interposable TransportUpdateSplitTargetShardStateAction
+        startMasterOnlyNode();
+        var indexNodeA = startIndexNode();
+        var indexNodeB = startIndexNode();
+        var searchNode = startSearchNode();
+        ensureStableCluster(4);
+
+        final var indexName = randomIndexName();
+        final int numShards = randomIntBetween(1, 3);
+        final int targetShard = randomIntBetween(numShards, 2 * numShards - 1);
+        createIndex(indexName, indexSettings(numShards, 1).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(20, 50));
+        // Flush here so the handoff flushes are no-ops
+        flush(indexName);
+
+        // Block all commit notifications of the target shard once it moves to SPLIT
+        final var targetInSplit = new AtomicBoolean(false);
+        final var notificationDeferred = new CountDownLatch(1);
+        final var notificationReleased = new SubscribableListener<Void>();
+        MockTransportService.getInstance(searchNode)
+            .addRequestHandlingBehavior(TransportNewCommitNotificationAction.NAME + "[u]", (handler, request, channel, task) -> {
+                final var shardId = ((NewCommitNotificationRequest) request).shardId();
+                if (targetInSplit.get() && shardId.getIndexName().equals(indexName) && shardId.id() == targetShard) {
+                    logger.info("deferring new commit notification {}", request);
+                    notificationDeferred.countDown();
+                    notificationReleased.addListener(ActionListener.wrap(ignored -> {
+                        logger.info("processing deferred notification {}", request);
+                        handler.messageReceived(request, channel, task);
+                    }, e -> { throw new AssertionError("deferred commit notification failed", e); }));
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+        for (var indexNode : List.of(indexNodeA, indexNodeB)) {
+            MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
+                if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
+                    && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                    && splitStateRequest.getShardId().id() == targetShard
+                    && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                    targetInSplit.set(true);
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+        }
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+        safeAwait(notificationDeferred);
+
+        // The reshard should still be in progress since the commit with deleted unowned docs is blocked
+        final var clusterState = clusterService().state();
+        assertNotNull(clusterState.projectState().metadata().index(indexName).getReshardingMetadata());
+
+        final var primary = clusterState.routingTable().index(indexName).shard(targetShard).primaryShard();
+        final var fromNode = clusterState.nodes().get(primary.currentNodeId()).getName();
+        final var toNode = fromNode.equals(indexNodeA) ? indexNodeB : indexNodeA;
+        final var toNodeId = clusterState.nodes().resolveNode(toNode).getId();
+        logger.info("Relocating target shard {} from {} to {}", targetShard, fromNode, toNode);
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, targetShard, fromNode, toNode));
+
+        // Relocation acquires all primary operation permits and must not wait for the search shard
+        awaitClusterState(state -> {
+            final var relocated = state.routingTable().index(indexName).shard(targetShard).primaryShard();
+            return relocated.started() && relocated.currentNodeId().equals(toNodeId);
+        });
+        assertFalse(notificationReleased.isDone());
+
+        final var reshardingMetadata = clusterService().state().projectState().metadata().index(indexName).getReshardingMetadata();
+        assertNotNull(reshardingMetadata);
+        assertFalse(
+            "target shard reached DONE while its cleanup was blocked",
+            reshardingMetadata.getSplit().targetStateAtLeast(targetShard, IndexReshardingState.Split.TargetShardState.DONE)
+        );
+
+        notificationReleased.onResponse(null);
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
     }
 
     /*
@@ -1757,7 +1871,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         ensureStableCluster(3);
 
         final String indexName = "test-realtime-multiget";
-        createIndex(indexName, indexSettings(1, 1).build());
+        createIndex(indexName, indexSettings(1, 1).put(INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build());
         ensureGreen(indexName);
 
         final var index = resolveIndex(indexName);
@@ -1783,16 +1897,17 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
         final var mgetPrepared = new CountDownLatch(1);
         final var atSplit = new CountDownLatch(1);
+        final var docUpdated = new CountDownLatch(1);
 
         final var indexNodeTransportService = MockTransportService.getInstance(indexNode);
         final var searchNodeTransportService = MockTransportService.getInstance(searchNode);
 
         searchNodeTransportService.addSendBehavior((connection, requestId, action, request, options) -> {
-            // block ShardMultiGetFromTranslog until resharding reaches SPLIT
+            // block ShardMultiGetFromTranslog until resharding reaches SPLIT and the moved doc has been updated on the target
             if ((TransportShardMultiGetFomTranslogAction.NAME).equals(action)) {
                 // signal that multiget has been prepared so resharding can start
                 mgetPrepared.countDown();
-                safeAwait(atSplit);
+                safeAwait(docUpdated);
             }
             connection.sendRequest(requestId, action, request, options);
         });
@@ -1809,33 +1924,148 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             connection.sendRequest(requestId, action, request, options);
         });
 
-        // expect item-level failures for docs that route to different shards after HANDOFF
-        final var mgetThread = new Thread(() -> {
-            MultiGetResponse mgetResponse = client(searchNode).prepareMultiGet()
-                .add(indexName, shard0docId)
-                .add(indexName, shard1docId)
-                .setRealtime(true)
-                .execute()
-                .actionGet(SAFE_AWAIT_TIMEOUT);
-
-            // Check that we have results for both documents
-            assertThat(mgetResponse.getResponses().length, equalTo(2));
-
-            MultiGetItemResponse item0 = mgetResponse.getResponses()[0];
-            assertThat("Document on source shard should succeed", item0.isFailed(), is(false));
-            assertThat(item0.getResponse().isExists(), is(true));
-
-            MultiGetItemResponse item1 = mgetResponse.getResponses()[1];
-            assertThat("Document moved to target shard should succeed after retry", item1.isFailed(), is(false));
-            assertThat(item1.getResponse().isExists(), is(true));
-
-        });
+        final var mgetResponseRef = new AtomicReference<MultiGetResponse>();
+        final var mgetThread = new Thread(
+            () -> mgetResponseRef.set(
+                client(searchNode).prepareMultiGet()
+                    .add(indexName, shard0docId)
+                    .add(indexName, shard1docId)
+                    .setRealtime(true)
+                    .execute()
+                    .actionGet(SAFE_AWAIT_TIMEOUT)
+            )
+        );
         mgetThread.start();
 
         // don't start resharding until multiget is waiting on search shard
         safeAwait(mgetPrepared);
         final var reshardRequest = new ReshardIndexRequest(indexName, 2);
         client().execute(TransportReshardAction.TYPE, reshardRequest).actionGet(SAFE_AWAIT_TIMEOUT);
+        safeAwait(atSplit);
+        indexDoc(indexName, shard1docId, "field", "shard1_v1");
+        docUpdated.countDown();
+        safeJoin(mgetThread);
+
+        final var mgetResponse = mgetResponseRef.get();
+        assertThat(mgetResponse.getResponses().length, equalTo(2));
+
+        MultiGetItemResponse item0 = mgetResponse.getResponses()[0];
+        assertThat("Document on source shard should succeed", item0.isFailed(), is(false));
+        assertThat(item0.getResponse().isExists(), is(true));
+        assertThat(item0.getResponse().getSource().get("field"), equalTo("shard0_v0"));
+
+        MultiGetItemResponse item1 = mgetResponse.getResponses()[1];
+        assertThat("Document moved to target shard should succeed after retry", item1.isFailed(), is(false));
+        assertThat(item1.getResponse().isExists(), is(true));
+        assertThat(
+            "Stale source shard must not serve the moved document",
+            item1.getResponse().getSource().get("field"),
+            equalTo("shard1_v1")
+        );
+
+        waitForReshardCompletion(indexName);
+    }
+
+    // test that updates apply correctly during resharding, including noops which could previously fail to revert changes
+    public void testUpdate() {
+        startMasterAndIndexNode();
+        final var coordinator = startSearchNode();
+        ensureStableCluster(2);
+
+        final String indexName = randomIndexName();
+        createIndex(indexName, 1, 1);
+        ensureGreen(indexName);
+        final var index = resolveIndex(indexName);
+
+        record Update(int shardNum, String origField, String newField) {}
+
+        // original field value -> updated field value
+        final var updates = List.of(
+            new Update(0, "update", "updated"),
+            new Update(0, "noop", "noop"),
+            new Update(1, "update", "updated"),
+            // previously this would have failed this test
+            new Update(1, "noop", "noop")
+        );
+
+        // block coordinator from seeing transition to HANDOFF (update gets are realtime, so not SPLIT),
+        // then wait for move to handoff and issue updates.
+        final var SHARD_UPDATE_ACTION = TransportUpdateAction.TYPE.name() + "[s]";
+        var getPrepared = new CountDownLatch(updates.size());
+        var handoffDone = new CountDownLatch(1);
+        var coordinatorTransportService = MockTransportService.getInstance(coordinator);
+        coordinatorTransportService.addSendBehavior((connection, requestId, action, request, options) -> {
+            // block GET once it is prepared until resharding completes
+            if ((SHARD_UPDATE_ACTION).equals(action)) {
+                // signal that update has been prepared so resharding can start
+                getPrepared.countDown();
+                safeAwait(handoffDone);
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // Generate docs to test normal update and noop update, and then submit updates to them before resharding.
+        // The update requests will route to shard 0 since shard 1 doesn't exist yet.
+        // Actually submitting them to the shard is blocked until reshard advances to handoff so that they will need
+        // rerouting when they arrive.
+        final var routingPostSplit = postSplitRouting(clusterService().state(), index, 2);
+        final var updateResponses = new ArrayList<AtomicReference<UpdateResponse>>(updates.size());
+        final var updateThreads = new ArrayList<Thread>(updates.size());
+        final var updatedDocs = new HashMap<String, String>();
+        for (final var update : updates) {
+            final var docId = makeIdThatRoutesToShard(routingPostSplit, update.shardNum);
+            updatedDocs.put(docId, update.newField);
+            indexDoc(indexName, docId, "field", update.origField);
+            final var updateResponse = new AtomicReference<UpdateResponse>();
+            updateResponses.add(updateResponse);
+            final var updateThread = new Thread(
+                () -> updateResponse.set(
+                    client(coordinator).prepareUpdate(indexName, docId)
+                        .setDoc("field", update.newField)
+                        .execute()
+                        .actionGet(SAFE_AWAIT_TIMEOUT)
+                )
+            );
+            updateThreads.add(updateThread);
+            updateThread.start();
+        }
+
+        safeAwait(getPrepared);
+
+        final var atHandoff = waitForClusterState(clusterState -> {
+            final var reshard = indexMetadata(clusterState, index).getReshardingMetadata();
+            return reshard != null && reshard.getSplit().targetStateAtLeast(1, IndexReshardingState.Split.TargetShardState.HANDOFF);
+        });
+
+        final var reshardRequest = new ReshardIndexRequest(indexName, 2);
+        client().execute(TransportReshardAction.TYPE, reshardRequest).actionGet(SAFE_AWAIT_TIMEOUT);
+
+        // wait for handoff...
+        atHandoff.actionGet(SAFE_AWAIT_TIMEOUT);
+
+        // ... then create conflicting writes for updated docs on the destination shards
+        for (final var docId : updatedDocs.keySet()) {
+            indexDoc(indexName, docId, "field", "conflict");
+        }
+
+        // and then release the queued updates, which will route to the source shard instead of the destination,
+        // but with a stale shard count summary. The shards will fail the request as stale and the coordinator will
+        // handle this with an internal retry.
+        handoffDone.countDown();
+
+        for (var thread : updateThreads) {
+            safeJoin(thread);
+        }
+
+        for (final var responseRef : updateResponses) {
+            assertThat(responseRef.get().getResult(), equalTo(UpdateResponse.Result.UPDATED));
+        }
+        for (final var docId : updatedDocs.keySet()) {
+            final var response = client().prepareGet(indexName, docId).execute().actionGet();
+            assertThat(response.getSource().get("field"), equalTo(updatedDocs.get(docId)));
+        }
+
+        coordinatorTransportService.clearAllRules();
         waitForReshardCompletion(indexName);
     }
 
@@ -2353,6 +2583,27 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         assertReshardNonstandardIndexFails(columnarLogsdbIndexName, IndexMode.LOGSDB_COLUMNAR);
     }
 
+    public void testReshardWithIndexSettingsFromPlugins() {
+        var indexNode = startMasterAndIndexNode();
+        ensureStableCluster(1);
+
+        // We perform validation of index settings to catch cases like resharding a lookup index.
+        // This validation step should use correct set of supported index settings.
+        // LOOK_BACK_TIME is just an example of such setting.
+        final var indexName = randomIndexName();
+        createIndex(
+            indexName,
+            indexSettings(1, 0).put(DataStreamsPlugin.LOOK_BACK_TIME.getKey(), TimeValue.timeValueMinutes(randomIntBetween(1, 100))).build()
+        );
+        ensureGreen(indexName);
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+        waitForReshardCompletion(indexName);
+
+        checkNumberOfShardsSetting(indexNode, indexName, 2);
+        ensureGreen(indexName);
+    }
+
     public void testReshardTargetWillEqualToPrimaryTermOfSource() throws Exception {
         String indexNode = startMasterAndIndexNode();
         ensureStableCluster(1);
@@ -2571,6 +2822,200 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         );
 
         // After the target shard recovery tries again it will synchronize its primary term with the source and come online.
+        ensureGreen(indexName);
+    }
+
+    @TestLogging(value = "org.elasticsearch.xpack.stateless.reshard.ReshardIndexService:DEBUG", reason = "logging assertions")
+    public void testReshardTargetWillNotTransitionToHandoffIfTargetPrimaryUnassigned() {
+        startMasterOnlyNode();
+        final var indexNode = startIndexNode();
+        ensureStableCluster(2);
+
+        final var indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        // Allow the test to control when the failed allocations are retried
+        createIndex(indexName, indexSettings(1, 0).put(SETTING_ALLOCATION_MAX_RETRY.getKey(), 1).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, 100);
+        final var index = resolveIndex(indexName);
+
+        final var mockTransportService = MockTransportService.getInstance(indexNode);
+        final var handoffAttemptedLatch = new CountDownLatch(1);
+        final var proceedAfterShardFailure = new CountDownLatch(1);
+        mockTransportService.addSendBehavior((connection, requestId, action, request, options) -> {
+            if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action) && handoffAttemptedLatch.getCount() != 0) {
+                handoffAttemptedLatch.countDown();
+                safeAwait(proceedAfterShardFailure);
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        client(indexNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        // The target has sent its HANDOFF request, which is held before reaching the master
+        safeAwait(handoffAttemptedLatch);
+
+        final var targetPrimary = getTargetPrimary(index);
+        assertThat(targetPrimary.initializing(), equalTo(true));
+
+        final var shardStateAction = internalCluster().getInstance(ShardStateAction.class, internalCluster().getRandomNodeName());
+        final var listener = new PlainActionFuture<Void>();
+        shardStateAction.localShardFailed(targetPrimary, "broken", new Exception("boom remote"), listener);
+        safeGet(listener);
+
+        awaitClusterState(state -> getTargetPrimary(state, index).unassigned());
+        final var unassignedTargetPrimary = getTargetPrimary(index);
+        // The target failed before HANDOFF, so the source still serves its documents and its recovery stays deferrable
+        assertThat(unassignedTargetPrimary.recoveryPriority(), equalTo(RecoveryPriority.UNASSIGNED_RESHARD_SPLIT_TARGET));
+
+        MockLog.awaitLogger(
+            proceedAfterShardFailure::countDown,
+            ReshardIndexService.class,
+            new MockLog.PatternSeenEventExpectation(
+                "handoff rejected",
+                ReshardIndexService.class.getCanonicalName(),
+                Level.DEBUG,
+                ".*\\[" + indexName + "\\]\\[1\\] cannot transition target state \\[HANDOFF\\] because the target primary is unassigned"
+            )
+        );
+
+        final var reshardingMetadata = client().admin()
+            .cluster()
+            .prepareState(TEST_REQUEST_TIMEOUT)
+            .get(SAFE_AWAIT_TIMEOUT)
+            .getState()
+            .metadata()
+            .projectFor(index)
+            .index(index)
+            .getReshardingMetadata();
+        assertThat(reshardingMetadata.getSplit().getTargetShardState(1), equalTo(IndexReshardingState.Split.TargetShardState.CLONE));
+
+        // Reassigning the target advances its primary term, which fails the pending handoff and lets the new target
+        // copy restart the split from CLONE
+        ClusterRerouteUtils.rerouteRetryFailed(client());
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+    }
+
+    private static ShardRouting getTargetPrimary(Index index) {
+        return getTargetPrimary(client().admin().cluster().prepareState(TEST_REQUEST_TIMEOUT).get(SAFE_AWAIT_TIMEOUT).getState(), index);
+    }
+
+    private static ShardRouting getTargetPrimary(ClusterState state, Index index) {
+        return state.projectState(state.metadata().projectFor(index).id()).routingTable().index(index).shard(1).primaryShard();
+    }
+
+    /**
+     * A source shard that has moved to DONE but never heard back about it (the response is lost) retries its workflow from the start. If
+     * it was the last source of the split, the resharding metadata is gone by then, which means there is nothing left for it to do. It
+     * must recognize that and finish, not be left monitoring a split that no longer exists.
+     */
+    public void testSourceFinishesWhenItsDoneResponseIsLostAndTheSplitIsGone() throws Exception {
+        var masterNode = startMasterOnlyNode();
+        var indexNode = startIndexNode();
+        startSearchNode();
+        ensureStableCluster(3);
+
+        var indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        createIndex(indexName, 1, 1);
+        ensureGreen(indexName);
+        var index = resolveIndex(indexName);
+
+        var lostResponses = new AtomicInteger();
+        MockTransportService.getInstance(masterNode)
+            .addRequestHandlingBehavior(TransportUpdateSplitSourceShardStateAction.TYPE.name(), (handler, request, channel, task) -> {
+                var actualRequest = MasterNodeRequestHelper.unwrapTermOverride(request);
+                if (actualRequest instanceof TransportUpdateSplitSourceShardStateAction.Request sourceStateRequest
+                    && sourceStateRequest.getState() == IndexReshardingState.Split.SourceShardState.DONE
+                    && lostResponses.get() == 0) {
+                    // The master applies the change, but the source only hears that it failed
+                    handler.messageReceived(request, new TransportChannel() {
+                        @Override
+                        public String getProfileName() {
+                            return channel.getProfileName();
+                        }
+
+                        @Override
+                        public void sendResponse(TransportResponse response) {
+                            lostResponses.incrementAndGet();
+                            channel.sendResponse(new ElasticsearchException("simulated lost response"));
+                        }
+
+                        @Override
+                        public void sendResponse(Exception exception) {
+                            channel.sendResponse(exception);
+                        }
+                    }, task);
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+        awaitClusterState(state -> indexMetadata(state, index).getReshardingMetadata() == null);
+        assertBusy(() -> assertEquals(1, lostResponses.get()));
+
+        // The source's retry has nothing to do, so its state machine must have been dropped
+        var splitSourceService = internalCluster().getInstance(SplitSourceService.class, indexNode);
+        assertBusy(() -> assertThat("source state left behind", splitSourceService.getShardsWithActiveSplitState(), empty()));
+    }
+
+    /**
+     * The state machine that a source shard left behind after a split whose last DONE response it never heard about would be found by
+     * the next split of the same shard (state machines are tracked per shard, and one that exists is reused), and so the next split would
+     * never get its source shard through the cleanup. The source shard stays open, so nothing would ever remove it.
+     */
+    public void testNextSplitCompletesAfterSourceLostItsDoneResponse() throws Exception {
+        var masterNode = startMasterOnlyNode();
+        startIndexNode();
+        startSearchNode();
+        ensureStableCluster(3);
+
+        var indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        createIndex(indexName, 1, 1);
+        ensureGreen(indexName);
+        var index = resolveIndex(indexName);
+
+        var lostResponses = new AtomicInteger();
+        MockTransportService.getInstance(masterNode)
+            .addRequestHandlingBehavior(TransportUpdateSplitSourceShardStateAction.TYPE.name(), (handler, request, channel, task) -> {
+                var actualRequest = MasterNodeRequestHelper.unwrapTermOverride(request);
+                if (actualRequest instanceof TransportUpdateSplitSourceShardStateAction.Request sourceStateRequest
+                    && sourceStateRequest.getState() == IndexReshardingState.Split.SourceShardState.DONE
+                    && lostResponses.get() == 0) {
+                    // The master applies the change, but the source only hears that it failed
+                    handler.messageReceived(request, new TransportChannel() {
+                        @Override
+                        public String getProfileName() {
+                            return channel.getProfileName();
+                        }
+
+                        @Override
+                        public void sendResponse(TransportResponse response) {
+                            lostResponses.incrementAndGet();
+                            channel.sendResponse(new ElasticsearchException("simulated lost response"));
+                        }
+
+                        @Override
+                        public void sendResponse(Exception exception) {
+                            channel.sendResponse(exception);
+                        }
+                    }, task);
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+        awaitClusterState(state -> indexMetadata(state, index).getReshardingMetadata() == null);
+        assertBusy(() -> assertEquals(1, lostResponses.get()));
+        ensureGreen(indexName);
+
+        // Split the two shards again. The shard that lost its response is a source again.
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+        awaitClusterState(state -> {
+            var metadata = indexMetadata(state, index);
+            return metadata.getReshardingMetadata() == null && metadata.getNumberOfShards() == 4;
+        });
         ensureGreen(indexName);
     }
 
@@ -3260,6 +3705,86 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         assertHitCount(prepareSearchAll(indexName), 100);
     }
 
+    // Test that when the source shard is relocated while cloning to the target shard, the clone task is cancelled
+    // when the source shard closes. The clone does not hold a primary operation permit, so relocation must not wait for it.
+    public void testSourceRelocationCancelsClone() throws Exception {
+        var copyStarted = new CountDownLatch(1);
+        var copyBlock = new CountDownLatch(1);
+        var cancelReason = new AtomicReference<String>();
+        var blockedFirstCopy = new AtomicBoolean();
+        var copyBlockStrategy = new StatelessMockRepositoryStrategy() {
+            @Override
+            public void blobContainerCopyBlob(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                BlobContainer sourceBlobContainer,
+                String sourceBlobName,
+                String blobName,
+                long blobSize
+            ) throws IOException {
+                // Only block the copy from the split request, relocation flushes which will copy the new commit to the target shard
+                if (blockedFirstCopy.compareAndSet(false, true)) {
+                    copyStarted.countDown();
+                    safeAwait(copyBlock);
+                }
+                super.blobContainerCopyBlob(originalRunnable, purpose, sourceBlobContainer, sourceBlobName, blobName, blobSize);
+            }
+        };
+
+        startMasterOnlyNode();
+        var sourceNode = startIndexNode(
+            Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
+        );
+        setNodeRepositoryStrategy(sourceNode, copyBlockStrategy);
+
+        MockTransportService.getInstance(sourceNode)
+            .addRequestHandlingBehavior(TransportReshardSplitAction.START_SPLIT_ACTION_NAME, (handler, request, channel, task) -> {
+                ((CancellableTask) task).addListener(() -> {
+                    logger.info("split task cancelled, unblocking copy: {}", task);
+                    cancelReason.set(((CancellableTask) task).getReasonCancelled());
+                    copyBlock.countDown();
+                });
+                handler.messageReceived(request, channel, task);
+            });
+
+        // The split target's recovery waits on the held copy, so the source's relocation must not queue behind it
+        var targetNode = startIndexNode(unthrottledIncomingRecoveryNodeSettings());
+        ensureStableCluster(3);
+
+        updateClusterSettings(
+            Settings.builder()
+                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+                .put(IndexBalanceConstraintSettings.INDEX_BALANCE_DECIDER_ENABLED_SETTING.getKey(), false)
+                .put("cluster.routing.allocation.exclude._name", targetNode)
+        );
+
+        final var indexName = randomIndexName();
+        createIndex(indexName, 1, 0);
+        ensureGreen(indexName);
+
+        // allow placement on target node after shard 0 has been placed on source node
+        updateClusterSettings(Settings.builder().put("cluster.routing.allocation.exclude._name", "null"));
+
+        // with one commit, copyShard won't throw, it will unblock when the source shard closes and succeeds the copy.
+        // With two it should throw. Test both cases.
+        for (var i = 0; i < randomIntBetween(1, 2); i++) {
+            indexDocs(indexName, 100);
+            refresh(indexName);
+        }
+
+        logger.info("starting reshard");
+        safeGet(client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)));
+
+        // once copy has started, relocate source shard. The source shard closes once handoff completes, which cancels the split task and
+        // unblocks the copy
+        safeAwait(copyStarted);
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, sourceNode, targetNode));
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+        assertEquals("source shard closed", cancelReason.get());
+    }
+
     public void testMismatchedSourceAndTargetPrimaryTerm() {
         String indexNode = startMasterAndIndexNode();
         String indexNodeB = startIndexNode();
@@ -3539,12 +4064,18 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
      * {@link IndexReshardingState.Split.TargetShardState#HANDOFF} in resharding metadata but before the target
      * primary is started in routing. Both force gateway recovery and verify the reshard completes with all
      * documents searchable. Post-handoff recovery does not copy blobs (CLONE already finished), so the target's
-     * {@link ShardStateAction#SHARD_STARTED_ACTION_NAME} notification to master is blocked to keep routing
+     * {@link ShardStateAction#SHARD_STARTED_ACTION_NAME} notification to master is suppressed to keep routing
      * {@code !started()} while metadata is {@code HANDOFF}.
+     * <p>
+     * The notification is suppressed by failing the send with a {@link ConnectTransportException} rather than
+     * blocking: a master-channel exception makes {@link ShardStateAction} re-register a
+     * {@link org.elasticsearch.cluster.ClusterStateObserver} retry, so no thread is ever parked inside the
+     * intercept. Blocking instead would park the cluster applier thread when the retry fires mid-publication,
+     * stalling the ack of the new master's first cluster state and deadlocking the restart.
      */
-    public void testTargetRecoversAfterMasterRestartDuringHandoff() throws RuntimeException {
+    public void testTargetRecoversAfterMasterRestartDuringHandoff() throws Exception {
         String masterNode = startMasterNodeForRestartTest();
-        String indexNode = startIndexNode();
+        startIndexNode();
         startSearchNodes(2);
         ensureStableCluster(4);
         final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
@@ -3561,72 +4092,67 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         String targetIndexNode = startIndexNode();
         ensureStableCluster(5);
 
-        // Block the target's SHARD_STARTED notification so routing stays !started
-        // while resharding metadata is HANDOFF.
-        CountDownLatch allowShardStarted = new CountDownLatch(1);
+        AtomicBoolean suppressShardStarted = new AtomicBoolean(true);
+        AtomicBoolean restartCompleted = new AtomicBoolean(false);
+        AtomicBoolean shardStartedAfterRestart = new AtomicBoolean(false);
         MockTransportService targetTransport = MockTransportService.getInstance(targetIndexNode);
         targetTransport.addSendBehavior((connection, requestId, action, request, options) -> {
             if (ShardStateAction.SHARD_STARTED_ACTION_NAME.equals(action)) {
-                safeAwait(allowShardStarted);
+                if (suppressShardStarted.get()) {
+                    throw new ConnectTransportException(connection.getNode(), "suppressed until master restart completes");
+                }
+                assertTrue("SHARD_STARTED must only succeed after master restart completes", restartCompleted.get());
+                shardStartedAfterRestart.set(true);
             }
             connection.sendRequest(requestId, action, request, options);
         });
 
-        CountDownLatch masterRestartDone = new CountDownLatch(1);
-        Thread restartThread = new Thread(() -> {
-            try {
-                Index index = resolveIndex(indexName);
-                awaitClusterState(state -> {
-                    IndexMetadata im = indexMetadata(state, index);
-                    if (im.getReshardingMetadata() == null) {
-                        return false;
-                    }
-                    boolean handoff = im.getReshardingMetadata()
-                        .getSplit()
-                        .getTargetShardState(1) == IndexReshardingState.Split.TargetShardState.HANDOFF;
-                    ShardRouting primary = state.routingTable().index(index).shard(1).primaryShard();
-                    // Shard could not have been started because of the block on SHARD_STARTED_ACTION_NAME above
-                    return handoff && primary.started() == false;
-                });
-                logger.info("--> restarting master during handoff before target started");
-                internalCluster().restartNode(masterNode, new InternalTestCluster.RestartCallback() {
-                    @Override
-                    public boolean validateClusterForming() {
-                        return false;
-                    }
-                });
-                allowShardStarted.countDown();
-                assertBusy(() -> ensureStableCluster(5));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            } finally {
-                allowShardStarted.countDown();
-                masterRestartDone.countDown();
-            }
-        }, "master-restart-during-handoff");
-        restartThread.start();
-
         try {
             client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName));
-            safeAwait(masterRestartDone);
+
+            Index index = resolveIndex(indexName);
+            awaitClusterState(state -> {
+                IndexMetadata im = indexMetadata(state, index);
+                if (im.getReshardingMetadata() == null) {
+                    return false;
+                }
+                boolean handoff = im.getReshardingMetadata()
+                    .getSplit()
+                    .getTargetShardState(1) == IndexReshardingState.Split.TargetShardState.HANDOFF;
+                ShardRouting primary = state.routingTable().index(index).shard(1).primaryShard();
+                // Shard could not have been started because SHARD_STARTED_ACTION_NAME is suppressed above
+                return handoff && primary.started() == false;
+            });
+
+            internalCluster().restartNode(masterNode, new InternalTestCluster.RestartCallback() {
+                @Override
+                public boolean validateClusterForming() {
+                    return false;
+                }
+            });
+            // restartCompleted before suppressShardStarted: volatile write order gives the intercept
+            // a happens-before guarantee that restartCompleted == true when it sees suppressShardStarted == false.
+            restartCompleted.set(true);
+            suppressShardStarted.set(false);
+            assertBusy(() -> ensureStableCluster(5));
+
             waitForReshardCompletion(indexName);
             ensureGreen(indexName);
             refresh(indexName);
             assertHitCount(prepareSearchAll(indexName), numDocs);
+            assertTrue("SHARD_STARTED must succeed after restart completes", shardStartedAfterRestart.get());
         } finally {
             targetTransport.clearAllRules();
-            safeJoin(restartThread);
         }
     }
 
     public void testSourceRelocationAndTargetRestart() throws Exception {
-        Set<String> copiesInProgress = ConcurrentHashMap.newKeySet();
         var blobToBlock = new AtomicReference<String>();
         var blockedFirstCopy = new AtomicBoolean(false);
         var copyLatch = new CountDownLatch(1);
         var relocateLatch = new CountDownLatch(1);
         var testFailure = new AtomicReference<Throwable>();
-        var copyRaceCheckStrategy = new StatelessMockRepositoryStrategy() {
+        var blockCopyStrategy = new StatelessMockRepositoryStrategy() {
             @Override
             public void blobContainerCopyBlob(
                 CheckedRunnable<IOException> originalRunnable,
@@ -3636,17 +4162,12 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
                 String blobName,
                 long blobSize
             ) throws IOException {
-                if (copiesInProgress.add(blobName) == false) {
-                    // Copies from the old and new source shard have interfered
-                    testFailure.compareAndSet(null, new AssertionError("Copy still in progress: " + blobName));
-                }
                 // Block only the copy of latest blob from the old source shard
                 if (blobToBlock.get().equals(blobName) && blockedFirstCopy.getAndSet(true) == false) {
                     relocateLatch.countDown();
                     safeAwait(copyLatch);
                 }
                 super.blobContainerCopyBlob(originalRunnable, purpose, sourceBlobContainer, sourceBlobName, blobName, blobSize);
-                copiesInProgress.remove(blobName);
             }
         };
 
@@ -3656,7 +4177,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
         );
         for (String indexNode : indexNodes) {
-            setNodeRepositoryStrategy(indexNode, copyRaceCheckStrategy);
+            setNodeRepositoryStrategy(indexNode, blockCopyStrategy);
         }
         var searchNode = startSearchNode();
         ensureStableCluster(5);
@@ -3685,7 +4206,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             .values()
             .stream()
             .map(BlobMetadata::name)
-            .max(Comparator.comparingLong(StatelessCompoundCommit::parseGenerationFromBlobName))
+            .filter(BccBlob::startsWithBlobPrefix)
+            .max(Comparator.comparingLong(BccBlob::parseGenerationFromBlobName))
             .orElseThrow();
         blobToBlock.set(latestBlob);
 
@@ -3695,12 +4217,11 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         // Wait until old source shard is stuck copying
         safeAwait(relocateLatch);
 
-        var targetShardNodeId = new AtomicReference<String>();
-        awaitClusterState(state -> {
-            targetShardNodeId.set(state.routingTable().index(indexName).shard(1).primaryShard().currentNodeId());
-            return targetShardNodeId.get() != null;
-        });
-        var targetShardNode = nodeIdsToNames().get(targetShardNodeId.get());
+        var state = waitForClusterState(s -> s.routingTable().index(indexName).shard(1).primaryShard().currentNodeId() != null).actionGet(
+            SAFE_AWAIT_TIMEOUT
+        );
+        var targetShardNodeId = state.routingTable().index(indexName).shard(1).primaryShard().currentNodeId();
+        var targetShardNode = nodeIdsToNames().get(targetShardNodeId);
         assertNotEquals(sourceShardOldNode, targetShardNode);
         var sourceShardNewNode = indexNodes.stream()
             .filter(node -> node.equals(sourceShardOldNode) == false && node.equals(targetShardNode) == false)
@@ -3727,21 +4248,185 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         copyLatch.countDown();
 
         // This test simulates a scenario where the source shard gets stuck copying to the target. During this period, the source shard is
-        // scheduled for relocation, which gets blocked because copying takes a permit. The target shard node also restarts, and upon
-        // recovery it starts sending split requests to the new source shard, which rejects them since it hasn't started.
+        // relocated, which does not wait for the copy. The target shard node also restarts, and upon recovery it starts sending split
+        // requests to the new source shard, which rejects them since it hasn't started.
         //
-        // Once the old source shard instance finishes copying, it releases the permit, unblocking relocation. After relocation, the old
-        // source instance continues the initial split request and tries to acquire all primary permits in preparation for handoff but fails
-        // as it is no longer the primary. The new source shard instance, once started, will proceed with the split request.
+        // Once the old source shard instance finishes copying, it continues the initial split request and tries to acquire all primary
+        // permits in preparation for handoff but fails as it is no longer the primary. The new source shard instance, once started, will
+        // proceed with the split request.
         //
-        // This test checks that the old and new source shard instances don't copy concurrently. It also checks that the target shard routes
-        // split requests to the new source shard instance.
+        // This test checks that the target shard routes split requests to the new source shard instance and that the reshard completes
+        // with all the data.
         waitForReshardCompletion(indexName);
         ensureGreen(indexName);
         assertHitCount(prepareSearch(indexName), numDocs);
         if (testFailure.get() != null) {
             fail(testFailure.get());
         }
+    }
+
+    // Block initial reshard copy, relocate source away and back, and restart target node to initiate a new split to test the original split
+    // doesn't remove ongoing split upon cleanup
+    public void testSplitCopyOutlivingSourceRelocationAwayAndBack() throws Exception {
+        final var blockOriginalCopy = new AtomicBoolean(true);
+        final var originalCopyStarted = new CountDownLatch(1);
+        final var originalCopyRelease = new CountDownLatch(1);
+        final var blockNextCommitUpload = new AtomicBoolean();
+        final var commitUploadStarted = new CountDownLatch(1);
+        final var commitUploadRelease = new CountDownLatch(1);
+        var blockingStrategy = new StatelessMockRepositoryStrategy() {
+            @Override
+            public void blobContainerCopyBlob(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                BlobContainer sourceBlobContainer,
+                String sourceBlobName,
+                String blobName,
+                long blobSize
+            ) throws IOException {
+                if (blockOriginalCopy.compareAndSet(true, false)) {
+                    originalCopyStarted.countDown();
+                    safeAwait(originalCopyRelease);
+                }
+                super.blobContainerCopyBlob(originalRunnable, purpose, sourceBlobContainer, sourceBlobName, blobName, blobSize);
+            }
+
+            @Override
+            public void blobContainerWriteBlobAtomic(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                String blobName,
+                long blobSize,
+                BlobContainer.BlobMultiPartInputStreamProvider provider,
+                boolean failIfAlreadyExists,
+                Executor executor
+            ) throws IOException {
+                maybeBlockCommitUpload(blobName);
+                super.blobContainerWriteBlobAtomic(originalRunnable, purpose, blobName, blobSize, provider, failIfAlreadyExists, executor);
+            }
+
+            @Override
+            public void blobContainerWriteBlobAtomic(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                String blobName,
+                InputStream inputStream,
+                long blobSize,
+                boolean failIfAlreadyExists
+            ) throws IOException {
+                maybeBlockCommitUpload(blobName);
+                super.blobContainerWriteBlobAtomic(originalRunnable, purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
+            }
+
+            private void maybeBlockCommitUpload(String blobName) {
+                if (BccBlob.startsWithBlobPrefix(blobName) && blockNextCommitUpload.compareAndSet(true, false)) {
+                    commitUploadStarted.countDown();
+                    safeAwait(commitUploadRelease);
+                }
+            }
+        };
+
+        startMasterOnlyNode();
+        var indexNodes = startIndexNodes(
+            2,
+            Settings.builder()
+                .put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK)
+                // The split target's recovery waits on the held copy, so the source's relocation must not queue behind it
+                .put(unthrottledIncomingRecoveryNodeSettings())
+                .build()
+        );
+        for (String indexNode : indexNodes) {
+            setNodeRepositoryStrategy(indexNode, blockingStrategy);
+        }
+        startSearchNode();
+        ensureStableCluster(4);
+
+        final String indexName = randomIndexName();
+        createIndex(indexName, indexSettings(1, 1).put("index.allocation.max_retries", Integer.MAX_VALUE).build());
+        ensureGreen(indexName);
+        updateClusterSettings(
+            Settings.builder()
+                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+                .put(IndexBalanceConstraintSettings.INDEX_BALANCE_DECIDER_ENABLED_SETTING.getKey(), false)
+        );
+
+        int numDocs = 100;
+        indexDocs(indexName, numDocs);
+        flush(indexName);
+
+        var index = resolveIndex(indexName);
+        var shardId = new ShardId(index, 0);
+        var sourceNode = findIndexNode(index, 0).getName();
+
+        try {
+            logger.info("starting reshard");
+            client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+            safeAwait(originalCopyStarted);
+            var taskManager = internalCluster().getInstance(TransportService.class, sourceNode).getTaskManager();
+            var originalTaskId = taskManager.getTasks()
+                .values()
+                .stream()
+                .filter(task -> task.getAction().equals(TransportReshardSplitAction.START_SPLIT_ACTION_NAME))
+                .findFirst()
+                .orElseThrow()
+                .getId();
+            var originalTaskDone = new CountDownLatch(1);
+            taskManager.registerRemovedTaskListener(task -> {
+                if (task.getId() == originalTaskId) {
+                    originalTaskDone.countDown();
+                }
+            });
+
+            // Relocate source away and back, target still waiting on blocked copy
+            var targetState = waitForClusterState(s -> s.routingTable().index(indexName).shard(1).primaryShard().currentNodeId() != null)
+                .actionGet(SAFE_AWAIT_TIMEOUT);
+            var targetNode = nodeIdsToNames().get(targetState.routingTable().index(indexName).shard(1).primaryShard().currentNodeId());
+            assertNotEquals(sourceNode, targetNode);
+            logger.info("relocating source shard from {} to {}", sourceNode, targetNode);
+            ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, sourceNode, targetNode));
+            awaitClusterState(state -> {
+                var shard = state.routingTable().index(indexName).shard(0).primaryShard();
+                return shard.started() && targetNode.equals(nodeIdsToNames().get(shard.currentNodeId()));
+            });
+            logger.info("relocating source shard back from {} to {}", targetNode, sourceNode);
+            ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, targetNode, sourceNode));
+            awaitClusterState(state -> {
+                var shard = state.routingTable().index(indexName).shard(0).primaryShard();
+                return shard.started() && sourceNode.equals(nodeIdsToNames().get(shard.currentNodeId()));
+            });
+
+            int firstExtraDocs = 50;
+            indexDocs(indexName, firstExtraDocs);
+            numDocs += firstExtraDocs;
+            // Block flush after new copy
+            blockNextCommitUpload.set(true);
+
+            // Restart target node to initiate a new split request
+            internalCluster().restartNode(targetNode);
+            safeAwait(commitUploadStarted);
+            var splitSourceService = internalCluster().getInstance(SplitSourceService.class, sourceNode);
+            assertTrue(splitSourceService.isPreparingForHandoff(shardId));
+
+            // Resume original copy, it should fail
+            originalCopyRelease.countDown();
+            safeAwait(originalTaskDone);
+            assertTrue(
+                "the original copy failing must not clear the replacement's mark",
+                splitSourceService.isPreparingForHandoff(shardId)
+            );
+
+            int secondExtraDocs = 50;
+            indexDocs(indexName, secondExtraDocs);
+            numDocs += secondExtraDocs;
+            commitUploadRelease.countDown();
+        } finally {
+            originalCopyRelease.countDown();
+            commitUploadRelease.countDown();
+        }
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
     }
 
     public void testSplitStateNeedsToBeAppliedOnAllKnownNodes() throws Exception {
@@ -3867,6 +4552,155 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             assertThat(stats.getMin(), greaterThanOrEqualTo(0L));
             assertThat(stats.getMax(), lessThanOrEqualTo(TimeValue.THIRTY_SECONDS.millis())); // timeout
         }
+
+        var throttleWaits = telemetryPlugin.getDoubleHistogramMeasurement(ReshardMetrics.RESHARD_TARGET_HANDOFF_THROTTLE_WAIT_DURATION);
+        assertEquals(numShards, throttleWaits.size());
+        assertThat(throttleWaits.stream().mapToDouble(Measurement::getDouble).min().orElseThrow(), greaterThanOrEqualTo(0.0));
+    }
+
+    public void testHandoffIsThrottled() throws Exception {
+        startMasterOnlyNode();
+        String indexNode = startIndexNode(unthrottledIncomingRecoveryNodeSettings());
+        ensureStableCluster(2);
+
+        final String indexName = randomIndexName();
+        createIndex(indexName, indexSettings(2, 0).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(10, 100));
+        final Index index = resolveIndex(indexName);
+
+        var splitSourceService = internalCluster().getInstance(SplitSourceService.class, indexNode);
+        var sourceShards = List.of(new ShardId(index, 0), new ShardId(index, 1));
+
+        // Ensure the first source shard has taken its slot before the second one asks for one
+        var arrivals = new AtomicInteger();
+        var secondPreHandoff = new CountDownLatch(1);
+        splitSourceService.setPreHandoffHook(() -> {
+            if (arrivals.incrementAndGet() == 2) {
+                safeAwait(secondPreHandoff, TimeValue.timeValueSeconds(30));
+            }
+        });
+
+        // Block transition of first target to SPLIT
+        var splitBlocked = new CountDownLatch(1);
+        MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
+                && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                safeAwait(splitBlocked, TimeValue.timeValueSeconds(60));
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // Block the first handoff by taking a permit on each source shard
+        var threadPool = internalCluster().getInstance(ThreadPool.class, indexNode);
+        var permits = new ArrayList<Releasable>();
+        try {
+            for (var sourceShardId : sourceShards) {
+                var permitFuture = new PlainActionFuture<Releasable>();
+                findIndexShard(index, sourceShardId.id(), indexNode).acquirePrimaryOperationPermit(permitFuture, threadPool.generic());
+                permits.add(Releasables.releaseOnce(safeGet(permitFuture)));
+            }
+
+            client(indexNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+            assertBusy(() -> assertEquals(1, sourceShards.stream().filter(splitSourceService::isPreparingForHandoff).count()));
+
+            // First source shard is in pre-handoff
+            assertBusy(() -> assertEquals(2, arrivals.get()));
+            secondPreHandoff.countDown();
+            safeSleep(TimeValue.timeValueMillis(200));
+            assertEquals(1, sourceShards.stream().filter(splitSourceService::isPreparingForHandoff).count());
+            var splitBeforeHandoff = indexMetadata(internalCluster().clusterService(indexNode).state(), index).getReshardingMetadata()
+                .getSplit();
+            assertThat(splitBeforeHandoff.targetStates().toList(), everyItem(equalTo(IndexReshardingState.Split.TargetShardState.CLONE)));
+
+            // First source shard completes its handoff preparation and its target moves to HANDOFF
+            Releasables.close(permits);
+            awaitClusterState(state -> {
+                var reshardingMetadata = indexMetadata(state, index).getReshardingMetadata();
+                return reshardingMetadata != null
+                    && reshardingMetadata.getSplit()
+                        .targetStates()
+                        .anyMatch(targetState -> targetState == IndexReshardingState.Split.TargetShardState.HANDOFF);
+            });
+            safeSleep(TimeValue.timeValueMillis(200));
+            var splitAfterHandoff = indexMetadata(internalCluster().clusterService(indexNode).state(), index).getReshardingMetadata()
+                .getSplit();
+            assertThat(
+                splitAfterHandoff.targetStates().toList(),
+                containsInAnyOrder(IndexReshardingState.Split.TargetShardState.HANDOFF, IndexReshardingState.Split.TargetShardState.CLONE)
+            );
+        } finally {
+            Releasables.close(permits);
+            secondPreHandoff.countDown();
+            splitBlocked.countDown();
+        }
+
+        waitForReshardCompletion(indexName);
+
+        var waits = getTelemetryPlugin(indexNode).getDoubleHistogramMeasurement(
+            ReshardMetrics.RESHARD_TARGET_HANDOFF_THROTTLE_WAIT_DURATION
+        );
+        assertEquals(2, waits.size());
+    }
+
+    public void testFailedHandoffTargetDoesNotHoldHandoffSlot() {
+        startMasterOnlyNode();
+        // reshard.split.max_concurrent_handoff_percentage is 12.5% by default, so only 1 target shard can be in HANDOFF at a time
+        String indexNode = startIndexNode(
+            Settings.builder()
+                .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING.getKey(), 1)
+                .put(
+                    DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING.getKey(),
+                    "100%"
+                )
+                .build()
+        );
+        ensureStableCluster(2);
+
+        final String indexName = randomIndexName();
+        createIndex(indexName, indexSettings(2, 0).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(10, 100));
+        final Index index = resolveIndex(indexName);
+        var projectId = internalCluster().clusterService(indexNode).state().metadata().projectFor(index).id();
+
+        // Block transition of the targets to SPLIT so the first stays in HANDOFF
+        var splitBlocked = new CountDownLatch(1);
+        MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
+                && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                safeAwait(splitBlocked, TimeValue.timeValueSeconds(60));
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        client(indexNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+
+        awaitClusterState(
+            state -> indexMetadata(state, index).getReshardingMetadata().getSplit().targetStates().anyMatch(s -> s == HANDOFF)
+        );
+        awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 0));
+
+        var split = indexMetadata(internalCluster().clusterService(indexNode).state(), index).getReshardingMetadata().getSplit();
+        int handoffTarget = split.shardCountBefore() + split.targetStates().toList().indexOf(HANDOFF);
+        awaitClusterState(state -> state.routingTable(projectId).index(index).shard(handoffTarget).primaryShard().started());
+
+        // Fail the target in HANDOFF, the other will proceed with recovery
+        var listener = new PlainActionFuture<Void>();
+        internalCluster().getInstance(ShardStateAction.class, indexNode)
+            .localShardFailed(findIndexShard(index, handoffTarget, indexNode).routingEntry(), "broken", new Exception("boom"), listener);
+        safeGet(listener);
+
+        // The failed target should not hold a handoff slot
+        awaitClusterState(
+            state -> indexMetadata(state, index).getReshardingMetadata().getSplit().targetStates().allMatch(s -> s == HANDOFF)
+        );
+        splitBlocked.countDown();
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
     }
 
     public void testReshardFailureMetrics() {
@@ -3950,13 +4784,13 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         waitForReshardCompletion(indexName);
     }
 
-    public void testSourceSearchShardNotAwareOfSplit() throws InterruptedException {
-        String masterNode = startMasterOnlyNode(Settings.builder().put("cluster.publish.timeout", TimeValue.timeValueMillis(100)).build());
+    public void testSourceSearchShardNotAwareOfSplit() {
+        String masterNode = startMasterOnlyNode();
         startIndexNodes(2);
         startSearchNodes(2);
         ensureStableCluster(5);
 
-        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        final String indexName = randomIndexName();
         createIndex(
             indexName,
             indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
@@ -3983,7 +4817,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         assertHitCount(prepareSearchAll(indexName), numDocs);
 
         var splitAttempted = new CountDownLatch(1);
-        var splitBlocked = new CountDownLatch(1);
+        var unblockSplit = new SubscribableListener<>();
         // Shard 1 doesn't exist yet so we have to do this based on nodes.
         var targetIndexShardNode = clusterService().state()
             .nodes()
@@ -3998,14 +4832,23 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)) {
                 TransportRequest actualRequest = MasterNodeRequestHelper.unwrapTermOverride(request);
 
-                if (actualRequest instanceof SplitStateRequest splitStateRequest) {
-                    if (splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
-                        splitAttempted.countDown();
-                        safeAwait(splitBlocked);
-                    }
+                if (actualRequest instanceof SplitStateRequest splitStateRequest
+                    && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                    splitAttempted.countDown();
+                    unblockSplit.addListener(ActionListener.running((() -> {
+                        try {
+                            connection.sendRequest(requestId, action, request, options);
+                        } catch (IOException e) {
+                            throw new RuntimeException(e);
+                        }
+                    })));
+                } else {
+                    connection.sendRequest(requestId, action, request, options);
                 }
+            } else {
+                connection.sendRequest(requestId, action, request, options);
             }
-            connection.sendRequest(requestId, action, request, options);
+
         });
 
         client(masterNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
@@ -4017,20 +4860,24 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         updateClusterSettings(Settings.builder().put("cluster.routing.allocation.exclude._name", coordinator));
         ensureStableCluster(6);
 
-        var clusterStateApplicationBlock = new CountDownLatch(1);
+        var shouldFailClusterStatePublication = new AtomicBoolean(true);
         var sourceSearchShardNodeTransportService = MockTransportService.getInstance(sourceSearchShardNode);
         sourceSearchShardNodeTransportService.addRequestHandlingBehavior(
             PublicationTransportHandler.PUBLISH_STATE_ACTION_NAME,
             (handler, req, channel, task) -> {
-                safeAwait(clusterStateApplicationBlock);
-                handler.messageReceived(req, channel, task);
+                // Fail the cluster state publication so that it completes quickly and doesn't delay the test.
+                if (shouldFailClusterStatePublication.get()) {
+                    channel.sendResponse(new ElasticsearchException("fail"));
+                } else {
+                    handler.messageReceived(req, channel, task);
+                }
             }
         );
 
         try {
             // Unblock application of SPLIT state - it will not succeed because we are waiting for an ack from all nodes.
             // But it will be applied on the coordinator.
-            splitBlocked.countDown();
+            unblockSplit.onResponse(null);
 
             awaitClusterState(
                 coordinator,
@@ -4052,11 +4899,18 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
                 assertEquals(r.getHits().getHits().length, ids.size());
             });
         } finally {
-            // Unblock stuck node to receive the update.
-            clusterStateApplicationBlock.countDown();
+            // Unblock cluster state publication on a node.
+            shouldFailClusterStatePublication.set(false);
+            // Now perform any action that produces new cluster state so that the node that was isolated gets latest cluster state
+            // and is in a clean state for teardown.
+            bumpClusterStateVersion();
         }
 
-        waitForReshardCompletion(indexName);
+        // Wait for reshard completion via the previously isolated node which would also confirm that it has latest cluster state.
+        awaitClusterState(
+            sourceSearchShardNode,
+            (state) -> state.projectState().metadata().index(indexName).getReshardingMetadata() == null
+        );
         ensureGreen(indexName);
     }
 
@@ -4138,8 +4992,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
                     fail("Search should throw stale request exception");
                 } catch (ExecutionException e) {
                     var searchPhaseException = (SearchPhaseExecutionException) e.getCause();
-                    assertEquals(1, searchPhaseException.shardFailures().length);
-                    assertTrue(searchPhaseException.shardFailures()[0].getCause() instanceof StaleRequestException);
+                    assertEquals(1, searchPhaseException.shardFailures().size());
+                    assertTrue(searchPhaseException.shardFailures().getFirst().getCause() instanceof StaleRequestException);
                 } catch (TimeoutException e) {
                     throw new RuntimeException(e);
                 }
@@ -4234,13 +5088,13 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             .setQuery(QueryBuilders.matchQuery("field", "source_value"))
             .setFetchSource(true)
             .get(SAFE_AWAIT_TIMEOUT);
-        assertEquals(sourceShardReferenceResponse, sourceShardHandoffResponse);
+        assertSameExplainResult(sourceShardReferenceResponse, sourceShardHandoffResponse);
         var targetShardHandoffResponse = client(coordinator).prepareExplain(indexName, id2)
             .setRouting(shard1RoutingValue)
             .setQuery(QueryBuilders.matchQuery("field", "target_value"))
             .setFetchSource(true)
             .get(SAFE_AWAIT_TIMEOUT);
-        assertEquals(targetShardReferenceResponse, targetShardHandoffResponse);
+        assertSameExplainResult(targetShardReferenceResponse, targetShardHandoffResponse);
 
         splitBlocked.countDown();
         safeAwait(attemptingDone);
@@ -4251,13 +5105,13 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
                 .setQuery(QueryBuilders.matchQuery("field", "source_value"))
                 .setFetchSource(true)
                 .get(SAFE_AWAIT_TIMEOUT);
-            assertEquals(sourceShardReferenceResponse, sourceShardSplitResponse);
+            assertSameExplainResult(sourceShardReferenceResponse, sourceShardSplitResponse);
             var targetShardSplitResponse = client(coordinator).prepareExplain(indexName, id2)
                 .setRouting(shard1RoutingValue)
                 .setQuery(QueryBuilders.matchQuery("field", "target_value"))
                 .setFetchSource(true)
                 .get(SAFE_AWAIT_TIMEOUT);
-            assertEquals(targetShardReferenceResponse, targetShardSplitResponse);
+            assertSameExplainResult(targetShardReferenceResponse, targetShardSplitResponse);
         } finally {
             doneBlocked.countDown();
         }
@@ -4923,6 +5777,194 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         waitForReshardCompletion(indexName);
     }
 
+    public void testTargetShardRetriesStartSplitWithoutRecoveryFailure() {
+        String masterNode = startMasterOnlyNode();
+        String indexNodeA = startIndexNode();
+        startSearchNode();
+        ensureStableCluster(3);
+
+        // Disable rebalancing so the target shard doesn't get moved
+        updateClusterSettings(
+            Settings.builder()
+                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+                .put(IndexBalanceConstraintSettings.INDEX_BALANCE_DECIDER_ENABLED_SETTING.getKey(), false)
+        );
+
+        String indexName = randomIndexName();
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+        Index index = resolveIndex(indexName);
+
+        int numDocs = 100;
+        indexDocs(indexName, numDocs);
+        refresh(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+
+        // Spin up new index node which will host the target shard
+        startIndexNode();
+        ensureStableCluster(4);
+
+        // Fail the start split request two times and then proceed.
+        var receivedStartSplits = new AtomicInteger(0);
+        MockTransportService.getInstance(indexNodeA)
+            .addRequestHandlingBehavior(TransportReshardSplitAction.START_SPLIT_ACTION_NAME, (handler, request, channel, task) -> {
+                if (receivedStartSplits.getAndIncrement() < 2) {
+                    channel.sendResponse(new IndexShardRelocatedException(new ShardId(index, 0)));
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+
+        client(indexNodeA).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+
+        // Target performed retries without failing the recovery.
+        long targetPrimaryTerm = internalCluster().clusterService(masterNode).state().metadata().findIndex(index).get().primaryTerm(1);
+        assertEquals(1, targetPrimaryTerm);
+    }
+
+    public void testTargetShardRetriesTimeOutWhenSourceShardIsNotAvailable() {
+        startMasterOnlyNode();
+        startIndexNode(
+            Settings.builder()
+                .put(SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT.getKey(), TimeValue.timeValueMillis(250))
+                .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250))
+                .build()
+        );
+        startSearchNodes(2);
+        ensureStableCluster(4);
+
+        String indexName = randomIndexName();
+        createIndex(
+            indexName,
+            indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
+        );
+        ensureGreen(indexName);
+        Index index = resolveIndex(indexName);
+
+        int numDocs = 100;
+        indexDocs(indexName, numDocs);
+        refresh(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+
+        // Disable rebalancing so that the source shard doesn't move until we want it to.
+        updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
+
+        // Block relocation from completion.
+        var blockRelocation = new CountDownLatch(1);
+        DiscoveryNode sourceShardNode = findIndexNode(index, 0);
+        MockTransportService.getInstance(sourceShardNode.getName()).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (action.equals(TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME)) {
+                safeAwait(blockRelocation);
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // And relocate the source.
+        String otherNode = startIndexNode(
+            Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
+        );
+        ensureStableCluster(5);
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, sourceShardNode.getName(), otherNode));
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        // Target shard waits for the source shard to be available but gives up due to timeout.
+        awaitClusterState(state -> state.metadata().findIndex(index).get().primaryTerm(1) > 1);
+
+        // Now we can unblock source relocation and split succeeds.
+        blockRelocation.countDown();
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+    }
+
+    // Tests that the stale split (based on target shard primary term gets cancelled even after the copy phase).
+    public void testCancellationOfSplitRightBeforeHandoff() throws Exception {
+        String masterNode = startMasterOnlyNode();
+        String indexNode1 = startIndexNode(
+            Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
+        );
+        startSearchNodes(2);
+        ensureStableCluster(4);
+
+        String indexName = randomIndexName();
+        createIndex(
+            indexName,
+            indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
+        );
+        ensureGreen(indexName);
+
+        int numDocs = 100;
+        indexDocs(indexName, numDocs);
+        // Note that we don't refresh so that we know we need to flush and we can block the flush below.
+
+        // Disable rebalancing so that the source shard doesn't move until we want it to.
+        updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
+
+        // Block commit uploads to block the source shard inside the first flush performed before acquiring permits.
+        var handoffFirstFlushEntered = new CountDownLatch(1);
+        var handoffFirstFlushBlocked = new CountDownLatch(1);
+        setNodeRepositoryStrategy(indexNode1, new StatelessMockRepositoryStrategy() {
+            @Override
+            public void blobContainerWriteBlobAtomic(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                String blobName,
+                InputStream inputStream,
+                long blobSize,
+                boolean failIfAlreadyExists
+            ) throws IOException {
+                handoffFirstFlushEntered.countDown();
+                safeAwait(handoffFirstFlushBlocked);
+                super.blobContainerWriteBlobAtomic(originalRunnable, purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
+            }
+        });
+
+        // Initial node for the target shard.
+        String indexNode2 = startIndexNode();
+        ensureStableCluster(5);
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        safeAwait(handoffFirstFlushEntered);
+
+        // Reallocate the target shard with a new primary term.
+        // On recovery, it will perform START_SPLIT again and that should cancel the previous split attempt.
+        String indexNode3 = startIndexNode();
+        ensureStableCluster(6);
+
+        // We need to wait until we actually see the new split happen to exercise the code path we are interested in.
+        var newStartSplit = new CountDownLatch(1);
+        MockTransportService.getInstance(indexNode3).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (action.equals(TransportReshardSplitAction.START_SPLIT_ACTION_NAME)) {
+                newStartSplit.countDown();
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        var disruption = new NetworkDisruption(new NetworkDisruption.TwoPartitions(masterNode, indexNode2), NetworkDisruption.DISCONNECT);
+        disruption.applyToCluster(internalCluster());
+        disruption.startDisrupting();
+        try {
+            // Wait to observe the isolation.
+            awaitClusterState(masterNode, cs -> cs.nodes().getNodes().values().stream().noneMatch(n -> n.getName().equals(indexNode2)));
+
+            safeAwait(newStartSplit);
+
+            handoffFirstFlushBlocked.countDown();
+
+            awaitClusterState(masterNode, (state) -> state.projectState().metadata().index(indexName).getReshardingMetadata() == null);
+        } finally {
+            disruption.stopDisrupting();
+            NetworkDisruption.ensureFullyConnectedCluster(internalCluster());
+        }
+    }
+
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         var plugins = new ArrayList<>(super.nodePlugins());
@@ -4938,7 +5980,11 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
     public static class AddSettingPlugin extends Plugin {
         @Override
         public List<Setting<?>> getSettings() {
-            return List.of(SplitTargetService.START_SPLIT_RETRY_TIMEOUT);
+            return List.of(
+                SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT,
+                SplitTargetService.START_SPLIT_RETRY_TIMEOUT,
+                DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING
+            );
         }
     }
 
@@ -4950,7 +5996,9 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             .put(TransportReplicationAction.REPLICATION_RETRY_TIMEOUT.getKey(), "60s")
             // These tests are carefully set up and do not hit the situations that the delete unowned grace period prevents.
             .put(RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD.getKey(), TimeValue.ZERO)
-            .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5));
+            .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5))
+            // Disable reshard-target warming wait by default; testReshardTargetSearchShardTriggersWarming starts its own nodes.
+            .put(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RESHARD_TARGET_SETTING.getKey(), TimeValue.ZERO);
     }
 
     @Override
@@ -5135,7 +6183,296 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         };
     }
 
+    /// Races index deletion and re-creation against an in-flight reshard.
+    ///
+    /// An interrupted reshard can leave blobs behind for the target shard. That is accepted, provided they are eventually reclaimed by
+    /// the periodic stale-index GC, so this test asserts only the properties that have to hold: the delete is acknowledged, the index
+    /// name is immediately reusable, and the deleted index's whole `indices/<uuid>` prefix eventually disappears from the object store.
+    ///
+    /// Several indices do this concurrently, each deleting as soon as its split reaches a randomly chosen phase, so different seeds
+    /// exercise different points in the split.
+    public void testDeleteAndRecreateIndexDuringReshard() throws Exception {
+        // The stale-index GC runs only on an index-role node, and reads its interval once when its persistent task starts, so the
+        // interval has to be set in that node's own settings. 1s is the lowest value the setting accepts.
+        startMasterOnlyNode();
+        final String indexNode = startIndexNode(
+            Settings.builder().put(ObjectStoreGCTask.GC_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1)).build()
+        );
+        startSearchNode();
+        ensureStableCluster(3);
+
+        final int indexCount = randomIntBetween(2, 5);
+        final String indexNamePrefix = randomIndexName();
+        // Drawn here rather than inside the parallel tasks, because the threads those run on share a cloned seed and would all pick the
+        // same phase.
+        final var phases = new IndexReshardingState.Split.TargetShardState[indexCount];
+        for (int i = 0; i < indexCount; i++) {
+            phases[i] = randomFrom(IndexReshardingState.Split.TargetShardState.values());
+        }
+
+        // A split doubles the shard count, so each one-shard index below gains a single target shard, with id 1.
+        final int targetShardId = 1;
+        final Set<String> deletedIndexUUIDs = ConcurrentHashMap.newKeySet();
+        final Set<String> observedSplitStates = ConcurrentHashMap.newKeySet();
+
+        // Run the indices concurrently so that a single run covers several phases of resharding, and so that the test also exercises
+        // multiple indices being resharded at the same time in one cluster.
+        runInParallel(indexCount, i -> {
+            final String indexName = indexNamePrefix + "-" + i;
+            createIndex(indexName, indexSettings(1, 1).build());
+            ensureGreen(indexName);
+            indexDocs(indexName, 100);
+            // Force a commit into the object store, so a deleted index always has something for the GC to reclaim. Flush only this
+            // index: the ESIntegTestCase#flush helper waits for the whole cluster to go quiet, which takes a while when the other
+            // threads are still working.
+            indicesAdmin().prepareFlush(indexName).setForce(true).setWaitIfOngoing(true).get(SAFE_AWAIT_TIMEOUT);
+
+            final Index index = resolveIndex(indexName);
+            assertThat(
+                "Expected [" + indexName + "] in the object store before deleting it",
+                getIndexUUIDsInObjectStore(),
+                hasItem(index.getUUID())
+            );
+
+            client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+            // Anchoring the delete to the observed phase keeps coverage independent of how fast the host runs.
+            final var stateAtDelete = waitForClusterState(state -> splitReachedOrFinished(state, index, targetShardId, phases[i]))
+                .actionGet(SAFE_AWAIT_TIMEOUT);
+            // Read from the state the wait accepted. A separate request could land on a node a cluster state behind and report the
+            // previous phase.
+            final var splitStateAtDelete = getSplitTargetShardState(stateAtDelete, index, targetShardId);
+            assertAcked(indicesAdmin().prepareDelete(indexName).get(SAFE_AWAIT_TIMEOUT));
+            deletedIndexUUIDs.add(index.getUUID());
+            observedSplitStates.add(String.valueOf(splitStateAtDelete));
+            logger.info("Deleted [{}] after waiting for [{}], split target state was [{}]", indexName, phases[i], splitStateAtDelete);
+
+            // The name has to be reusable straight away: object store paths are keyed by index UUID and a new index always gets a fresh
+            // one, so whatever the abandoned reshard left behind cannot collide with the replacement.
+            createIndex(indexName, indexSettings(1, 1).build());
+            ensureGreen(indexName);
+        });
+
+        logger.info("Split target states observed at delete time: {}", observedSplitStates);
+
+        // Nothing reclaims an abandoned reshard's target blobs eagerly, so the stale-index GC has to remove the whole per-index prefix.
+        // An abandoned split must also leave no state behind on either service, or it leaks memory.
+        final var splitTargetService = internalCluster().getInstance(SplitTargetService.class, indexNode);
+        final var splitSourceService = internalCluster().getInstance(SplitSourceService.class, indexNode);
+        assertBusy(() -> {
+            assertThat(getIndexUUIDsInObjectStore(), everyItem(not(in(deletedIndexUUIDs))));
+            assertThat("Split target state left behind", splitTargetService.getShardsWithOngoingSplits(), empty());
+            assertThat("Split source state left behind", splitSourceService.getShardsWithActiveSplitState(), empty());
+        });
+    }
+
+    /// An index request with an immediate refresh waits while its target shard is in HANDOFF. If the index is deleted meanwhile, the
+    /// request must receive a terminal response rather than remain pending after cancellation.
+    public void testIndexRequestDuringHandoffIsAnsweredWhenIndexIsDeleted() throws Exception {
+        startMasterOnlyNode();
+        final String indexNode = startIndexNode();
+        startSearchNode();
+        ensureStableCluster(3);
+
+        final String indexName = randomIndexName();
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, 100);
+        final Index index = resolveIndex(indexName);
+        final var routingAfterSplit = postSplitRouting(clusterService().state(), index, 2);
+        final String targetDocumentId = makeIdThatRoutesToShard(routingAfterSplit, 1);
+
+        final CountDownLatch splitAttempted = new CountDownLatch(1);
+        final CountDownLatch releaseSplit = new CountDownLatch(1);
+        MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
+                && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                splitAttempted.countDown();
+                safeAwait(releaseSplit);
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+        safeAwait(splitAttempted);
+
+        final var reshardIndexService = internalCluster().getInstance(ReshardIndexService.class, indexNode);
+        try {
+            final var indexRequest = prepareIndex(indexName).setId(targetDocumentId)
+                .setSource("field", "value")
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                .execute();
+
+            // The write reaches the target in HANDOFF, but its refresh waits for SPLIT, which is where the delete has to unblock it.
+            assertBusy(() -> assertThat(reshardIndexService.getShardsTrackingSplitCompletion(), contains(new ShardId(index, 1))));
+            assertFalse(indexRequest.isDone());
+
+            assertAcked(indicesAdmin().prepareDelete(indexName).get(SAFE_AWAIT_TIMEOUT));
+            assertBusy(() -> assertTrue("index request was never answered after the index was deleted", indexRequest.isDone()));
+        } finally {
+            releaseSplit.countDown();
+        }
+
+        // Answering the request is not enough: a leftover tracker entry leaves the closed IndexShard pinned.
+        assertBusy(() -> assertThat(reshardIndexService.getShardsTrackingSplitCompletion(), empty()));
+    }
+
+    private static Set<String> getIndexUUIDsInObjectStore() {
+        try {
+            return getCurrentMasterObjectStoreService().getIndicesBlobContainer(ProjectId.DEFAULT).children(INDICES).keySet();
+        } catch (IOException e) {
+            throw new AssertionError("Failed to list indices in the object store", e);
+        }
+    }
+
+    /// Whether the split has reached {@code phase} on the given target shard. Also true once the index is no longer being resharded,
+    /// so that a split which finishes early does not leave the caller waiting for a phase it has already passed through.
+    private static boolean splitReachedOrFinished(
+        ClusterState state,
+        Index index,
+        int targetShardId,
+        IndexReshardingState.Split.TargetShardState phase
+    ) {
+        return state.getMetadata()
+            .findIndex(index)
+            .map(IndexMetadata::getReshardingMetadata)
+            .map(reshardingMetadata -> reshardingMetadata.getSplit().targetStateAtLeast(targetShardId, phase))
+            .orElse(true); // no split to wait for
+    }
+
+    /// The state of the split's target shard in {@code state}, or {@code null} once the split has finished and its metadata has been
+    /// removed.
+    @Nullable
+    private static IndexReshardingState.Split.TargetShardState getSplitTargetShardState(
+        ClusterState state,
+        Index index,
+        int targetShardId
+    ) {
+        return state.getMetadata()
+            .findIndex(index)
+            .map(IndexMetadata::getReshardingMetadata)
+            .map(reshardingMetadata -> reshardingMetadata.getSplit().getTargetShardState(targetShardId))
+            .orElse(null);
+    }
+
+    /**
+     * Verifies that the search shard for a reshard split target has cache warming triggered during recovery. Before the
+     * {@link SharedBlobCacheWarmingService#SEARCH_RECOVERY_WARMING_TIMEOUT_RESHARD_TARGET_SETTING} feature, the new shard had no prior
+     * active copy, so {@link SearchRecoveryTimeoutCalculationService#searchRecoveryTimeout} returned skip() (fire-and-forget).
+     * Now it blocks until warming completes. This test asserts WARMING_COMPLETE is recorded, and that post-reshard searches trigger no
+     * blob-store reads due to cache misses on the SEARCH executor.
+     * <p>
+     * After SPLIT, {@code delete-unowned} on the split target creates new {@code .liv} (live-docs) segment files. Those are fetched from
+     * the indexing node ({@link CachePopulationSource#Peer}), not from the object store, so they are excluded from the assertion by
+     * filtering on {@link CachePopulationSource#BlobStore}. Reads from offline warming and commit prefetch are excluded by filtering on
+     * {@link BlobCacheMetrics.CachePopulationReason#CacheMiss}. Only blob-store reads triggered by actual search-path cache misses remain,
+     * and those should be zero because warming ratio 1.0 covered the full commit before the shard went GREEN.
+     */
+    public void testReshardTargetSearchShardTriggersWarming() {
+        Settings indexNodeSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK)
+            // Force commit internal-files replicated content so BCC blobs are uploaded to the object store.
+            .put(StatelessCommitService.STATELESS_COMMIT_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            .build();
+        Settings searchNodeSettings = Settings.builder()
+            .put(indexNodeSettings)
+            // Force search internal-files replicated content so warmingInputs (endTargetsToWarm) is non-null during recovery,
+            // which is required for searchRecoveryTimeout to be consulted (and therefore for our reshard-target branch to apply).
+            .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
+            // Warm the full commit so searches after recovery can be served from cache.
+            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            // Ensure the blob cache can actually hold data.
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(32).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofKb(4).getStringRep())
+            // Foreground prefetch of the post-reshard BCC (written by delete-unowned's force-flush) so its blob ranges
+            // are in cache before any search thread reads them, even if the BCC has not yet been uploaded to the object store.
+            .put(SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING.getKey(), true)
+            // nodeSettings() zeroes this out to keep other tests fast; re-enable it so the warming wait path is exercised.
+            .put(
+                SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RESHARD_TARGET_SETTING.getKey(),
+                SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RESHARD_TARGET_SETTING.getDefault(Settings.EMPTY)
+            )
+            .build();
+        startMasterAndIndexNode(indexNodeSettings);
+        String searchNode = startSearchNode(searchNodeSettings);
+        ensureStableCluster(2);
+
+        String indexName = randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+        int numDocs = randomIntBetween(10, 50);
+        indexDocs(indexName, numDocs);
+        // Flush so the index node uploads the BCC to the object store, giving the search shard content to warm during recovery.
+        flush(indexName);
+
+        TestTelemetryPlugin telemetry = getTelemetryPlugin(searchNode);
+        telemetry.resetMeter();
+
+        // Reshard to 2 shards. Shard 1 is a brand-new split target; the reshard-target warming branch ensures warming
+        // blocks recovery so by the time the shard goes GREEN, the cache is populated.
+        client(searchNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName, 2)).actionGet(SAFE_AWAIT_TIMEOUT);
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+
+        telemetry.collect();
+        // The WARMING_COMPLETE outcome is only recorded when recovery blocks until warming finishes. Without the fix, the reshard target
+        // search shard uses skip() (fire-and-forget), which records NO_WAIT instead.
+        boolean hasWarmingComplete = telemetry.getDoubleHistogramMeasurement(SearchRecoveryMetrics.WAIT_DURATION_METRIC)
+            .stream()
+            .anyMatch(
+                m -> SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()
+                    .equals(m.attributes().get(SearchRecoveryMetricAttributes.OUTCOME_ATTRIBUTE_KEY))
+            );
+        assertThat("reshard target search shard recovery should have blocked until warming completed", hasWarmingComplete, is(true));
+
+        // Searches should be served from cache without triggering object-store reads due to cache misses.
+        // Warming ratio 1.0 covered the commit before the shard went GREEN; reads from offline warming and commit
+        // prefetch are excluded by the CacheMiss reason filter. Peer reads (delete-unowned .liv files from the
+        // indexing node) are excluded by the BlobStore source filter. Only true object-store miss reads remain.
+        telemetry.resetMeter();
+        assertHitCount(
+            client(searchNode).prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).setSize(between(0, 10)),
+            numDocs
+        );
+        assertHitCount(client(searchNode).prepareSearch(indexName).setQuery(matchQuery("_id", randomAlphaOfLength(4))).setSize(0), 0);
+        telemetry.collect();
+        long searchExecutorBlobStoreMissBytes = telemetry.getLongCounterMeasurement("es.blob_cache.population.bytes.total")
+            .stream()
+            .filter(m -> ThreadPool.Names.SEARCH.equals(m.attributes().get(BlobCacheMetrics.ES_EXECUTOR_ATTRIBUTE_KEY)))
+            .filter(
+                m -> CachePopulationSource.BlobStore.name()
+                    .equals(m.attributes().get(BlobCacheMetrics.CACHE_POPULATION_SOURCE_ATTRIBUTE_KEY))
+            )
+            .filter(
+                m -> BlobCacheMetrics.CachePopulationReason.CacheMiss.name()
+                    .equals(m.attributes().get(BlobCacheMetrics.CACHE_POPULATION_REASON_ATTRIBUTE_KEY))
+            )
+            .mapToLong(Measurement::getLong)
+            .sum();
+        assertThat(
+            "no blob-store reads triggered by search-executor cache misses after reshard target warming",
+            searchExecutorBlobStoreMissBytes,
+            equalTo(0L)
+        );
+    }
+
     private void waitForReshardCompletion(String indexName) {
         awaitClusterState((state) -> state.projectState().metadata().index(indexName).getReshardingMetadata() == null);
+    }
+
+    /// Asserts that two [ExplainResponse]s describe the same result, without requiring them to be identical.
+    ///
+    /// Two responses taken either side of a split are only identical for as long as no merge has run. An explanation embeds the
+    /// collection statistics of whichever shard copy served the request, plus the per-segment doc ID of the explained document, and both
+    /// change once a merge reclaims the unowned documents that the split target hard-deleted. That merge is expected but its timing is
+    /// not ours to control, so compare only the parts that resharding has to preserve.
+    private void assertSameExplainResult(ExplainResponse expected, ExplainResponse actual) {
+        var message = Strings.format("expected [%s] but was [%s]", expected, actual);
+        assertEquals(message, expected.getIndex(), actual.getIndex());
+        assertEquals(message, expected.getId(), actual.getId());
+        assertEquals(message, expected.isExists(), actual.isExists());
+        assertEquals(message, expected.isMatch(), actual.isMatch());
+        assertEquals(message, expected.getGetResult().sourceAsMap(), actual.getGetResult().sourceAsMap());
+        assertThat(message, actual.getExplanation().getValue().doubleValue(), greaterThan(0.0));
     }
 }

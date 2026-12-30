@@ -15,6 +15,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -40,6 +41,8 @@ import org.elasticsearch.xcontent.Text;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -425,8 +428,20 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
         }
 
         try {
-            this.source = CompressorFactory.uncompressIfNeeded(this.source);
+            final BytesReference compressed = this.source;
+            this.source = CompressorFactory.uncompressIfNeeded(compressed);
+            if (this.source != compressed && compressed instanceof RefCounted releasable) {
+                // The uncompressed copy doesn't depend on the compressed bytes so release the reference
+                releasable.decRef();
+            }
             return this.source;
+        } catch (NotXContentException e) {
+            // Not compressed, and not detectable as plain xcontent either -- but check whether it's YAML stored without its leading
+            // "---": `_source` is always an object, so a successful parse that way is safe to accept here.
+            if (XContentHelper.xContentTypeOfSource(this.source) != null) {
+                return this.source;
+            }
+            throw e;
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to decompress source", e);
         }
@@ -469,7 +484,17 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             return null;
         }
         try {
-            return XContentHelper.convertToJson(getSourceRef(), false);
+            BytesReference bytes = getSourceRef();
+            XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
+            if (sourceType == null) {
+                // Genuinely undetectable: preserve the original failure, rather than the NullPointerException that
+                // convertToJson's own, non-source-aware detection would otherwise throw.
+                throw new NotXContentException(
+                    "Compressor detection can only be called on some xcontent bytes or compressed xcontent bytes"
+                );
+            }
+            // JSON that starts with a comment is rewritten too, so that the string is JSON
+            return XContentHelper.convertToJson(bytes, XContentHelper.xContentType(bytes) == null, sourceType);
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to convert source to a json string");
         }
@@ -911,7 +936,32 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             }
         }
         if (source != null) {
-            XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+            if (XContentHelper.xContentType(source) != null || CompressorFactory.compressor(source) != null) {
+                // The usual cases: writeRawField's own, non-source-aware detection recognises the type, or the bytes are
+                // compressed, which it decompresses before detecting. The sniff on its own returns null for compressed bytes.
+                XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+            } else {
+                XContentType sourceType = XContentHelper.xContentTypeOfSource(source);
+                if (sourceType != null) {
+                    // A source the plain sniff misses: YAML stored without its leading "---", or JSON that starts with a comment.
+                    // writeRawField's own detection would fail on it, and copying its bytes as they are could put a comment into
+                    // the response, so parse it with the type found here and write the tokens.
+                    builder.field(SourceFieldMapper.NAME);
+                    try (
+                        XContentParser parser = XContentHelper.createParserNotCompressed(
+                            XContentParserConfiguration.EMPTY,
+                            source,
+                            sourceType
+                        )
+                    ) {
+                        parser.nextToken();
+                        builder.copyCurrentStructure(parser);
+                    }
+                } else {
+                    // Genuinely undetectable: preserve the original failure.
+                    XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+                }
+            }
         }
         if (documentFields.isEmpty() == false &&
         // ignore fields all together if they are all empty
@@ -1098,7 +1148,7 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
          * Extracting the NestedIdentity of the first child and second grandchild results in a source that looks like this:
          * { "children" : { "grandchildren" : { "field" : "value2" } } }
          *
-         * If the relevant child source object does not exist in the root, then we return {@link Source#empty(XContentType)}
+         * If the nested path is missing or has no source objects, return {@link Source#empty(XContentType)}.
          */
         @SuppressWarnings("unchecked")
         public Source extractSource(Source root) {
@@ -1113,7 +1163,7 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
                 String nestedPath = nested.getField().string();
                 current.put(nestedPath, new HashMap<>());
                 List<Map<?, ?>> nestedParsedSource = XContentMapValues.extractNestedSources(nestedPath, rootSourceAsMap);
-                if (nestedParsedSource == null) {
+                if (nestedParsedSource == null || nestedParsedSource.isEmpty()) {
                     return Source.empty(root.sourceContentType());
                 }
                 if (nested.getOffset() > nestedParsedSource.size() - 1) {

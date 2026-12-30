@@ -74,6 +74,19 @@ public class CartesianPoint implements SpatialPoint, ToXContentFragment {
         return reset(x, y);
     }
 
+    /** Return the point in the Lucene encoded format used to store points as doc values; the inverse of {@link #resetFromEncoded}. */
+    public long getEncoded() {
+        return encode(XYEncodingUtils.encode((float) x), XYEncodingUtils.encode((float) y));
+    }
+
+    /**
+     * Packs an already quantized x/y pair into the single {@code long} used for point doc values: x in the high 32 bits, y in the
+     * low 32 bits. The mask keeps a negative y from sign-extending into the x half.
+     */
+    public static long encode(int xEncoded, int yEncoded) {
+        return (((long) xEncoded) << 32) | (yEncoded & 0xFFFFFFFFL);
+    }
+
     public CartesianPoint resetFromString(String value, final boolean ignoreZValue) {
         if (value.toLowerCase(Locale.ROOT).contains("point")) {
             return resetFromWKT(value, ignoreZValue);

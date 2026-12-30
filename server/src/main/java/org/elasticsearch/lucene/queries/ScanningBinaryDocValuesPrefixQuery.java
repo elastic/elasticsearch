@@ -9,9 +9,13 @@
 
 package org.elasticsearch.lucene.queries;
 
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 
 import java.util.Arrays;
 import java.util.Objects;
@@ -24,21 +28,48 @@ import java.util.function.Predicate;
  * <p>
  * This implementation is slow, because it potentially scans binary doc values for each document.
  */
-public final class ScanningBinaryDocValuesPrefixQuery extends AbstractBinaryDocValuesQuery {
+public final class ScanningBinaryDocValuesPrefixQuery extends AbstractBinaryDocValuesQuery implements Accountable {
 
     private final String prefix;
-    private final boolean caseInsensitive;
+    /** Only built for a case-insensitive prefix; its size grows with the prefix length. */
+    @Nullable
+    private final ByteRunAutomaton caseInsensitiveMatcher;
 
-    public ScanningBinaryDocValuesPrefixQuery(String fieldName, String prefix, boolean caseInsensitive, boolean arrayOrderInlineNull) {
-        super(fieldName, buildMatcher(Objects.requireNonNull(prefix), caseInsensitive), arrayOrderInlineNull);
-        this.prefix = prefix;
-        this.caseInsensitive = caseInsensitive;
+    public ScanningBinaryDocValuesPrefixQuery(
+        String fieldName,
+        String prefix,
+        boolean caseInsensitive,
+        BinaryDocValuesFormat binaryFormat
+    ) {
+        this(
+            fieldName,
+            Objects.requireNonNull(prefix),
+            caseInsensitive ? new ByteRunAutomaton(AutomatonQueries.caseInsensitivePrefix(prefix)) : null,
+            binaryFormat
+        );
     }
 
-    private static Predicate<BytesRef> buildMatcher(String prefix, boolean caseInsensitive) {
-        if (caseInsensitive) {
-            ByteRunAutomaton automaton = new ByteRunAutomaton(AutomatonQueries.caseInsensitivePrefix(prefix));
-            return value -> automaton.run(value.bytes, value.offset, value.length);
+    private ScanningBinaryDocValuesPrefixQuery(
+        String fieldName,
+        String prefix,
+        @Nullable ByteRunAutomaton caseInsensitiveMatcher,
+        BinaryDocValuesFormat binaryFormat
+    ) {
+        super(fieldName, buildMatcher(prefix, caseInsensitiveMatcher), binaryFormat);
+        this.prefix = prefix;
+        this.caseInsensitiveMatcher = caseInsensitiveMatcher;
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.sizeOf(prefix) + (caseInsensitiveMatcher == null
+            ? 0L
+            : caseInsensitiveMatcher.ramBytesUsed());
+    }
+
+    private static Predicate<BytesRef> buildMatcher(String prefix, @Nullable ByteRunAutomaton caseInsensitiveMatcher) {
+        if (caseInsensitiveMatcher != null) {
+            return value -> caseInsensitiveMatcher.run(value.bytes, value.offset, value.length);
         }
         BytesRef prefixBytes = new BytesRef(prefix);
         return value -> value.length >= prefixBytes.length
@@ -54,7 +85,7 @@ public final class ScanningBinaryDocValuesPrefixQuery extends AbstractBinaryDocV
 
     @Override
     protected float matchCost() {
-        return caseInsensitive ? 1000f : 10f;
+        return caseInsensitiveMatcher != null ? 1000f : 10f;
     }
 
     @Override
@@ -64,7 +95,7 @@ public final class ScanningBinaryDocValuesPrefixQuery extends AbstractBinaryDocV
             + ",prefix="
             + prefix
             + ",caseInsensitive="
-            + caseInsensitive
+            + (caseInsensitiveMatcher != null)
             + ")";
     }
 
@@ -77,11 +108,14 @@ public final class ScanningBinaryDocValuesPrefixQuery extends AbstractBinaryDocV
             return false;
         }
         ScanningBinaryDocValuesPrefixQuery that = (ScanningBinaryDocValuesPrefixQuery) o;
-        return caseInsensitive == that.caseInsensitive && Objects.equals(fieldName, that.fieldName) && Objects.equals(prefix, that.prefix);
+        return (caseInsensitiveMatcher != null) == (that.caseInsensitiveMatcher != null)
+            && Objects.equals(fieldName, that.fieldName)
+            && Objects.equals(prefix, that.prefix)
+            && binaryFormat == that.binaryFormat;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(classHash(), fieldName, prefix, caseInsensitive);
+        return Objects.hash(classHash(), fieldName, prefix, caseInsensitiveMatcher != null, binaryFormat);
     }
 }

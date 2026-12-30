@@ -44,20 +44,20 @@ public class BlobFileRanges implements Writeable {
      * (e.g. no {@code @timestamp} field, or this instance was constructed without a commit context).
      */
     @Nullable
-    private final StatelessCompoundCommit.TimestampFieldValueRange timestampRange;
+    private final TimestampFieldValueRange timestampRange;
 
     public BlobFileRanges(BlobLocation blobLocation) {
         this(blobLocation, Collections.emptyNavigableMap(), null);
     }
 
-    public BlobFileRanges(BlobLocation blobLocation, @Nullable StatelessCompoundCommit.TimestampFieldValueRange timestampRange) {
+    public BlobFileRanges(BlobLocation blobLocation, @Nullable TimestampFieldValueRange timestampRange) {
         this(blobLocation, Collections.emptyNavigableMap(), timestampRange);
     }
 
     private BlobFileRanges(
         BlobLocation blobLocation,
         NavigableMap<Long, ReplicatedByteRange> replicatedRanges,
-        @Nullable StatelessCompoundCommit.TimestampFieldValueRange timestampRange
+        @Nullable TimestampFieldValueRange timestampRange
     ) {
         this.blobLocation = Objects.requireNonNull(blobLocation);
         this.replicatedRanges = Objects.requireNonNull(replicatedRanges);
@@ -73,7 +73,7 @@ public class BlobFileRanges implements Writeable {
                 ignored -> new TreeMap<>()
             )
         );
-        timestampRange = in.readOptionalWriteable(StatelessCompoundCommit.TimestampFieldValueRange::new);
+        timestampRange = in.readOptionalWriteable(TimestampFieldValueRange::new);
     }
 
     @Override
@@ -88,7 +88,7 @@ public class BlobFileRanges implements Writeable {
     }
 
     @Nullable
-    public StatelessCompoundCommit.TimestampFieldValueRange timestampRange() {
+    public TimestampFieldValueRange timestampRange() {
         return timestampRange;
     }
 
@@ -96,6 +96,7 @@ public class BlobFileRanges implements Writeable {
         return blobLocation.blobName();
     }
 
+    @Deprecated(forRemoval = true)
     public PrimaryTermAndGeneration getBatchedCompoundCommitTermAndGeneration() {
         return blobLocation.getBatchedCompoundCommitTermAndGeneration();
     }
@@ -217,16 +218,25 @@ public class BlobFileRanges implements Writeable {
     }
 
     /**
-     * Returns a positive epoch millis timestamp representing the midpoint of the given range, or
-     * {@link SharedBlobCacheService#UNKNOWN_TIMESTAMP} if the range is null.
+     * Returns an epoch millis timestamp representing the midpoint of the given range, floored to
+     * {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP}, or {@link SharedBlobCacheService#UNKNOWN_TIMESTAMP} if
+     * the range is null (no timestamp field / no range recorded).
      */
-    public static long midpointMillisOrUnknownForCache(@Nullable StatelessCompoundCommit.TimestampFieldValueRange range) {
+    public static long midpointMillisOrUnknownForCache(@Nullable TimestampFieldValueRange range) {
         if (range == null) {
             return SharedBlobCacheService.UNKNOWN_TIMESTAMP;
         }
-        long midpointMillis = range.midpointMillis();
-        // Cache-region timestamps must be positive epoch millis or a negative sentinel value.
-        return midpointMillis > 0L ? midpointMillis : 1L;
+        // Cache-region timestamps must be non-negative epoch millis or a negative sentinel value.
+        return Math.max(range.midpointMillis(), SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP);
+    }
+
+    /**
+     * Returns {@code first} when it is known, otherwise returns {@code second}.
+     */
+    public static long firstKnownTimestamp(long first, long second) {
+        assert first >= SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP || first == SharedBlobCacheService.UNKNOWN_TIMESTAMP : first;
+        assert second >= SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP || second == SharedBlobCacheService.UNKNOWN_TIMESTAMP : second;
+        return first != SharedBlobCacheService.UNKNOWN_TIMESTAMP ? first : second;
     }
 
     /**
@@ -234,8 +244,8 @@ public class BlobFileRanges implements Writeable {
      * lesser-known value so any known timestamp wins.
      */
     public static long mostRecentKnownTimestamp(long a, long b) {
-        assert a > 0 || a == SharedBlobCacheService.UNKNOWN_TIMESTAMP : a;
-        assert b > 0 || b == SharedBlobCacheService.UNKNOWN_TIMESTAMP : b;
+        assert a >= SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP || a == SharedBlobCacheService.UNKNOWN_TIMESTAMP : a;
+        assert b >= SharedBlobCacheService.MINIMAL_CACHE_TIMESTAMP || b == SharedBlobCacheService.UNKNOWN_TIMESTAMP : b;
         if (a == SharedBlobCacheService.UNKNOWN_TIMESTAMP) {
             return b;
         }
@@ -259,14 +269,14 @@ public class BlobFileRanges implements Writeable {
             : "Cannot reconcile BlobFileRanges with different blob locations: " + blobLocation + " vs " + other.blobLocation;
 
         final NavigableMap<Long, ReplicatedByteRange> reconciledReplicatedRanges = reconcileReplicatedRanges(other);
-        final StatelessCompoundCommit.TimestampFieldValueRange reconcileTimestampRange = reconcileTimestampRange(other);
+        final TimestampFieldValueRange reconcileTimestampRange = reconcileTimestampRange(other);
         if (Objects.equals(replicatedRanges, reconciledReplicatedRanges) && Objects.equals(timestampRange, reconcileTimestampRange)) {
             return this;
         }
         return new BlobFileRanges(blobLocation, reconciledReplicatedRanges, reconcileTimestampRange);
     }
 
-    private StatelessCompoundCommit.TimestampFieldValueRange reconcileTimestampRange(final BlobFileRanges other) {
+    private TimestampFieldValueRange reconcileTimestampRange(final BlobFileRanges other) {
         final var midpoint = midpointMillisOrUnknownForCache(timestampRange);
         final var otherMidpoint = midpointMillisOrUnknownForCache(other.timestampRange);
         return mostRecentKnownTimestamp(midpoint, otherMidpoint) == midpoint ? timestampRange : other.timestampRange;

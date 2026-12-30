@@ -19,6 +19,8 @@ import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.FloatDocValuesField;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
+import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.column.LongColumn;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.FilterLeafReader;
@@ -30,6 +32,8 @@ import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
@@ -37,27 +41,42 @@ import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
-import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.features.NodeFeature;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
+import org.elasticsearch.escf.LuceneLongColumn;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.codec.vectors.BFloat16;
+import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibration;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibrationProfile;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfFlushConfigSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93BinaryQuantizedVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93FlatVectorFormat;
@@ -67,20 +86,23 @@ import org.elasticsearch.index.codec.vectors.es94.ES94HnswScalarQuantizedVectors
 import org.elasticsearch.index.codec.vectors.es94.ES94ScalarQuantizedVectorsFormat;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
+import org.elasticsearch.index.mapper.MapperFeatures;
+import org.elasticsearch.index.mapper.MapperMergeContext;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MappingParser;
-import org.elasticsearch.index.mapper.NumberFieldMapper;
-import org.elasticsearch.index.mapper.RoutingFieldMapper;
+import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.SimpleMappedFieldType;
 import org.elasticsearch.index.mapper.SourceLoader;
-import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
@@ -88,11 +110,15 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.DenseVectorBlockLoad
 import org.elasticsearch.index.mapper.blockloader.docvalues.DenseVectorBlockLoaderProcessor;
 import org.elasticsearch.index.mapper.blockloader.docvalues.DenseVectorFromBinaryBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.inference.VectorType;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
-import org.elasticsearch.search.lookup.Source;
+import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
+import org.elasticsearch.search.vectors.CachingEnableFilterQuery;
 import org.elasticsearch.search.vectors.DenseVectorQuery;
+import org.elasticsearch.search.vectors.DiversifyingChildrenIVFKnnByteSlicedVectorQuery;
+import org.elasticsearch.search.vectors.DiversifyingChildrenIVFKnnByteVectorQuery;
 import org.elasticsearch.search.vectors.DiversifyingChildrenIVFKnnFloatSlicedVectorQuery;
 import org.elasticsearch.search.vectors.DiversifyingChildrenIVFKnnFloatVectorQuery;
 import org.elasticsearch.search.vectors.DiversifyingParentBlockQuery;
@@ -100,13 +126,19 @@ import org.elasticsearch.search.vectors.ESDiversifyingChildrenByteKnnVectorQuery
 import org.elasticsearch.search.vectors.ESDiversifyingChildrenFloatKnnVectorQuery;
 import org.elasticsearch.search.vectors.ESKnnByteVectorQuery;
 import org.elasticsearch.search.vectors.ESKnnFloatVectorQuery;
+import org.elasticsearch.search.vectors.IVFKnnByteSlicedVectorQuery;
+import org.elasticsearch.search.vectors.IVFKnnByteVectorQuery;
 import org.elasticsearch.search.vectors.IVFKnnFloatSlicedVectorQuery;
 import org.elasticsearch.search.vectors.IVFKnnFloatVectorQuery;
 import org.elasticsearch.search.vectors.PostFilterKnnQuery;
+import org.elasticsearch.search.vectors.PostFilterableKnnQuery;
 import org.elasticsearch.search.vectors.RescoreKnnVectorQuery;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.search.vectors.VectorSimilarityQuery;
 import org.elasticsearch.simdvec.ESVectorUtil;
+import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.FloatNarrowing;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -121,9 +153,8 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -131,7 +162,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
@@ -214,16 +244,18 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
     /**
      * Selectivity threshold above which a filtered knn query is routed through the post-filter
-     * pipeline (HNSW runs unfiltered, the filter is applied to the raw candidate set, retrying
-     * with seeded entry points if {@code k} is not collected). Below this threshold the query
-     * stays on the pre-filter path. The default is {@link PostFilterKnnQuery#DEFAULT_POST_FILTERING_THRESHOLD}.
+     * pipeline: the vector search runs unfiltered, the filter is applied to the raw candidate set, and a
+     * single retry round runs if the candidate pool is not filled (HNSW seeds that retry from its
+     * round-0 matches; IVF just excludes the docs it already saw). Below this threshold the query stays
+     * on the pre-filter path. Applies to both HNSW and {@code bbq_disk} (IVF) fields. The default
+     * is {@link PostFilterKnnQuery#DEFAULT_POST_FILTERING_THRESHOLD}; {@code 1.0} turns post-filtering off.
      */
     public static final Setting<Float> POST_FILTER_SELECTIVITY_THRESHOLD = new Setting<>(
         "index.dense_vector.post_filter_selectivity_threshold",
         Float.toString(PostFilterKnnQuery.DEFAULT_POST_FILTERING_THRESHOLD),
         s -> {
             float value = Float.parseFloat(s);
-            if (value < 0.0f || value > 1.0f) {
+            if ((value >= 0.0f && value <= 1.0f) == false) {
                 throw new IllegalArgumentException(
                     "Failed to parse value ["
                         + s
@@ -233,7 +265,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return value;
         },
         Setting.Property.IndexScope,
-        Setting.Property.PrivateIndex
+        Setting.Property.Dynamic,
+        Setting.Property.ServerlessPublic
     );
 
     private static boolean hasRescoreIndexVersion(IndexVersion version) {
@@ -265,14 +298,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
     public static final IndexVersion BFLOAT16_DEFAULT_INDEX_OPTIONS_BACKPORT =
         IndexVersions.DENSE_VECTOR_BFLOAT16_DEFAULT_INDEX_OPTIONS_BACKPORT;
     public static final IndexVersion ES_VERSION_94 = IndexVersions.KEYWORD_FIELDS_KEEP_DUPLICATES_IN_BINARY_DOC_VALUES;
-
-    public static final NodeFeature RESCORE_VECTOR_QUANTIZED_VECTOR_MAPPING = new NodeFeature("mapper.dense_vector.rescore_vector");
-    public static final NodeFeature RESCORE_ZERO_VECTOR_QUANTIZED_VECTOR_MAPPING = new NodeFeature(
-        "mapper.dense_vector.rescore_zero_vector"
-    );
-    public static final NodeFeature USE_DEFAULT_OVERSAMPLE_VALUE_FOR_BBQ = new NodeFeature(
-        "mapper.dense_vector.default_oversample_value_for_bbq"
-    );
 
     public static final String CONTENT_TYPE = "dense_vector";
     public static final short MAX_DIMS_COUNT = 4096; // maximum allowed number of dimensions
@@ -324,7 +349,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             this.indexMode = indexMode == null ? IndexMode.STANDARD : indexMode;
             this.experimentalFeaturesEnabled = experimentalFeaturesEnabled;
             this.vectorsFormatProviders = vectorsFormatProviders;
-            final ElementType defaultElementType = this.indexMode == IndexMode.VECTORDB_DOCUMENT ? ElementType.BFLOAT16 : ElementType.FLOAT;
+            final ElementType defaultElementType = this.indexMode.isVectorDb() ? ElementType.BFLOAT16 : ElementType.FLOAT;
             this.elementType = new Parameter<>("element_type", false, () -> defaultElementType, (n, c, o) -> {
                 ElementType elementType = namesToElementType.get((String) o);
                 if (elementType == null) {
@@ -333,8 +358,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     );
                 }
                 return elementType;
-            }, m -> toType(m).fieldType().element.elementType(), XContentBuilder::field, Objects::toString);
-            if (this.indexMode == IndexMode.VECTORDB_DOCUMENT) {
+            }, XContentBuilder::field, Objects::toString);
+            if (this.indexMode.isVectorDb()) {
                 this.elementType.alwaysSerialize();
             }
             // This is defined as updatable because it can be updated once, from [null] to a valid dim size,
@@ -345,7 +370,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
 
                 return XContentMapValues.nodeIntegerValue(o);
-            }, m -> toType(m).fieldType().dims, XContentBuilder::field, Objects::toString).setSerializerCheck((id, ic, v) -> v != null)
+            }, XContentBuilder::field, Objects::toString).setSerializerCheck((id, ic, v) -> v != null)
                 .setMergeValidator((previous, current, c) -> previous == null || Objects.equals(previous, current))
                 .addValidator(dims -> {
                     if (dims == null) {
@@ -372,25 +397,18 @@ public class DenseVectorFieldMapper extends FieldMapper {
             final boolean defaultBBQHnsw = indexVersionCreated.onOrAfter(IndexVersions.DEFAULT_DENSE_VECTOR_TO_BBQ_HNSW);
             final boolean defaultBBQDisk = indexVersionCreated.onOrAfter(IndexVersions.DEFAULT_DENSE_VECTOR_TO_BBQ_DISK);
             this.indexed = Parameter.indexParam(
-                m -> toType(m).fieldType().indexed,
-                indexedByDefaultVersionCheck && indexDisabledByDefault == false
+                indexedByDefaultVersionCheck && (indexDisabledByDefault == false || this.indexMode.isSearchOptimizedColumnar())
             );
             if (indexedByDefaultVersionCheck) {
                 // Only serialize on newer index versions to prevent breaking existing indices when upgrading
                 this.indexed.alwaysSerialize();
             }
-            this.similarity = Parameter.enumParam(
-                "similarity",
-                false,
-                m -> toType(m).fieldType().similarity,
-                (Supplier<VectorSimilarity>) () -> {
-                    if (indexedByDefaultVersionCheck && indexed.getValue()) {
-                        return elementType.getValue().defaultSimilarity();
-                    }
-                    return null;
-                },
-                VectorSimilarity.class
-            ).acceptsNull().setSerializerCheck((id, ic, v) -> v != null).addValidator(vectorSim -> {
+            this.similarity = Parameter.enumParam("similarity", false, (Supplier<VectorSimilarity>) () -> {
+                if (indexedByDefaultVersionCheck && indexed.getValue()) {
+                    return defaultSimilarity();
+                }
+                return null;
+            }, VectorSimilarity.class).acceptsNull().setSerializerCheck((id, ic, v) -> v != null).addValidator(vectorSim -> {
                 if (vectorSim == null) {
                     return;
                 }
@@ -404,8 +422,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 "index_options",
                 true,
                 () -> defaultIndexOptions(defaultInt8Hnsw, defaultBBQHnsw, defaultBBQDisk),
-                (n, c, o) -> o == null ? null : parseIndexOptions(n, o, indexVersionCreated, experimentalFeaturesEnabled),
-                m -> toType(m).indexOptions,
+                (n, c, o) -> o == null ? null : parseIndexOptions(n, o, c, experimentalFeaturesEnabled),
                 (b, n, v) -> {
                     if (v != null) {
                         b.field(n, v);
@@ -418,6 +435,25 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
                 if (v != null) {
                     v.validateElementType(elementType.getValue());
+                    if (v.getType() == VectorIndexType.BBQ_DISK
+                        && elementType.getValue() == ElementType.BYTE
+                        && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT) == false) {
+                        throw new IllegalArgumentException(
+                            "[element_type] [byte] is not supported with index type ["
+                                + VectorIndexType.BBQ_DISK
+                                + "] on indices created before version "
+                                + IndexVersions.DISK_BBQ_ES970_FORMAT.toReleaseVersion()
+                        );
+                    }
+                    if (v.getType() == VectorIndexType.BBQ_DISK
+                        && elementType.getValue() == ElementType.BYTE
+                        && similarity.getValue() == VectorSimilarity.COSINE) {
+                        throw new IllegalArgumentException(
+                            "[similarity] [cosine] is not supported with [element_type] [byte] and index type ["
+                                + VectorIndexType.BBQ_DISK
+                                + "], use [dot_product], [l2_norm] or [max_inner_product]"
+                        );
+                    }
                 }
             })
                 .acceptsNull()
@@ -469,6 +505,16 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return false;
         }
 
+        private VectorSimilarity defaultSimilarity() {
+            // diskbbq rejects bytes with cosine similarity, hence defaults to dot_product for that case
+            if (elementType.getValue() == ElementType.BYTE
+                && indexOptions.getValue() != null
+                && indexOptions.getValue().getType() == VectorIndexType.BBQ_DISK) {
+                return VectorSimilarity.DOT_PRODUCT;
+            }
+            return elementType.getValue().defaultSimilarity();
+        }
+
         private DenseVectorIndexOptions defaultIndexOptions(boolean defaultInt8Hnsw, boolean defaultBBQHnsw, boolean defaultBBQDisk) {
             if (elementTypesWithDefaultIndexOptions().contains(elementType.getValue()) == false || indexed.getValue() == false) {
                 return null;
@@ -493,6 +539,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     false,
                     bits,
                     experimentalFeaturesEnabled,
+                    null,
+                    BBQIVFIndexOptions.QuantizationType.OSQ,
                     false
                 );
             }
@@ -503,7 +551,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
                     false,
                     new RescoreVector(DEFAULT_OVERSAMPLE),
-                    -1
+                    -1,
+                    false
                 );
             }
             if (defaultInt8Hnsw) {
@@ -512,7 +561,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
                     false,
                     null,
-                    -1
+                    -1,
+                    false
                 );
             }
             return null;
@@ -532,6 +582,18 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return new Parameter<?>[] { elementType, dims, indexed, similarity, indexOptions, meta };
         }
 
+        @Override
+        protected void mergeFromBuilder(FieldMapper.Builder incoming, Conflicts conflicts, MapperMergeContext mergeContext) {
+            // Must read both values before super, which overwrites indexOptions with the incoming value
+            if (mergeContext.clusterHasFeature(MapperFeatures.BBQ_DISK_UPDATABLE_AUTO_CALIBRATE) == false
+                && indexOptions.getValue() instanceof BBQIVFIndexOptions previous
+                && ((Builder) incoming).indexOptions.getValue() instanceof BBQIVFIndexOptions current
+                && previous.autoCalibrationProfile() != current.autoCalibrationProfile()) {
+                conflicts.addConflict("index_options", "cannot update [auto_calibrate] until all nodes in the cluster support it");
+            }
+            super.mergeFromBuilder(incoming, conflicts, mergeContext);
+        }
+
         public Builder similarity(VectorSimilarity vectorSimilarity) {
             similarity.setValue(vectorSimilarity);
             return this;
@@ -540,6 +602,19 @@ public class DenseVectorFieldMapper extends FieldMapper {
         public Builder dimensions(int dimensions) {
             this.dims.setValue(dimensions);
             return this;
+        }
+
+        /**
+         * Sets dimensions inferred from a Document. Throws an error if the dimensions have been previously
+         * set to a different value.
+         */
+        public void dimensionsFromDocument(int dimensions) {
+            if (dims.isSet() && Objects.equals(dims.getValue(), dimensions) == false) {
+                throw new IllegalArgumentException(
+                    "Field [" + leafName() + "] of type [dense_vector] cannot be indexed with vectors of different dimensions"
+                );
+            }
+            dimensions(dimensions);
         }
 
         public Builder elementType(ElementType elementType) {
@@ -562,7 +637,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             // Validate again here because the dimensions or element type could have been set programmatically,
             // which affects index option validity
             validate();
-            boolean isExcludeSourceVectorsFinal = context.isSourceSynthetic() == false && indexed.getValue() && isExcludeSourceVectors;
+            boolean isExcludeSourceVectorsFinal = isExcludeSourceVectors && (context.isSourceStored() || context.isSourceColumnarStored());
             return new DenseVectorFieldMapper(
                 leafName(),
                 new DenseVectorFieldType(
@@ -579,13 +654,26 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 builderParams(this, context),
                 indexOptions.getValue(),
                 indexVersionCreated,
-                indexMode,
                 isExcludeSourceVectors,
                 isExcludeSourceVectorsFinal,
                 experimentalFeaturesEnabled,
                 vectorsFormatProviders,
                 indexDisabledByDefault
             );
+        }
+    }
+
+    public enum VectorFormat {
+        ARRAY,
+        BINARY;
+
+        public static Optional<VectorFormat> fromString(String name) {
+            return Arrays.stream(values()).filter(f -> f.toString().equals(name)).findFirst();
+        }
+
+        @Override
+        public String toString() {
+            return name().toLowerCase(Locale.ROOT);
         }
     }
 
@@ -603,6 +691,37 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         final VectorSimilarity defaultSimilarity() {
             return defaultSimilarity;
+        }
+
+        /**
+         * Calculate the vector length. Vector length is the number of distinct components in the vector, usually measured via the
+         * size/length of the vector array/list.
+         *
+         * @param dims Dimension count
+         * @return The vector length
+         */
+        public final int vectorLength(int dims) {
+            return switch (this) {
+                case FLOAT, BFLOAT16, BYTE -> dims;
+                case BIT -> {
+                    assert dims % Byte.SIZE == 0;
+                    yield dims / Byte.SIZE;
+                }
+            };
+        }
+
+        /**
+         * Calculate the dimension count given a vector length. Vector length is the number of distinct components in the vector,
+         * usually measured via the size/length of the vector array/list.
+         *
+         * @param vectorLength The vector length
+         * @return The dimension count
+         */
+        public final int dims(int vectorLength) {
+            return switch (this) {
+                case FLOAT, BFLOAT16, BYTE -> vectorLength;
+                case BIT -> vectorLength * Byte.SIZE;
+            };
         }
 
         public static ElementType fromString(String name) {
@@ -776,6 +895,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         public abstract void readAndWriteValue(ByteBuffer byteBuffer, XContentBuilder b) throws IOException;
 
+        /**
+         * Reads a single element from {@code byteBuffer}, advancing its position, and returns it boxed. Used to rebuild a
+         * vector held in binary doc values as a list.
+         */
+        public abstract Number readValue(ByteBuffer byteBuffer);
+
         abstract IndexFieldData.Builder fielddataBuilder(DenseVectorFieldType denseVectorFieldType, FieldDataContext fieldDataContext);
 
         abstract void parseKnnVectorAndIndex(DocumentParserContext context, DenseVectorFieldMapper fieldMapper) throws IOException;
@@ -897,6 +1022,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public void readAndWriteValue(ByteBuffer byteBuffer, XContentBuilder b) throws IOException {
             b.value(byteBuffer.get());
+        }
+
+        @Override
+        public Number readValue(ByteBuffer byteBuffer) {
+            return byteBuffer.get();
         }
 
         private KnnByteVectorField createKnnVectorField(String name, byte[] vector, VectorSimilarityFunction function) {
@@ -1053,26 +1183,18 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return VectorData.fromBytes(vector);
         }
 
-        VectorData parseStringValue(
-            String s,
-            IntBooleanConsumer dimChecker,
-            VectorSimilarity similarity,
-            Function<String, byte[]> decoder
-        ) {
-            byte[] decodedVector = decoder.apply(s);
-            dimChecker.accept(decodedVector.length, true);
-            VectorData vectorData = VectorData.fromBytes(decodedVector);
-            double squaredMagnitude = computeSquaredMagnitude(vectorData);
-            checkVectorMagnitude(similarity, errorElementsAppender(decodedVector), (float) squaredMagnitude);
+        VectorData parseEncodedVector(DocumentParserContext context, int dims, VectorSimilarity similarity) throws IOException {
+            XContentString.UTF8Bytes utfBytes = context.parser().optimizedText().bytes();
+            byte[] decoded;
+            try {
+                decoded = DecodedVector.decode(utfBytes, elementType(), dims).bytes();
+            } catch (IllegalArgumentException e) {
+                throw new ParsingException(context.parser().getTokenLocation(), e.getMessage());
+            }
+
+            VectorData vectorData = VectorData.fromBytes(decoded);
+            checkVectorMagnitude(similarity, errorElementsAppender(decoded), (float) computeSquaredMagnitude(vectorData));
             return vectorData;
-        }
-
-        VectorData parseHexEncodedVector(String s, IntBooleanConsumer dimChecker, VectorSimilarity similarity) {
-            return parseStringValue(s, dimChecker, similarity, HexFormat.of()::parseHex);
-        }
-
-        VectorData parseBase64EncodedVector(String s, IntBooleanConsumer dimChecker, VectorSimilarity similarity) {
-            return parseStringValue(s, dimChecker, similarity, Base64.getDecoder()::decode);
         }
 
         @Override
@@ -1085,22 +1207,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             XContentParser.Token token = context.parser().currentToken();
             return switch (token) {
                 case START_ARRAY -> parseVectorArray(context, dims, dimChecker, similarity);
-                case VALUE_STRING -> {
-                    String s = context.parser().text();
-                    if (s.length() == dims * 2) {
-                        try {
-                            yield parseHexEncodedVector(s, dimChecker, similarity);
-                        } catch (IllegalArgumentException e) {
-                            yield parseBase64EncodedVector(s, dimChecker, similarity);
-                        }
-                    } else {
-                        try {
-                            yield parseBase64EncodedVector(s, dimChecker, similarity);
-                        } catch (IllegalArgumentException e) {
-                            yield parseHexEncodedVector(s, dimChecker, similarity);
-                        }
-                    }
-                }
+                case VALUE_STRING -> parseEncodedVector(context, dims, similarity);
                 default -> throw new ParsingException(
                     context.parser().getTokenLocation(),
                     format("Unsupported type [%s] for provided value [%s]", token, context.parser().text())
@@ -1116,20 +1223,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public ByteBuffer createByteBuffer(IndexVersion indexVersion, int numBytes) {
             return ByteBuffer.wrap(new byte[numBytes]);
-        }
-
-        static boolean isMaybeHexString(String s) {
-            int len = s.length();
-            if (len % 2 != 0) {
-                return false;
-            }
-            for (int i = 0; i < len; i++) {
-                char c = s.charAt(i);
-                if (HexFormat.isHexDigit(c) == false) {
-                    return false;
-                }
-            }
-            return true;
         }
 
         @Override
@@ -1230,6 +1323,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public void readAndWriteValue(ByteBuffer byteBuffer, XContentBuilder b) throws IOException {
             b.value(byteBuffer.getFloat());
+        }
+
+        @Override
+        public Number readValue(ByteBuffer byteBuffer) {
+            return byteBuffer.getFloat();
         }
 
         private KnnFloatVectorField createKnnVectorField(String name, float[] vector, VectorSimilarityFunction function) {
@@ -1399,7 +1497,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             XContentParser.Token token = context.parser().currentToken();
             return switch (token) {
                 case START_ARRAY -> parseVectorArray(context, dimChecker, dims);
-                case VALUE_STRING -> parseBase64EncodedVector(context, dimChecker, dims);
+                case VALUE_STRING -> parseBase64EncodedVector(context, dims);
                 default -> throw new ParsingException(
                     context.parser().getTokenLocation(),
                     format("Unsupported type [%s] for provided value [%s]", token, context.parser().text())
@@ -1423,36 +1521,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return new VectorDataAndMagnitude(VectorData.fromFloats(vector), squaredMagnitude);
         }
 
-        VectorDataAndMagnitude parseBase64EncodedVector(DocumentParserContext context, IntBooleanConsumer dimChecker, int dims)
-            throws IOException {
+        VectorDataAndMagnitude parseBase64EncodedVector(DocumentParserContext context, int dims) throws IOException {
             XContentString.UTF8Bytes utfBytes = context.parser().optimizedText().bytes();
-            ByteBuffer srcBuffer = ByteBuffer.wrap(utfBytes.bytes(), utfBytes.offset(), utfBytes.length());
-            // BIG_ENDIAN is the default, but just being explicit here
-            ByteBuffer byteBuffer = Base64.getDecoder().decode(srcBuffer).order(ByteOrder.BIG_ENDIAN);
-            float[] decodedVector = new float[dims];
-            if (byteBuffer.remaining() == dims * Float.BYTES) {
-                byteBuffer.asFloatBuffer().get(decodedVector);
-            } else if (byteBuffer.remaining() == dims * BFloat16.BYTES) {
-                BFloat16.bFloat16ToFloat(byteBuffer, decodedVector);
-            } else {
-                throw new ParsingException(
-                    context.parser().getTokenLocation(),
-                    "Failed to parse object: Base64 decoded vector byte length ["
-                        + byteBuffer.remaining()
-                        + "] does not match the expected length of ["
-                        + (dims * Float.BYTES)
-                        + "] or ["
-                        + (dims * BFloat16.BYTES)
-                        + "] for dimension count ["
-                        + dims
-                        + "]"
-                );
+            float[] decodedVector;
+            try {
+                decodedVector = DecodedVector.decode(utfBytes, elementType(), dims, false).toFloatArray();
+            } catch (IllegalArgumentException e) {
+                throw new ParsingException(context.parser().getTokenLocation(), e.getMessage());
             }
 
-            dimChecker.accept(decodedVector.length, true);
             VectorData vectorData = VectorData.fromFloats(decodedVector);
-            float squaredMagnitude = (float) computeSquaredMagnitude(vectorData);
-            return new VectorDataAndMagnitude(vectorData, squaredMagnitude);
+            return new VectorDataAndMagnitude(vectorData, (float) computeSquaredMagnitude(vectorData));
         }
 
         record VectorDataAndMagnitude(VectorData vectorData, float squaredMagnitude) {}
@@ -1507,6 +1586,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public void readAndWriteValue(ByteBuffer byteBuffer, XContentBuilder b) throws IOException {
             b.value(BFloat16.bFloat16ToFloat(byteBuffer.getShort()));
+        }
+
+        @Override
+        public Number readValue(ByteBuffer byteBuffer) {
+            return BFloat16.bFloat16ToFloat(byteBuffer.getShort());
         }
 
         @Override
@@ -1569,18 +1653,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 (value, isComplete) -> dimChecker.accept(value * Byte.SIZE, isComplete),
                 similarity
             );
-        }
-
-        @Override
-        VectorData parseStringValue(
-            String s,
-            IntBooleanConsumer dimChecker,
-            VectorSimilarity similarity,
-            Function<String, byte[]> decoder
-        ) {
-            byte[] decodedVector = decoder.apply(s);
-            dimChecker.accept(decodedVector.length * Byte.SIZE, true);
-            return VectorData.fromBytes(decodedVector);
         }
 
         @Override
@@ -1697,20 +1769,33 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
     public abstract static class DenseVectorIndexOptions extends IndexOptions {
         final VectorIndexType type;
+        /** whether merges use direct I/O for this field's raw vectors (the {@code on_disk_merge} option) */
+        final boolean onDiskMerge;
 
-        DenseVectorIndexOptions(VectorIndexType type) {
+        DenseVectorIndexOptions(VectorIndexType type, boolean onDiskMerge) {
             this.type = type;
+            this.onDiskMerge = onDiskMerge;
         }
 
-        abstract KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers);
+        public boolean isOnDiskMerge() {
+            return onDiskMerge;
+        }
+
+        abstract KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        );
 
         KnnVectorsFormat getVectorsFormat(
             ElementType elementType,
             ExecutorService mergingExecutorService,
             int numMergeWorkers,
+            ExecutorService quantizerExecutorService,
             @Nullable String sliceField
         ) {
-            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers);
+            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService);
         }
 
         public boolean validate(ElementType elementType, int dim, boolean throwOnError) {
@@ -1749,6 +1834,16 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         abstract int doHashCode();
 
+        abstract void doXContentFragment(XContentBuilder builder, Params params) throws IOException;
+
+        @Override
+        public final void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+            doXContentFragment(builder, params);
+            if (onDiskMerge) {
+                builder.field("on_disk_merge", true);
+            }
+        }
+
         public VectorIndexType getType() {
             return type;
         }
@@ -1762,12 +1857,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return false;
             }
             DenseVectorIndexOptions otherOptions = (DenseVectorIndexOptions) other;
-            return Objects.equals(type, otherOptions.type) && doEquals(otherOptions);
+            return Objects.equals(type, otherOptions.type) && onDiskMerge == otherOptions.onDiskMerge && doEquals(otherOptions);
         }
 
         @Override
         public final int hashCode() {
-            return Objects.hash(type, doHashCode());
+            return Objects.hash(type, onDiskMerge, doHashCode());
         }
 
         /**
@@ -1787,12 +1882,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
         final RescoreVector rescoreVector;
         final Float confidenceInterval;
 
-        QuantizedIndexOptions(VectorIndexType type, RescoreVector rescoreVector) {
-            this(type, rescoreVector, null);
+        QuantizedIndexOptions(VectorIndexType type, RescoreVector rescoreVector, boolean onDiskMerge) {
+            this(type, rescoreVector, null, onDiskMerge);
         }
 
-        QuantizedIndexOptions(VectorIndexType type, RescoreVector rescoreVector, Float confidenceInterval) {
-            super(type);
+        QuantizedIndexOptions(VectorIndexType type, RescoreVector rescoreVector, Float confidenceInterval, boolean onDiskMerge) {
+            super(type, onDiskMerge);
             this.rescoreVector = rescoreVector;
             this.confidenceInterval = confidenceInterval;
         }
@@ -1812,9 +1907,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object mNode = indexOptionsMap.remove("m");
                 Object efConstructionNode = indexOptionsMap.remove("ef_construction");
                 Object flatIndexThresholdNode = indexOptionsMap.remove("flat_index_threshold");
@@ -1829,7 +1925,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
 
-                return new HnswIndexOptions(m, efConstruction, flatIndexThreshold);
+                return new HnswIndexOptions(m, efConstruction, flatIndexThreshold, onDiskMerge);
             }
 
             @Override
@@ -1847,9 +1943,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object mNode = indexOptionsMap.remove("m");
                 Object efConstructionNode = indexOptionsMap.remove("ef_construction");
                 Float confidenceInterval = parseConfidenceInterval(fieldName, indexOptionsMap, indexVersion);
@@ -1866,7 +1964,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     rescoreVector = RescoreVector.fromIndexOptions(indexOptionsMap, indexVersion);
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
-                return new Int8HnswIndexOptions(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, confidenceInterval);
+                return new Int8HnswIndexOptions(
+                    m,
+                    efConstruction,
+                    onDiskRescore,
+                    rescoreVector,
+                    flatIndexThreshold,
+                    confidenceInterval,
+                    onDiskMerge
+                );
             }
 
             @Override
@@ -1883,9 +1989,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object mNode = indexOptionsMap.remove("m");
                 Object efConstructionNode = indexOptionsMap.remove("ef_construction");
                 Float confidenceInterval = parseConfidenceInterval(fieldName, indexOptionsMap, indexVersion);
@@ -1903,7 +2011,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
 
-                return new Int4HnswIndexOptions(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, confidenceInterval);
+                return new Int4HnswIndexOptions(
+                    m,
+                    efConstruction,
+                    onDiskRescore,
+                    rescoreVector,
+                    flatIndexThreshold,
+                    confidenceInterval,
+                    onDiskMerge
+                );
             }
 
             @Override
@@ -1921,16 +2037,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
                 boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
                 if (onDiskRescore) {
                     throw new IllegalArgumentException("on_disk_rescore is only supported for indexed and quantized vector types");
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
-                return new FlatIndexOptions();
+                return new FlatIndexOptions(onDiskMerge);
             }
 
             @Override
@@ -1948,9 +2065,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
                 Float confidenceInterval = parseConfidenceInterval(fieldName, indexOptionsMap, indexVersion);
                 RescoreVector rescoreVector = null;
@@ -1962,7 +2081,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     throw new IllegalArgumentException("on_disk_rescore is only supported for indexed and quantized vector types");
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
-                return new Int8FlatIndexOptions(rescoreVector, confidenceInterval);
+                return new Int8FlatIndexOptions(rescoreVector, confidenceInterval, onDiskMerge);
             }
 
             @Override
@@ -1980,9 +2099,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
                 Float confidenceInterval = parseConfidenceInterval(fieldName, indexOptionsMap, indexVersion);
                 RescoreVector rescoreVector = null;
@@ -1994,7 +2115,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     throw new IllegalArgumentException("on_disk_rescore is only supported for indexed and quantized vector types");
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
-                return new Int4FlatIndexOptions(rescoreVector, confidenceInterval);
+                return new Int4FlatIndexOptions(rescoreVector, confidenceInterval, onDiskMerge);
             }
 
             @Override
@@ -2012,9 +2133,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object mNode = indexOptionsMap.remove("m");
                 Object efConstructionNode = indexOptionsMap.remove("ef_construction");
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
@@ -2034,7 +2157,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
 
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
-                return new BBQHnswIndexOptions(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold);
+                return new BBQHnswIndexOptions(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, onDiskMerge);
             }
 
             @Override
@@ -2052,10 +2175,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
                 RescoreVector rescoreVector = null;
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
                 if (hasRescoreIndexVersion(indexVersion)) {
                     rescoreVector = RescoreVector.fromIndexOptions(indexOptionsMap, indexVersion);
@@ -2068,7 +2193,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     throw new IllegalArgumentException("on_disk_rescore is only supported for indexed and quantized vector types");
                 }
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
-                return new BBQFlatIndexOptions(rescoreVector);
+                return new BBQFlatIndexOptions(rescoreVector, onDiskMerge);
             }
 
             @Override
@@ -2086,9 +2211,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             public DenseVectorIndexOptions parseIndexOptions(
                 String fieldName,
                 Map<String, ?> indexOptionsMap,
-                IndexVersion indexVersion,
+                MappingParserContext context,
                 boolean experimentalFeaturesEnabled
             ) {
+                IndexVersion indexVersion = context.indexVersionCreated();
+                boolean onDiskMerge = parseOnDiskMerge(indexOptionsMap);
                 Object clusterSizeNode = indexOptionsMap.remove("cluster_size");
                 int clusterSize = ES940DiskBBQVectorsFormat.DEFAULT_VECTORS_PER_CLUSTER;
                 if (clusterSizeNode != null) {
@@ -2140,30 +2267,91 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
                 boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
 
-                Object quantizeBitsNode = indexOptionsMap.remove("bits");
-                int quantizeBits = XContentMapValues.nodeIntegerValue(quantizeBitsNode, DEFAULT_BBQ_IVF_QUANTIZE_BITS);
-                if ((quantizeBits == 1 || quantizeBits == 2 || quantizeBits == 4 || quantizeBits == 7) == false) {
+                BBQIVFIndexOptions.QuantizationType quantizationType;
+                if (BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()) {
+                    // Parse quantization_type before bits so we can set the correct default
+                    String quantizationTypeString = XContentMapValues.nodeStringValue(indexOptionsMap.remove("quantization_type"), "osq");
+                    quantizationType = BBQIVFIndexOptions.QuantizationType.fromString(quantizationTypeString);
+                } else {
+                    quantizationType = BBQIVFIndexOptions.QuantizationType.OSQ;
+                }
+                if (quantizationType == BBQIVFIndexOptions.QuantizationType.ASH
+                    && indexVersion.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT) == false) {
                     throw new IllegalArgumentException(
-                        "'bits' must be 1, 2, 4 or 7, got: " + quantizeBits + " for field [" + fieldName + "]"
+                        "quantization_type 'ash' is not supported on indices created before version "
+                            + IndexVersions.DISK_BBQ_ES970_FORMAT.toReleaseVersion()
+                            + " for field ["
+                            + fieldName
+                            + "]"
                     );
                 }
-                if (rescoreVector == null) {
-                    // adjust the oversampling factor based on quantization scheme
-                    // no oversampling with 4 bits
-                    if (quantizeBits == 2) {
-                        rescoreVector = new RescoreVector(1.5f);
-                    } else if (quantizeBits == 1) {
-                        rescoreVector = new RescoreVector(DEFAULT_OVERSAMPLE);
+                // ASH is not written without experimental features, so reject it here rather than write an OSQ format the
+                // mapping does not ask for
+                if (quantizationType == BBQIVFIndexOptions.QuantizationType.ASH && experimentalFeaturesEnabled == false) {
+                    throw new IllegalArgumentException(
+                        "quantization_type 'ash' requires ["
+                            + IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey()
+                            + "] to be enabled for field ["
+                            + fieldName
+                            + "]"
+                    );
+                }
+
+                boolean isAsh = quantizationType == BBQIVFIndexOptions.QuantizationType.ASH;
+                Object quantizeBitsNode = indexOptionsMap.remove("bits");
+                // ASH leaves unset bits to be derived from the vector dimension when the field is written, see
+                // IvfSegmentConfig.AshConfig#forDims
+                Integer quantizeBits = quantizeBitsNode == null && isAsh
+                    ? null
+                    : XContentMapValues.nodeIntegerValue(quantizeBitsNode, DEFAULT_BBQ_IVF_QUANTIZE_BITS);
+                if (quantizeBits != null) {
+                    if (isAsh) {
+                        if (IvfSegmentConfig.AshConfig.isValidBitsPerDim(quantizeBits) == false) {
+                            throw new IllegalArgumentException(
+                                "'bits' must be one of "
+                                    + IvfSegmentConfig.AshConfig.supportedBitsPerDim()
+                                    + " for ASH quantization, got: "
+                                    + quantizeBits
+                                    + " for field ["
+                                    + fieldName
+                                    + "]"
+                            );
+                        }
+                    } else {
+                        // check the range before narrowing, so that e.g. 257 is not accepted as 1
+                        if (quantizeBits < 0
+                            || quantizeBits > Byte.MAX_VALUE
+                            || QuantEncoding.isValidBits(quantizeBits.byteValue()) == false) {
+                            throw new IllegalArgumentException(
+                                "'bits' must be 1, 2, 4 or 7, got: " + quantizeBits + " for field [" + fieldName + "]"
+                            );
+                        }
+                    }
+                    if (rescoreVector == null) {
+                        rescoreVector = BBQIVFIndexOptions.defaultRescoreVector(quantizeBits);
                     }
                 }
 
-                boolean doPrecondition = XContentMapValues.nodeBooleanValue(indexOptionsMap.remove("precondition"), false);
-
-                boolean autoCalibrate = false;
-                if (experimentalFeaturesEnabled) {
-                    autoCalibrate = XContentMapValues.nodeBooleanValue(indexOptionsMap.remove("auto_calibrate"), false);
+                Object autoCalibrateMapValue = indexOptionsMap.remove(DenseVectorAutoCalibrate.NAME);
+                DenseVectorAutoCalibrate autoCalibrate;
+                if (autoCalibrateMapValue == null && isAsh) {
+                    // Disable autocalibration by default when using ASH
+                    autoCalibrate = DenseVectorAutoCalibrate.DEFAULT_DISABLED;
+                } else {
+                    autoCalibrate = DenseVectorAutoCalibrate.parse(
+                        autoCalibrateMapValue,
+                        indexVersion,
+                        context::clusterHasFeature,
+                        fieldName
+                    );
+                }
+                if (isAsh && autoCalibrate.enabled()) {
+                    throw new IllegalArgumentException(
+                        "'auto_calibrate' is not supported with 'quantization_type' 'ash' for field [" + fieldName + "]"
+                    );
                 }
 
+                boolean doPrecondition = XContentMapValues.nodeBooleanValue(indexOptionsMap.remove("precondition"), false);
                 MappingParser.checkNoRemainingFields(fieldName, indexOptionsMap);
                 return new BBQIVFIndexOptions(
                     clusterSize,
@@ -2175,13 +2363,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     doPrecondition,
                     quantizeBits,
                     experimentalFeaturesEnabled,
-                    autoCalibrate
+                    autoCalibrate,
+                    quantizationType,
+                    onDiskMerge
                 );
             }
 
             @Override
             public boolean supportsElementType(ElementType elementType) {
-                return elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
+                return elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16 || elementType == ElementType.BYTE;
             }
 
             @Override
@@ -2205,7 +2395,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
         public abstract DenseVectorIndexOptions parseIndexOptions(
             String fieldName,
             Map<String, ?> indexOptionsMap,
-            IndexVersion indexVersion,
+            MappingParserContext context,
             boolean experimentalFeaturesEnabled
         );
 
@@ -2228,29 +2418,34 @@ public class DenseVectorFieldMapper extends FieldMapper {
     }
 
     static class Int8FlatIndexOptions extends QuantizedIndexOptions {
-        Int8FlatIndexOptions(RescoreVector rescoreVector) {
-            super(VectorIndexType.INT8_FLAT, rescoreVector);
+        Int8FlatIndexOptions(RescoreVector rescoreVector, boolean onDiskMerge) {
+            this(rescoreVector, null, onDiskMerge);
         }
 
-        Int8FlatIndexOptions(RescoreVector rescoreVector, Float confidenceInterval) {
-            super(VectorIndexType.INT8_FLAT, rescoreVector, confidenceInterval);
+        Int8FlatIndexOptions(RescoreVector rescoreVector, Float confidenceInterval, boolean onDiskMerge) {
+            super(VectorIndexType.INT8_FLAT, rescoreVector, confidenceInterval, onDiskMerge);
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
-            if (rescoreVector != null) {
-                rescoreVector.toXContent(builder, params);
-            }
             if (confidenceInterval != null) {
                 builder.field("confidence_interval", confidenceInterval);
             }
+            if (rescoreVector != null) {
+                rescoreVector.toXContent(builder, params);
+            }
         }
 
         @Override
-        KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
+        KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
-            return new ES94ScalarQuantizedVectorsFormat(elementType, 7, false);
+            return new ES94ScalarQuantizedVectorsFormat(elementType, 7, false, onDiskMerge);
         }
 
         @Override
@@ -2283,18 +2478,23 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
     static class FlatIndexOptions extends DenseVectorIndexOptions {
 
-        FlatIndexOptions() {
-            super(VectorIndexType.FLAT);
+        FlatIndexOptions(boolean onDiskMerge) {
+            super(VectorIndexType.FLAT, onDiskMerge);
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
         }
 
         @Override
-        KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
-            return new ES93FlatVectorFormat(elementType);
+        KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
+            return new ES93FlatVectorFormat(elementType, onDiskMerge);
         }
 
         @Override
@@ -2324,8 +2524,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final boolean onDiskRescore;
         private final int flatIndexThreshold;
 
-        public Int4HnswIndexOptions(int m, int efConstruction, boolean onDiskRescore, RescoreVector rescoreVector, int flatIndexThreshold) {
-            this(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, null);
+        public Int4HnswIndexOptions(
+            int m,
+            int efConstruction,
+            boolean onDiskRescore,
+            RescoreVector rescoreVector,
+            int flatIndexThreshold,
+            boolean onDiskMerge
+        ) {
+            this(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, null, onDiskMerge);
         }
 
         public Int4HnswIndexOptions(
@@ -2334,9 +2541,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
             boolean onDiskRescore,
             RescoreVector rescoreVector,
             int flatIndexThreshold,
-            Float confidenceInterval
+            Float confidenceInterval,
+            boolean onDiskMerge
         ) {
-            super(VectorIndexType.INT4_HNSW, rescoreVector, confidenceInterval);
+            super(VectorIndexType.INT4_HNSW, rescoreVector, confidenceInterval, onDiskMerge);
             this.m = m;
             this.efConstruction = efConstruction;
             this.onDiskRescore = onDiskRescore;
@@ -2344,7 +2552,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         @Override
-        public KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
+        public KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
             return new ES94HnswScalarQuantizedVectorsFormat(
                 m,
@@ -2354,12 +2567,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 onDiskRescore,
                 numMergeWorkers,
                 mergingExecutorService,
-                flatIndexThreshold
+                flatIndexThreshold,
+                onDiskMerge
             );
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
             builder.field("m", m);
             builder.field("ef_construction", efConstruction);
@@ -2416,6 +2630,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 + (rescoreVector == null ? "none" : rescoreVector)
                 + ", flat_index_threshold="
                 + flatIndexThreshold
+                + ", on_disk_merge="
+                + onDiskMerge
                 + "}";
         }
 
@@ -2434,28 +2650,33 @@ public class DenseVectorFieldMapper extends FieldMapper {
     }
 
     static class Int4FlatIndexOptions extends QuantizedIndexOptions {
-        Int4FlatIndexOptions(RescoreVector rescoreVector) {
-            super(VectorIndexType.INT4_FLAT, rescoreVector);
+        Int4FlatIndexOptions(RescoreVector rescoreVector, boolean onDiskMerge) {
+            this(rescoreVector, null, onDiskMerge);
         }
 
-        Int4FlatIndexOptions(RescoreVector rescoreVector, Float confidenceInterval) {
-            super(VectorIndexType.INT4_FLAT, rescoreVector, confidenceInterval);
+        Int4FlatIndexOptions(RescoreVector rescoreVector, Float confidenceInterval, boolean onDiskMerge) {
+            super(VectorIndexType.INT4_FLAT, rescoreVector, confidenceInterval, onDiskMerge);
         }
 
         @Override
-        public KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
+        public KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
-            return new ES94ScalarQuantizedVectorsFormat(elementType, 4, false);
+            return new ES94ScalarQuantizedVectorsFormat(elementType, 4, false, onDiskMerge);
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
-            if (rescoreVector != null) {
-                rescoreVector.toXContent(builder, params);
-            }
             if (confidenceInterval != null) {
                 builder.field("confidence_interval", confidenceInterval);
+            }
+            if (rescoreVector != null) {
+                rescoreVector.toXContent(builder, params);
             }
         }
 
@@ -2479,7 +2700,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         @Override
         public String toString() {
-            return "{type=" + type + ", rescore_vector=" + rescoreVector + "}";
+            return "{type=" + type + ", rescore_vector=" + rescoreVector + ", on_disk_merge=" + onDiskMerge + "}";
         }
 
         @Override
@@ -2500,8 +2721,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final boolean onDiskRescore;
         private final int flatIndexThreshold;
 
-        public Int8HnswIndexOptions(int m, int efConstruction, boolean onDiskRescore, RescoreVector rescoreVector, int flatIndexThreshold) {
-            this(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, null);
+        public Int8HnswIndexOptions(
+            int m,
+            int efConstruction,
+            boolean onDiskRescore,
+            RescoreVector rescoreVector,
+            int flatIndexThreshold,
+            boolean onDiskMerge
+        ) {
+            this(m, efConstruction, onDiskRescore, rescoreVector, flatIndexThreshold, null, onDiskMerge);
         }
 
         public Int8HnswIndexOptions(
@@ -2510,9 +2738,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
             boolean onDiskRescore,
             RescoreVector rescoreVector,
             int flatIndexThreshold,
-            Float confidenceInterval
+            Float confidenceInterval,
+            boolean onDiskMerge
         ) {
-            super(VectorIndexType.INT8_HNSW, rescoreVector, confidenceInterval);
+            super(VectorIndexType.INT8_HNSW, rescoreVector, confidenceInterval, onDiskMerge);
             this.m = m;
             this.efConstruction = efConstruction;
             this.onDiskRescore = onDiskRescore;
@@ -2520,7 +2749,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         @Override
-        public KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
+        public KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
             return new ES94HnswScalarQuantizedVectorsFormat(
                 m,
@@ -2530,12 +2764,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 onDiskRescore,
                 numMergeWorkers,
                 mergingExecutorService,
-                flatIndexThreshold
+                flatIndexThreshold,
+                onDiskMerge
             );
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
             builder.field("m", m);
             builder.field("ef_construction", efConstruction);
@@ -2606,6 +2841,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 + (rescoreVector == null ? "none" : rescoreVector)
                 + ", flat_index_threshold="
                 + flatIndexThreshold
+                + ", on_disk_merge="
+                + onDiskMerge
                 + "}";
         }
 
@@ -2629,16 +2866,29 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final int efConstruction;
         private final int flatIndexThreshold;
 
-        HnswIndexOptions(int m, int efConstruction, int flatIndexThreshold) {
-            super(VectorIndexType.HNSW);
+        HnswIndexOptions(int m, int efConstruction, int flatIndexThreshold, boolean onDiskMerge) {
+            super(VectorIndexType.HNSW, onDiskMerge);
             this.m = m;
             this.efConstruction = efConstruction;
             this.flatIndexThreshold = flatIndexThreshold;
         }
 
         @Override
-        public KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
-            return new ES93HnswVectorsFormat(m, efConstruction, elementType, numMergeWorkers, mergingExecutorService, flatIndexThreshold);
+        public KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
+            return new ES93HnswVectorsFormat(
+                m,
+                efConstruction,
+                elementType,
+                numMergeWorkers,
+                mergingExecutorService,
+                flatIndexThreshold,
+                onDiskMerge
+            );
         }
 
         @Override
@@ -2656,7 +2906,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
             builder.field("m", m);
             builder.field("ef_construction", efConstruction);
@@ -2705,6 +2955,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 + efConstruction
                 + ", flat_index_threshold="
                 + flatIndexThreshold
+                + ", on_disk_merge="
+                + onDiskMerge
                 + "}";
         }
     }
@@ -2715,8 +2967,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final boolean onDiskRescore;
         private final int flatIndexThreshold;
 
-        public BBQHnswIndexOptions(int m, int efConstruction, boolean onDiskRescore, RescoreVector rescoreVector, int flatIndexThreshold) {
-            super(VectorIndexType.BBQ_HNSW, rescoreVector);
+        public BBQHnswIndexOptions(
+            int m,
+            int efConstruction,
+            boolean onDiskRescore,
+            RescoreVector rescoreVector,
+            int flatIndexThreshold,
+            boolean onDiskMerge
+        ) {
+            super(VectorIndexType.BBQ_HNSW, rescoreVector, onDiskMerge);
             this.m = m;
             this.efConstruction = efConstruction;
             this.onDiskRescore = onDiskRescore;
@@ -2724,7 +2983,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         @Override
-        KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
+        KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
             return new ES93HnswBinaryQuantizedVectorsFormat(
                 m,
@@ -2733,7 +2997,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 onDiskRescore,
                 numMergeWorkers,
                 mergingExecutorService,
-                flatIndexThreshold
+                flatIndexThreshold,
+                onDiskMerge
             );
         }
 
@@ -2762,12 +3027,24 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return false;
         }
 
+        public int m() {
+            return m;
+        }
+
+        public int efConstruction() {
+            return efConstruction;
+        }
+
+        public boolean onDiskRescore() {
+            return onDiskRescore;
+        }
+
         public int flatIndexThreshold() {
             return flatIndexThreshold;
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
             builder.field("m", m);
             builder.field("ef_construction", efConstruction);
@@ -2797,14 +3074,19 @@ public class DenseVectorFieldMapper extends FieldMapper {
     static class BBQFlatIndexOptions extends QuantizedIndexOptions {
         private final int CLASS_NAME_HASH = this.getClass().getName().hashCode();
 
-        BBQFlatIndexOptions(RescoreVector rescoreVector) {
-            super(VectorIndexType.BBQ_FLAT, rescoreVector);
+        BBQFlatIndexOptions(RescoreVector rescoreVector, boolean onDiskMerge) {
+            super(VectorIndexType.BBQ_FLAT, rescoreVector, onDiskMerge);
         }
 
         @Override
-        KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
+        KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
-            return new ES93BinaryQuantizedVectorsFormat(elementType, false);
+            return new ES93BinaryQuantizedVectorsFormat(elementType, false, onDiskMerge);
         }
 
         @Override
@@ -2828,7 +3110,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
             if (rescoreVector != null) {
                 rescoreVector.toXContent(builder, params);
@@ -2849,15 +3131,54 @@ public class DenseVectorFieldMapper extends FieldMapper {
     }
 
     public static class BBQIVFIndexOptions extends QuantizedIndexOptions {
+
+        /**
+         * Gates {@code quantization_type: ash}, which also needs {@code index.dense_vector.experimental_features}.
+         * The flag is on in snapshot builds and can be turned on in release builds with
+         * {@code -Des.ash_quantization_feature_flag_enabled=true}.
+         * TODO: consider dropping this feature flag before 9.7.0 is released, making ASH available to all 970 indices.
+         */
+        public static final FeatureFlag ASH_QUANTIZATION_FEATURE_FLAG = new FeatureFlag("ash_quantization");
+
         final int clusterSize;
         final int flatIndexThreshold;
         final double defaultVisitPercentage;
         final boolean onDiskRescore;
         final IndexVersion indexVersionCreated;
-        final int bits;
+        /** The configured bits; only {@code null} for ASH, which then derives them from the vector dimension. */
+        @Nullable
+        final Integer bits;
         final boolean doPrecondition;
         final boolean experimentalFeaturesEnabled;
-        final boolean autoCalibrate;
+        final DenseVectorAutoCalibrate autoCalibrate;
+        final QuantizationType quantizationType;
+
+        public enum QuantizationType {
+            OSQ("osq"),
+            ASH("ash");
+
+            private final String name;
+
+            QuantizationType(String name) {
+                this.name = name;
+            }
+
+            @Override
+            public String toString() {
+                return name;
+            }
+
+            public static QuantizationType fromString(String name) {
+                for (QuantizationType type : QuantizationType.values()) {
+                    if (type.name.equalsIgnoreCase(name)) {
+                        return type;
+                    }
+                }
+                throw new IllegalArgumentException(
+                    "Unknown quantization type: " + name + " must be one of " + Arrays.toString(QuantizationType.values())
+                );
+            }
+        }
 
         public BBQIVFIndexOptions(
             int clusterSize,
@@ -2867,11 +3188,16 @@ public class DenseVectorFieldMapper extends FieldMapper {
             RescoreVector rescoreVector,
             IndexVersion indexVersionCreated,
             boolean doPrecondition,
-            int bits,
+            @Nullable Integer bits,
             boolean experimentalFeaturesEnabled,
-            boolean autoCalibrate
+            @Nullable DenseVectorAutoCalibrate autoCalibrate,
+            QuantizationType quantizationType,
+            boolean onDiskMerge
         ) {
-            super(VectorIndexType.BBQ_DISK, rescoreVector);
+            super(VectorIndexType.BBQ_DISK, rescoreVector, onDiskMerge);
+            if (bits == null && quantizationType != QuantizationType.ASH) {
+                throw new IllegalArgumentException("bits must be set for quantization type [" + quantizationType + "]");
+            }
             this.clusterSize = clusterSize;
             this.flatIndexThreshold = flatIndexThreshold;
             this.defaultVisitPercentage = defaultVisitPercentage;
@@ -2880,12 +3206,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             this.bits = bits;
             this.doPrecondition = doPrecondition;
             this.experimentalFeaturesEnabled = experimentalFeaturesEnabled;
-            this.autoCalibrate = autoCalibrate;
-        }
-
-        @Override
-        KnnVectorsFormat getVectorsFormat(ElementType elementType, ExecutorService mergingExecutorService, int numMergeWorkers) {
-            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, null);
+            this.autoCalibrate = autoCalibrate == null ? DenseVectorAutoCalibrate.defaultAutoCalibrate(indexVersionCreated) : autoCalibrate;
+            this.quantizationType = quantizationType;
         }
 
         @Override
@@ -2893,9 +3215,20 @@ public class DenseVectorFieldMapper extends FieldMapper {
             ElementType elementType,
             ExecutorService mergingExecutorService,
             int numMergeWorkers,
+            ExecutorService quantizerExecutorService
+        ) {
+            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService, null);
+        }
+
+        @Override
+        KnnVectorsFormat getVectorsFormat(
+            ElementType elementType,
+            ExecutorService mergingExecutorService,
+            int numMergeWorkers,
+            ExecutorService quantizerExecutorService,
             @Nullable String sliceField
         ) {
-            assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
+            assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16 || elementType == ElementType.BYTE;
             if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_LICENSE_ENFORCEMENT)) {
                 // if we got here, this means we didn't get the plugin installed, so we should throw an exception
                 throw new ElasticsearchSecurityException(
@@ -2904,12 +3237,32 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     VectorIndexType.BBQ_DISK.name
                 );
             }
-            if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES950_AUTO_CALIBRATE) && experimentalFeaturesEnabled) {
-                IvfMergeConfigResolver mergeConfigResolver = autoCalibrate
-                    ? IvfAutoCalibration.mergeConfigResolver(clusterSize)
+            if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)
+                && experimentalFeaturesEnabled
+                && Build.current().isSnapshot()) {
+                if (usesAshFormat()) {
+                    return new ESNextDiskASHVectorsFormat(
+                        ashConfigResolver(),
+                        clusterSize,
+                        ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                        elementType,
+                        onDiskRescore,
+                        mergingExecutorService,
+                        numMergeWorkers,
+                        quantizerExecutorService,
+                        flatIndexThreshold,
+                        sliceField,
+                        IvfFlushConfigSource.empty(),
+                        IvfMergeConfigResolver.useCodecDefault(),
+                        onDiskMerge,
+                        NoopCircuitBreaker.INSTANCE
+                    );
+                }
+                IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
+                    ? IvfAutoCalibration.mergeConfigResolver(clusterSize, autoCalibrationProfile())
                     : IvfMergeConfigResolver.useCodecDefault();
                 return new ESNextDiskBBQVectorsFormat(
-                    QuantEncoding.fromBits((byte) bits),
+                    QuantEncoding.fromBits((byte) resolve(null).bits()),
                     clusterSize,
                     ESNextDiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                     elementType,
@@ -2921,14 +3274,54 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     flatIndexThreshold,
                     sliceField,
                     IvfFlushConfigSource.empty(),
-                    mergeConfigResolver
+                    nextMergeConfigResolver,
+                    onDiskMerge
                 );
+            } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
+                if (usesAshFormat()) {
+                    return new ES970DiskASHVectorsFormat(
+                        ashConfigResolver(),
+                        clusterSize,
+                        ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                        elementType,
+                        onDiskRescore,
+                        mergingExecutorService,
+                        numMergeWorkers,
+                        quantizerExecutorService,
+                        flatIndexThreshold,
+                        sliceField,
+                        IvfFlushConfigSource.empty(),
+                        IvfMergeConfigResolver.useCodecDefault(),
+                        onDiskMerge,
+                        NoopCircuitBreaker.INSTANCE
+                    );
+                } else {
+                    IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()
+                        ? IvfAutoCalibration.mergeConfigResolver(clusterSize, autoCalibrationProfile())
+                        : IvfMergeConfigResolver.useCodecDefault();
+                    return new ES970DiskBBQVectorsFormat(
+                        QuantEncoding.fromBits((byte) resolve(null).bits()),
+                        clusterSize,
+                        ES970DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                        elementType,
+                        onDiskRescore,
+                        mergingExecutorService,
+                        numMergeWorkers,
+                        doPrecondition,
+                        ES970DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                        flatIndexThreshold,
+                        sliceField,
+                        IvfFlushConfigSource.empty(),
+                        mergeConfigResolver,
+                        onDiskMerge
+                    );
+                }
             } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES950_AUTO_CALIBRATE)) {
-                IvfMergeConfigResolver mergeConfigResolver = autoCalibrate
-                    ? IvfAutoCalibration.mergeConfigResolver(clusterSize)
+                IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()
+                    ? IvfAutoCalibration.mergeConfigResolver(clusterSize, autoCalibrationProfile())
                     : IvfMergeConfigResolver.useCodecDefault();
                 return new ES950DiskBBQVectorsFormat(
-                    QuantEncoding.fromBits((byte) bits),
+                    QuantEncoding.fromBits((byte) resolve(null).bits()),
                     clusterSize,
                     ES950DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                     elementType,
@@ -2939,11 +3332,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     ES950DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
                     flatIndexThreshold,
                     IvfFlushConfigSource.empty(),
-                    mergeConfigResolver
+                    mergeConfigResolver,
+                    onDiskMerge
                 );
             } else {
                 return new ES940DiskBBQVectorsFormat(
-                    ES940DiskBBQVectorsFormat.QuantEncoding.fromBits((byte) bits),
+                    ES940DiskBBQVectorsFormat.QuantEncoding.fromBits((byte) resolve(null).bits()),
                     clusterSize,
                     ES940DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                     elementType,
@@ -2952,7 +3346,9 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     numMergeWorkers,
                     doPrecondition,
                     ES940DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
-                    flatIndexThreshold
+                    flatIndexThreshold,
+                    ES940DiskBBQVectorsFormat.VERSION_CURRENT,
+                    onDiskMerge
                 );
             }
         }
@@ -2963,7 +3359,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return false;
             }
             BBQIVFIndexOptions that = (BBQIVFIndexOptions) update;
-            return this.doPrecondition == that.doPrecondition && this.autoCalibrate == that.autoCalibrate;
+            return this.doPrecondition == that.doPrecondition && Objects.equals(this.quantizationType, that.quantizationType);
         }
 
         @Override
@@ -2973,9 +3369,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 && flatIndexThreshold == that.flatIndexThreshold
                 && defaultVisitPercentage == that.defaultVisitPercentage
                 && onDiskRescore == that.onDiskRescore
-                && bits == that.bits
+                && Objects.equals(bits, that.bits)
                 && doPrecondition == that.doPrecondition
-                && autoCalibrate == that.autoCalibrate
+                && Objects.equals(autoCalibrate, that.autoCalibrate)
+                && Objects.equals(quantizationType, that.quantizationType)
                 && Objects.equals(rescoreVector, that.rescoreVector);
         }
 
@@ -2986,8 +3383,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 flatIndexThreshold,
                 defaultVisitPercentage,
                 onDiskRescore,
+                bits,
                 doPrecondition,
                 autoCalibrate,
+                quantizationType,
                 rescoreVector
             );
         }
@@ -2998,7 +3397,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         @Override
-        public void toXContentFragment(XContentBuilder builder, Params params) throws IOException {
+        void doXContentFragment(XContentBuilder builder, Params params) throws IOException {
             builder.field("type", type);
             builder.field("cluster_size", clusterSize);
             builder.field("flat_index_threshold", flatIndexThreshold);
@@ -3009,12 +3408,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
             if (rescoreVector != null) {
                 rescoreVector.toXContent(builder, params);
             }
-            builder.field("bits", bits);
+            if (bits != null) {
+                builder.field("bits", bits);
+            }
             if (doPrecondition) {
                 builder.field("precondition", doPrecondition);
             }
-            if (autoCalibrate) {
-                builder.field("auto_calibrate", true);
+            autoCalibrate.toXContent(builder, params);
+            if (quantizationType == QuantizationType.ASH) {
+                builder.field("quantization_type", quantizationType);
             }
         }
 
@@ -3039,11 +3441,89 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         public boolean autoCalibrate() {
-            return autoCalibrate;
+            return autoCalibrate.enabled();
         }
 
-        public int getBits() {
+        public IvfAutoCalibrationProfile autoCalibrationProfile() {
+            return autoCalibrate.profile();
+        }
+
+        /**
+         * Returns the configured bits, or {@code null} when ASH is left to derive them from the vector dimension. Use
+         * {@link #resolve} for the bits a field of a given dimension is quantized with.
+         */
+        @Nullable
+        public Integer getBits() {
             return bits;
+        }
+
+        /**
+         * Whether fields with these options are written with an ASH format rather than OSQ. Both the mapper and
+         * {@code DiskBBQPlugin} choose the format through this method, so that the bits a field is written with and
+         * the bits its queries expect stay in agreement.
+         */
+        public boolean usesAshFormat() {
+            return quantizationType == QuantizationType.ASH
+                && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()
+                && experimentalFeaturesEnabled
+                && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT);
+        }
+
+        /**
+         * The bits a field is quantized with and the rescore oversampling it gets by default, see {@link #resolve}.
+         *
+         * @param rescoreVector the rescore oversampling, or {@code null} for none
+         */
+        public record Quantization(int bits, @Nullable RescoreVector rescoreVector) {}
+
+        /**
+         * Resolves the bits a field with {@code dims} dimensions is quantized with, and its rescore oversampling.
+         * <ul>
+         *     <li>Configured bits are used as they are, with the configured oversampling, which the parser already
+         *     defaults for them.</li>
+         *     <li>Otherwise, which only happens for ASH, the bits are derived from the dimension when the field is
+         *     written with the ASH format. When it falls back to an OSQ format, see {@link #usesAshFormat}, or when
+         *     {@code dims} is {@code null} because no vectors have been indexed yet, they are the fixed ASH default.
+         *     The oversampling is the configured one, or the default for those bits.</li>
+         * </ul>
+         * The OSQ formats are built without the dimension, and resolve with {@code null}.
+         */
+        public Quantization resolve(@Nullable Integer dims) {
+            if (bits != null) {
+                return new Quantization(bits, rescoreVector);
+            }
+            int derivedBits = usesAshFormat() && dims != null
+                ? IvfSegmentConfig.AshConfig.defaultBitsPerDim(dims)
+                : IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM;
+            return new Quantization(derivedBits, rescoreVector != null ? rescoreVector : defaultRescoreVector(derivedBits));
+        }
+
+        /**
+         * The rescore oversampling a field gets when none is configured, which depends on how coarsely it is quantized.
+         * There is no oversampling above 2 bits.
+         */
+        @Nullable
+        private static RescoreVector defaultRescoreVector(int bits) {
+            return switch (bits) {
+                case 1 -> new RescoreVector(DEFAULT_OVERSAMPLE);
+                case 2 -> new RescoreVector(1.5f);
+                case 3, 4, 7, 8 -> null;
+                default -> throw new IllegalArgumentException("unsupported bits [" + bits + "]");
+            };
+        }
+
+        /**
+         * Returns how the ASH codec picks the configuration for each field: from the configured bits, or with bits
+         * derived from the vector dimension when none are configured. The projected dimensions always follow from the
+         * vector dimension.
+         */
+        public AshConfigResolver ashConfigResolver() {
+            assert usesAshFormat();
+            return AshConfigResolver.dimsDerived(bits);
+        }
+
+        public QuantizationType getQuantizationType() {
+            return quantizationType;
         }
 
         @Override
@@ -3066,6 +3546,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 + bits
                 + ", auto_calibrate="
                 + autoCalibrate
+                + ", on_disk_merge="
+                + onDiskMerge
                 + "}";
         }
     }
@@ -3159,53 +3641,46 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         @Override
         public ValueFetcher valueFetcher(SearchExecutionContext context, String format) {
-            // TODO add support to `binary` and `vector` formats to unify the formats
-            if (format != null) {
-                throw new IllegalArgumentException("Field [" + name() + "] of type [" + typeName() + "] doesn't support formats.");
+            VectorFormat vectorFormat = format == null ? VectorFormat.ARRAY : parseFormat(format);
+            if (dims == null) {
+                // No values indexed
+                return ValueFetcher.EMPTY;
             }
-            Set<String> sourcePaths = context.isSourceEnabled() ? context.sourcePath(name()) : Collections.emptySet();
-            return new SourceValueFetcher(name(), context) {
-                @Override
-                public List<Object> fetchValues(Source source, int doc, List<Object> ignoredValues) {
-                    ArrayList<Object> values = new ArrayList<>();
-                    for (var path : sourcePaths) {
-                        Object sourceValue = source.extractValue(path, null);
-                        if (sourceValue == null) {
-                            return List.of();
-                        }
-                        switch (sourceValue) {
-                            case List<?> v -> values.addAll(v);
-                            case String s -> values.add(s);
-                            default -> ignoredValues.add(sourceValue);
-                        }
-                    }
-                    values.trimToSize();
-                    return values;
-                }
 
-                @Override
-                protected Object parseSourceValue(Object value) {
-                    throw new IllegalStateException("parsing dense vector from source is not supported here");
-                }
-            };
+            // Always read from _source, even when it does not hold the vector (synthetic source, or
+            // index.mapping.exclude_source_vectors). Doc values cannot serve fields under a nested object, since
+            // NestedValueFetcher delegates with the root doc id rather than the nested document holding the vector. They would
+            // save nothing either: ShardGetService#maybeExcludeVectorFields keeps a vector requested through the fields API in
+            // the loaded _source, so it is patched back in regardless and doc values would only be read a second time.
+            return new DenseVectorSourceValueFetcher(name(), context, element.elementType(), dims, vectorFormat);
         }
 
         @Override
         public DocValueFormat docValueFormat(String format, ZoneId timeZone) {
-            return switch (format) {
-                case null -> DocValueFormat.DENSE_VECTOR;
-                case "array" -> DocValueFormat.DENSE_VECTOR;
-                case "binary" -> DocValueFormat.BINARY;
-                default -> throw new IllegalArgumentException(
-                    "Field ["
-                        + name()
-                        + "] of type ["
-                        + typeName()
-                        + "] doesn't support format ["
-                        + format
-                        + "]. Supported formats are [array, binary]."
-                );
+            if (format == null) {
+                return DocValueFormat.DENSE_VECTOR;
+            }
+            return switch (parseFormat(format)) {
+                case ARRAY -> DocValueFormat.DENSE_VECTOR;
+                case BINARY -> DocValueFormat.BINARY;
             };
+        }
+
+        private VectorFormat parseFormat(String format) {
+            return VectorFormat.fromString(format)
+                .orElseThrow(
+                    () -> new IllegalArgumentException(
+                        "Field ["
+                            + name()
+                            + "] of type ["
+                            + typeName()
+                            + "] doesn't support format ["
+                            + format
+                            + "]. Supported formats are "
+                            + Arrays.toString(VectorFormat.values())
+                            + "."
+                    )
+                );
         }
 
         @Override
@@ -3221,6 +3696,14 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public boolean isVectorEmbedding() {
             return true;
+        }
+
+        @Override
+        public FieldAndFormat embeddingsFieldAndFormat(@Nullable VectorType vectorType) {
+            if (vectorType != null && vectorType != VectorType.DENSE_VECTOR) {
+                throw unsupportedEmbeddings(vectorType);
+            }
+            return new FieldAndFormat(name(), null);
         }
 
         @Override
@@ -3245,14 +3728,47 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return VectorData.decodeQueryVector(queryVector.stringVector(), element.elementType(), dims);
         }
 
-        /** Builds an exact (brute-force) kNN query, that requires an index to exist. */
-        public Query createIndexedExactKnnQuery(VectorData queryVector, Float vectorSimilarity) {
+        /**
+         * Builds an exact (brute-force) kNN query, that requires an index to exist. Whether it scores against the
+         * quantized or the full-precision vectors follows whether rescoring is needed: rescoring means the approximate
+         * path produces full-precision scores, so this query uses full-precision vectors too; otherwise both stay
+         * quantized. That keeps callers such as {@code inner_hits} in the same score domain as the query phase.
+         *
+         * @param oversample the query-time {@code rescore_vector.oversample} override, or {@code null} to use whatever
+         *                   the field's index options specify
+         */
+        public Query createIndexedExactKnnQuery(VectorData queryVector, Float vectorSimilarity, @Nullable Float oversample) {
             if (indexed == false) {
                 throw new IllegalArgumentException(
                     "to perform knn search on field [" + name() + "], its mapping must have [index] set to [true]"
                 );
             }
-            return createExactKnnQuery(queryVector, vectorSimilarity, null, true);
+            return createExactKnnQuery(queryVector, vectorSimilarity, null, needsRescore(effectiveOversample(oversample)) == false);
+        }
+
+        /**
+         * Resolves the oversample the approximate path would apply: the query-time override when given, otherwise the
+         * value configured on the field's index options. Mirrors the resolution in {@link #createKnnFloatQuery}.
+         */
+        private Float effectiveOversample(@Nullable Float queryOversample) {
+            if (queryOversample != null) {
+                return queryOversample;
+            }
+            RescoreVector rescoreVector = mappingRescoreVector();
+            return rescoreVector != null ? rescoreVector.oversample : null;
+        }
+
+        /**
+         * The rescore oversampling the index options ask for, including any default that depends on the vector dimension.
+         */
+        @Nullable
+        private RescoreVector mappingRescoreVector() {
+            return switch (indexOptions) {
+                case BBQIVFIndexOptions bbqIndexOptions -> bbqIndexOptions.resolve(dims).rescoreVector();
+                case QuantizedIndexOptions quantizedIndexOptions -> quantizedIndexOptions.rescoreVector;
+                // index options that are not quantized have nothing to rescore
+                case null, default -> null;
+            };
         }
 
         /**
@@ -3354,10 +3870,20 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 parentFilter,
                 heuristic,
                 hnswEarlyTermination,
+                PostFilterKnnQuery.DEFAULT_POST_FILTERING_THRESHOLD,
                 null
             );
         }
 
+        /**
+         * Creates the approximate nearest neighbour query for this field. On a slice-enabled index the query only visits the
+         * slices the request reads: through the vector format when it partitions the vectors by slice, through {@code filter}
+         * otherwise. It fails when the request selects no slice.
+         *
+         * @param postFilterSelectivityThreshold the filter selectivity at or above which the filter is applied after the vector
+         *                                       search rather than during it, read per request because the setting is dynamic
+         * @param context the search execution context of the request, or {@code null} when the query is built outside a request
+         */
         public Query createKnnQuery(
             VectorData queryVector,
             int k,
@@ -3369,37 +3895,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             BitSetProducer parentFilter,
             FilterHeuristic heuristic,
             boolean hnswEarlyTermination,
-            @Nullable String sliceRouting
-        ) {
-            return createKnnQuery(
-                queryVector,
-                k,
-                numCands,
-                visitPercentage,
-                oversample,
-                filter,
-                similarityThreshold,
-                parentFilter,
-                heuristic,
-                hnswEarlyTermination,
-                sliceRouting != null,
-                sliceRouting
-            );
-        }
-
-        public Query createKnnQuery(
-            VectorData queryVector,
-            int k,
-            int numCands,
-            Float visitPercentage,
-            Float oversample,
-            Query filter,
-            Float similarityThreshold,
-            BitSetProducer parentFilter,
-            FilterHeuristic heuristic,
-            boolean hnswEarlyTermination,
-            boolean sliceEnabled,
-            @Nullable String sliceRouting
+            float postFilterSelectivityThreshold,
+            @Nullable SearchExecutionContext context
         ) {
             if (indexType.hasVectors() == false) {
                 throw new IllegalArgumentException(
@@ -3415,6 +3912,22 @@ public class DenseVectorFieldMapper extends FieldMapper {
             // No similarity_function override exists on this path, so isOverridden is always false — matching
             // today's unconditional "normalize when isNormalized() && !isUnitVector" behavior below.
             ResolvedVector resolved = element.resolveAndValidate(resolvedQueryVector, dims, similarity, false, isNormalized());
+            BytesRef[] sliceIds = null;
+            if (context != null && context.getIndexSettings().isSliceEnabled()) {
+                final SliceSelection slices = context.sliceSelection();
+                if (slices.isRestricted() == false) {
+                    throw new SearchSliceMissingException("knn search on field [" + name() + "]");
+                }
+                // Only the ES970 (and newer) DiskBBQ formats lay vectors out per slice. Older indices keep their
+                // ES950/ES940 format, so they restrict to the slice with a filter like every other index type.
+                if (indexOptions instanceof BBQIVFIndexOptions
+                    && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)
+                    && resolved instanceof ResolvedVector.Bits == false) {
+                    sliceIds = toSliceIds(slices);
+                } else {
+                    filter = filterBySlice(filter, context.sliceFilter());
+                }
+            }
             return switch (resolved) {
                 case ResolvedVector.Floats(float[] vector, boolean denormalize) -> createKnnFloatQuery(
                     vector,
@@ -3427,8 +3940,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     parentFilter,
                     knnSearchStrategy,
                     hnswEarlyTermination,
-                    sliceEnabled,
-                    sliceRouting
+                    sliceIds,
+                    postFilterSelectivityThreshold
                 );
                 case ResolvedVector.Bits(byte[] vector) -> createKnnBitQuery(
                     vector,
@@ -3438,19 +3951,28 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     similarityThreshold,
                     parentFilter,
                     knnSearchStrategy,
-                    hnswEarlyTermination
+                    hnswEarlyTermination,
+                    postFilterSelectivityThreshold
                 );
                 case ResolvedVector.Bytes(byte[] vector) -> createKnnByteQuery(
                     vector,
                     k,
                     numCands,
+                    visitPercentage,
+                    oversample,
                     filter,
                     similarityThreshold,
                     parentFilter,
                     knnSearchStrategy,
-                    hnswEarlyTermination
+                    hnswEarlyTermination,
+                    sliceIds,
+                    postFilterSelectivityThreshold
                 );
             };
+        }
+
+        private static boolean canPostFilter(Query filter, float postFilterSelectivityThreshold) {
+            return filter != null && postFilterSelectivityThreshold < 1.0f;
         }
 
         private boolean needsRescore(Float rescoreOversample) {
@@ -3476,8 +3998,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
             Float similarityThreshold,
             BitSetProducer parentFilter,
             KnnSearchStrategy searchStrategy,
-            boolean hnswEarlyTermination
+            boolean hnswEarlyTermination,
+            float postFilterSelectivityThreshold
         ) {
+            Query cachedFilter = filter == null ? null : new CachingEnableFilterQuery(filter);
             Query knnQuery;
             if (indexOptions != null && indexOptions.isFlat()) {
                 // Bit vectors have no VectorSimilarityFunction; the codec scorer always computes Hamming distance.
@@ -3488,14 +4012,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     ? new ESDiversifyingChildrenByteKnnVectorQuery(
                         name(),
                         queryVector,
-                        filter,
+                        cachedFilter,
                         k,
                         numCands,
                         parentFilter,
                         searchStrategy,
                         hnswEarlyTermination
                     )
-                    : new ESKnnByteVectorQuery(name(), queryVector, k, numCands, filter, searchStrategy, hnswEarlyTermination);
+                    : new ESKnnByteVectorQuery(name(), queryVector, k, numCands, cachedFilter, searchStrategy, hnswEarlyTermination);
+            }
+            if (canPostFilter(filter, postFilterSelectivityThreshold) && knnQuery instanceof PostFilterableKnnQuery pfknnQuery) {
+                knnQuery = new PostFilterKnnQuery(pfknnQuery, filter, k, name(), parentFilter, postFilterSelectivityThreshold);
             }
             if (similarityThreshold != null) {
                 knnQuery = new VectorSimilarityQuery(
@@ -3511,29 +4038,119 @@ public class DenseVectorFieldMapper extends FieldMapper {
             byte[] queryVector,
             int k,
             int numCands,
+            Float visitPercentage,
+            Float queryOversample,
             Query filter,
             Float similarityThreshold,
             BitSetProducer parentFilter,
             KnnSearchStrategy searchStrategy,
-            boolean hnswEarlyTermination
+            boolean hnswEarlyTermination,
+            @Nullable BytesRef[] sliceIds,
+            float postFilterSelectivityThreshold
         ) {
+            int adjustedKForRescoring = k;
+            int adjustedNumCandsForRescoring = numCands;
+            // By default utilize the quantized oversample if configured
+            // allow the user provided at query time overwrite
+            Float oversample = effectiveOversample(queryOversample);
+            boolean rescore = needsRescore(oversample);
+            if (rescore) {
+                adjustedKForRescoring = Math.min((int) Math.ceil(k * oversample), OVERSAMPLE_LIMIT);
+                adjustedNumCandsForRescoring = Math.max(adjustedKForRescoring, numCands);
+            }
+            // Pre-filter consumers eagerly materialize the filter into a bitset, so we
+            // force the cache wrapper. PostFilterKnnQuery gets the raw filter because it evaluates the
+            // filter against a small candidate set per query and would otherwise pay an unnecessary cache build.
+            Query cachedFilter = filter == null ? null : new CachingEnableFilterQuery(filter);
             Query knnQuery;
             if (indexOptions != null && indexOptions.isFlat()) {
                 Query exactKnnQuery = DenseVectorQuery.Bytes.codecScored(queryVector, name()).filteredBy(filter);
                 knnQuery = parentFilter != null ? new DiversifyingParentBlockQuery(parentFilter, exactKnnQuery) : exactKnnQuery;
+            } else if (indexOptions instanceof BBQIVFIndexOptions bbqIndexOptions) {
+                float defaultVisitRatio = (float) (bbqIndexOptions.defaultVisitPercentage / 100d);
+                float visitRatio = visitPercentage == null ? defaultVisitRatio : (float) (visitPercentage / 100d);
+                if (bbqIndexOptions.autoCalibrate()) {
+                    // Rescoring happens inside the IVF query itself (AbstractIVFKnnVectorQuery#rewrite ->
+                    // #getAutoRescoreQuery), or, when post-filtering, after the filter via #finalizeTopK.
+                    rescore = false;
+                }
+                BBQIVFIndexOptions.Quantization quantization = bbqIndexOptions.resolve(dims);
+                float mappingOversample = quantization.rescoreVector() != null
+                    ? quantization.rescoreVector().oversample
+                    : DEFAULT_OVERSAMPLE;
+                var ivfQueryConfigResolver = IvfQueryConfigResolver.from(
+                    bbqIndexOptions.autoCalibrate(),
+                    bbqIndexOptions.doPrecondition,
+                    quantization.bits(),
+                    mappingOversample,
+                    queryOversample
+                );
+                if (sliceIds != null) {
+                    knnQuery = parentFilter != null
+                        ? new DiversifyingChildrenIVFKnnByteSlicedVectorQuery(
+                            name(),
+                            queryVector,
+                            k,
+                            numCands,
+                            cachedFilter,
+                            parentFilter,
+                            visitRatio,
+                            ivfQueryConfigResolver,
+                            SliceIndexing.SLICE_KEY_FIELD_NAME,
+                            sliceIds
+                        )
+                        : new IVFKnnByteSlicedVectorQuery(
+                            name(),
+                            queryVector,
+                            k,
+                            numCands,
+                            cachedFilter,
+                            visitRatio,
+                            ivfQueryConfigResolver,
+                            SliceIndexing.SLICE_KEY_FIELD_NAME,
+                            sliceIds
+                        );
+                } else {
+                    knnQuery = parentFilter != null
+                        ? new DiversifyingChildrenIVFKnnByteVectorQuery(
+                            name(),
+                            queryVector,
+                            k,
+                            numCands,
+                            cachedFilter,
+                            parentFilter,
+                            visitRatio,
+                            ivfQueryConfigResolver
+                        )
+                        : new IVFKnnByteVectorQuery(name(), queryVector, k, numCands, cachedFilter, visitRatio, ivfQueryConfigResolver);
+                }
             } else {
                 knnQuery = parentFilter != null
                     ? new ESDiversifyingChildrenByteKnnVectorQuery(
                         name(),
                         queryVector,
-                        filter,
-                        k,
-                        numCands,
+                        cachedFilter,
+                        adjustedKForRescoring,
+                        adjustedNumCandsForRescoring,
                         parentFilter,
                         searchStrategy,
                         hnswEarlyTermination
                     )
-                    : new ESKnnByteVectorQuery(name(), queryVector, k, numCands, filter, searchStrategy, hnswEarlyTermination);
+                    : new ESKnnByteVectorQuery(
+                        name(),
+                        queryVector,
+                        adjustedKForRescoring,
+                        adjustedNumCandsForRescoring,
+                        cachedFilter,
+                        searchStrategy,
+                        hnswEarlyTermination
+                    );
+            }
+            if (canPostFilter(filter, postFilterSelectivityThreshold) && knnQuery instanceof PostFilterableKnnQuery pfknnQuery) {
+                knnQuery = new PostFilterKnnQuery(pfknnQuery, filter, k, name(), parentFilter, postFilterSelectivityThreshold);
+            }
+            if (rescore) {
+                knnQuery = RescoreKnnVectorQuery.fromInnerQuery(name(), queryVector, k, adjustedKForRescoring, knnQuery);
             }
             if (similarityThreshold != null) {
                 knnQuery = new VectorSimilarityQuery(
@@ -3556,24 +4173,21 @@ public class DenseVectorFieldMapper extends FieldMapper {
             BitSetProducer parentFilter,
             KnnSearchStrategy knnSearchStrategy,
             boolean hnswEarlyTermination,
-            boolean sliceEnabled,
-            @Nullable String sliceRouting
+            @Nullable BytesRef[] sliceIds,
+            float postFilterSelectivityThreshold
         ) {
-            int adjustedK = k;
+            int adjustedKForRescoring = k;
+            int adjustedNumCandsForRescoring = numCands;
             // By default utilize the quantized oversample is configured
             // allow the user provided at query time overwrite
-            Float oversample = queryOversample;
-            if (oversample == null
-                && indexOptions instanceof QuantizedIndexOptions quantizedIndexOptions
-                && quantizedIndexOptions.rescoreVector != null) {
-                oversample = quantizedIndexOptions.rescoreVector.oversample;
-            }
+            Float oversample = effectiveOversample(queryOversample);
             boolean rescore = needsRescore(oversample);
             if (rescore) {
                 // Will get k * oversample for rescoring, and get the top k
-                adjustedK = Math.min((int) Math.ceil(k * oversample), OVERSAMPLE_LIMIT);
-                numCands = Math.max(adjustedK, numCands);
+                adjustedKForRescoring = Math.min((int) Math.ceil(k * oversample), OVERSAMPLE_LIMIT);
+                adjustedNumCandsForRescoring = Math.max(adjustedKForRescoring, numCands);
             }
+            Query cachedFilter = filter == null ? null : new CachingEnableFilterQuery(filter);
             Query knnQuery;
             if (indexOptions != null && indexOptions.isFlat()) {
                 Query exactKnnQuery = DenseVectorQuery.Floats.codecScored(queryVector, name()).filteredBy(filter);
@@ -3581,21 +4195,22 @@ public class DenseVectorFieldMapper extends FieldMapper {
             } else if (indexOptions instanceof BBQIVFIndexOptions bbqIndexOptions) {
                 float defaultVisitRatio = (float) (bbqIndexOptions.defaultVisitPercentage / 100d);
                 float visitRatio = visitPercentage == null ? defaultVisitRatio : (float) (visitPercentage / 100d);
-                if (bbqIndexOptions.autoCalibrate) {
-                    // perform rescore internally within AbstractIVFKnnVectorQuery#getAutoRescoreQuery
+                if (bbqIndexOptions.autoCalibrate()) {
+                    // Rescoring happens inside the IVF query itself (AbstractIVFKnnVectorQuery#rewrite ->
+                    // #getAutoRescoreQuery), or, when post-filtering, after the filter via #finalizeTopK.
                     rescore = false;
                 }
-                float mappingOversample = bbqIndexOptions.rescoreVector != null
-                    ? bbqIndexOptions.rescoreVector.oversample
+                BBQIVFIndexOptions.Quantization quantization = bbqIndexOptions.resolve(dims);
+                float mappingOversample = quantization.rescoreVector() != null
+                    ? quantization.rescoreVector().oversample
                     : DEFAULT_OVERSAMPLE;
                 var ivfQueryConfigResolver = IvfQueryConfigResolver.from(
-                    bbqIndexOptions.autoCalibrate,
+                    bbqIndexOptions.autoCalibrate(),
                     bbqIndexOptions.doPrecondition,
-                    bbqIndexOptions.bits,
+                    quantization.bits(),
                     mappingOversample,
                     queryOversample
                 );
-                final BytesRef[] sliceIds = extractSliceRouting(sliceRouting, sliceEnabled);
                 if (sliceIds != null) {
                     knnQuery = parentFilter != null
                         ? new DiversifyingChildrenIVFKnnFloatSlicedVectorQuery(
@@ -3603,11 +4218,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
                             queryVector,
                             k,
                             numCands,
-                            filter,
+                            cachedFilter,
                             parentFilter,
                             visitRatio,
                             ivfQueryConfigResolver,
-                            RoutingFieldMapper.NAME,
+                            SliceIndexing.SLICE_KEY_FIELD_NAME,
                             sliceIds
                         )
                         : new IVFKnnFloatSlicedVectorQuery(
@@ -3615,10 +4230,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
                             queryVector,
                             k,
                             numCands,
-                            filter,
+                            cachedFilter,
                             visitRatio,
                             ivfQueryConfigResolver,
-                            RoutingFieldMapper.NAME,
+                            SliceIndexing.SLICE_KEY_FIELD_NAME,
                             sliceIds
                         );
                 } else {
@@ -3628,28 +4243,40 @@ public class DenseVectorFieldMapper extends FieldMapper {
                             queryVector,
                             k,
                             numCands,
-                            filter,
+                            cachedFilter,
                             parentFilter,
                             visitRatio,
                             ivfQueryConfigResolver
                         )
-                        : new IVFKnnFloatVectorQuery(name(), queryVector, k, numCands, filter, visitRatio, ivfQueryConfigResolver);
+                        : new IVFKnnFloatVectorQuery(name(), queryVector, k, numCands, cachedFilter, visitRatio, ivfQueryConfigResolver);
                 }
             } else {
                 knnQuery = parentFilter != null
                     ? new ESDiversifyingChildrenFloatKnnVectorQuery(
                         name(),
                         queryVector,
-                        filter,
-                        adjustedK,
-                        numCands,
+                        cachedFilter,
+                        adjustedKForRescoring,
+                        adjustedNumCandsForRescoring,
                         parentFilter,
-                        knnSearchStrategy
+                        knnSearchStrategy,
+                        hnswEarlyTermination
                     )
-                    : new ESKnnFloatVectorQuery(name(), queryVector, adjustedK, numCands, filter, knnSearchStrategy, hnswEarlyTermination);
+                    : new ESKnnFloatVectorQuery(
+                        name(),
+                        queryVector,
+                        adjustedKForRescoring,
+                        adjustedNumCandsForRescoring,
+                        cachedFilter,
+                        knnSearchStrategy,
+                        hnswEarlyTermination
+                    );
+            }
+            if (canPostFilter(filter, postFilterSelectivityThreshold) && knnQuery instanceof PostFilterableKnnQuery pfknnQuery) {
+                knnQuery = new PostFilterKnnQuery(pfknnQuery, filter, k, name(), parentFilter, postFilterSelectivityThreshold);
             }
             if (rescore) {
-                knnQuery = RescoreKnnVectorQuery.fromInnerQuery(name(), queryVector, k, adjustedK, knnQuery);
+                knnQuery = RescoreKnnVectorQuery.fromInnerQuery(name(), queryVector, k, adjustedKForRescoring, knnQuery);
             }
             if (similarityThreshold != null) {
                 knnQuery = new VectorSimilarityQuery(
@@ -3661,38 +4288,21 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return knnQuery;
         }
 
-        @Nullable
-        private static BytesRef[] extractSliceRouting(@Nullable String sliceRouting, boolean sliceEnabled) {
-            if (sliceRouting == null) {
-                return sliceEnabled ? new BytesRef[0] : null;
-            }
-            String[] sliceValues = Strings.splitStringByCommaToArray(sliceRouting.trim());
-            if (sliceValues.length == 0) {
-                throw new IllegalArgumentException("[" + SliceIndexing.PARAM_NAME + "] cannot be blank for KNN queries");
-            }
-            final LinkedHashSet<String> uniqueSliceValues = new LinkedHashSet<>();
-            for (String sliceValue : sliceValues) {
-                uniqueSliceValues.add(validateSliceValue(sliceValue));
-            }
-            final BytesRef[] sliceIds = new BytesRef[uniqueSliceValues.size()];
-            int i = 0;
-            for (String sliceValue : uniqueSliceValues) {
-                sliceIds[i++] = new BytesRef(sliceValue);
-            }
-            return sliceIds;
+        /**
+         * The slices a slice-partitioned vector format searches.
+         */
+        private static BytesRef[] toSliceIds(SliceSelection slices) {
+            return slices.names().stream().map(BytesRef::new).toArray(BytesRef[]::new);
         }
 
-        private static String validateSliceValue(String sliceValue) {
-            final String value = sliceValue.trim();
-            if (value.isEmpty()) {
-                throw new IllegalArgumentException("[" + SliceIndexing.PARAM_NAME + "] cannot be blank for KNN queries");
+        /**
+         * Adds the slice filter to the filter of a query whose vector format does not partition the vectors by slice.
+         */
+        private static Query filterBySlice(@Nullable Query filter, Query sliceFilter) {
+            if (filter == null) {
+                return sliceFilter;
             }
-            if (SliceIndexing.SLICE_ALL.equals(value)) {
-                throw new IllegalArgumentException(
-                    "[" + SliceIndexing.PARAM_NAME + "] value [" + SliceIndexing.SLICE_ALL + "] is not supported for KNN"
-                );
-            }
-            return value;
+            return new BooleanQuery.Builder().add(filter, BooleanClause.Occur.FILTER).add(sliceFilter, BooleanClause.Occur.FILTER).build();
         }
 
         public VectorSimilarity getSimilarity() {
@@ -3755,92 +4365,43 @@ public class DenseVectorFieldMapper extends FieldMapper {
             if (hasDocValues() && (blContext.fieldExtractPreference() != FieldExtractPreference.STORED || isSyntheticSource)) {
                 return new DenseVectorFromBinaryBlockLoader(name(), dims, indexVersionCreated, element.elementType());
             }
-            BlockSourceReader.LeafIteratorLookup lookup = BlockSourceReader.lookupMatchingAll();
             return new BlockSourceReader.DenseVectorBlockLoader(
-                sourceValueFetcher(blContext.sourcePaths(name()), blContext.indexSettings()),
-                lookup,
-                dims
+                new DenseVectorSourceValueFetcher(
+                    name(),
+                    blContext.sourcePaths(name()),
+                    blContext.indexSettings().getIgnoredSourceFormat(),
+                    element.elementType(),
+                    dims,
+                    VectorFormat.ARRAY
+                ),
+                BlockSourceReader.lookupMatchingAll(),
+                element.elementType().vectorLength(dims)
             );
         }
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            if (dims == null) {
-                // No data has been indexed yet
-                return true;
-            }
-
-            if (indexed) {
-                return switch (config.function()) {
-                    case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
-                    default -> false;
-                };
-            }
-            return false;
+            boolean similarity = switch (config.function()) {
+                case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> fitsElementType((VectorSimilarityFunctionConfig) config);
+                default -> false;
+            };
+            // With no data indexed yet, blockLoader returns all nulls. That is right for a similarity,
+            // but not for other functions such as IS_NOT_NULL, which must be false.
+            return similarity && (dims == null || indexed);
         }
 
-        private SourceValueFetcher sourceValueFetcher(Set<String> sourcePaths, IndexSettings indexSettings) {
-            return new SourceValueFetcher(sourcePaths, null, indexSettings.getIgnoredSourceFormat()) {
-                @Override
-                public List<Object> fetchValues(Source source, int doc, List<Object> ignoredValues) {
-                    ArrayList<Object> values = new ArrayList<>();
-                    for (var path : sourcePaths) {
-                        Object sourceValue = source.extractValue(path, null);
-                        if (sourceValue == null) {
-                            return List.of();
-                        }
-                        try {
-                            switch (sourceValue) {
-                                case List<?> v -> {
-                                    for (Object o : v) {
-                                        values.add(NumberFieldMapper.NumberType.FLOAT.parse(o, false));
-                                    }
-                                }
-                                case String s -> {
-                                    if ((element.elementType() == ElementType.BYTE || element.elementType() == ElementType.BIT)
-                                        && s.length() == dims * 2
-                                        && ByteElement.isMaybeHexString(s)) {
-                                        byte[] bytes;
-                                        try {
-                                            bytes = HexFormat.of().parseHex(s);
-                                        } catch (IllegalArgumentException e) {
-                                            bytes = Base64.getDecoder().decode(s);
-                                        }
-                                        for (byte b : bytes) {
-                                            values.add((float) b);
-                                        }
-                                    } else {
-                                        byte[] floatBytes = Base64.getDecoder().decode(s);
-                                        float[] floats = new float[dims];
-                                        ByteBuffer.wrap(floatBytes).asFloatBuffer().get(floats);
-                                        for (float f : floats) {
-                                            values.add(f);
-                                        }
-                                    }
-                                }
-                                default -> ignoredValues.add(sourceValue);
-                            }
-                        } catch (Exception e) {
-                            // if parsing fails here then it would have failed at index time
-                            // as well, meaning that we must be ignoring malformed values.
-                            ignoredValues.add(sourceValue);
-                        }
-                    }
-                    values.trimToSize();
-                    return values;
-                }
-
-                @Override
-                protected Object parseSourceValue(Object value) {
-                    throw new IllegalStateException("parsing dense vector from source is not supported here");
-                }
+        /** The float fields compare any query vector, the byte fields only one of bytes. */
+        private boolean fitsElementType(VectorSimilarityFunctionConfig config) {
+            return switch (element.elementType()) {
+                case FLOAT, BFLOAT16 -> true;
+                case BYTE, BIT -> config.hasVectorAsBytes();
             };
         }
+
     }
 
     private final DenseVectorIndexOptions indexOptions;
     private final IndexVersion indexCreatedVersion;
-    private final IndexMode indexMode;
     private final boolean excludeSourceVectorsSetting;
     private final boolean excludeSourceVectors;
     private final boolean experimentalFeaturesEnabled;
@@ -3853,7 +4414,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
         BuilderParams params,
         DenseVectorIndexOptions indexOptions,
         IndexVersion indexCreatedVersion,
-        IndexMode indexMode,
         boolean excludeSourceVectorsSetting,
         boolean excludeSourceVectors,
         boolean experimentalFeaturesEnabled,
@@ -3863,7 +4423,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
         super(simpleName, mappedFieldType, params);
         this.indexOptions = indexOptions;
         this.indexCreatedVersion = indexCreatedVersion;
-        this.indexMode = indexMode;
         this.excludeSourceVectorsSetting = excludeSourceVectorsSetting;
         this.excludeSourceVectors = excludeSourceVectors;
         this.experimentalFeaturesEnabled = experimentalFeaturesEnabled;
@@ -3882,7 +4441,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void parse(DocumentParserContext context) throws IOException {
+    public ParseResult parse(DocumentParserContext context) throws IOException {
         if (context.doc().getByKey(fieldType().name()) != null) {
             throw new IllegalArgumentException(
                 "Field ["
@@ -3893,20 +4452,32 @@ public class DenseVectorFieldMapper extends FieldMapper {
             );
         }
         if (Token.VALUE_NULL == context.parser().currentToken()) {
-            return;
+            return ParseResult.INDEXED;
         }
         if (fieldType().dims == null) {
+            // The byte length of an encoded vector doesn't determine its dimensions, e.g. float vectors accept both float32 and
+            // bfloat16 encodings, so only arrays of numbers can be used to infer them.
+            if (Token.VALUE_STRING == context.parser().currentToken()
+                && indexCreatedVersion.onOrAfter(IndexVersions.DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS)) {
+                throw new IllegalArgumentException(
+                    "Field ["
+                        + fullPath()
+                        + "] of type ["
+                        + typeName()
+                        + "] has no [dims] and cannot infer them from an encoded vector; set [dims] in the mapping or index the first "
+                        + "vector as an array of numbers"
+                );
+            }
             int dims = fieldType().element.parseDimensionCount(context);
-            DenseVectorFieldMapper.Builder builder = (Builder) getMergeBuilder();
-            builder.dimensions(dims);
-            context.addDynamicMapper(builder, fullPath());
-            return;
+            context.updateMapping(fullPath(), builder -> ((Builder) builder).dimensionsFromDocument(dims));
+            return ParseResult.INDEXED;
         }
         if (fieldType().indexed) {
             parseKnnVectorAndIndex(context);
         } else {
             parseBinaryDocValuesVectorAndIndex(context);
         }
+        return ParseResult.INDEXED;
     }
 
     private void parseKnnVectorAndIndex(DocumentParserContext context) throws IOException {
@@ -3977,6 +4548,250 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
     }
 
+    /**
+     * The columnar batch path supports indexed {@code float} and {@code bfloat16} vectors whose dimensions are known from the
+     * mapping. Both element types index a {@link KnnFloatVectorField}: {@code bfloat16} differs only in how the codec stores the
+     * values. Every other configuration keeps the row path: byte and bit vectors, unindexed vectors (stored as binary doc values),
+     * and mappings still waiting for their dimensions.
+     */
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        final DenseVectorFieldType ft = fieldType();
+        final ElementType elementType = ft.element.elementType();
+        return ft.indexed && ft.dims != null && (elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16);
+    }
+
+    /**
+     * The full paths of the {@code dense_vector} fields of {@code mapping} whose element values the row path parses as floats,
+     * that is every {@code float} and {@code bfloat16} vector, except those whose source text the row path may keep. {@code mapping}
+     * is the root of a mapping as {@link org.elasticsearch.cluster.metadata.MappingMetadata#sourceAsMap} returns it, and
+     * {@code indexKeepMode} the index's {@link Mapper#SYNTHETIC_SOURCE_KEEP_INDEX_SETTING}.
+     *
+     * <p>The coordinating node encodes a batch without the parsed mappings, so it reads these from the raw mapping to parse the
+     * elements of these vectors straight to float, as the row path does, instead of to double. An omitted {@code element_type}
+     * defaults to {@code float}, or to {@code bfloat16} in {@code vectordb} index mode, which are both included.
+     *
+     * <p>With synthetic source, the row path copies the text of a vector to {@code _ignored_source} when an object around it has
+     * {@code synthetic_source_keep: all}, and when it is in an array of objects that keep arrays, by their own
+     * {@code synthetic_source_keep: arrays} or the index's. {@code synthetic_source_keep} on the vector itself is ignored, as these
+     * paths are only read with {@link IndexSettings#INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING} on or in a strict columnar mode,
+     * which rejects it; see {@link #sourceKeepMode()}. A batch with such a vector falls back to the row path, but from the
+     * source rebuilt from the batch, where an element parsed to float would be written out widened to double, such as
+     * {@code 0.012299999594688416} for {@code 0.0123}. So these vectors are left out, and their elements are parsed as doubles,
+     * which keep their text. An object that keeps arrays leaves out its vectors whether or not a document holds it in an array.
+     * Vectors in an object with {@code enabled: false}, or under a disabled root, are left out too: the row path keeps such an
+     * object's source verbatim, with any source mode.
+     */
+    public static Set<String> floatElementPaths(Map<String, ?> mapping, Mapper.SourceKeepMode indexKeepMode) {
+        final Set<String> paths = new HashSet<>();
+        collectFloatElementPaths(mapping, "", indexKeepMode.toString(), paths);
+        return paths;
+    }
+
+    /**
+     * Whether the {@code _source} of an index with {@code indexSettings} may keep the client's text of its vectors, which the batch
+     * path rewrites from the encoded values. The strict columnar index modes never do: their {@code _source} renders vectors from
+     * the indexed floats. Other modes do when {@link IndexSettings#INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING} is off, unless their
+     * source is synthetic, which this does not resolve and so counts as keeping the text.
+     *
+     * <p>The coordinating node parses the elements of the vectors of such an index as doubles, not straight to float through
+     * {@link #floatElementPaths}, so that the {@code _source} the batch path rebuilds keeps the spelling it has always had: a
+     * float widened to double would be written out with up to 17 significant digits, such as {@code 0.012299999594688416} for
+     * {@code 0.0123}.
+     */
+    public static boolean sourceMayKeepVectorText(Settings indexSettings) {
+        return IndexSettings.MODE.get(indexSettings).isStrictColumnar() == false
+            && IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.get(indexSettings) == false;
+    }
+
+    private static void collectFloatElementPaths(Map<?, ?> objectMapping, String prefix, String indexKeepMode, Set<String> paths) {
+        // An object with enabled: false, or a disabled root, keeps its source verbatim and parses none of its properties, so its
+        // vectors are never indexed and their text is kept in _source, or in _ignored_source with synthetic source.
+        if ("false".equals(String.valueOf(objectMapping.get("enabled")))) {
+            return;
+        }
+        if (objectMapping.get("properties") instanceof Map<?, ?> properties) {
+            for (Map.Entry<?, ?> entry : properties.entrySet()) {
+                if (entry.getValue() instanceof Map<?, ?> fieldMapping) {
+                    final String path = prefix + entry.getKey();
+                    if (CONTENT_TYPE.equals(fieldMapping.get("type"))) {
+                        final Object elementType = fieldMapping.get("element_type");
+                        // synthetic_source_keep on the vector itself is ignored, so it never keeps the vector's text
+                        if (elementType == null
+                            || ElementType.FLOAT.toString().equals(elementType)
+                            || ElementType.BFLOAT16.toString().equals(elementType)) {
+                            paths.add(path);
+                        }
+                    } else {
+                        final Object keepMode = fieldMapping.get(Mapper.SYNTHETIC_SOURCE_KEEP_PARAM);
+                        final Object objectKeepMode = keepMode != null ? keepMode : indexKeepMode;
+                        if (Mapper.SourceKeepMode.NONE.toString().equals(objectKeepMode)) {
+                            collectFloatElementPaths(fieldMapping, path + ".", indexKeepMode, paths);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Columnar counterpart of {@link #parse} for the configurations {@link #doSupportsColumnarParse} accepts. Each document's
+     * vector is read from the batch's ESCF source column, as an array of numbers or a base64-encoded string, and validated as the
+     * row path validates it. A document the batch path cannot handle the same way, such as a vector of the wrong length or an
+     * invalid value, throws, which makes the whole batch fall back to the row path; the row path then reports the same
+     * per-document error it always has.
+     *
+     * <p>For a normalized {@code cosine} field, a vector that is not unit length is indexed normalized and its original length is
+     * kept in the {@code ._magnitude} doc values field, as the row path does; that field is a sparse column holding a value for the
+     * normalized documents only.
+     */
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        final DenseVectorFieldType ft = fieldType();
+        final int dims = ft.dims;
+        final Element element = ft.element;
+        final boolean normalize = ft.isNormalized();
+        final int docCount = source.docCount();
+        final float[][] vectors = new float[docCount][];
+        // One little-endian slot per document for the raw bits of the magnitude of normalized cosine vectors; allocated on the
+        // first document that needs it, since unit vectors and every other similarity store none.
+        byte[] magnitudes = null;
+        FixedBitSet hasMagnitude = null;
+        final EscfColumnCursor cursor = source.cursor();
+        while (cursor.nextPresent()) {
+            final int doc = cursor.row();
+            final byte type = cursor.typeByte();
+            final float[] vector;
+            final float squaredMagnitude;
+            switch (type) {
+                case SourceValueType.NULL -> {
+                    // no vector, as on the row path
+                    continue;
+                }
+                case SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY -> {
+                    vector = vectorElements(cursor, type, dims);
+                    // Accumulated in float, element by element, exactly as FloatElement#parseVectorArray does on the row path, so
+                    // that the unit-length check of dot_product accepts and rejects the same vectors on both paths.
+                    // TODO: only dot_product and cosine need the magnitude (l2_norm and max_inner_product use it only to guard
+                    // against overflow), and it could be computed with the SIMD ESVectorUtil#dotProduct, as the query path does.
+                    float sum = 0;
+                    for (float value : vector) {
+                        sum += value * value;
+                    }
+                    squaredMagnitude = sum;
+                }
+                case SourceValueType.STRING -> {
+                    // A base64-encoded vector, decoded and measured exactly as FloatElement#parseBase64EncodedVector does on the
+                    // row path. A string that does not decode to a vector of the mapped dimensions falls back to the row path,
+                    // which reports the error.
+                    try {
+                        vector = DecodedVector.decode(cursor.stringValue().bytes(), element.elementType(), dims, false).toFloatArray();
+                    } catch (IllegalArgumentException e) {
+                        throw new UnsupportedOperationException("mapColumnBatch: [" + fullPath() + "] " + e.getMessage(), e);
+                    }
+                    squaredMagnitude = (float) element.computeSquaredMagnitude(VectorData.fromFloats(vector));
+                }
+                default -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: [" + fullPath() + "] value of source type [" + type + "] is not supported by the batch path"
+                );
+            }
+            element.checkVectorBounds(vector);
+            element.checkVectorMagnitude(ft.similarity, FloatElement.errorElementsAppender(vector), squaredMagnitude);
+            // Same arithmetic as FloatElement#parseKnnVectorAndIndex, so both paths index identical vectors.
+            if (normalize && element.isUnitVector(squaredMagnitude) == false) {
+                final float length = (float) Math.sqrt(squaredMagnitude);
+                for (int i = 0; i < dims; i++) {
+                    vector[i] /= length;
+                }
+                if (magnitudes == null) {
+                    magnitudes = new byte[docCount * Long.BYTES];
+                    hasMagnitude = new FixedBitSet(docCount);
+                }
+                // FloatDocValuesField stores the float's raw bits as a numeric doc value.
+                ByteUtils.writeLongLE(Float.floatToRawIntBits(length), magnitudes, doc * Long.BYTES);
+                hasMagnitude.set(doc);
+            }
+            vectors[doc] = vector;
+        }
+        final FieldType vectorFieldType = new FieldType();
+        vectorFieldType.setVectorAttributes(
+            dims,
+            VectorEncoding.FLOAT32,
+            ft.similarity.vectorSimilarityFunction(indexCreatedVersion, element.elementType())
+        );
+        vectorFieldType.freeze();
+        ctx.addColumn(DenseVectorColumn.floats(ft.name(), vectorFieldType, vectors));
+        if (magnitudes != null) {
+            ctx.addColumn(
+                LuceneLongColumn.sparseLongColumn(
+                    magnitudes,
+                    hasMagnitude,
+                    docCount,
+                    ft.name() + COSINE_MAGNITUDE_FIELD_SUFFIX,
+                    NumericDocValuesField.TYPE,
+                    LongColumn.NumericKind.LONG
+                )
+            );
+        }
+    }
+
+    /**
+     * The elements of the array vector of the document {@code cursor} is on, which must have {@code dims} of them, as floats. An array
+     * of {@code dims} numbers only, the common case, is read in bulk; any other array is read element by element, which allocates no
+     * more than {@code dims} floats, stops at the first element past them, and throws on a non-number element.
+     */
+    private float[] vectorElements(EscfColumnCursor cursor, byte type, int dims) {
+        final float[] numbers = type == SourceValueType.FIXED_ARRAY ? cursor.numericArrayAsFloats(dims) : null;
+        if (numbers != null) {
+            return numbers;
+        }
+        final float[] vector = new float[dims];
+        final ArrayReader array = cursor.arrayValue();
+        int index = 0;
+        while (array.next()) {
+            if (index >= dims) {
+                throw new UnsupportedOperationException(
+                    "mapColumnBatch: [" + fullPath() + "] has more dimensions than defined in the mapping [" + dims + "]"
+                );
+            }
+            vector[index++] = vectorElementValue(array);
+        }
+        if (index != dims) {
+            throw new UnsupportedOperationException(
+                "mapColumnBatch: [" + fullPath() + "] has [" + index + "] dimensions, the mapping defines [" + dims + "]"
+            );
+        }
+        return vector;
+    }
+
+    /**
+     * The value of the vector element {@code array} is positioned on, converted to a float the way the row path's
+     * {@code XContentParser#floatValue} converts a JSON number. Anything but a number is left for the row path to reject.
+     *
+     * <p>The coordinating node parses the elements of a vector its mapping already knows straight to float, as the row path does,
+     * and keeps them as {@code FLOAT} elements, or, while some node in the cluster cannot read 4-byte float elements, as
+     * {@code DOUBLE} elements that hold such a float exactly, so narrowing them is exact. A vector the coordinating node did not
+     * know as one, such as one mapped dynamically by this very bulk, has its elements parsed as doubles: narrowing those rounds
+     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's. An element stored with
+     * the way it was written ({@code DOUBLE_TEXT}) is rounded from that text there instead, as the row path rounds it (see
+     * {@link FloatNarrowing}).
+     */
+    private float vectorElementValue(ArrayReader array) {
+        return switch (array.type()) {
+            case SourceValueType.DOUBLE -> (float) array.doubleValue();
+            case SourceValueType.DOUBLE_TEXT -> {
+                final double d = array.doubleValue();
+                yield FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(array.textValue().string()) : (float) d;
+            }
+            case SourceValueType.FLOAT -> array.floatValue();
+            case SourceValueType.LONG -> (float) array.longValue();
+            case SourceValueType.INT -> (float) array.intValue();
+            default -> throw new UnsupportedOperationException(
+                "mapColumnBatch: [" + fullPath() + "] has a non-numeric vector element of source type [" + array.type() + "]"
+            );
+        };
+    }
+
     @Override
     protected void parseCreateField(DocumentParserContext context) {
         throw new AssertionError("parse is implemented directly");
@@ -3987,23 +4802,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
         return CONTENT_TYPE;
     }
 
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(
-            leafName(),
-            indexCreatedVersion,
-            indexMode,
-            excludeSourceVectorsSetting,
-            experimentalFeaturesEnabled,
-            extraVectorsFormatProviders,
-            indexDisabledByDefault
-        ).init(this);
-    }
-
     private static DenseVectorIndexOptions parseIndexOptions(
         String fieldName,
         Object propNode,
-        IndexVersion indexVersion,
+        MappingParserContext context,
         boolean experimentalFeaturesEnabled
     ) {
         @SuppressWarnings("unchecked")
@@ -4018,7 +4820,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             throw new MapperParsingException("Unknown vector index options type [" + type + "] for field [" + fieldName + "]");
         }
         VectorIndexType parsedType = vectorIndexType.get();
-        return parsedType.parseIndexOptions(fieldName, indexOptionsMap, indexVersion, experimentalFeaturesEnabled);
+        return parsedType.parseIndexOptions(fieldName, indexOptionsMap, context, experimentalFeaturesEnabled);
+    }
+
+    private static boolean parseOnDiskMerge(Map<String, ?> indexOptionsMap) {
+        return XContentMapValues.nodeBooleanValue(indexOptionsMap.remove("on_disk_merge"), false);
     }
 
     private static Float parseConfidenceInterval(String fieldName, Map<String, ?> indexOptionsMap, IndexVersion indexVersion) {
@@ -4059,21 +4865,28 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 mergingExecutorService = threadPool.executor(ThreadPool.Names.MERGE);
             }
         }
+        ExecutorService quantizerExecutorService = null;
+        if (threadPool != null) {
+            // use the MERGE pool as a CPU-bound writing-time threadpool
+            // that scales with the number of cores
+            // FLUSH only has 5 threads, and is targetted at IO operations
+            quantizerExecutorService = threadPool.executor(ThreadPool.Names.MERGE);
+        }
+
         final KnnVectorsFormat format;
         ElementType elementType = fieldType().element.elementType();
-        final String sliceField = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && indexSettings.isSliceEnabled()
-            ? RoutingFieldMapper.NAME
-            : null;
+        final String sliceField = indexSettings.isSliceEnabled() ? SliceIndexing.SLICE_KEY_FIELD_NAME : null;
         if (indexOptions == null) {
             format = switch (elementType) {
                 case BYTE, FLOAT -> defaultFormat;
                 case BIT, BFLOAT16 -> new ES93HnswVectorsFormat(
                     DEFAULT_MAX_CONN,
-                    DEFAULT_MAX_CONN,
+                    Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
                     elementType,
                     maxMergingWorkers,
                     mergingExecutorService,
-                    -1
+                    -1,
+                    false
                 );
             };
         } else {
@@ -4086,7 +4899,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     fieldType().similarity(),
                     elementType,
                     mergingExecutorService,
-                    maxMergingWorkers
+                    maxMergingWorkers,
+                    quantizerExecutorService
                 );
                 if (extraKnnFormat != null) {
                     break;
@@ -4094,7 +4908,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
             }
             format = extraKnnFormat != null
                 ? extraKnnFormat
-                : indexOptions.getVectorsFormat(elementType, mergingExecutorService, maxMergingWorkers, sliceField);
+                : indexOptions.getVectorsFormat(
+                    elementType,
+                    mergingExecutorService,
+                    maxMergingWorkers,
+                    quantizerExecutorService,
+                    sliceField
+                );
         }
         // It's legal to reuse the same format name as this is the same on-disk format.
         return new KnnVectorsFormat(format.getName()) {
@@ -4120,16 +4940,36 @@ public class DenseVectorFieldMapper extends FieldMapper {
         };
     }
 
+    /**
+     * Returns {@code NONE}, whatever the mapping sets, for a synthetic source index with
+     * {@link IndexSettings#INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING}: the vector is rebuilt from the index, so storing its text in
+     * {@code _ignored_source} would only duplicate it.
+     */
+    @Override
+    public Optional<SourceKeepMode> sourceKeepMode() {
+        if (excludeSourceVectorsSetting && fieldType().isSyntheticSource) {
+            return Optional.of(SourceKeepMode.NONE);
+        }
+        return super.sourceKeepMode();
+    }
+
     @Override
     public SourceLoader.SyntheticVectorsLoader syntheticVectorsLoader() {
-        if (excludeSourceVectors) {
+        if (excludeSourceVectors == false) {
+            return null;
+        }
+        // Recreate the loader for each leaf so that different segments can be searched concurrently. It has to match where
+        // the vector lives: the vector index when the field is indexed, binary doc values otherwise.
+        if (fieldType().indexed) {
             return new SyntheticVectorsPatchFieldLoader<>(
-                // Recreate the object for each leaf so that different segments can be searched concurrently.
                 () -> new IndexedSyntheticFieldLoader(indexCreatedVersion, fieldType().similarity),
                 IndexedSyntheticFieldLoader::copyVectorAsList
             );
         }
-        return null;
+        return new SyntheticVectorsPatchFieldLoader<>(
+            () -> new DocValuesSyntheticFieldLoader(indexCreatedVersion),
+            DocValuesSyntheticFieldLoader::copyVectorAsList
+        );
     }
 
     @Override
@@ -4141,9 +4981,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
         );
     }
 
+    /**
+     * Keeps the current leaf's state in instance fields, so only the loader for the most recently loaded leaf is valid.
+     * Leaf loaders may be used from different threads one after another, as peer recovery does, but never concurrently.
+     */
     private class IndexedSyntheticFieldLoader extends SourceLoader.DocValuesBasedSyntheticFieldLoader {
-        private FloatVectorValues floatValues;
-        private ByteVectorValues byteValues;
+        private KnnVectorValues vectorValues;
         private NumericDocValues magnitudeReader;
 
         private boolean hasValue;
@@ -4152,27 +4995,25 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         private final IndexVersion indexCreatedVersion;
         private final VectorSimilarity vectorSimilarity;
-        private final Thread creationThread;
 
         private IndexedSyntheticFieldLoader(IndexVersion indexCreatedVersion, VectorSimilarity vectorSimilarity) {
             this.indexCreatedVersion = indexCreatedVersion;
             this.vectorSimilarity = vectorSimilarity;
-            this.creationThread = Thread.currentThread();
         }
 
         @Override
         public DocValuesLoader docValuesLoader(LeafReader reader, int[] docIdsInLeaf) throws IOException {
-            floatValues = reader.getFloatVectorValues(fullPath());
-            if (floatValues != null) {
+            vectorValues = reader.getFloatVectorValues(fullPath());
+            if (vectorValues != null) {
                 if (shouldNormalize()) {
                     magnitudeReader = reader.getNumericDocValues(fullPath() + COSINE_MAGNITUDE_FIELD_SUFFIX);
                 }
-                return createLoader(floatValues.iterator(), true);
+                return createLoader(vectorValues, true);
             }
 
-            byteValues = reader.getByteVectorValues(fullPath());
-            if (byteValues != null) {
-                return createLoader(byteValues.iterator(), false);
+            vectorValues = reader.getByteVectorValues(fullPath());
+            if (vectorValues != null) {
+                return createLoader(vectorValues, false);
             }
 
             return null;
@@ -4182,10 +5023,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return indexCreatedVersion.onOrAfter(NORMALIZE_COSINE) && VectorSimilarity.COSINE.equals(vectorSimilarity);
         }
 
-        private DocValuesLoader createLoader(KnnVectorValues.DocIndexIterator iterator, boolean checkMagnitude) {
+        private DocValuesLoader createLoader(KnnVectorValues values, boolean checkMagnitude) {
+            KnnVectorValues.DocIndexIterator iterator = values.iterator();
             return docId -> {
-                assert creationThread == Thread.currentThread()
-                    : "Thread mismatch: created by [" + creationThread + "], but accessed by [" + Thread.currentThread() + "]";
+                assert values == vectorValues : "doc values loader for [" + fullPath() + "] used after the loader moved to another leaf";
                 if (iterator.docID() > docId) {
                     return hasValue = false;
                 }
@@ -4212,11 +5053,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             }
             float magnitude = hasMagnitude ? Float.intBitsToFloat((int) magnitudeReader.longValue()) : Float.NaN;
             b.startArray(leafName());
-            if (floatValues != null) {
+            if (vectorValues instanceof FloatVectorValues floatValues) {
                 for (float v : floatValues.vectorValue(ord)) {
                     b.value(hasMagnitude ? v * magnitude : v);
                 }
-            } else if (byteValues != null) {
+            } else if (vectorValues instanceof ByteVectorValues byteValues) {
                 for (byte v : byteValues.vectorValue(ord)) {
                     b.value(v);
                 }
@@ -4232,7 +5073,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
          */
         private List<?> copyVectorAsList() throws IOException {
             assert hasValue : "vector is null for ord=" + ord;
-            if (floatValues != null) {
+            if (vectorValues instanceof FloatVectorValues floatValues) {
                 float[] raw = floatValues.vectorValue(ord);
                 List<Float> copyList = new ArrayList<>(raw.length);
 
@@ -4247,7 +5088,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     }
                 }
                 return copyList;
-            } else if (byteValues != null) {
+            } else if (vectorValues instanceof ByteVectorValues byteValues) {
                 byte[] raw = byteValues.vectorValue(ord);
                 List<Byte> copyList = new ArrayList<>(raw.length);
                 for (int i = 0; i < raw.length; i++) {
@@ -4303,16 +5144,35 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return;
             }
             b.startArray(leafName());
+            ByteBuffer byteBuffer = byteBuffer();
+            int vectorLength = fieldType().element.elementType().vectorLength(fieldType().dims);
+            for (int i = 0; i < vectorLength; i++) {
+                fieldType().element.readAndWriteValue(byteBuffer, b);
+            }
+            b.endArray();
+        }
+
+        private ByteBuffer byteBuffer() throws IOException {
             BytesRef ref = values.binaryValue();
             ByteBuffer byteBuffer = ByteBuffer.wrap(ref.bytes, ref.offset, ref.length);
             if (indexCreatedVersion.onOrAfter(LITTLE_ENDIAN_FLOAT_STORED_INDEX_VERSION)) {
                 byteBuffer.order(ByteOrder.LITTLE_ENDIAN);
             }
-            int dims = fieldType().element.elementType() == ElementType.BIT ? fieldType().dims / Byte.SIZE : fieldType().dims;
-            for (int dim = 0; dim < dims; dim++) {
-                fieldType().element.readAndWriteValue(byteBuffer, b);
+            return byteBuffer;
+        }
+
+        /**
+         * Rebuilds the vector from its binary doc value as a list, mirroring {@link #write}.
+         */
+        private List<?> copyVectorAsList() throws IOException {
+            assert hasValue : "vector is null";
+            ByteBuffer byteBuffer = byteBuffer();
+            int vectorLength = fieldType().element.elementType().vectorLength(fieldType().dims);
+            List<Number> copyList = new ArrayList<>(vectorLength);
+            for (int i = 0; i < vectorLength; i++) {
+                copyList.add(fieldType().element.readValue(byteBuffer));
             }
-            b.endArray();
+            return copyList;
         }
 
         @Override
@@ -4347,17 +5207,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final float[] vector;
         private final byte[] vectorAsBytes;
 
-        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, float[] vector) {
+        /**
+         * @param vector the query vector, for the fields that hold floats
+         * @param vectorAsBytes the query vector for the fields that hold bytes, or {@code null} if an element is not a byte
+         */
+        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, float[] vector, @Nullable byte[] vectorAsBytes) {
             Objects.requireNonNull(vector);
             assert vector.length > 0 : "vector length must be > 0";
             this.similarityFunction = similarityFunction;
             this.vector = vector;
-            this.vectorAsBytes = null;
-        }
-
-        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, byte[] vectorAsBytes) {
-            this.similarityFunction = similarityFunction;
-            this.vector = null;
             this.vectorAsBytes = vectorAsBytes;
         }
 
@@ -4367,12 +5225,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         public byte[] vectorAsBytes() {
-            assert vectorAsBytes != null : "vectorAsBytes is null, maybe incorrect element type during construction?";
+            assert vectorAsBytes != null : "the query vector has an element that is not a byte";
             return vectorAsBytes;
         }
 
+        public boolean hasVectorAsBytes() {
+            return vectorAsBytes != null;
+        }
+
         public float[] vector() {
-            assert vector != null : "vector is null, maybe incorrect element type during construction?";
             return vector;
         }
 

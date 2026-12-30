@@ -1,0 +1,34 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+apply plugin: 'elasticsearch.internal-es-plugin'
+apply plugin: 'elasticsearch.internal-cluster-test'
+
+esplugin {
+  name = 'x-pack-metering-usage-store'
+  description = 'Elasticsearch Expanded Pack Plugin - Stores metered usage on self-managed clusters'
+  classname = 'org.elasticsearch.xpack.metering.usagestore.MeteringUsageStorePlugin'
+  extendedPlugins = ['x-pack-core']
+  // Serverless reports usage through its own metering framework.
+  deploymentTarget = 'STATEFUL_ONLY'
+}
+
+base {
+  archivesName = 'x-pack-metering-usage-store'
+}
+
+dependencies {
+  compileOnly project(path: xpackModule('core'))
+  testImplementation(testArtifact(project(xpackModule('core'))))
+  internalClusterTestImplementation(testArtifact(project(xpackModule('core'))))
+  internalClusterTestImplementation(testArtifact(project(xpackModule('security'))))
+}
+
+tasks.named('internalClusterTest') {
+  // the plugin registers nothing while the feature flag is off, as in release builds
+  systemProperty 'es.metering_usage_store_feature_flag_enabled', 'true'
+}

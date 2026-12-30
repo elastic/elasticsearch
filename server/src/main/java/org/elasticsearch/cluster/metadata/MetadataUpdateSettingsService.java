@@ -23,6 +23,7 @@ import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.block.ClusterBlocks;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
@@ -248,7 +249,8 @@ public class MetadataUpdateSettingsService {
                                             new UnassignedInfo(
                                                 UnassignedInfo.Reason.INDEX_REOPENED,
                                                 "Unassigning shards to update static settings"
-                                            )
+                                            ),
+                                            RecoveryPriority.UNASSIGNED_EXPECTED
                                         )
                                     );
                                 } else {
@@ -306,7 +308,11 @@ public class MetadataUpdateSettingsService {
                     if (routingTableBuilder == null) {
                         routingTableBuilder = RoutingTable.builder(allocationService.getShardRoutingRoleStrategy(), currentRoutingTable);
                     }
-                    routingTableBuilder.updateNumberOfReplicas(updatedNumberOfReplicas, actualIndices);
+                    routingTableBuilder.updateNumberOfReplicas(
+                        updatedNumberOfReplicas,
+                        actualIndices,
+                        currentMetadata.nodeShutdowns()::isNodeRemovedWithoutReplacement
+                    );
                     metadataBuilder.updateNumberOfReplicas(updatedNumberOfReplicas, actualIndices);
                     logger.info("updating number_of_replicas to [{}] for indices {}", updatedNumberOfReplicas, actualIndices);
                 }

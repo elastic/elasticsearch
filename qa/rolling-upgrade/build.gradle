@@ -7,27 +7,46 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import org.elasticsearch.gradle.Version
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
-apply plugin: 'elasticsearch.internal-test-artifact-base'
+apply plugin: 'elasticsearch.internal-yaml-rest-test'
 apply plugin: 'elasticsearch.bwc-test'
 apply plugin: 'elasticsearch.fwc-test'
 apply plugin: 'elasticsearch.bc-upgrade-test'
 
-testArtifacts {
-  registerTestArtifactFromSourceSet(sourceSets.javaRestTest)
+// Each suite is parameterized over the upgrade phases and an earlier phase sets up the cluster state a later phase asserts on,
+// so a phase that passed must still run when a later phase is retried.
+smartRetry.pruneIndividualTests.set(false)
+
+restResources {
+  restTests {
+    includeCore '*'
+  }
 }
 
 buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
-  tasks.register(bwcTaskName(bwcVersion), StandaloneRestIntegTestTask) {
+  def yamlBwcTest = restTests.register("v${bwcVersion}#yamlBwcTest") {
+    testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
+    classpath = sourceSets.yamlRestTest.runtimeClasspath
+
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
+  }
+
+  restTests.register(bwcTaskName(bwcVersion)) {
+    usesBwcDistribution(bwcVersion)
+    systemProperty("tests.old_cluster_version", bwcVersion)
+
+    dependsOn yamlBwcTest
   }
 }
 
 tasks.withType(Test).configureEach {
-  // CI doesn't like it when there's multiple clusters running at once
-  maxParallelForks = 1
+  // Each class starts its own 3-node cluster, so classes can run in parallel forks. Use 3 rather than the
+  // REST test default of max-workers / 2 to limit CPU contention at cluster start, which once made these
+  // clusters time out (#99727).
+  maxParallelForks = 3
+}
+
+tasks.named("yamlRestTest") {
+  enabled = false
 }

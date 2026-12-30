@@ -16,7 +16,13 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NonDecreasing;
+import org.elasticsearch.xpack.esql.core.expression.Reproducible;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -26,13 +32,16 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesToLifecyc
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
+import org.elasticsearch.xpack.esql.expression.function.Signature;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Period;
 import java.time.ZoneId;
@@ -47,7 +56,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 
-public class DateTrunc extends EsqlConfigurationFunction {
+public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNull, Reproducible, NonDecreasing {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "DateTrunc",
@@ -72,6 +81,7 @@ public class DateTrunc extends EsqlConfigurationFunction {
     @FunctionInfo(
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA) },
         returnType = { "date", "date_nanos" },
+        signatures = { @Signature(params = { "date_period|time_duration", "date|date_nanos" }, returnType = "$1") },
         briefSummary = "Rounds down a date to the closest interval.",
         description = "Rounds down a date to the closest interval since epoch, which starts at `0001-01-01T00:00:00Z`.",
         examples = {
@@ -158,7 +168,11 @@ public class DateTrunc extends EsqlConfigurationFunction {
         return rounding.round(fieldVal);
     }
 
-    @Evaluator(extraName = "DateNanos")
+    /**
+     * A bucket that starts before 1970, such as the week of 1970-01-01, can't be represented in nanoseconds: this throws, and the
+     * evaluator returns null with a warning.
+     */
+    @Evaluator(extraName = "DateNanos", warnExceptions = IllegalArgumentException.class)
     static long processDateNanos(long fieldVal, @Fixed Rounding.Prepared rounding) {
         // Currently, ES|QL doesn’t support rounding to sub-millisecond values, so it’s safe to cast before rounding.
         return DateUtils.toNanoSeconds(rounding.round(DateUtils.toMilliSeconds(fieldVal)));
@@ -177,6 +191,77 @@ public class DateTrunc extends EsqlConfigurationFunction {
     @Override
     public boolean foldable() {
         return interval.foldable() && timestampField.foldable();
+    }
+
+    /**
+     * Fold an all-literal call without constructing a {@code DateTrunc} node. Listing runs
+     * before ImplicitCasting, so KEYWORD ISO datetimes are parsed here. Returns {@code null}
+     * when the call cannot be folded; does not call {@code dataType()} on unresolved children.
+     * {@code source} is the unresolved call being replaced.
+     */
+    static Literal tryFoldLiterals(Source source, List<Expression> args, Configuration configuration) {
+        Literal[] literals = DateFunctionLiterals.literalArgs(args, 2);
+        if (literals == null) {
+            return null;
+        }
+        Object interval = literals[0].value();
+        // Quoted DATE_TRUNC("1 year", ...) is still KEYWORD/BytesRef until ImplicitCasting.
+        // Listing does not parse string intervals; only parser-built Period/Duration literals fold.
+        if (interval instanceof Period == false && interval instanceof Duration == false) {
+            return null;
+        }
+        ZoneId zone = DateFunctionLiterals.zoneId(configuration);
+        DateFunctionLiterals.ParsedDate parsed = DateFunctionLiterals.parseDateLiteral(literals[1], zone);
+        if (parsed == null) {
+            return null;
+        }
+        Rounding.Prepared rounding = createRounding(interval, zone, null, null);
+        if (parsed.nanos()) {
+            return new Literal(source, processDateNanos(parsed.epoch(), rounding), DATE_NANOS);
+        }
+        return new Literal(source, processDatetime(parsed.epoch(), rounding), DATETIME);
+    }
+
+    /**
+     * Invert {@code DATE_TRUNC(interval, field) op literal} into field-vs-literal inequalities.
+     * Interval must already be a foldable {@code Period}/{@code Duration} (quoted strings are
+     * cast after analysis). Returns {@code null} to leave the comparison unchanged.
+     */
+    static Expression tryRewriteComparison(DateTrunc trunc, EsqlBinaryComparison cmp, FoldContext ctx) {
+        Expression field = DateFunctionLiterals.datetimeField(trunc.field());
+        if (field == null) {
+            return null;
+        }
+        if (trunc.interval().foldable() == false) {
+            return null;
+        }
+        Object interval = trunc.interval().fold(ctx);
+        if (interval instanceof Period == false && interval instanceof Duration == false) {
+            return null;
+        }
+        ZoneId zone = trunc.zoneId();
+        Long literalEpoch = DateFunctionLiterals.foldDateToFieldEpoch(cmp.right(), field.dataType(), zone, ctx);
+        if (literalEpoch == null) {
+            return null;
+        }
+        Rounding.Prepared rounding = createRounding(interval, zone, null, null);
+        if (field.dataType() == DATE_NANOS && rounding.round(0) < 0) {
+            // The first date_nanos values truncate to null when their bucket starts before 1970, and no range on the field keeps
+            // that null
+            return null;
+        }
+        long literalMillis = DateFunctionLiterals.toMillis(literalEpoch, field.dataType());
+        long startMillis = rounding.round(literalMillis);
+        long nextMillis = rounding.nextRoundingValue(startMillis);
+        long startEpoch = DateFunctionLiterals.toFieldEpoch(startMillis, field.dataType());
+        long nextEpoch = DateFunctionLiterals.toFieldEpoch(nextMillis, field.dataType());
+        return DateFunctionComparisonRewriter.rewriteComparisonBounds(
+            cmp,
+            field,
+            DateFunctionComparisonRewriter.boundLiteral(cmp, startEpoch, field.dataType()),
+            DateFunctionComparisonRewriter.boundLiteral(cmp, nextEpoch, field.dataType()),
+            startEpoch == literalEpoch
+        );
     }
 
     public static Rounding.Prepared createRounding(final Object interval, final ZoneId timeZone, Long min, Long max) {
@@ -226,8 +311,8 @@ public class DateTrunc extends EsqlConfigurationFunction {
             // returns a weekly builder
             builder = new Rounding.Builder(Rounding.DateTimeUnit.WEEK_OF_WEEKYEAR);
         } else if (period.getDays() > 1) {
+            // A fixed interval, exactly like the equivalent duration in hours, so it can be prepared with min/max as durations are.
             builder = new Rounding.Builder(new TimeValue(period.getDays(), TimeUnit.DAYS));
-            tryPrepareWithMinMax = false;
         } else if (period.getMonths() == 3) {
             // java.time.Period does not have a QUARTERLY period, so a period of 3 months
             // returns a quarterly builder
@@ -255,8 +340,9 @@ public class DateTrunc extends EsqlConfigurationFunction {
         }
 
         if (min != null && max != null && tryPrepareWithMinMax) {
-            // Multiple quantities calendar interval - day/week/month/quarter/year is not supported by PreparedRounding.maybeUseArray,
-            // which is called by prepare(min, max), as it may hit an assert. Call prepare(min, max) only for single calendar interval.
+            // Multiple quantities calendar interval - month/quarter/year is not supported by PreparedRounding.maybeUseArray,
+            // which is called by prepare(min, max), as it may hit an assert. Call prepare(min, max) only for single calendar interval
+            // and for multiple days, which are a fixed interval rather than a calendar one.
             return rounding.prepare(min, max);
         }
         return rounding.prepareForUnknown();
@@ -311,6 +397,53 @@ public class DateTrunc extends EsqlConfigurationFunction {
         return evaluator(dataType(), source(), fieldEvaluator, createRounding(foldedInterval, zoneId(), null, null));
     }
 
+    @Override
+    public Expression nonDecreasingArgument() {
+        return field();
+    }
+
+    @Override
+    public NonDecreasingKey nonDecreasingFunction(FoldContext ctx) {
+        if (interval().foldable() == false) {
+            return null;
+        }
+        Object interval = interval().fold(ctx);
+        if (interval instanceof Period == false && interval instanceof Duration == false) {
+            return null;
+        }
+        Rounding.Prepared rounding = createRounding(interval, zoneId(), null, null);
+        if (field().dataType() == DATE_NANOS) {
+            // The first date_nanos values truncate to null when their bucket starts before 1970
+            return rounding.round(0) < 0 ? null : new NonDecreasingKey(v -> processDateNanos(v, rounding), 0);
+        }
+        return field().dataType() == DATETIME ? new NonDecreasingKey(v -> processDatetime(v, rounding), firstTruncated(rounding)) : null;
+    }
+
+    /**
+     * The smallest date whose truncation doesn't overflow. Smaller dates wrap around to a large key, after the date itself.
+     */
+    private static long firstTruncated(Rounding.Prepared rounding) {
+        long low = Long.MIN_VALUE;
+        long high = 0;
+        while (low < high) {
+            long mid = (low >> 1) + (high >> 1) + (low & high & 1);
+            if (truncates(rounding, mid)) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
+    private static boolean truncates(Rounding.Prepared rounding, long value) {
+        try {
+            return processDatetime(value, rounding) <= value;
+        } catch (ArithmeticException | IllegalArgumentException | DateTimeException e) {
+            return false;
+        }
+    }
+
     public static ExpressionEvaluator.Factory evaluator(
         DataType forType,
         Source source,
@@ -321,6 +454,6 @@ public class DateTrunc extends EsqlConfigurationFunction {
     }
 
     public Bucket timeBucketSpecRef() {
-        return new Bucket(source(), field(), interval(), null, null, configuration());
+        return new Bucket(source(), field(), interval(), null, null, null, configuration());
     }
 }

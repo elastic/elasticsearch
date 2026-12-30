@@ -21,11 +21,11 @@ import org.elasticsearch.xcontent.XContentString;
 final class EscfStringColumn extends AbstractVarColumn {
 
     EscfStringColumn(int docCount, FixedBitSet validity, BytesReference data, IntsRef offsets) {
-        super(docCount, validity, data, offsets);
+        super(docCount, validity, data, offsets, SourceValueType.STRING);
     }
 
     @Override
-    byte kind() {
+    public byte kind() {
         return EscfColumnKind.STRING;
     }
 
@@ -35,7 +35,7 @@ final class EscfStringColumn extends AbstractVarColumn {
     }
 
     @Override
-    Text getStringValue(int row) {
+    public Text getStringValue(int row) {
         BytesRef ref = getBinaryValue(row);
         return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
     }

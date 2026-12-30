@@ -329,6 +329,109 @@ public class TransportResumeFollowActionTests extends ESTestCase {
             mapperService.merge(followIMD, MapperService.MergeReason.MAPPING_RECOVERY);
             validate(request, leaderIMD, followIMD, UUIDs, mapperService);
         }
+        {
+            // should succeed when the leader advanced index.time_series.end_time after the follower was restored
+            IndexMetadata leaderIMD = createIMD(
+                "index1",
+                5,
+                Settings.builder().put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:12.000Z").build(),
+                null
+            );
+            IndexMetadata followIMD = createIMD(
+                "index2",
+                5,
+                Settings.builder()
+                    .put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true)
+                    .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:11.000Z")
+                    .build(),
+                customMetadata
+            );
+            MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), Settings.EMPTY, "index2");
+            mapperService.merge(followIMD, MapperService.MergeReason.MAPPING_RECOVERY);
+            validate(request, leaderIMD, followIMD, UUIDs, mapperService);
+        }
+        {
+            // should succeed when leader and follower have the same index.time_series.end_time
+            final String endTime = "2026-12-16T08:40:12.000Z";
+            IndexMetadata leaderIMD = createIMD(
+                "index1",
+                5,
+                Settings.builder().put(IndexSettings.TIME_SERIES_END_TIME.getKey(), endTime).build(),
+                null
+            );
+            IndexMetadata followIMD = createIMD(
+                "index2",
+                5,
+                Settings.builder()
+                    .put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true)
+                    .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), endTime)
+                    .build(),
+                customMetadata
+            );
+            MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), Settings.EMPTY, "index2");
+            mapperService.merge(followIMD, MapperService.MergeReason.MAPPING_RECOVERY);
+            validate(request, leaderIMD, followIMD, UUIDs, mapperService);
+        }
+    }
+
+    public void testValidationFailsWhenFollowerTimeSeriesEndTimeIsAheadOfLeader() throws IOException {
+        final Map<String, String> customMetadata = new HashMap<>();
+        customMetadata.put(Ccr.CCR_CUSTOM_METADATA_LEADER_INDEX_SHARD_HISTORY_UUIDS, "uuid");
+        customMetadata.put(Ccr.CCR_CUSTOM_METADATA_LEADER_INDEX_UUID_KEY, "_na_");
+
+        ResumeFollowAction.Request request = resumeFollow("index2");
+        String[] UUIDs = new String[] { "uuid" };
+        IndexMetadata leaderIMD = createIMD(
+            "index1",
+            5,
+            Settings.builder().put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:11.000Z").build(),
+            null
+        );
+        IndexMetadata followIMD = createIMD(
+            "index2",
+            5,
+            Settings.builder()
+                .put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true)
+                .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:12.000Z")
+                .build(),
+            customMetadata
+        );
+        Exception e = expectThrows(IllegalArgumentException.class, () -> validate(request, leaderIMD, followIMD, UUIDs, null));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "the follower index setting [index.time_series.end_time] with value [2026-12-16T08:40:12Z] "
+                    + "must not be after the leader index value [2026-12-16T08:40:11Z]"
+            )
+        );
+    }
+
+    public void testValidationFailsWhenTimeSeriesEndTimeIsSetOnOnlyOneSide() throws IOException {
+        final Map<String, String> customMetadata = new HashMap<>();
+        customMetadata.put(Ccr.CCR_CUSTOM_METADATA_LEADER_INDEX_SHARD_HISTORY_UUIDS, "uuid");
+        customMetadata.put(Ccr.CCR_CUSTOM_METADATA_LEADER_INDEX_UUID_KEY, "_na_");
+
+        ResumeFollowAction.Request request = resumeFollow("index2");
+        String[] UUIDs = new String[] { "uuid" };
+        final String endTime = "2026-12-16T08:40:11.000Z";
+        final boolean setOnLeader = randomBoolean();
+        Settings.Builder leaderSettings = Settings.builder();
+        Settings.Builder followerSettings = Settings.builder().put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true);
+        (setOnLeader ? leaderSettings : followerSettings).put(IndexSettings.TIME_SERIES_END_TIME.getKey(), endTime);
+        IndexMetadata leaderIMD = createIMD("index1", 5, leaderSettings.build(), null);
+        IndexMetadata followIMD = createIMD("index2", 5, followerSettings.build(), customMetadata);
+        Exception e = expectThrows(IllegalArgumentException.class, () -> validate(request, leaderIMD, followIMD, UUIDs, null));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "the setting [index.time_series.end_time] must be set on both the leader and follower index or on neither, "
+                    + "but leader index has ["
+                    + (setOnLeader ? endTime : null)
+                    + "] and follower index has ["
+                    + (setOnLeader ? null : endTime)
+                    + "]"
+            )
+        );
     }
 
     public void testDynamicIndexSettingsAreClassified() {
@@ -359,6 +462,7 @@ public class TransportResumeFollowActionTests extends ESTestCase {
         replicatedSettings.add(IgnoredSourceFieldMapper.SKIP_IGNORED_SOURCE_WRITE_SETTING);
         replicatedSettings.add(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING);
         replicatedSettings.add(IndexSettings.DYNAMIC_STRINGS_AUTO_TEXT);
+        replicatedSettings.add(IndexSettings.DYNAMIC_STRINGS_AUTO_KEYWORD_SUBFIELD);
 
         for (Setting<?> setting : IndexScopedSettings.BUILT_IN_INDEX_SETTINGS) {
             // removed settings have no effect, they are only there for BWC
@@ -384,6 +488,7 @@ public class TransportResumeFollowActionTests extends ESTestCase {
         settings.put(IndexMetadata.SETTING_CREATION_DATE, "");
         settings.put(IndexMetadata.SETTING_VERSION_UPGRADED, "");
         settings.put(IndexMetadata.SETTING_VERSION_UPGRADED_STRING, "");
+        settings.put(IndexSettings.RETAINS_UNMAPPED_FIELDS_SETTING.getKey(), "");
 
         Settings result = TransportResumeFollowAction.filter(settings.build());
         assertThat(result.size(), equalTo(0));

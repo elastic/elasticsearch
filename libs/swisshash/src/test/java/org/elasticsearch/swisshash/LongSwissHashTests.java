@@ -78,12 +78,26 @@ public class LongSwissHashTests extends ESTestCase {
         this.expectedIdPageCount = expectedIdPageCount;
     }
 
+    public void testKeyOffsets() {
+        assertEquals(2_147_483_640L, LongSwissHash.keyOffset(268_435_455));
+        assertEquals(2_147_483_648L, LongSwissHash.keyOffset(268_435_456));
+        assertEquals(4_294_967_288L, LongSwissHash.keyOffset(536_870_911));
+        assertEquals(4_294_967_296L, LongSwissHash.keyOffset(536_870_912));
+        assertEquals(7_516_192_760L, LongSwissHash.keyOffset(939_524_095));
+    }
+
+    public void testIdOffsets() {
+        assertEquals(2_147_483_644L, LongSwissHash.BigCore.idOffset(536_870_911));
+        assertEquals(2_147_483_648L, LongSwissHash.BigCore.idOffset(536_870_912));
+        assertEquals(4_294_967_292L, LongSwissHash.BigCore.idOffset(1_073_741_823));
+    }
+
     public void testValues() {
         Set<Long> values = randomValues(count);
         long[] v = values.stream().mapToLong(Long::longValue).toArray();
 
         TestRecycler recycler = new TestRecycler();
-        CircuitBreaker breaker = new NoopCircuitBreaker("test");
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
         try (LongSwissHash hash = new LongSwissHash(recycler, breaker)) {
             assertThat(hash.size(), equalTo(0L));
 
@@ -182,7 +196,7 @@ public class LongSwissHashTests extends ESTestCase {
             long[] keys = values.stream().mapToLong(Long::longValue).toArray();
 
             TestRecycler recycler = new TestRecycler();
-            CircuitBreaker breaker = new NoopCircuitBreaker("test");
+            CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
             try (LongSwissHash hash = new LongSwissHash(recycler, breaker)) {
                 assertFalse("empty table is still on the small core", hash.shouldPrefetch());
 
@@ -242,7 +256,7 @@ public class LongSwissHashTests extends ESTestCase {
 
     private void testSameBucketCollisionsImpl(int count) {
         TestRecycler recycler = new TestRecycler();
-        CircuitBreaker breaker = new NoopCircuitBreaker("test");
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
         try (LongSwissHash hash = new LongSwissHash(recycler, breaker)) {
             // mask must match the table mask used by LongSwissHash
             int mask = 0xFFFF; // oversized; we only need lower bits locked
@@ -277,7 +291,7 @@ public class LongSwissHashTests extends ESTestCase {
 
     private void testSameControlDataCollisionsImpl(int count) {
         TestRecycler recycler = new TestRecycler();
-        CircuitBreaker breaker = new NoopCircuitBreaker("test");
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
         try (LongSwissHash hash = new LongSwissHash(recycler, breaker)) {
             int control = randomIntBetween(1, 120); // avoid EMPTY/SENTINEL values
             long[] keys = makeSameControlDataKeys(control, count);
@@ -305,10 +319,18 @@ public class LongSwissHashTests extends ESTestCase {
 
     public void testEmpty() {
         TestRecycler recycler = new TestRecycler();
-        CircuitBreaker breaker = new NoopCircuitBreaker("test");
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
         try (LongSwissHash hash = new LongSwissHash(recycler, breaker)) {
             assertThat(hash.size(), equalTo(0L));
             assertFalse(hash.iterator().next());
+        }
+    }
+
+    public void testExceedsMaxSize() {
+        try (var hash = new LongSwissHash(new TestRecycler(), NoopCircuitBreaker.INSTANCE)) {
+            int requested = randomIntBetween(LongSwissHash.MAX_SIZE + 1, Integer.MAX_VALUE);
+            var error = expectThrows(IllegalArgumentException.class, () -> hash.ensureCapacity(requested));
+            assertThat(error.getMessage(), equalTo("maximum hash size [939524096] exceeded: requested [" + requested + "]"));
         }
     }
 
@@ -324,7 +346,7 @@ public class LongSwissHashTests extends ESTestCase {
 
     private void testWorstCaseCollisionClusterImpl(int count) {
         TestRecycler recycler = new TestRecycler();
-        CircuitBreaker breaker = new NoopCircuitBreaker("test");
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
         try (LongSwissHash hash = new LongSwissHash(recycler, breaker)) {
             // Pick a fixed 7-bit metadata and fixed low bits.
             int control = randomIntBetween(1, 120);
@@ -408,6 +430,154 @@ public class LongSwissHashTests extends ESTestCase {
             values.add(randomLong());
         }
         return values;
+    }
+
+    public void testBulkAddRaw() {
+        int oldThreshold = LongSwissHash.PREFETCH_THRESHOLD;
+        LongSwissHash.PREFETCH_THRESHOLD = between(1, 512);
+        try {
+            TestRecycler recycler = new TestRecycler();
+            CircuitBreaker bulkBreaker = new LimitedBreaker("bulk", ByteSizeValue.ofMb(16));
+            CircuitBreaker scalarBreaker = new LimitedBreaker("scalar", ByteSizeValue.ofMb(16));
+            try (
+                LongSwissHash bulk = new LongSwissHash(recycler, bulkBreaker);
+                LongSwissHash scalar = new LongSwissHash(recycler, scalarBreaker)
+            ) {
+                int batchLen = 300;
+                long[] keys = new long[batchLen];
+                int[] rawIds = new int[batchLen];
+                // Covers smallCore fallback, transition past PREFETCH_THRESHOLD, multi-chunk prefetch, and intra-batch duplicates.
+                for (int b = 0; b < 10; b++) {
+                    for (int i = 0; i < batchLen; i++) {
+                        long v = (i % 32 == 0 && i > 0) ? (i - 32) + b * 192L : i + b * 192L;
+                        keys[i] = v;
+                    }
+                    bulk.bulkAddRaw(keys, rawIds, batchLen);
+                    for (int i = 0; i < batchLen; i++) {
+                        int expected = Math.toIntExact(scalar.add(keys[i]));
+                        assertThat("batch=" + b + " i=" + i, rawIds[i], equalTo(expected));
+                    }
+                }
+                assertTrue("expected table to cross PREFETCH_THRESHOLD", bulk.shouldPrefetch());
+                assertThat(bulk.size(), equalTo(scalar.size()));
+                assertThat(
+                    "batchHashes must be charged on the breaker once allocated",
+                    bulkBreaker.getUsed() - scalarBreaker.getUsed(),
+                    equalTo(LongSwissHash.BATCH_HASHES_BYTES)
+                );
+                assertThat(
+                    "batchHashes must be included in ramBytesUsed once allocated",
+                    bulk.ramBytesUsed() - scalar.ramBytesUsed(),
+                    equalTo(LongSwissHash.BATCH_HASHES_BYTES)
+                );
+            }
+            assertThat("bulk breaker must return to 0 after close", bulkBreaker.getUsed(), equalTo(0L));
+            assertThat("scalar breaker must return to 0 after close", scalarBreaker.getUsed(), equalTo(0L));
+        } finally {
+            LongSwissHash.PREFETCH_THRESHOLD = oldThreshold;
+        }
+    }
+
+    /**
+     * Proves a duplicate-only 512-key batch crossing {@code nextGrowSize} via {@code size + length}
+     * does not grow capacity or trip a tight breaker, while genuine new keys past {@code nextGrowSize}
+     * still grow and preserve exact raw signed id parity with scalar {@link LongSwissHash#add(long)}.
+     */
+    public void testBulkAddRawDuplicateBatchNearGrowthBoundary() {
+        int oldThreshold = LongSwissHash.PREFETCH_THRESHOLD;
+        LongSwissHash.PREFETCH_THRESHOLD = 1;
+        try {
+            TestRecycler recycler = new TestRecycler();
+            long exactBytesAtBoundary;
+            int fillSize;
+            try (LongSwissHash probe = new LongSwissHash(recycler, new LimitedBreaker("probe", ByteSizeValue.ofMb(64)))) {
+                int i = 0;
+                while (probe.status() instanceof SwissHash.SmallCoreStatus || probe.status().nextGrowSize() <= 512) {
+                    probe.add(i++);
+                }
+                fillSize = probe.status().nextGrowSize() - 256;
+                while (probe.size() < fillSize) {
+                    probe.add(i++);
+                }
+                exactBytesAtBoundary = probe.breaker.getUsed();
+            }
+
+            // Duplicate-only batch with zero breaker headroom above the already-allocated core.
+            final long[] strictLimit = { Long.MAX_VALUE };
+            CircuitBreaker tightBreaker = new LimitedBreaker("tight", ByteSizeValue.ofMb(64)) {
+                @Override
+                public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                    if (getUsed() + bytes > strictLimit[0]) {
+                        throw new CircuitBreakingException("over tight limit", getUsed() + bytes, strictLimit[0], Durability.TRANSIENT);
+                    }
+                    super.addEstimateBytesAndMaybeBreak(bytes, label);
+                }
+            };
+            try (
+                LongSwissHash bulk = new LongSwissHash(recycler, tightBreaker);
+                LongSwissHash scalar = new LongSwissHash(recycler, NoopCircuitBreaker.INSTANCE)
+            ) {
+                for (int i = 0; i < fillSize; i++) {
+                    bulk.add(i);
+                    scalar.add(i);
+                }
+                assertTrue("expected prefetch threshold crossed", bulk.shouldPrefetch());
+                int capBefore = bulk.status().capacity();
+                int growBefore = bulk.status().growCount();
+                int nextGrowBefore = bulk.status().nextGrowSize();
+                long usedBefore = tightBreaker.getUsed();
+                assertEquals(exactBytesAtBoundary, usedBefore);
+                assertTrue("expected size + 512 to cross nextGrowSize", bulk.size() + 512 >= nextGrowBefore);
+                strictLimit[0] = usedBefore;
+
+                int batchLen = 512;
+                long[] keys = new long[batchLen];
+                int[] rawIds = new int[batchLen];
+                for (int i = 0; i < batchLen; i++) {
+                    keys[i] = i;
+                }
+                bulk.bulkAddRaw(keys, rawIds, batchLen);
+                for (int i = 0; i < batchLen; i++) {
+                    assertThat("dup i=" + i, rawIds[i], equalTo(Math.toIntExact(scalar.add(keys[i]))));
+                    assertTrue("duplicate must return negative raw id", rawIds[i] < 0);
+                }
+                assertEquals("capacity must not grow on duplicate-only batch", capBefore, bulk.status().capacity());
+                assertEquals("growCount must not change on duplicate-only batch", growBefore, bulk.status().growCount());
+                assertEquals("size must not change on duplicate-only batch", fillSize, bulk.size());
+                assertEquals("breaker usage must not change on duplicate-only batch", usedBefore, tightBreaker.getUsed());
+            }
+            assertEquals(0L, tightBreaker.getUsed());
+
+            // Mixed duplicate + genuinely new keys pushing actual size past nextGrowSize must grow and match scalar control.
+            CircuitBreaker roomBreaker = new LimitedBreaker("room", ByteSizeValue.ofMb(64));
+            try (
+                LongSwissHash bulk = new LongSwissHash(recycler, roomBreaker);
+                LongSwissHash scalar = new LongSwissHash(recycler, NoopCircuitBreaker.INSTANCE)
+            ) {
+                for (int i = 0; i < fillSize; i++) {
+                    bulk.add(i);
+                    scalar.add(i);
+                }
+                int growBefore = bulk.status().growCount();
+                int capBefore = bulk.status().capacity();
+                int batchLen = 512;
+                long[] keys = new long[batchLen];
+                int[] rawIds = new int[batchLen];
+                for (int i = 0; i < batchLen; i++) {
+                    keys[i] = (i < 200) ? i : fillSize + i;
+                }
+                bulk.bulkAddRaw(keys, rawIds, batchLen);
+                for (int i = 0; i < batchLen; i++) {
+                    assertThat("mixed i=" + i, rawIds[i], equalTo(Math.toIntExact(scalar.add(keys[i]))));
+                }
+                assertEquals(scalar.size(), bulk.size());
+                assertTrue("expected genuine growth past nextGrowSize", bulk.status().growCount() > growBefore);
+                assertTrue("expected larger capacity after growth", bulk.status().capacity() > capBefore);
+            }
+            assertEquals(0L, roomBreaker.getUsed());
+        } finally {
+            LongSwissHash.PREFETCH_THRESHOLD = oldThreshold;
+        }
     }
 
     static class TestRecycler extends PageCacheRecycler {

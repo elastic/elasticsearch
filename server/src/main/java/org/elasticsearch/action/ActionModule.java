@@ -182,6 +182,7 @@ import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
@@ -588,7 +589,7 @@ public class ActionModule extends AbstractModule {
     public void copyRequestHeadersToThreadContext(HttpPreRequest request, ThreadContext threadContext) {
         // the request's thread-context must always be populated (by calling this method) before undergoing any request related processing
         // we use this opportunity to first record the request processing start time
-        threadContext.putTransient(Task.TRACE_START_TIME, Instant.ofEpochMilli(System.currentTimeMillis()));
+        threadContext.putTransient(Task.TRACE_START_TIME, Instant.now());
         for (final RestHeaderDefinition restHeader : headersToCopy) {
             final String name = restHeader.getName();
             final List<String> headerValues = request.getHeaders().get(name);
@@ -746,6 +747,7 @@ public class ActionModule extends AbstractModule {
         actions.register(TransportSearchScrollAction.TYPE, TransportSearchScrollAction.class);
         actions.register(TransportOpenPointInTimeAction.TYPE, TransportOpenPointInTimeAction.class);
         actions.register(TransportClosePointInTimeAction.TYPE, TransportClosePointInTimeAction.class);
+        actions.register(TransportRenewPointInTimeAction.TYPE, TransportRenewPointInTimeAction.class);
         actions.register(TransportSearchShardsAction.TYPE, TransportSearchShardsAction.class);
         actions.register(TransportMultiSearchAction.TYPE, TransportMultiSearchAction.class);
         actions.register(TransportExplainAction.TYPE, TransportExplainAction.class);
@@ -989,7 +991,7 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestCancelTasksAction(nodesInCluster));
 
         // Ingest API
-        registerHandler.accept(new RestPutPipelineAction());
+        registerHandler.accept(new RestPutPipelineAction(clusterSettings));
         registerHandler.accept(new RestGetPipelineAction());
         registerHandler.accept(new RestDeletePipelineAction());
         registerHandler.accept(new RestSimulatePipelineAction());

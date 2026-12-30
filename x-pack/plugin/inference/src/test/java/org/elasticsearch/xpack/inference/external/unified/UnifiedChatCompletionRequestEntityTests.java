@@ -9,7 +9,7 @@ package org.elasticsearch.xpack.inference.external.unified;
 
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.inference.UnifiedCompletionRequest;
+import org.elasticsearch.inference.UnifiedCompletionRequestBody;
 import org.elasticsearch.inference.completion.ContentObject;
 import org.elasticsearch.inference.completion.ContentObject.ContentObjectImage.ContentObjectImageUrl.ImageUrlDetail;
 import org.elasticsearch.inference.completion.ContentObjects;
@@ -48,7 +48,16 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         Message message = new Message(new ContentString("Hello, world!"), ROLE, null, null);
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(messageList, null, null, null, null, null, null, null);
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
+            messageList,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        );
 
         UnifiedChatInput unifiedChatInput = new UnifiedChatInput(unifiedRequest, true);
         OpenAiChatCompletionModel model = createCompletionModel("test-url", "organizationId", "api-key", "test-endpoint", null);
@@ -68,7 +77,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -92,7 +100,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         );
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
             messageList,
             "model",
             100L, // maxCompletionTokens
@@ -134,7 +142,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                 ],
                 "model": "model-name",
                 "max_completion_tokens": 100,
-                "n": 1,
                 "stop": ["stop"],
                 "temperature": 0.9,
                 "tool_choice": "tool_choice",
@@ -180,7 +187,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         var messageList = new ArrayList<Message>();
         messageList.add(message);
 
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
             messageList,
             null, // model
             null, // maxCompletionTokens
@@ -210,7 +217,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -229,7 +235,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         );
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
             messageList,
             null, // model
             null, // maxCompletionTokens
@@ -260,7 +266,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -296,7 +301,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         );
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
             messageList,
             randomModel,
             100L, // maxCompletionTokens
@@ -340,7 +345,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     ],
                     "model": "%s",
                     "max_completion_tokens": 100,
-                    "n": 1,
                     "stop": ["%s"],
                     "temperature": %.5f,
                     "tool_choice": {
@@ -422,7 +426,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         Message messageWithString = new Message(new ContentString(contentString), ROLE, null, null);
 
         UnifiedChatInput unifiedChatInput = new UnifiedChatInput(
-            UnifiedCompletionRequest.of(List.of(messageWithString, messageWithObjects)),
+            UnifiedCompletionRequestBody.of(List.of(messageWithString, messageWithObjects)),
             true
         );
 
@@ -466,7 +470,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -491,7 +494,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         );
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
             messageList,
             null, // model
             null, // maxCompletionTokens
@@ -532,7 +535,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -546,7 +548,7 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         Message message = new Message(new ContentString("Hello, world!"), ROLE, null, null);
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
             messageList,
             null, // model
             null, // maxCompletionTokens
@@ -575,7 +577,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -600,7 +601,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": false
             }
             """;
@@ -622,7 +622,16 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
         );
         var messageList = new ArrayList<Message>();
         messageList.add(message);
-        UnifiedCompletionRequest unifiedRequest = new UnifiedCompletionRequest(messageList, null, null, null, null, null, null, null);
+        UnifiedCompletionRequestBody unifiedRequest = new UnifiedCompletionRequestBody(
+            messageList,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        );
 
         UnifiedChatInput unifiedChatInput = new UnifiedChatInput(unifiedRequest, true);
         OpenAiChatCompletionModel model = createCompletionModel("test-url", "organizationId", "api-key", "test-endpoint", null);
@@ -652,7 +661,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                    }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true

@@ -21,6 +21,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.gateway.PersistedClusterStateService;
+import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -40,6 +41,15 @@ public interface ClusterCoordinationPlugin {
      */
     default BiConsumer<DiscoveryNode, ClusterState> getJoinValidator() {
         return null;
+    }
+
+    /**
+     * Returns a check of this node's own health, if any. While any check reports the node as unhealthy, it's treated like a node
+     * whose data path has failed: it leaves the cluster and doesn't rejoin until it's healthy again. Called often, so it must be cheap and
+     * thread-safe.
+     */
+    default Optional<NodeHealthService> getNodeHealthService() {
+        return Optional.empty();
     }
 
     /**

@@ -38,13 +38,13 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * Plan that detects change points in a list of values. See also:
  * <ul>
  * <li> {@link org.elasticsearch.compute.operator.ChangePointOperator}
- * <li> {@link org.elasticsearch.xpack.ml.aggs.changepoint.ChangePointDetector}
+ * <li> {@link org.elasticsearch.xpack.ml.aggs.changepoint.EventDetector}
  * </ul>
  *
  * ChangePoint should always run on the coordinating node after the data is collected
  * in sorted order by key. This is enforced by adding OrderBy in the surrogate plan.
  * Furthermore, ChangePoint should be called with at most 1000 data points. That's
- * enforced by the Limit in the surrogate plan.
+ * enforced by the Limit in the surrogate plan and by ChangePointOperator, which emits at most 1000 rows per group.
  */
 @SupportsObservabilityTier(tier = COMPLETE)
 public class ChangePoint extends UnaryPlan
@@ -53,7 +53,8 @@ public class ChangePoint extends UnaryPlan
         PostAnalysisVerificationAware,
         SortPreserving,
         LicenseAware,
-        ExecutesOn.Coordinator {
+        ExecutesOn.Coordinator,
+        DocPreserving {
 
     private final Attribute value;
     private final Attribute key;
@@ -61,7 +62,7 @@ public class ChangePoint extends UnaryPlan
     private final Attribute targetPvalue;
     private final List<Expression> groupings;
 
-    private List<Attribute> output;
+    private volatile List<Attribute> output;
 
     public ChangePoint(
         Source source,
@@ -169,17 +170,13 @@ public class ChangePoint extends UnaryPlan
     @Override
     public LogicalPlan surrogate() {
         OrderBy orderBy = new OrderBy(source(), child(), orders());
+        // N+1 data points per group are needed to generate a possible warning. ChangePointOperator drops the extra row,
+        // so no limit is needed above ChangePoint (which would have to reference groupings that its output may shadow).
         Literal limitPlusOne = new Literal(Source.EMPTY, ChangePointOperator.INPUT_VALUE_COUNT_LIMIT + 1, DataType.INTEGER);
-        Literal limitExact = new Literal(Source.EMPTY, ChangePointOperator.INPUT_VALUE_COUNT_LIMIT, DataType.INTEGER);
-        // The first Limit of N+1 data points is necessary to generate a possible warning.
         LogicalPlan limited = groupings.isEmpty()
             ? new Limit(source(), limitPlusOne, orderBy)
             : new LimitBy(source(), limitPlusOne, orderBy, groupings);
-        ChangePoint changePoint = new ChangePoint(source(), limited, value, key, targetType, targetPvalue, groupings);
-        // The second Limit of N data points is to truncate the output.
-        return groupings.isEmpty()
-            ? new Limit(source(), limitExact, changePoint)
-            : new LimitBy(source(), limitExact, changePoint, groupings);
+        return new ChangePoint(source(), limited, value, key, targetType, targetPvalue, groupings);
     }
 
     @Override

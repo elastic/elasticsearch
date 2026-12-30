@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169714
+pr: 169850
+summary: Reject non-regular files in `LocalStorageObject#length`
+type: bug

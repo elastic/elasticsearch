@@ -50,6 +50,7 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.repositories.blobstore.MeteredBlobStoreRepository;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.snapshots.SnapshotInfo;
@@ -116,7 +117,7 @@ public class RepositoriesServiceTests extends ESTestCase {
 
         DiscoveryNode localNode = DiscoveryNodeUtils.builder("local").name("local").roles(Set.of(DiscoveryNodeRole.MASTER_ROLE)).build();
         NodeClient client = new NodeClient(Settings.EMPTY, threadPool, TestProjectResolvers.alwaysThrow());
-        var actionFilters = new ActionFilters(Set.of());
+        var actionFilters = ActionFilters.EMPTY;
         client.initialize(
             Map.of(
                 VerifyNodeRepositoryCoordinationAction.TYPE,
@@ -156,8 +157,7 @@ public class RepositoriesServiceTests extends ESTestCase {
             typesRegistry,
             threadPool,
             client,
-            List.of(),
-            SnapshotMetrics.NOOP
+            List.of()
         );
 
         clusterService.start();
@@ -692,9 +692,10 @@ public class RepositoriesServiceTests extends ESTestCase {
 
         @Override
         public void deleteSnapshots(
-            Collection<SnapshotId> snapshotIds,
+            Set<SnapshotId> snapshotIds,
             long repositoryDataGeneration,
             IndexVersion minimumNodeVersion,
+            RepositoryDataPublicationHandler repositoryDataPublicationHandler,
             ActionListener<RepositoryData> repositoryDataUpdateListener,
             Runnable onCompletion
         ) {

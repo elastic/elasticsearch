@@ -14,10 +14,16 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
 
 import java.util.Arrays;
 import java.util.Collection;
@@ -33,10 +39,20 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
 
     public static final String CONTENT_TYPE = "_id";
 
+    /** Ids are unique, so a dictionary or summary would never pay off. */
+    static final StringColumnOptions COLUMNAR_STRING_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
+        DictionaryPolicy.NONE,
+        SummaryPolicy.NONE
+    ).withSingleValued(true);
+
     public static final TypeParser PARSER = new ConfigurableTypeParser(mappingParserContext -> {
-        var indexMode = mappingParserContext.getIndexSettings().getMode();
-        if (indexMode.isTsdb()) {
+        var indexSettings = mappingParserContext.getIndexSettings();
+        if (indexSettings.getMode().isTsdb()) {
             return new ConstantBuilder(TsidExtractingIdFieldMapper.INSTANCE);
+        } else if (indexSettings.isSliceEnabled()) {
+            return new ConstantBuilder(
+                indexSettings.isUseColumnarIdByDefault() ? SliceIdFieldMapper.COLUMNAR : SliceIdFieldMapper.DOCUMENT
+            );
         } else {
             boolean useColumnarIdByDefault = mappingParserContext.getIndexSettings().isUseColumnarIdByDefault();
             return new ProvidedIdFieldMapper.Builder(useColumnarIdByDefault);
@@ -98,6 +114,14 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
     }
 
     /**
+     * The value of the {@code bloom_filter} mapping parameter, or {@code null} if the mapping does not set it.
+     */
+    @Nullable
+    public Boolean bloomFilter() {
+        return null;
+    }
+
+    /**
      * Create an indexed and stored {@link Field} for the provided {@code _id}.
      */
     public static Field standardIdField(String id) {
@@ -110,6 +134,38 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
      */
     public static Field standardIdField(BytesRef uid, Field.Store stored) {
         return new StringField(NAME, uid, stored);
+    }
+
+    /**
+     * Resolve the {@code _id} term used for uniqueness/versioning/GET/delete. For a slice-enabled index the slice
+     * arrives as the routing value. Prefer {@link Uid#create} directly where the whole {@link Uid} is useful.
+     */
+    public static BytesRef encodeIdentity(boolean sliceEnabled, String id, @Nullable String routing) {
+        return Uid.create(sliceEnabled, id, routing).term();
+    }
+
+    /**
+     * Decode the user-visible plain {@code _id} string from the bytes stored in the {@code _id} stored field or binary
+     * doc value. For a slice-enabled index those bytes are the compound identity term.
+     */
+    public static String decodeIdentity(boolean sliceEnabled, BytesRef storedBytes) {
+        return Uid.fromTerm(storedBytes, sliceEnabled).id();
+    }
+
+    /** Whether the mapping stores {@code _id} in columnar mode (binary doc values rather than a stored field). */
+    public static boolean isColumnar(Mapping mapping) {
+        return mapping.getMetadataMapperByName(NAME) instanceof IdFieldMapper idMapper && idMapper.isColumnarMode();
+    }
+
+    /**
+     * The identity term to copy onto nested child documents so that a soft-delete of the root by uid removes the whole
+     * block. Returns {@code null} to leave nested propagation to the mapper's {@link #postParse}, as mappers that only
+     * derive the id there override this to do.
+     */
+    @Nullable
+    BytesRef nestedIdentityTerm(DocumentParserContext context) {
+        String id = context.id();
+        return id == null ? null : Uid.encodeId(id);
     }
 
     /**
@@ -128,6 +184,16 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
         return new SyntheticIdField(uid);
     }
 
+    /**
+     * Decode the raw stored {@code _id} bytes into the user-visible id, dispatching on the field type so that callers
+     * holding only a {@link MappedFieldType} still decode with the right encoding. The {@code _id} field type is always
+     * an {@link AbstractIdFieldType}.
+     */
+    public static String decodeStoredId(MappedFieldType fieldType, byte[] value) {
+        assert fieldType instanceof AbstractIdFieldType : "expected the [" + NAME + "] field type but got [" + fieldType + "]";
+        return ((AbstractIdFieldType) fieldType).decodeStoredId(value);
+    }
+
     protected abstract static class AbstractIdFieldType extends TermBasedFieldType {
 
         public AbstractIdFieldType() {
@@ -136,6 +202,14 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
 
         public AbstractIdFieldType(boolean hasDocValues) {
             super(NAME, IndexType.terms(true, hasDocValues), true, TextSearchInfo.SIMPLE_MATCH_ONLY, Collections.emptyMap());
+        }
+
+        /**
+         * Decode the raw stored {@code _id} bytes into the user-visible id. Overridden where the stored bytes are not
+         * simply {@link Uid#encodeId(String)} of the user id.
+         */
+        public String decodeStoredId(byte[] value) {
+            return Uid.decodeId(value);
         }
 
         @Override
@@ -150,7 +224,7 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
         }
 
         @Override
-        public Query termsQuery(Collection<?> values, SearchExecutionContext context) {
+        public Query termsQuery(Collection<?> values, @Nullable SearchExecutionContext context) {
             failIfNotIndexed();
             List<BytesRef> bytesRefs = values.stream().map(v -> {
                 Object idObject = v;
@@ -159,11 +233,19 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
                 }
                 return Uid.encodeId(idObject.toString());
             }).toList();
-            return new TermInSetQuery(name(), bytesRefs);
+            TermInSetQuery query = new TermInSetQuery(name(), bytesRefs);
+            if (context != null) {
+                context.addCircuitBreakerMemory(
+                    new TermsQueryCostEstimator(query.ramBytesUsed()).estimate(),
+                    ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                );
+                context.markQueryMemoryPreCharged(query);
+            }
+            return query;
         }
 
         @Override
-        public Query termQuery(Object value, SearchExecutionContext context) {
+        public Query termQuery(Object value, @Nullable SearchExecutionContext context) {
             return termsQuery(Arrays.asList(value), context);
         }
 

@@ -17,7 +17,11 @@ import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LogByteSizeMergePolicy;
+import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
@@ -25,6 +29,7 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ElasticsearchException;
@@ -44,6 +49,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.routing.AllocationId;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingHelper;
@@ -56,8 +62,10 @@ import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.lucene.uid.Versions;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -78,17 +86,24 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.engine.CommitStats;
 import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineConfig;
+import org.elasticsearch.index.engine.EngineFactory;
 import org.elasticsearch.index.engine.EngineTestCase;
+import org.elasticsearch.index.engine.FlushFailedEngineException;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.InternalEngine;
 import org.elasticsearch.index.engine.InternalEngineFactory;
+import org.elasticsearch.index.engine.PendingTranslogRecoveryException;
 import org.elasticsearch.index.engine.ReadOnlyEngine;
 import org.elasticsearch.index.engine.Segment;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
@@ -98,10 +113,12 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.fielddata.IndexFieldDataService;
 import org.elasticsearch.index.flush.FlushStats;
+import org.elasticsearch.index.mapper.BytesSource;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -114,35 +131,50 @@ import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.store.ReleaseCountingShardCodecState;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.index.store.StoreUtils;
 import org.elasticsearch.index.translog.TestTranslog;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.index.translog.TranslogCorruptedException;
 import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.indices.IndicesQueryCache;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.indices.fielddata.cache.IndicesFieldDataCache;
+import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.indices.recovery.RecoveryFailedException;
 import org.elasticsearch.indices.recovery.RecoveryListener;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
+import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.repositories.IndexId;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.MetricAttributes;
 import org.elasticsearch.test.CorruptionUtils;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.FieldMaskingReader;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.store.MockFSDirectoryFactory;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
 import org.junit.Assert;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -154,13 +186,16 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
@@ -173,6 +208,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -185,7 +221,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
-import static java.util.Collections.emptySet;
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
 import static org.elasticsearch.common.lucene.Lucene.cleanLuceneIndex;
 import static org.elasticsearch.index.IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING;
@@ -216,6 +251,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.oneOf;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
@@ -223,6 +259,13 @@ import static org.mockito.Mockito.spy;
  * Simple unit-test IndexShard related operations.
  */
 public class IndexShardTests extends IndexShardTestCase {
+
+    private final RecordingMeterRegistry flushMeterRegistry = new RecordingMeterRegistry();
+
+    @Before
+    public void useRecordingFlushMetrics() {
+        flushMetrics = new FlushMetrics(flushMeterRegistry);
+    }
 
     public static ShardStateMetadata load(Logger logger, Path... shardPaths) throws IOException {
         return ShardStateMetadata.FORMAT.loadLatestState(logger, NamedXContentRegistry.EMPTY, shardPaths);
@@ -274,7 +317,7 @@ public class IndexShardTests extends IndexShardTestCase {
             new ShardStateMetadata(routing.primary(), shard.indexSettings().getUUID(), routing.allocationId())
         );
 
-        routing = shard.shardRouting.relocate("some node", 42L);
+        routing = shard.shardRouting.relocate("some node", 42L, RecoveryPriority.RELOCATION_CAN_REMAIN_NO);
         IndexShardTestCase.updateRoutingEntry(shard, routing);
         shardStateMetadata = load(logger, shardStatePath);
         assertEquals(shardStateMetadata, getShardStateMetadata(shard));
@@ -361,6 +404,53 @@ public class IndexShardTests extends IndexShardTestCase {
         Settings settings = indexSettings(IndexVersion.current(), 1, 1).build();
         return IndexMetadata.builder("test").putMapping("""
             { "properties": { "foo":  { "type": "text"}}}""").settings(settings).primaryTerm(0, 1).build();
+    }
+
+    public void testDefaultMergePolicyIsTimeBasedOnlyForDataStreams() throws IOException {
+        String noTimestamp = """
+            { "properties": { "foo": { "type": "text" } } }""";
+        String timestamp = """
+            { "properties": { "@timestamp": { "type": "date" } } }""";
+        String dataStreamTimestamp = """
+            {
+              "_data_stream_timestamp": { "enabled": true },
+              "properties": { "@timestamp": { "type": "date" } }
+            }""";
+
+        IndexVersion newVersion = IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM);
+        assertDefaultMergePolicy(newVersion, noTimestamp, TieredMergePolicy.class, false);
+        assertDefaultMergePolicy(newVersion, timestamp, TieredMergePolicy.class, true);
+        assertDefaultMergePolicy(newVersion, dataStreamTimestamp, LogByteSizeMergePolicy.class, true);
+
+        // Existing indices keep their current policy.
+        IndexVersion oldVersion = IndexVersionUtils.randomPreviousCompatibleWriteVersion(
+            IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM
+        );
+        assertDefaultMergePolicy(oldVersion, noTimestamp, TieredMergePolicy.class, false);
+        assertDefaultMergePolicy(oldVersion, timestamp, LogByteSizeMergePolicy.class, true);
+        assertDefaultMergePolicy(oldVersion, dataStreamTimestamp, LogByteSizeMergePolicy.class, true);
+    }
+
+    private void assertDefaultMergePolicy(
+        IndexVersion version,
+        String mapping,
+        Class<? extends MergePolicy> expectedPolicy,
+        boolean expectLeafSorter
+    ) throws IOException {
+        IndexMetadata metadata = IndexMetadata.builder("test")
+            .putMapping(mapping)
+            .settings(indexSettings(version, 1, 0))
+            .primaryTerm(0, 1)
+            .build();
+        IndexShard shard = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
+        try {
+            recoverShardFromStore(shard);
+            EngineConfig config = getEngine(shard).config();
+            assertThat(config.getMergePolicy(), instanceOf(expectedPolicy));
+            assertEquals(expectLeafSorter, config.getLeafSorter() != null);
+        } finally {
+            closeShards(shard);
+        }
     }
 
     public void testShardStateMetaHashCodeEquals() {
@@ -734,11 +824,12 @@ public class IndexShardTests extends IndexShardTestCase {
         final boolean isPrimaryMode;
         if (randomBoolean()) {
             // relocation target
-            indexShard = newShard(
-                shardRoutingBuilder(shardId, "local_node", true, ShardRoutingState.INITIALIZING).withRelocatingNodeId("other node")
-                    .withAllocationId(AllocationId.newRelocation(AllocationId.newInitializing()))
-                    .build()
-            );
+            final ShardRouting relocationTargetRouting = shardRoutingBuilder(shardId, "local_node", true, ShardRoutingState.INITIALIZING)
+                .withRelocatingNodeId("other_node")
+                .withRecoverySource(RecoverySource.PeerRecoverySource.INSTANCE)
+                .withAllocationId(AllocationId.newRelocation(AllocationId.newInitializing()))
+                .build();
+            indexShard = newShard(relocationTargetRouting, DiscoveryNodeUtils.create("other_node"));
             assertEquals(0, indexShard.getActiveOperationsCount());
             isPrimaryMode = false;
         } else if (randomBoolean()) {
@@ -983,7 +1074,10 @@ public class IndexShardTests extends IndexShardTestCase {
                         relocating ? AllocationId.newRelocation(AllocationId.newInitializing()) : AllocationId.newInitializing()
                     )
                     .build();
-                indexShard = newShard(routing);
+                final DiscoveryNode sourceNode = routing.recoverySource().getType() == RecoverySource.Type.PEER
+                    ? DiscoveryNodeUtils.builder("sourceNode").build()
+                    : null;
+                indexShard = newShard(routing, sourceNode);
                 engineClosed = true;
             }
             case 2 -> {
@@ -1221,6 +1315,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final AtomicBoolean synced = new AtomicBoolean();
         final IndexShard primaryShard = newShard(
             shardRouting,
+            null,
             indexMetadata.build(),
             null,
             new InternalEngineFactory(),
@@ -1286,6 +1381,7 @@ public class IndexShardTests extends IndexShardTestCase {
         AtomicBoolean synced = new AtomicBoolean();
         IndexShard primaryShard = newShard(
             shardRouting,
+            null,
             indexMetadata.build(),
             null,
             new InternalEngineFactory(),
@@ -1506,17 +1602,16 @@ public class IndexShardTests extends IndexShardTestCase {
         flushShard(shard);
 
         final IndexShard newShard = reinitShard(shard);
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
 
         Store.MetadataSnapshot snapshot = newShard.snapshotStoreMetadata();
         assertThat(snapshot.getSegmentsFile().name(), equalTo("segments_3"));
 
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
+        newShard.markAsRecovering("store");
 
         snapshot = newShard.snapshotStoreMetadata();
         assertThat(snapshot.getSegmentsFile().name(), equalTo("segments_3"));
 
-        assertTrue(recoverFromStore(newShard));
+        recoverFromStore(newShard);
 
         snapshot = newShard.snapshotStoreMetadata();
         assertThat(snapshot.getSegmentsFile().name(), equalTo("segments_3"));
@@ -1583,6 +1678,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexMetadata.Builder indexMetadata = IndexMetadata.builder(shardRouting.getIndexName()).settings(settings).primaryTerm(0, 1);
         IndexShard shard = newShard(
             shardRouting,
+            null,
             indexMetadata.build(),
             null,
             new InternalEngineFactory(),
@@ -1720,6 +1816,7 @@ public class IndexShardTests extends IndexShardTestCase {
         try (Store store = createStore(shardId, new IndexSettings(metadata, Settings.EMPTY), directory)) {
             IndexShard shard = newShard(
                 shardRouting,
+                null,
                 shardPath,
                 metadata,
                 i -> store,
@@ -1727,7 +1824,7 @@ public class IndexShardTests extends IndexShardTestCase {
                 new InternalEngineFactory(),
                 NOOP_GCP_SYNCER,
                 RetentionLeaseSyncer.EMPTY,
-                EMPTY_EVENT_LISTENER
+                IndexEventListener.NOOP
             );
             AtomicBoolean failureCallbackTriggered = new AtomicBoolean(false);
             shard.addShardFailureCallback((ig) -> failureCallbackTriggered.set(true));
@@ -1749,6 +1846,190 @@ public class IndexShardTests extends IndexShardTestCase {
                 assertTrue(store.isMarkedCorrupted());
             }
         }
+    }
+
+    /**
+     * Lucene fails to sync the files of a new commit during the flush the engine runs itself after a force merge. The failure must be
+     * counted. A failed commit fails the engine, so a later flush is rejected up front and must not count the same incident again.
+     */
+    public void testRealLuceneCommitFailureInEngineInternalFlushIsCountedOnce() throws IOException {
+        allowShardFailures();
+        AtomicBoolean failSync = new AtomicBoolean();
+        IndexShard shard = newStartedShardWithDirectory(directory -> new FilterDirectory(directory) {
+            @Override
+            public void sync(Collection<String> names) throws IOException {
+                if (failSync.get()) {
+                    throw new IOException("simulated disk failure on sync");
+                }
+                super.sync(names);
+            }
+        });
+        indexDoc(shard, "_doc", "1");
+        failSync.set(true);
+
+        Exception failure = expectThrows(
+            FlushFailedEngineException.class,
+            () -> shard.forceMerge(new ForceMergeRequest().maxNumSegments(1).flush(true))
+        );
+        assertThat(ExceptionsHelper.unwrap(failure, IOException.class).getMessage(), equalTo("simulated disk failure on sync"));
+        assertFlushFailureCount(1L);
+
+        assertThat(flushFailure(shard), instanceOf(AlreadyClosedException.class));
+        assertFlushFailureCount(1L);
+        IOUtils.close(() -> closeShardNoCheck(shard), shard.store());
+    }
+
+    /**
+     * Lucene fails to write a new segment during a shard flush. The failure must be counted. A failed commit fails the engine, so a
+     * later flush is rejected up front and must not count the same incident again.
+     */
+    public void testRealLuceneSegmentWriteFailureInShardFlushIsCountedOnce() throws IOException {
+        allowShardFailures();
+        AtomicBoolean failSegmentWrites = new AtomicBoolean();
+        IndexShard shard = newStartedShardWithDirectory(directory -> new FilterDirectory(directory) {
+            @Override
+            public IndexOutput createOutput(String name, IOContext context) throws IOException {
+                if (failSegmentWrites.get() && name.startsWith("_")) {
+                    throw new IOException("simulated disk failure writing [" + name + "]");
+                }
+                return super.createOutput(name, context);
+            }
+        });
+        indexDoc(shard, "_doc", "1");
+        failSegmentWrites.set(true);
+
+        Exception failure = flushFailure(shard);
+        assertThat(failure, instanceOf(FlushFailedEngineException.class));
+        assertThat(ExceptionsHelper.unwrap(failure, IOException.class).getMessage(), startsWith("simulated disk failure writing"));
+        assertFlushFailureCount(1L);
+        assertThat(flushFailureMeasurements().getLast().attributes().get(MetricAttributes.ERROR_TYPE), equalTo("IOException"));
+
+        assertThat(flushFailure(shard), instanceOf(AlreadyClosedException.class));
+        assertFlushFailureCount(1L);
+        IOUtils.close(() -> closeShardNoCheck(shard), shard.store());
+    }
+
+    /**
+     * Starts a primary shard on a real file system directory, wrapped by the given function so that tests can make Lucene fail.
+     */
+    private IndexShard newStartedShardWithDirectory(Function<Directory, Directory> directoryWrapper) throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        final ShardRouting shardRouting = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+        final NodeEnvironment.DataPath dataPath = new NodeEnvironment.DataPath(createTempDir());
+        final ShardPath shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
+        final Settings settings = indexSettings(IndexVersion.current(), 1, 0).build();
+        final IndexMetadata metadata = IndexMetadata.builder(shardRouting.getIndexName()).settings(settings).primaryTerm(0, 1).build();
+        final Store store = createStore(
+            shardId,
+            new IndexSettings(metadata, Settings.EMPTY),
+            directoryWrapper.apply(newFSDirectory(shardPath.resolveIndex()))
+        );
+        final IndexShard shard = newShard(
+            shardRouting,
+            null,
+            shardPath,
+            metadata,
+            i -> store,
+            null,
+            new InternalEngineFactory(),
+            NOOP_GCP_SYNCER,
+            RetentionLeaseSyncer.EMPTY,
+            IndexEventListener.NOOP
+        );
+        recoverShardFromStore(shard);
+        return shard;
+    }
+
+    public void testFlushOnClosedShardIsNotCountedAsFailure() throws IOException {
+        IndexShard shard = newStartedShard(true);
+        closeShards(shard);
+
+        assertThat(flushFailure(shard), instanceOf(IndexShardClosedException.class));
+
+        assertFlushFailureCount(0L);
+    }
+
+    /**
+     * The failure is thrown from {@code ensureCanFlush()} so that it surfaces inside the engine's flush, where failures are counted.
+     * A pending translog recovery is expected and must not count. An {@link AlreadyClosedException} must not count either, because the
+     * index writer or translog was closed by something other than this flush.
+     */
+    public void testFlushFailureClassification() throws IOException {
+        AtomicReference<RuntimeException> engineFailure = new AtomicReference<>();
+        IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            protected void ensureCanFlush() {
+                super.ensureCanFlush();
+                if (engineFailure.get() != null) {
+                    throw engineFailure.get();
+                }
+            }
+        });
+
+        engineFailure.set(new PendingTranslogRecoveryException("pending translog recovery"));
+        flushFailure(shard);
+        assertFlushFailureCount(0L);
+
+        engineFailure.set(new AlreadyClosedException("index writer closed by another thread"));
+        flushFailure(shard);
+        assertFlushFailureCount(0L);
+
+        engineFailure.set(new IllegalStateException("unexpected"));
+        flushFailure(shard);
+        assertFlushFailureCount(1L);
+        final Measurement lastFailure = flushFailureMeasurements().getLast();
+        assertThat(lastFailure.attributes().get(MetricAttributes.ERROR_TYPE), equalTo("IllegalStateException"));
+        assertThat(lastFailure.attributes().get(MetricAttributes.ES_INDEX_MODE), equalTo(IndexMode.STANDARD.getName()));
+
+        engineFailure.set(null);
+        flushShard(shard);
+        assertFlushFailureCount(1L);
+        closeShards(shard);
+    }
+
+    /**
+     * The final flush when a shard closes, as on relocation or shutdown, completes a no-op listener, so the metric is the only signal
+     * that it failed.
+     */
+    public void testFinalFlushFailureOnCloseIsCounted() throws IOException {
+        AtomicReference<RuntimeException> engineFailure = new AtomicReference<>();
+        IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            protected void ensureCanFlush() {
+                super.ensureCanFlush();
+                RuntimeException e = engineFailure.getAndSet(null);
+                if (e != null) {
+                    throw e;
+                }
+            }
+        });
+        indexDoc(shard, "_doc", "1");
+        engineFailure.set(new IllegalStateException("unexpected"));
+
+        IOUtils.close(() -> flushAndCloseShardNoCheck(shard), shard.store());
+
+        assertThat("the final flush must reach the engine", engineFailure.get(), nullValue());
+        assertFlushFailureCount(1L);
+    }
+
+    private Exception flushFailure(IndexShard shard) {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        shard.flush(
+            new FlushRequest().force(true).waitIfOngoing(true),
+            ActionListener.wrap(result -> fail("flush must fail"), failure::set)
+        );
+        assertThat(failure.get(), notNullValue());
+        return failure.get();
+    }
+
+    private List<Measurement> flushFailureMeasurements() {
+        return flushMeterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, FlushMetrics.FLUSH_UNEXPECTED_FAILURE_TOTAL);
+    }
+
+    private void assertFlushFailureCount(long failed) {
+        assertThat(flushFailureMeasurements().stream().mapToLong(m -> m.getLong()).sum(), equalTo(failed));
     }
 
     public void testIndexingErrors() throws IOException {
@@ -1828,6 +2109,26 @@ public class IndexShardTests extends IndexShardTestCase {
             shard.indexingStats().getTotal().getIndexFailedDueToVersionConflictCount(),
             equalTo(indexingFailedWithVersionConflictCount.get())
         );
+        closeShards(shard);
+    }
+
+    public void testIndexingErrorsDueToTooManyDocs() throws IOException {
+        final int maxDocs = randomIntBetween(5, 20);
+        IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> EngineTestCase.createEngine(config, maxDocs));
+        for (int id = 0; id < maxDocs; id++) {
+            assertThat(indexDoc(shard, "_doc", "accepted" + id).isCreated(), is(true));
+        }
+        final int rejectedCount = randomIntBetween(1, 10);
+        for (int id = 0; id < rejectedCount; id++) {
+            Engine.IndexResult indexResult = indexDoc(shard, "_doc", "rejected" + id);
+            assertThat(indexResult.getFailure(), instanceOf(IllegalArgumentException.class));
+            assertThat(InternalEngine.isTooManyDocsFailure(indexResult.getFailure()), is(true));
+        }
+        IndexingStats.Stats stats = shard.indexingStats().getTotal();
+        assertThat(stats.getIndexCount(), equalTo((long) maxDocs));
+        assertThat(stats.getIndexFailedCount(), equalTo((long) rejectedCount));
+        assertThat(stats.getIndexFailedDueToTooManyDocsCount(), equalTo((long) rejectedCount));
+        assertThat(stats.getIndexFailedDueToVersionConflictCount(), equalTo(0L));
         closeShards(shard);
     }
 
@@ -1935,7 +2236,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         assertThat(shard.getShardFieldStats(), sameInstance(stats));
@@ -1968,7 +2270,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         stats = shard.getShardFieldStats();
@@ -2124,7 +2427,7 @@ public class IndexShardTests extends IndexShardTestCase {
 
     public void testLockingBeforeAndAfterRelocated() throws Exception {
         final IndexShard shard = newStartedShard(true);
-        final ShardRouting routing = ShardRoutingHelper.relocate(shard.routingEntry(), "other_node");
+        final ShardRouting routing = ShardRoutingHelper.relocate(shard.routingEntry(), "other_node", RecoveryPriority.RELOCATE_REBALANCING);
         IndexShardTestCase.updateRoutingEntry(shard, routing);
         CountDownLatch latch = new CountDownLatch(1);
         Thread recoveryThread = new Thread(() -> {
@@ -2151,7 +2454,7 @@ public class IndexShardTests extends IndexShardTestCase {
 
     public void testDelayedOperationsBeforeAndAfterRelocated() throws Exception {
         final IndexShard shard = newStartedShard(true);
-        final ShardRouting routing = ShardRoutingHelper.relocate(shard.routingEntry(), "other_node");
+        final ShardRouting routing = ShardRoutingHelper.relocate(shard.routingEntry(), "other_node", RecoveryPriority.RELOCATE_REBALANCING);
         IndexShardTestCase.updateRoutingEntry(shard, routing);
         final CountDownLatch startRecovery = new CountDownLatch(1);
         final CountDownLatch relocationStarted = new CountDownLatch(1);
@@ -2231,7 +2534,7 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testStressRelocated() throws Exception {
         final IndexShard shard = newStartedShard(true);
         assertFalse(shard.isRelocatedPrimary());
-        final ShardRouting routing = ShardRoutingHelper.relocate(shard.routingEntry(), "other_node");
+        final ShardRouting routing = ShardRoutingHelper.relocate(shard.routingEntry(), "other_node", RecoveryPriority.RELOCATE_REBALANCING);
         IndexShardTestCase.updateRoutingEntry(shard, routing);
         final int numThreads = randomIntBetween(2, 4);
         Thread[] indexThreads = new Thread[numThreads];
@@ -2283,7 +2586,7 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testRelocatedShardCanNotBeRevived() throws IOException {
         final IndexShard shard = newStartedShard(true);
         final ShardRouting originalRouting = shard.routingEntry();
-        final ShardRouting routing = ShardRoutingHelper.relocate(originalRouting, "other_node");
+        final ShardRouting routing = ShardRoutingHelper.relocate(originalRouting, "other_node", RecoveryPriority.RELOCATE_REBALANCING);
         IndexShardTestCase.updateRoutingEntry(shard, routing);
         blockingCallRelocated(shard, routing, (primaryContext, listener) -> listener.onResponse(null));
         expectThrows(IllegalIndexShardStateException.class, () -> IndexShardTestCase.updateRoutingEntry(shard, originalRouting));
@@ -2305,7 +2608,11 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testShardCanNotBeMarkedAsRelocatedIfRelocationCancelled() throws IOException {
         final IndexShard shard = newStartedShard(true);
         final ShardRouting originalRouting = shard.routingEntry();
-        final ShardRouting relocationRouting = ShardRoutingHelper.relocate(originalRouting, "other_node");
+        final ShardRouting relocationRouting = ShardRoutingHelper.relocate(
+            originalRouting,
+            "other_node",
+            RecoveryPriority.RELOCATE_REBALANCING
+        );
         IndexShardTestCase.updateRoutingEntry(shard, relocationRouting);
         IndexShardTestCase.updateRoutingEntry(shard, originalRouting);
         safeAwaitFailure(
@@ -2324,7 +2631,11 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testRelocatedShardCanNotBeRevivedConcurrently() throws IOException, InterruptedException, BrokenBarrierException {
         final IndexShard shard = newStartedShard(true);
         final ShardRouting originalRouting = shard.routingEntry();
-        final ShardRouting relocationRouting = ShardRoutingHelper.relocate(originalRouting, "other_node");
+        final ShardRouting relocationRouting = ShardRoutingHelper.relocate(
+            originalRouting,
+            "other_node",
+            RecoveryPriority.RELOCATE_REBALANCING
+        );
         IndexShardTestCase.updateRoutingEntry(shard, relocationRouting);
         CyclicBarrier cyclicBarrier = new CyclicBarrier(3);
         AtomicReference<Exception> relocationException = new AtomicReference<>();
@@ -2387,15 +2698,23 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard shard = newStartedShard(true);
         final ShardRouting original = shard.routingEntry();
 
-        final ShardRouting wrongTargetNodeShardRouting = ShardRoutingHelper.relocate(original, "node_1");
+        final ShardRouting wrongTargetNodeShardRouting = ShardRoutingHelper.relocate(
+            original,
+            "node_1",
+            RecoveryPriority.RELOCATE_REBALANCING
+        );
         IndexShardTestCase.updateRoutingEntry(shard, wrongTargetNodeShardRouting);
         IndexShardTestCase.updateRoutingEntry(shard, original);
 
-        final ShardRouting wrongTargetAllocationIdShardRouting = ShardRoutingHelper.relocate(original, "node_2");
+        final ShardRouting wrongTargetAllocationIdShardRouting = ShardRoutingHelper.relocate(
+            original,
+            "node_2",
+            RecoveryPriority.RELOCATE_REBALANCING
+        );
         IndexShardTestCase.updateRoutingEntry(shard, wrongTargetAllocationIdShardRouting);
         IndexShardTestCase.updateRoutingEntry(shard, original);
 
-        final ShardRouting correctShardRouting = ShardRoutingHelper.relocate(original, "node_2");
+        final ShardRouting correctShardRouting = ShardRoutingHelper.relocate(original, "node_2", RecoveryPriority.RELOCATE_REBALANCING);
         IndexShardTestCase.updateRoutingEntry(shard, correctShardRouting);
 
         final AtomicBoolean relocated = new AtomicBoolean();
@@ -2444,6 +2763,42 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    public void testActivelyRelocatingPrimaryIgnoresStaleAttempts() throws IOException {
+        final IndexShard indexShard = newStartedShard(true);
+        try {
+            assertFalse(indexShard.isActivelyRelocatingPrimary());
+            final long staleVersion = randomLongBetween(1, 100);
+            final long newerVersion = staleVersion + randomLongBetween(1, 100);
+
+            // The stale attempt starts first, the newer one takes over and the stale completion is a no-op.
+            final var staleAttempt = indexShard.markActivelyRelocatingPrimary(staleVersion);
+            assertTrue(indexShard.isActivelyRelocatingPrimary());
+            final var newerAttempt = indexShard.markActivelyRelocatingPrimary(newerVersion);
+            staleAttempt.close();
+            assertTrue(indexShard.isActivelyRelocatingPrimary());
+            newerAttempt.close();
+            assertFalse(indexShard.isActivelyRelocatingPrimary());
+
+            // A stale attempt that only starts after a newer one completed is ignored.
+            final var lateStaleAttempt = indexShard.markActivelyRelocatingPrimary(staleVersion);
+            assertFalse(indexShard.isActivelyRelocatingPrimary());
+            lateStaleAttempt.close();
+            assertFalse(indexShard.isActivelyRelocatingPrimary());
+
+            // A newer attempt that completes before a stale one clears the marker, even though the stale one is still unwinding.
+            final long latestVersion = newerVersion + randomLongBetween(1, 100);
+            final var latestAttempt = indexShard.markActivelyRelocatingPrimary(latestVersion);
+            final var staleAfterLatest = indexShard.markActivelyRelocatingPrimary(newerVersion);
+            assertTrue(indexShard.isActivelyRelocatingPrimary());
+            latestAttempt.close();
+            assertFalse(indexShard.isActivelyRelocatingPrimary());
+            staleAfterLatest.close();
+            assertFalse(indexShard.isActivelyRelocatingPrimary());
+        } finally {
+            closeShards(indexShard);
+        }
+    }
+
     public void testRecoverFromStoreWithOutOfOrderDelete() throws IOException {
         /*
          * The flow of this test:
@@ -2459,7 +2814,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard shard = newStartedShard(false);
         long primaryTerm = shard.getOperationPrimaryTerm();
         shard.advanceMaxSeqNoOfUpdatesOrDeletes(1); // manually advance msu for this delete
-        shard.applyDeleteOperationOnReplica(1, primaryTerm, 2, "id");
+        shard.applyDeleteOperationOnReplica(1, primaryTerm, 2, "id", null);
         shard.getEngine().rollTranslogGeneration(); // isolate the delete in it's own generation
         shard.applyIndexOperationOnReplica(
             0,
@@ -2515,15 +2870,15 @@ public class IndexShardTests extends IndexShardTestCase {
         }
 
         final ShardRouting replicaRouting = shard.routingEntry();
-        IndexShard newShard = reinitShard(
-            shard,
-            shardRoutingBuilder(replicaRouting.shardId(), replicaRouting.currentNodeId(), true, ShardRoutingState.INITIALIZING)
-                .withRecoverySource(RecoverySource.ExistingStoreRecoverySource.INSTANCE)
-                .build()
-        );
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue(recoverFromStore(newShard));
+        final ShardRouting reinitRouting = shardRoutingBuilder(
+            replicaRouting.shardId(),
+            replicaRouting.currentNodeId(),
+            true,
+            ShardRoutingState.INITIALIZING
+        ).withRecoverySource(RecoverySource.ExistingStoreRecoverySource.INSTANCE).build();
+        IndexShard newShard = reinitShard(shard, reinitRouting, null);
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
         assertEquals(replayedOps, newShard.recoveryState().getTranslog().recoveredOperations());
         assertEquals(translogOps, newShard.recoveryState().getTranslog().totalOperations());
         assertEquals(translogOps, newShard.recoveryState().getTranslog().totalOperationsOnStart());
@@ -2546,9 +2901,8 @@ public class IndexShardTests extends IndexShardTestCase {
         }
         String historyUUID = shard.getHistoryUUID();
         IndexShard newShard = reinitShard(shard);
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue(recoverFromStore(newShard));
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
         assertEquals(translogOps, newShard.recoveryState().getTranslog().recoveredOperations());
         assertEquals(translogOps, newShard.recoveryState().getTranslog().totalOperations());
         assertEquals(translogOps, newShard.recoveryState().getTranslog().totalOperationsOnStart());
@@ -2582,15 +2936,15 @@ public class IndexShardTests extends IndexShardTestCase {
             flushShard(shard);
         }
         String historyUUID = shard.getHistoryUUID();
-        IndexShard newShard = reinitShard(
-            shard,
-            shardRoutingBuilder(shard.shardId(), shard.shardRouting.currentNodeId(), true, ShardRoutingState.INITIALIZING)
-                .withRecoverySource(RecoverySource.ExistingStoreRecoverySource.FORCE_STALE_PRIMARY_INSTANCE)
-                .build()
-        );
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue(recoverFromStore(newShard));
+        final ShardRouting reinitRouting = shardRoutingBuilder(
+            shard.shardId(),
+            shard.shardRouting.currentNodeId(),
+            true,
+            ShardRoutingState.INITIALIZING
+        ).withRecoverySource(RecoverySource.ExistingStoreRecoverySource.FORCE_STALE_PRIMARY_INSTANCE).build();
+        IndexShard newShard = reinitShard(shard, reinitRouting, null);
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
         IndexShardTestCase.updateRoutingEntry(
             newShard,
             newShard.routingEntry().moveToStarted(ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE)
@@ -2606,8 +2960,15 @@ public class IndexShardTests extends IndexShardTestCase {
         for (int i = 0; i < totalOps; i++) {
             indexDoc(primarySource, "_doc", Integer.toString(i));
         }
-        IndexShardTestCase.updateRoutingEntry(primarySource, primarySource.routingEntry().relocate(randomAlphaOfLength(10), -1));
-        final IndexShard primaryTarget = newShard(primarySource.routingEntry().getTargetRelocatingShard());
+        IndexShardTestCase.updateRoutingEntry(
+            primarySource,
+            primarySource.routingEntry().relocate(randomAlphaOfLength(10), -1, RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
+        );
+        final ShardRouting primaryTargetRouting = primarySource.routingEntry().getTargetRelocatingShard();
+        final IndexShard primaryTarget = newShard(
+            primaryTargetRouting,
+            DiscoveryNodeUtils.builder(primarySource.routingEntry().currentNodeId()).build()
+        );
         updateMappings(primaryTarget, primarySource.indexSettings().getIndexMetadata());
         recoverReplica(primaryTarget, primarySource, true);
 
@@ -2642,13 +3003,13 @@ public class IndexShardTests extends IndexShardTestCase {
         );
 
         final ShardRouting primaryShardRouting = shard.routingEntry();
-        IndexShard newShard = reinitShard(
-            otherShard,
-            ShardRoutingHelper.initWithSameId(primaryShardRouting, RecoverySource.ExistingStoreRecoverySource.INSTANCE)
+        final ShardRouting reinitRouting = ShardRoutingHelper.initWithSameId(
+            primaryShardRouting,
+            RecoverySource.ExistingStoreRecoverySource.INSTANCE
         );
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue(recoverFromStore(newShard));
+        IndexShard newShard = reinitShard(otherShard, reinitRouting, null);
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
         assertEquals(1, newShard.recoveryState().getTranslog().recoveredOperations());
         assertEquals(1, newShard.recoveryState().getTranslog().totalOperations());
         assertEquals(1, newShard.recoveryState().getTranslog().totalOperationsOnStart());
@@ -2673,12 +3034,13 @@ public class IndexShardTests extends IndexShardTestCase {
         assertDocCount(shard, 2);
 
         for (int i = 0; i < 2; i++) {
-            newShard = reinitShard(
-                newShard,
-                ShardRoutingHelper.initWithSameId(primaryShardRouting, RecoverySource.ExistingStoreRecoverySource.INSTANCE)
+            final ShardRouting loopReinitRouting = ShardRoutingHelper.initWithSameId(
+                primaryShardRouting,
+                RecoverySource.ExistingStoreRecoverySource.INSTANCE
             );
-            newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-            assertTrue(recoverFromStore(newShard));
+            newShard = reinitShard(newShard, loopReinitRouting, null);
+            newShard.markAsRecovering("store");
+            recoverFromStore(newShard);
             try (Translog.Snapshot snapshot = getTranslog(newShard).newSnapshot()) {
                 assertThat(snapshot.totalOperations(), equalTo(newShard.indexSettings.isSoftDeleteEnabled() ? 0 : 2));
             }
@@ -2693,14 +3055,14 @@ public class IndexShardTests extends IndexShardTestCase {
             flushShard(shard);
         }
         final ShardRouting shardRouting = shard.routingEntry();
-        IndexShard newShard = reinitShard(
-            shard,
-            ShardRoutingHelper.initWithSameId(shardRouting, RecoverySource.EmptyStoreRecoverySource.INSTANCE)
+        final ShardRouting reinitRouting = ShardRoutingHelper.initWithSameId(
+            shardRouting,
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
         );
+        IndexShard newShard = reinitShard(shard, reinitRouting, null);
 
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue(recoverFromStore(newShard));
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
         assertEquals(0, newShard.recoveryState().getTranslog().recoveredOperations());
         assertEquals(0, newShard.recoveryState().getTranslog().totalOperations());
         assertEquals(0, newShard.recoveryState().getTranslog().totalOperationsOnStart());
@@ -2726,9 +3088,8 @@ public class IndexShardTests extends IndexShardTestCase {
         cleanLuceneIndex(store.directory());
         store.decRef();
         IndexShard newShard = reinitShard(shard);
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
         ShardRouting routing = newShard.routingEntry();
-        newShard.markAsRecovering("store", new RecoveryState(routing, localNode, null));
+        newShard.markAsRecovering("store");
         try {
             recoverFromStore(newShard);
             fail("index not there!");
@@ -2736,19 +3097,23 @@ public class IndexShardTests extends IndexShardTestCase {
             assertTrue(ex.getMessage().contains("failed to fetch index version after copying it over"));
         }
 
-        routing = ShardRoutingHelper.moveToUnassigned(routing, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "because I say so"));
+        routing = routing.moveToUnassigned(
+            new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "because I say so"),
+            RecoveryPriority.UNASSIGNED_EXPECTED
+        );
         routing = ShardRoutingHelper.initialize(routing, newShard.routingEntry().currentNodeId());
         assertTrue("it's already recovering, we should ignore new ones", newShard.ignoreRecoveryAttempt());
         try {
-            newShard.markAsRecovering("store", new RecoveryState(routing, localNode, null));
+            newShard.markAsRecovering("store");
             fail("we are already recovering, can't mark again");
         } catch (IllegalIndexShardStateException e) {
             // OK!
         }
 
-        newShard = reinitShard(newShard, ShardRoutingHelper.initWithSameId(routing, RecoverySource.EmptyStoreRecoverySource.INSTANCE));
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue("recover even if there is nothing to recover", recoverFromStore(newShard));
+        final ShardRouting reinitRouting = ShardRoutingHelper.initWithSameId(routing, RecoverySource.EmptyStoreRecoverySource.INSTANCE);
+        newShard = reinitShard(newShard, reinitRouting, null);
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
 
         IndexShardTestCase.updateRoutingEntry(
             newShard,
@@ -2762,6 +3127,81 @@ public class IndexShardTests extends IndexShardTestCase {
         assertDocCount(newShard, 1);
 
         closeShards(newShard);
+    }
+
+    /// A failed store recovery is only aborted (and not reported to the master) if this shard was closed, since whoever
+    /// closed it is responsible for informing the master. An [IndexShardClosedException] about some other shard, such as
+    /// a reshard split source on a remote node, must still be reported, otherwise this shard is left initializing forever.
+    /// See #161494.
+    public void testStoreRecoveryFailureIsOnlyAbortedIfShardIsClosed() throws Exception {
+        final var closeShardDuringRecovery = randomBoolean();
+        final var indexName = randomIndexName();
+        final var indexUuid = randomUUID();
+        final var shardId = new ShardId(indexName, indexUuid, 0);
+        final var shardRouting = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+        final var dataPath = new NodeEnvironment.DataPath(createTempDir());
+        final var shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
+        final var metadata = IndexMetadata.builder(shardRouting.getIndexName())
+            .settings(indexSettings(IndexVersion.current(), 1, 0).build())
+            .primaryTerm(0, 1)
+            .build();
+
+        final var recoveryFailure = randomFrom(
+            new IndexShardRecoveryException(
+                shardId,
+                "failed to recover from gateway",
+                new RemoteTransportException("simulated", new IndexShardClosedException(new ShardId(indexName, indexUuid, 1)))
+            ),
+            new IndexShardClosedException(new ShardId(indexName, randomUUID(), 1)),
+            new ElasticsearchException("simulated"),
+            new AlreadyClosedException("simulated")
+        );
+
+        final var shard = newShard(
+            shardRouting,
+            null,
+            shardPath,
+            metadata,
+            null,
+            null,
+            new InternalEngineFactory(),
+            NOOP_GCP_SYNCER,
+            RetentionLeaseSyncer.EMPTY,
+            new IndexEventListener() {
+                @Override
+                public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                    ActionListener.run(listener, l -> {
+                        if (closeShardDuringRecovery) {
+                            closeShardNoCheck(indexShard);
+                        }
+                        l.onFailure(recoveryFailure);
+                    });
+                }
+            }
+        );
+
+        final var failureStrategyFuture = new PlainActionFuture<FailureStrategy>();
+        final var recoveryListener = new RecoveryListener() {
+            @Override
+            public void onRecoveryDone(
+                RecoveryState state,
+                ShardLongFieldRange timestampMillisFieldRange,
+                ShardLongFieldRange eventIngestedMillisFieldRange
+            ) {
+                failureStrategyFuture.onFailure(new IllegalStateException("recovery should have failed"));
+            }
+
+            @Override
+            public void onRecoveryFailure(RecoveryFailedException e, FailureStrategy failureStrategy) {
+                failureStrategyFuture.onResponse(failureStrategy);
+            }
+        };
+        threadPool.generic().execute(() -> shard.startRecovery(null, recoveryListener, null, (mapping, l) -> l.onResponse(null), null, 0L));
+
+        assertThat(safeGet(failureStrategyFuture), equalTo(closeShardDuringRecovery ? FailureStrategy.ABORT : FailureStrategy.FAIL_SEND));
+        closeShards(shard);
     }
 
     public void testRecoverFromStoreRemoveStaleOperations() throws Exception {
@@ -2807,10 +3247,15 @@ public class IndexShardTests extends IndexShardTestCase {
             .primaryTerm(replicaRouting.shardId().id(), shard.getOperationPrimaryTerm() + 1)
             .build();
         closeShards(shard);
+        ShardRouting newShardRouting = shardRoutingBuilder(
+            replicaRouting.shardId(),
+            replicaRouting.currentNodeId(),
+            true,
+            ShardRoutingState.INITIALIZING
+        ).withRecoverySource(RecoverySource.ExistingStoreRecoverySource.INSTANCE).build();
         IndexShard newShard = newShard(
-            shardRoutingBuilder(replicaRouting.shardId(), replicaRouting.currentNodeId(), true, ShardRoutingState.INITIALIZING)
-                .withRecoverySource(RecoverySource.ExistingStoreRecoverySource.INSTANCE)
-                .build(),
+            newShardRouting,
+            null,
             shard.shardPath(),
             newShardIndexMetadata,
             null,
@@ -2818,11 +3263,10 @@ public class IndexShardTests extends IndexShardTestCase {
             shard.getEngineFactory(),
             shard.getGlobalCheckpointSyncer(),
             shard.getRetentionLeaseSyncer(),
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        newShard.markAsRecovering("store", new RecoveryState(newShard.routingEntry(), localNode, null));
-        assertTrue(recoverFromStore(newShard));
+        newShard.markAsRecovering("store");
+        recoverFromStore(newShard);
         assertThat(getShardDocIDs(newShard), containsInAnyOrder("doc-0", "doc-2"));
         closeShards(newShard);
     }
@@ -2831,7 +3275,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard shard = newStartedShard(true);
         ShardRouting origRouting = shard.routingEntry();
         assertThat(shard.state(), equalTo(IndexShardState.STARTED));
-        ShardRouting inRecoveryRouting = ShardRoutingHelper.relocate(origRouting, "some_node");
+        ShardRouting inRecoveryRouting = ShardRoutingHelper.relocate(origRouting, "some_node", RecoveryPriority.RELOCATE_REBALANCING);
         IndexShardTestCase.updateRoutingEntry(shard, inRecoveryRouting);
         blockingCallRelocated(shard, inRecoveryRouting, (primaryContext, listener) -> listener.onResponse(null));
         assertTrue(shard.isRelocatedPrimary());
@@ -2871,13 +3315,12 @@ public class IndexShardTests extends IndexShardTestCase {
                 new IndexId("test", UUIDs.randomBase64UUID(random()))
             )
         );
-        target = reinitShard(target, routing);
+        target = reinitShard(target, routing, null);
         Store sourceStore = source.store();
         Store targetStore = target.store();
 
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        target.markAsRecovering("store", new RecoveryState(routing, localNode, null));
-        final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+        target.markAsRecovering("store");
+        final PlainActionFuture<Void> future = new PlainActionFuture<>();
         target.restoreFromRepository(new RestoreOnlyRepository(randomProjectIdOrDefault(), "test") {
             @Override
             public void restoreShard(
@@ -2901,7 +3344,7 @@ public class IndexShardTests extends IndexShardTestCase {
                 });
             }
         }, future);
-        assertTrue(future.actionGet());
+        future.actionGet(); // Fail test on throw
         assertThat(target.getLocalCheckpoint(), equalTo(2L));
         assertThat(target.seqNoStats().getMaxSeqNo(), equalTo(2L));
         assertThat(target.seqNoStats().getGlobalCheckpoint(), equalTo(0L));
@@ -2930,7 +3373,7 @@ public class IndexShardTests extends IndexShardTestCase {
             assertTrue(getResult.exists());
             assertNotNull(getResult.searcher());
         }
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             TopDocs search = searcher.search(new TermQuery(new Term("foo", "bar")), 10);
             assertEquals(search.totalHits.value(), 1);
             search = searcher.search(new TermQuery(new Term("foobar", "bar")), 10);
@@ -2938,8 +3381,13 @@ public class IndexShardTests extends IndexShardTestCase {
         }
         CheckedFunction<DirectoryReader, DirectoryReader, IOException> wrapper = reader -> new FieldMaskingReader("foo", reader);
         closeShards(shard);
+        ShardRouting newShardRouting = ShardRoutingHelper.initWithSameId(
+            shard.routingEntry(),
+            RecoverySource.ExistingStoreRecoverySource.INSTANCE
+        );
         IndexShard newShard = newShard(
-            ShardRoutingHelper.initWithSameId(shard.routingEntry(), RecoverySource.ExistingStoreRecoverySource.INSTANCE),
+            newShardRouting,
+            null,
             shard.shardPath(),
             shard.indexSettings().getIndexMetadata(),
             null,
@@ -2947,12 +3395,12 @@ public class IndexShardTests extends IndexShardTestCase {
             new InternalEngineFactory(),
             NOOP_GCP_SYNCER,
             RetentionLeaseSyncer.EMPTY,
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
 
         recoverShardFromStore(newShard);
 
-        try (Engine.Searcher searcher = newShard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = newShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             TopDocs search = searcher.search(new TermQuery(new Term("foo", "bar")), 10);
             assertEquals(search.totalHits.value(), 0);
             search = searcher.search(new TermQuery(new Term("foobar", "bar")), 10);
@@ -2995,7 +3443,7 @@ public class IndexShardTests extends IndexShardTestCase {
         FieldDataStats before = shard.fieldData().stats("foo");
         assertThat(before.getMemorySizeInBytes(), equalTo(0L));
         FieldDataStats after = null;
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertThat("we have to have more than one segment", searcher.getDirectoryReader().leaves().size(), greaterThan(1));
             ifd.loadGlobal(searcher.getDirectoryReader());
             after = shard.fieldData().stats("foo");
@@ -3072,8 +3520,13 @@ public class IndexShardTests extends IndexShardTestCase {
         CheckedFunction<DirectoryReader, DirectoryReader, IOException> wrapper = reader -> { throw new RuntimeException("boom"); };
 
         closeShards(shard);
+        ShardRouting newShardRouting = ShardRoutingHelper.initWithSameId(
+            shard.routingEntry(),
+            RecoverySource.ExistingStoreRecoverySource.INSTANCE
+        );
         IndexShard newShard = newShard(
-            ShardRoutingHelper.initWithSameId(shard.routingEntry(), RecoverySource.ExistingStoreRecoverySource.INSTANCE),
+            newShardRouting,
+            null,
             shard.shardPath(),
             shard.indexSettings().getIndexMetadata(),
             null,
@@ -3081,13 +3534,13 @@ public class IndexShardTests extends IndexShardTestCase {
             new InternalEngineFactory(),
             NOOP_GCP_SYNCER,
             RetentionLeaseSyncer.EMPTY,
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
 
         recoverShardFromStore(newShard);
 
         try {
-            newShard.acquireSearcher("test");
+            newShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT);
             fail("exception expected");
         } catch (RuntimeException ex) {
             //
@@ -3179,10 +3632,7 @@ public class IndexShardTests extends IndexShardTestCase {
             }
         }
         Translog.Snapshot snapshot = TestTranslog.newSnapshotFromOperations(operations);
-        primary.markAsRecovering(
-            "store",
-            new RecoveryState(primary.routingEntry(), getFakeDiscoNode(primary.routingEntry().currentNodeId()), null)
-        );
+        primary.markAsRecovering("store");
         recoverFromStore(primary);
 
         primary.recoveryState().getTranslog().totalOperations(snapshot.totalOperations());
@@ -3199,14 +3649,82 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(primary);
     }
 
+    public void testTranslogReplayUsesMeteringParserDecoratorOfEngine() throws IOException {
+        Settings settings = indexSettings(IndexVersion.current(), 1, 1).build();
+        IndexMetadata metadata = IndexMetadata.builder("test")
+            .putMapping("""
+                { "properties": { "foo":  { "type": "text"}}}""")
+            .settings(settings)
+            .primaryTerm(0, randomLongBetween(1, Long.MAX_VALUE))
+            .build();
+        ShardId shardId = new ShardId(metadata.getIndex(), 0);
+        ShardRouting routing = shardRoutingBuilder(shardId, "n1", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+
+        final long meteredSize = randomLongBetween(1, 1000);
+        final List<Long> normalizedSizes = new CopyOnWriteArrayList<>();
+        EngineFactory engineFactory = config -> new InternalEngine(config) {
+            @Override
+            public XContentMeteringParserDecorator newMeteringParserDecorator() {
+                return new XContentMeteringParserDecorator() {
+                    @Override
+                    public long meteredDocumentSize() {
+                        return meteredSize;
+                    }
+
+                    @Override
+                    public XContentParser decorate(XContentParser xContentParser, Mapping mapping) {
+                        return xContentParser;
+                    }
+                };
+            }
+
+            @Override
+            public IndexResult index(Index index) throws IOException {
+                normalizedSizes.add(index.parsedDoc().getNormalizedSize());
+                return super.index(index);
+            }
+        };
+        IndexShard primary = newShard(routing, null, metadata, null, engineFactory);
+        Translog.Snapshot snapshot = TestTranslog.newSnapshotFromOperations(
+            List.of(
+                new Translog.Index(
+                    "1",
+                    0,
+                    primary.getPendingPrimaryTerm(),
+                    1,
+                    new BytesArray("{\"foo\" : \"bar\"}".getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    -1
+                )
+            )
+        );
+        primary.markAsRecovering("store");
+        recoverFromStore(primary);
+
+        primary.recoveryState().getTranslog().totalOperations(snapshot.totalOperations());
+        primary.recoveryState().getTranslog().totalOperationsOnStart(snapshot.totalOperations());
+        primary.state = IndexShardState.RECOVERING; // translog recovery on the next line would otherwise fail as we are in POST_RECOVERY
+        primary.runTranslogRecovery(
+            primary.getEngine(),
+            snapshot,
+            Engine.Operation.Origin.LOCAL_TRANSLOG_RECOVERY,
+            primary.recoveryState().getTranslog()::incrementRecoveredOperations
+        );
+
+        // the replayed document is parsed with the decorator provided by the engine
+        assertThat(normalizedSizes, equalTo(List.of(meteredSize)));
+
+        closeShards(primary);
+    }
+
     public void testShardActiveDuringInternalRecovery() throws IOException {
         boolean isPrimary = randomBoolean();
         IndexShard shard = newStartedShard(isPrimary);
         indexDoc(shard, "_doc", "0");
         shard = reinitShard(shard);
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        DiscoveryNode sourceNode = isPrimary ? null : DiscoveryNodeUtils.builder("bar").roles(emptySet()).build();
-        shard.markAsRecovering("for testing", new RecoveryState(shard.routingEntry(), localNode, sourceNode));
+        shard.markAsRecovering("for testing");
         // Shard is still inactive since we haven't started recovering yet
         assertFalse(shard.isActive());
         shard.prepareForIndexRecovery();
@@ -3219,6 +3737,46 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    public void testOpenEngineAndSkipTranslogRecoveryWithKnownLastCommit() throws IOException {
+        IndexShard shard = newStartedShard(false);
+        indexDoc(shard, "_doc", "0");
+        flushShard(shard);
+        final SegmentInfos segmentInfos = shard.store().readLastCommittedSegmentsInfo();
+        // a different translog UUID shows that the given last commit is used rather than the one read from the store
+        final boolean knownLastCommitMatches = randomBoolean();
+        final Map<String, String> userData = new HashMap<>(segmentInfos.getUserData());
+        if (knownLastCommitMatches == false) {
+            userData.put(Translog.TRANSLOG_UUID_KEY, UUIDs.randomBase64UUID());
+        }
+        final var lastCommit = new IndexShard.LastCommitInfo(segmentInfos.getGeneration(), userData, segmentInfos.getCommitLuceneVersion());
+
+        shard = reinitShard(shard);
+        assertThat(shard.routingEntry().recoverySource().getType(), equalTo(RecoverySource.Type.PEER));
+        shard.markAsRecovering("for testing");
+        shard.prepareForIndexRecovery();
+        shard.recoveryState().getIndex().setFileDetailsComplete();
+        shard.recoveryState().setStage(RecoveryState.Stage.VERIFY_INDEX);
+        shard.recoveryState().setStage(RecoveryState.Stage.TRANSLOG);
+
+        // the given last commit must be the last commit of the store
+        final var otherGeneration = new IndexShard.LastCommitInfo(
+            segmentInfos.getGeneration() + randomFrom(-1, 1),
+            segmentInfos.getUserData(),
+            segmentInfos.getCommitLuceneVersion()
+        );
+        final IndexShard shardWithOtherGeneration = shard;
+        expectThrows(AssertionError.class, () -> shardWithOtherGeneration.openEngineAndSkipTranslogRecovery(otherGeneration));
+
+        if (knownLastCommitMatches) {
+            shard.openEngineAndSkipTranslogRecovery(lastCommit);
+            assertNotNull(shard.getEngineOrNull());
+        } else {
+            final IndexShard recoveringShard = shard;
+            expectThrows(TranslogCorruptedException.class, () -> recoveringShard.openEngineAndSkipTranslogRecovery(lastCommit));
+        }
+        closeShards(shard);
+    }
+
     public void testShardActiveDuringPeerRecovery() throws IOException {
         IndexMetadata metadata = newTestIndexMetadata();
         IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
@@ -3226,8 +3784,7 @@ public class IndexShardTests extends IndexShardTestCase {
 
         indexDoc(primary, "_doc", "0", "{\"foo\" : \"bar\"}");
         IndexShard replica = newShard(primary.shardId(), false, "n2", metadata, null);
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        replica.markAsRecovering("for testing", new RecoveryState(replica.routingEntry(), localNode, localNode));
+        replica.markAsRecovering("for testing");
         // Shard is still inactive since we haven't started recovering yet
         assertFalse(replica.isActive());
         recoverReplica(
@@ -3284,8 +3841,7 @@ public class IndexShardTests extends IndexShardTestCase {
             expectThrows(IllegalIndexShardStateException.class, listener::actionGet);
         };
         IndexShard replica = newShard(primary.shardId(), false, "n2", metadata, null);
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        replica.markAsRecovering("for testing", new RecoveryState(replica.routingEntry(), localNode, localNode));
+        replica.markAsRecovering("for testing");
         assertListenerCalled.accept(replica);
         recoverReplica(
             replica,
@@ -3596,11 +4152,10 @@ public class IndexShardTests extends IndexShardTestCase {
             .build();
 
         final IndexShard targetShard;
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
         Map<String, MappingMetadata> requestedMappingUpdates = ConcurrentCollections.newConcurrentMap();
         {
-            targetShard = newShard(targetRouting);
-            targetShard.markAsRecovering("store", new RecoveryState(targetShard.routingEntry(), localNode, null));
+            targetShard = newShard(targetRouting, null);
+            targetShard.markAsRecovering("store");
 
             BiConsumer<MappingMetadata, ActionListener<Void>> mappingConsumer = (mapping, listener) -> {
                 assertNull(requestedMappingUpdates.put("_doc", mapping));
@@ -3610,23 +4165,23 @@ public class IndexShardTests extends IndexShardTestCase {
             final IndexShard differentIndex = newShard(new ShardId("index_2", "index_2", 0), true);
             recoverShardFromStore(differentIndex);
             expectThrows(IllegalArgumentException.class, () -> {
-                final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+                final PlainActionFuture<Void> future = new PlainActionFuture<>();
                 targetShard.recoverFromLocalShards(mappingConsumer, Arrays.asList(sourceShard, differentIndex), future);
                 future.actionGet();
             });
             closeShards(differentIndex);
 
             // check that an error from the mapper service is handled correctly
-            final PlainActionFuture<Boolean> badMapperFuture = new PlainActionFuture<>();
+            final PlainActionFuture<Void> badMapperFuture = new PlainActionFuture<>();
             final IndexShard badMapper = spy(targetShard);
             doThrow(IllegalArgumentException.class).when(badMapper).mapperService();
             final BiConsumer<MappingMetadata, ActionListener<Void>> noopConsumer = (mapping, listener) -> listener.onResponse(null);
             badMapper.recoverFromLocalShards(noopConsumer, List.of(sourceShard), badMapperFuture);
             assertThrows(IndexShardRecoveryException.class, badMapperFuture::actionGet);
 
-            final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            final PlainActionFuture<Void> future = new PlainActionFuture<>();
             targetShard.recoverFromLocalShards(mappingConsumer, Arrays.asList(sourceShard), future);
-            assertTrue(future.actionGet());
+            future.actionGet(); // Fail test on throw
             RecoveryState recoveryState = targetShard.recoveryState();
             assertEquals(RecoveryState.Stage.DONE, recoveryState.getStage());
             assertTrue(recoveryState.getIndex().fileDetails().size() > 0);
@@ -3666,7 +4221,8 @@ public class IndexShardTests extends IndexShardTestCase {
 
     public void testRequestRecoveryCancellationThrowsWhenShardHasAlreadyStarted() throws IOException {
         final IndexShard shard = newStartedShard();
-        expectThrows(IndexShardNotRecoveringException.class, () -> shard.requestRecoveryCancellation());
+        expectThrows(IndexShardNotRecoveringException.class, shard::requestRecoveryCancellation);
+        assertFalse(shard.isRecoveryCancellationRequested());
         shard.ensureRecoveryNotCancelled();
         closeShards(shard);
     }
@@ -3674,18 +4230,18 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testRequestRecoveryCancellationSetsFlagForCreatedShard() throws Exception {
         final IndexShard shard = newShard(true);
         assertThat(shard.state(), equalTo(IndexShardState.CREATED));
-        final DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
         shard.requestRecoveryCancellation();
-        shard.markAsRecovering("store", new RecoveryState(shard.routingEntry(), localNode, null));
+        shard.markAsRecovering("store");
+        assertTrue(shard.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, shard::ensureRecoveryNotCancelled);
         closeShards(shard);
     }
 
     public void testRequestRecoveryCancellationSetsFlagForStoreRecovery() throws Exception {
         final IndexShard shard = reinitShard(newStartedShard(true));
-        final DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        shard.markAsRecovering("store", new RecoveryState(shard.routingEntry(), localNode, null));
+        shard.markAsRecovering("store");
         shard.requestRecoveryCancellation();
+        assertTrue(shard.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, shard::ensureRecoveryNotCancelled);
         closeShards(shard);
     }
@@ -3693,10 +4249,10 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testCancellationFlagSetInCreatedStateCancelsNonPeerRecovery() throws Exception {
         final IndexShard shard = reinitShard(newStartedShard(true));
         assertThat(shard.state(), equalTo(IndexShardState.CREATED));
-        final DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
 
         shard.requestRecoveryCancellation();
-        shard.markAsRecovering("store", new RecoveryState(shard.routingEntry(), localNode, null));
+        shard.markAsRecovering("store");
+        assertTrue(shard.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, shard::ensureRecoveryNotCancelled);
         closeShards(shard);
     }
@@ -3706,10 +4262,9 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "node1", metadata, null);
         recoverShardFromStore(primary);
         final IndexShard replica = newShard(primary.shardId(), false, "node2", metadata, null);
-        final DiscoveryNode node1 = getFakeDiscoNode(primary.routingEntry().currentNodeId());
-        final DiscoveryNode node2 = getFakeDiscoNode(replica.routingEntry().currentNodeId());
-        replica.markAsRecovering("peer", new RecoveryState(replica.routingEntry(), node1, node2));
+        replica.markAsRecovering("peer");
         replica.requestRecoveryCancellation();
+        assertTrue(replica.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, replica::ensureRecoveryNotCancelled);
         closeShards(primary, replica);
     }
@@ -3721,14 +4276,157 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard replica = newShard(primary.shardId(), false, "node2", metadata, null);
         assertThat(replica.state(), equalTo(IndexShardState.CREATED));
 
-        final DiscoveryNode node1 = getFakeDiscoNode(primary.routingEntry().currentNodeId());
-        final DiscoveryNode node2 = getFakeDiscoNode(replica.routingEntry().currentNodeId());
-
         replica.requestRecoveryCancellation();
-        replica.markAsRecovering("peer", new RecoveryState(replica.routingEntry(), node1, node2));
+        replica.markAsRecovering("peer");
+        assertTrue(replica.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, replica::ensureRecoveryNotCancelled);
 
         closeShards(primary, replica);
+    }
+
+    /// The cancellation can arrive before the recovery has marked the shard as recovering. The listener is notified of every request,
+    /// before and after that point.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestBeforeRecoveryStarts() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var notificationsSeeingCancellation = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
+            }
+        });
+        assertThat(shard.state(), equalTo(IndexShardState.CREATED));
+
+        shard.requestRecoveryCancellation();
+        shard.requestRecoveryCancellation();
+        shard.markAsRecovering("store");
+        shard.requestRecoveryCancellation();
+
+        assertThat(notifications.get(), equalTo(3));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(3));
+        closeShards(shard);
+    }
+
+    /// The cancellation arrives while the shard is recovering. The listener is notified of every request.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestWhileRecovering() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var notificationsSeeingCancellation = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
+            }
+        });
+        shard.markAsRecovering("store");
+        assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
+
+        shard.requestRecoveryCancellation();
+        shard.requestRecoveryCancellation();
+
+        assertThat(notifications.get(), equalTo(2));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(2));
+        closeShards(shard);
+    }
+
+    /// A cancellation request for a shard that is already past recovery is rejected, so nobody is told about a cancellation that did not
+    /// happen.
+    public void testRequestRecoveryCancellationDoesNotNotifyListenerWhenShardHasAlreadyStarted() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+            }
+        });
+        recoverShardFromStore(shard);
+        assertThat(shard.state(), equalTo(IndexShardState.STARTED));
+
+        expectThrows(IndexShardNotRecoveringException.class, shard::requestRecoveryCancellation);
+
+        assertThat(notifications.get(), equalTo(0));
+        assertThat(shard.isRecoveryCancellationRequested(), is(false));
+        closeShards(shard);
+    }
+
+    /// Creates a primary shard that will recover from an empty store, notifying the given listener of shard events.
+    private IndexShard newPrimaryShardWithEventListener(IndexEventListener indexEventListener) throws IOException {
+        final var shardId = new ShardId("index", "_na_", 0);
+        final var shardRouting = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+        final var dataPath = new NodeEnvironment.DataPath(createTempDir());
+        final var shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
+        final var metadata = IndexMetadata.builder(shardRouting.getIndexName())
+            .settings(indexSettings(IndexVersion.current(), 1, 0).build())
+            .primaryTerm(0, 1)
+            .build();
+        return newShard(
+            shardRouting,
+            null,
+            shardPath,
+            metadata,
+            null,
+            null,
+            new InternalEngineFactory(),
+            NOOP_GCP_SYNCER,
+            RetentionLeaseSyncer.EMPTY,
+            indexEventListener
+        );
+    }
+
+    public void testPreRecoveryThrowsIndexShardClosedException() throws IOException {
+        IndexShard shard = newShard(true);
+        shard.markAsRecovering("for testing");
+        closeShards(shard);
+        expectThrows(IndexShardClosedException.class, () -> shard.preRecovery(ActionListener.noop()));
+    }
+
+    public void testPrepareForIndexRecoveryThrowsIndexShardClosedException() throws IOException {
+        IndexShard shard = newShard(true);
+        shard.markAsRecovering("for testing");
+        closeShards(shard);
+        expectThrows(IndexShardClosedException.class, shard::prepareForIndexRecovery);
+    }
+
+    public void testRecoverLocallyUpToGlobalCheckpointFailsWithIndexShardClosedException() throws IOException {
+        IndexShard shard = newShard(true);
+        shard.markAsRecovering("for testing");
+        closeShards(shard);
+        PlainActionFuture<Long> future = new PlainActionFuture<>();
+        shard.recoverLocallyUpToGlobalCheckpoint(future);
+        expectThrows(IndexShardClosedException.class, future::actionGet);
+    }
+
+    public void testOpenEngineAndRecoverFromTranslogThrowsIndexShardClosedException() throws IOException {
+        IndexShard shard = newStartedShard(true);
+        shard = reinitShard(shard);
+        shard.markAsRecovering("for testing");
+        shard.prepareForIndexRecovery();
+        shard.recoveryState().getIndex().setFileDetailsComplete();
+        closeShardNoCheck(shard);
+        try {
+            final PlainActionFuture<Void> future = new PlainActionFuture<>();
+            shard.openEngineAndRecoverFromTranslog(future);
+            expectThrows(IndexShardClosedException.class, future::actionGet);
+        } finally {
+            IOUtils.close(shard.store());
+        }
+    }
+
+    public void testResetRecoveryStageThrowsIndexShardClosedException() throws IOException {
+        final IndexMetadata metadata = newTestIndexMetadata();
+        final IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "node1", metadata, null);
+        recoverShardFromStore(primary);
+        final IndexShard replica = newShard(primary.shardId(), false, "node2", metadata, null);
+        replica.markAsRecovering("peer");
+        closeShards(primary, replica);
+        expectThrows(IndexShardClosedException.class, replica::resetRecoveryStage);
     }
 
     public void testCompletionStatsMarksSearcherAccessed() throws Exception {
@@ -3776,7 +4474,7 @@ public class IndexShardTests extends IndexShardTestCase {
                 final DocsStats docsStats = indexShard.docStats();
                 assertThat("searcher was marked as accessed", shard.getLastSearcherAccess(), equalTo(prevAccessTime));
                 assertThat(docsStats.getCount(), equalTo(numDocs));
-                try (Engine.Searcher searcher = indexShard.acquireSearcher("test")) {
+                try (Engine.Searcher searcher = indexShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                     assertTrue(searcher.getIndexReader().numDocs() <= docsStats.getCount());
                 }
                 assertThat(docsStats.getDeleted(), equalTo(0L));
@@ -3835,7 +4533,7 @@ public class IndexShardTests extends IndexShardTestCase {
             }
             {
                 final DocsStats docStats = indexShard.docStats();
-                try (Engine.Searcher searcher = indexShard.acquireSearcher("test")) {
+                try (Engine.Searcher searcher = indexShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                     assertTrue(searcher.getIndexReader().numDocs() <= docStats.getCount());
                 }
                 assertThat(docStats.getCount(), equalTo(numDocs));
@@ -4027,6 +4725,7 @@ public class IndexShardTests extends IndexShardTestCase {
 
         IndexShard corruptedShard = newShard(
             shardRouting,
+            null,
             shardPath,
             indexMetadata,
             null,
@@ -4034,7 +4733,7 @@ public class IndexShardTests extends IndexShardTestCase {
             indexShard.engineFactory,
             indexShard.getGlobalCheckpointSyncer(),
             indexShard.getRetentionLeaseSyncer(),
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
 
         try (var mockLog = MockLog.capture(IndexShard.class)) {
@@ -4113,6 +4812,7 @@ public class IndexShardTests extends IndexShardTestCase {
         // try to start shard on corrupted files
         final IndexShard corruptedShard = newShard(
             shardRouting,
+            null,
             shardPath,
             indexMetadata,
             null,
@@ -4120,7 +4820,7 @@ public class IndexShardTests extends IndexShardTestCase {
             indexShard.engineFactory,
             indexShard.getGlobalCheckpointSyncer(),
             indexShard.getRetentionLeaseSyncer(),
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
 
         final IndexShardRecoveryException exception1 = expectThrows(
@@ -4146,6 +4846,7 @@ public class IndexShardTests extends IndexShardTestCase {
         // try to start another time shard on corrupted files
         final IndexShard corruptedShard2 = newShard(
             shardRouting,
+            null,
             shardPath,
             indexMetadata,
             null,
@@ -4153,7 +4854,7 @@ public class IndexShardTests extends IndexShardTestCase {
             indexShard.engineFactory,
             indexShard.getGlobalCheckpointSyncer(),
             indexShard.getRetentionLeaseSyncer(),
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
 
         final IndexShardRecoveryException exception2 = expectThrows(
@@ -4199,6 +4900,7 @@ public class IndexShardTests extends IndexShardTestCase {
             .build();
         final IndexShard newShard = newShard(
             shardRouting,
+            isPrimary ? null : DiscoveryNodeUtils.builder("fake-source-node").build(),
             indexShard.shardPath(),
             indexMetadata,
             null,
@@ -4206,7 +4908,7 @@ public class IndexShardTests extends IndexShardTestCase {
             indexShard.engineFactory,
             indexShard.getGlobalCheckpointSyncer(),
             indexShard.getRetentionLeaseSyncer(),
-            EMPTY_EVENT_LISTENER
+            IndexEventListener.NOOP
         );
 
         Store.MetadataSnapshot storeFileMetadatas = newShard.snapshotStoreMetadata();
@@ -4230,19 +4932,9 @@ public class IndexShardTests extends IndexShardTestCase {
         snapshotter.start();
 
         if (isPrimary) {
-            newShard.markAsRecovering(
-                "store",
-                new RecoveryState(newShard.routingEntry(), getFakeDiscoNode(newShard.routingEntry().currentNodeId()), null)
-            );
+            newShard.markAsRecovering("store");
         } else {
-            newShard.markAsRecovering(
-                "peer",
-                new RecoveryState(
-                    newShard.routingEntry(),
-                    getFakeDiscoNode(newShard.routingEntry().currentNodeId()),
-                    getFakeDiscoNode(newShard.routingEntry().currentNodeId())
-                )
-            );
+            newShard.markAsRecovering("peer");
         }
         int iters = iterations(10, 100);
         latch.await();
@@ -4350,7 +5042,7 @@ public class IndexShardTests extends IndexShardTestCase {
         assertBusy(() -> assertTrue(primary.isSearchIdle()));
         do {
             // now loop until we are fast enough... shouldn't take long
-            primary.acquireSearcher("test").close();
+            primary.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT).close();
             if (primary.isSearchIdle()) {
                 assertTrue(primary.searchIdleTime() >= tenMillis.millis());
             }
@@ -4399,7 +5091,7 @@ public class IndexShardTests extends IndexShardTestCase {
             primary.getLastSearcherAccess()
         );
         assertTrue(lastSearchAccess < primary.getLastSearcherAccess());
-        try (Engine.Searcher searcher = primary.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = primary.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertEquals(2, searcher.getIndexReader().numDocs());
         }
 
@@ -4408,7 +5100,7 @@ public class IndexShardTests extends IndexShardTestCase {
         CountDownLatch latch = new CountDownLatch(1);
         primary.ensureShardSearchActive(registered -> {
             assertFalse(registered);
-            try (Engine.Searcher searcher = primary.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = primary.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 assertEquals(2, searcher.getIndexReader().numDocs());
             } finally {
                 latch.countDown();
@@ -4436,7 +5128,7 @@ public class IndexShardTests extends IndexShardTestCase {
         logger.info("--> scheduledRefresh(future5)");
         primary.scheduledRefresh(ActionListener.noop());
         assertBusy(() -> assertThat(primary.refreshStats().getExternalTotal(), equalTo(externalRefreshesBefore + 1)));
-        try (Engine.Searcher searcher = primary.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = primary.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertEquals(3, searcher.getIndexReader().numDocs());
         }
         closeShards(primary);
@@ -4569,6 +5261,140 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(primary);
     }
 
+    /**
+     * The refresh that {@link IndexShard#ensureShardSearchActive} forks can still be queued when the shard closes. Closing detaches the
+     * engine before it closes the refresh listeners, so the task finds a pending refresh location and no engine behind it, and must drop
+     * the refresh rather than let the failure escape the refresh worker.
+     */
+    public void testEnsureShardSearchActiveIgnoresClosedEngineOnRefreshThread() throws Exception {
+        IndexMetadata metadata = newTestIndexMetadata();
+        IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
+        // Released on every exit path below: an assertion failure while the refresh threads are held would otherwise leave them parked
+        // until safeAwait times out, and each would then report a timeout that hides the real failure.
+        final CountDownLatch releaseRefreshThreads = new CountDownLatch(1);
+        final AtomicReference<Runnable> deferredClose = new AtomicReference<>();
+        final PlainActionFuture<Void> closeFuture = new PlainActionFuture<>();
+        try {
+            recoverShardFromStore(primary);
+            indexDoc(primary, "_doc", "0", "{\"foo\" : \"bar\"}");
+            PlainActionFuture<Boolean> refreshed = new PlainActionFuture<>();
+            primary.scheduledRefresh(refreshed);
+            assertTrue(refreshed.actionGet());
+
+            Settings searchIdleSettings = Settings.builder()
+                .put(primary.indexSettings().getSettings())
+                .put(IndexSettings.INDEX_SEARCH_IDLE_AFTER.getKey(), TimeValue.ZERO)
+                .build();
+            primary.indexSettings().getScopedSettings().applySettings(searchIdleSettings);
+            indexDoc(primary, "_doc", "1", "{\"foo\" : \"bar\"}");
+            PlainActionFuture<Boolean> deferred = new PlainActionFuture<>();
+            primary.scheduledRefresh(deferred);
+            assertFalse(deferred.actionGet());
+            assertTrue("a refresh should be pending while the shard is search idle", primary.hasRefreshPending());
+
+            // Hold every refresh thread so that the refresh forked below stays queued while the shard closes underneath it.
+            final int refreshThreads = threadPool.info(ThreadPool.Names.REFRESH).getMax();
+            final CountDownLatch refreshThreadsBusy = new CountDownLatch(refreshThreads);
+            for (int i = 0; i < refreshThreads; i++) {
+                threadPool.executor(ThreadPool.Names.REFRESH).execute(() -> {
+                    refreshThreadsBusy.countDown();
+                    safeAwait(releaseRefreshThreads);
+                });
+            }
+            safeAwait(refreshThreadsBusy);
+
+            primary.ensureShardSearchActive(ignored -> {});
+
+            // Deferring the close executor keeps the shard in the state it passes through in production: the engine is already gone but
+            // the refresh listeners have not fired yet, so the queued refresh still sees its pending location.
+            primary.close("test", false, deferredClose::set, closeFuture);
+            assertNotNull("close must hand the rest of the work to the close executor", deferredClose.get());
+            assertNull("close must detach the engine before the close executor runs", primary.getEngineOrNull());
+            assertTrue("the queued refresh must still see a pending refresh location", primary.hasRefreshPending());
+
+            // A regression escapes the refresh worker, and the runner fails the test on any exception that leaves a thread, so that is
+            // the real signal here. The expectation below covers the other half: the drop must stay silent rather than warn about a
+            // shard that is simply going away.
+            try (var mockLog = MockLog.capture(IndexShard.class)) {
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation(
+                        "refresh failure warning",
+                        IndexShard.class.getCanonicalName(),
+                        Level.WARN,
+                        "Failed to perform engine refresh"
+                    )
+                );
+                releaseRefreshThreads.countDown();
+                // Returns only once every refresh thread is idle, so the forked refresh has run by the time the expectation is checked.
+                flushThreadPoolExecutor(threadPool, ThreadPool.Names.REFRESH);
+                mockLog.assertAllExpectationsMatched();
+            }
+        } finally {
+            releaseRefreshThreads.countDown();
+            final Runnable completeClose = deferredClose.get();
+            if (completeClose == null) {
+                closeShards(primary);
+            } else {
+                IOUtils.close(() -> {
+                    completeClose.run();
+                    safeGet(closeFuture);
+                }, primary.store());
+            }
+        }
+    }
+
+    /**
+     * A refresh forked by {@link IndexShard#ensureShardSearchActive} that fails for a reason other than the shard closing must still be
+     * reported, so that swallowing the close race does not also hide real refresh failures.
+     */
+    public void testEnsureShardSearchActiveLogsUnexpectedRefreshFailure() throws Exception {
+        // The guard can only observe a synchronous throw: Engine#maybeRefresh is declared to throw, but InternalEngine completes its
+        // listener on failure instead, and the forked call discards that listener. This pins the contract of the guard rather than a
+        // failure mode InternalEngine can currently produce.
+        final EngineFactory engineFactory = config -> new InternalEngine(config) {
+            @Override
+            public void maybeRefresh(String source, ActionListener<Engine.RefreshResult> listener) {
+                if ("ensure-shard-search-active".equals(source)) {
+                    throw new RuntimeException("simulated refresh failure");
+                }
+                super.maybeRefresh(source, listener);
+            }
+        };
+        IndexShard primary = newStartedShard(true, Settings.EMPTY, engineFactory);
+        indexDoc(primary, "_doc", "0");
+        PlainActionFuture<Boolean> refreshed = new PlainActionFuture<>();
+        primary.scheduledRefresh(refreshed);
+        assertTrue(refreshed.actionGet());
+
+        Settings searchIdleSettings = Settings.builder()
+            .put(primary.indexSettings().getSettings())
+            .put(IndexSettings.INDEX_SEARCH_IDLE_AFTER.getKey(), TimeValue.ZERO)
+            .build();
+        primary.indexSettings().getScopedSettings().applySettings(searchIdleSettings);
+        indexDoc(primary, "_doc", "1");
+        PlainActionFuture<Boolean> deferred = new PlainActionFuture<>();
+        primary.scheduledRefresh(deferred);
+        assertFalse(deferred.actionGet());
+        assertTrue("a refresh should be pending while the shard is search idle", primary.hasRefreshPending());
+
+        try (var mockLog = MockLog.capture(IndexShard.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "refresh failure warning",
+                    IndexShard.class.getCanonicalName(),
+                    Level.WARN,
+                    "Failed to perform engine refresh"
+                )
+            );
+            primary.ensureShardSearchActive(ignored -> {});
+            flushThreadPoolExecutor(threadPool, ThreadPool.Names.REFRESH);
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            // close on every exit path so that a failed expectation does not also leak the engine and store
+            closeShards(primary);
+        }
+    }
+
     public void testRefreshIsNeededWithRefreshListeners() throws IOException, InterruptedException {
         IndexMetadata metadata = newTestIndexMetadata();
         IndexShard primary = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
@@ -4641,6 +5467,11 @@ public class IndexShardTests extends IndexShardTestCase {
             }
         }
         assertEquals(4, segments.size());
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
 
         shard.flushOnIdle(0);
         assertFalse(shard.isActive());
@@ -4652,7 +5483,49 @@ public class IndexShardTests extends IndexShardTestCase {
                 assertTrue(segment.committed);
                 assertTrue(segment.search);
             }
+            assertThat("released once idle", codecState.released(), equalTo(1));
         });
+        closeShards(shard);
+    }
+
+    /** Indexing that resumes while the idle flush is queued keeps the codecs' transient state. */
+    public void testFlushOnIdleKeepsCodecStateIfIndexingResumed() throws Exception {
+        IndexShard shard = newStartedShard();
+        for (int i = 0; i < randomIntBetween(1, 5); i++) {
+            indexDoc(shard, "_doc", Integer.toString(i));
+        }
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
+        long periodicFlushes = shard.flushStats().getPeriodic();
+
+        int flushThreads = threadPool.info(ThreadPool.Names.FLUSH).getMax();
+        CountDownLatch flushThreadsBlocked = new CountDownLatch(flushThreads);
+        CountDownLatch unblockFlushThreads = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < flushThreads; i++) {
+                threadPool.executor(ThreadPool.Names.FLUSH).execute(() -> {
+                    flushThreadsBlocked.countDown();
+                    safeAwait(unblockFlushThreads);
+                });
+            }
+            safeAwait(flushThreadsBlocked);
+
+            shard.flushOnIdle(0);
+            assertFalse(shard.isActive());
+            indexDoc(shard, "_doc", "resumed");
+            assertTrue(shard.isActive());
+
+            assertThat("idle flush is queued", shard.flushStats().getPeriodic(), equalTo(periodicFlushes));
+            assertThat(codecState.released(), equalTo(0));
+        } finally {
+            unblockFlushThreads.countDown();
+        }
+
+        assertBusy(() -> assertThat(shard.flushStats().getPeriodic(), equalTo(periodicFlushes + 1)));
+        assertThat("indexing resumed during the idle flush", codecState.released(), equalTo(0));
         closeShards(shard);
     }
 
@@ -5499,6 +6372,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard readonlyShard = reinitShard(
             shard,
             readonlyShardRouting,
+            null,
             shard.indexSettings.getIndexMetadata(),
             engineConfig -> new ReadOnlyEngine(engineConfig, null, null, true, Function.identity(), true, randomBoolean()) {
                 @Override
@@ -5507,8 +6381,7 @@ public class IndexShardTests extends IndexShardTestCase {
                 }
             }
         );
-        DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-        readonlyShard.markAsRecovering("store", new RecoveryState(readonlyShard.routingEntry(), localNode, null));
+        readonlyShard.markAsRecovering("store");
         recoverFromStore(readonlyShard);
         assertThat(readonlyShard.docStats().getCount(), equalTo(numDocs));
         closeShards(readonlyShard);
@@ -5531,7 +6404,15 @@ public class IndexShardTests extends IndexShardTestCase {
                 .build();
             return new InternalEngine(configWithWarmer);
         });
-        Thread recoveryThread = new Thread(() -> expectThrows(AlreadyClosedException.class, () -> recoverShardFromStore(shard)));
+        Thread recoveryThread = new Thread(() -> {
+            IndexShardClosedException indexShardClosedException = expectThrows(
+                IndexShardClosedException.class,
+                () -> recoverShardFromStore(shard)
+            );
+            Throwable[] suppressed = indexShardClosedException.getSuppressed();
+            assertThat(suppressed.length, equalTo(1));
+            assertThat(ExceptionsHelper.unwrap(suppressed[0], AlreadyClosedException.class), notNullValue());
+        });
         recoveryThread.start();
         try {
             warmerStarted.await();
@@ -5559,6 +6440,12 @@ public class IndexShardTests extends IndexShardTestCase {
         assertThat(thirdForceMergeUUID, notNullValue());
         assertThat(thirdForceMergeUUID, not(equalTo(secondForceMergeUUID)));
         assertThat(thirdForceMergeUUID, equalTo(secondForceMergeRequest.forceMergeUUID()));
+        final ForceMergeRequest onlyExpungeDeletesRequest = new ForceMergeRequest().onlyExpungeDeletes(true);
+        shard.forceMerge(onlyExpungeDeletesRequest);
+        final String fourthForceMergeUUID = ((InternalEngine) shard.getEngine()).getForceMergeUUID();
+        assertThat(fourthForceMergeUUID, notNullValue());
+        assertThat(fourthForceMergeUUID, not(equalTo(thirdForceMergeUUID)));
+        assertThat(fourthForceMergeUUID, equalTo(onlyExpungeDeletesRequest.forceMergeUUID()));
         closeShards(shard);
     }
 
@@ -5970,6 +6857,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final ShardPath shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
         final IndexShard replicaShard = newShard(
             shardRouting,
+            DiscoveryNodeUtils.builder(primary.routingEntry().currentNodeId()).build(),
             shardPath,
             primary.indexSettings().getIndexMetadata(),
             null,
@@ -5977,7 +6865,7 @@ public class IndexShardTests extends IndexShardTestCase {
             new InternalEngineFactory(),
             NOOP_GCP_SYNCER,
             RetentionLeaseSyncer.EMPTY,
-            EMPTY_EVENT_LISTENER,
+            IndexEventListener.NOOP,
             fakeClock,
             Collections.emptyList(),
             // Use a listener to advance the fake clock once per indexing operation:
@@ -6033,13 +6921,8 @@ public class IndexShardTests extends IndexShardTestCase {
             }
 
             @Override
-            public void onRecoveryFailure(RecoveryFailedException e, boolean sendShardFailure) {
+            public void onRecoveryFailure(RecoveryFailedException e, FailureStrategy failureStrategy) {
                 assert false : "Unexpected failure";
-            }
-
-            @Override
-            public void onRecoveryAborted() {
-                assert false : "Unexpected abort";
             }
         };
         recoverReplica(replicaShard, primary, (r, sourceNode) -> new RecoveryTarget(r, sourceNode, 0L, null, null, recoveryListener) {
@@ -6114,10 +6997,12 @@ public class IndexShardTests extends IndexShardTestCase {
 
         ShardId shardId = new ShardId("index", "_na_", 0);
         NodeEnvironment.DataPath dataPath = new NodeEnvironment.DataPath(createTempDir());
+        ShardRouting shardRouting = shardRoutingBuilder(shardId, randomAlphaOfLength(10), true, ShardRoutingState.INITIALIZING)
+            .withRecoverySource(RecoverySource.EmptyStoreRecoverySource.INSTANCE)
+            .build();
         IndexShard shard = newShard(
-            shardRoutingBuilder(shardId, randomAlphaOfLength(10), true, ShardRoutingState.INITIALIZING).withRecoverySource(
-                RecoverySource.EmptyStoreRecoverySource.INSTANCE
-            ).build(),
+            shardRouting,
+            null,
             new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId),
             IndexMetadata.builder("index")
                 .settings(indexSettings(1, 0).put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build())
@@ -6128,7 +7013,7 @@ public class IndexShardTests extends IndexShardTestCase {
             new InternalEngineFactory(),
             NOOP_GCP_SYNCER,
             RetentionLeaseSyncer.EMPTY,
-            EMPTY_EVENT_LISTENER,
+            IndexEventListener.NOOP,
             fakeClock,
             Collections.emptyList(),
             // Use a listener to advance the fake clock once per indexing operation:
@@ -6191,6 +7076,44 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    public void testPostRecoverySkipsWriteLockByDefault() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertFalse(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    assertTrue(engineConfig.getEngineResetLock().isReadLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
+    public void testPostRecoveryAcquiresWriteLockWhenRequired() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public Lock postRecoveryRefreshLock() {
+                return engineConfig.getEngineResetLock().writeLock();
+            }
+
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertTrue(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
     static class FakeClock implements LongSupplier {
         private final AtomicLong currentRelativeTime = new AtomicLong();
         private volatile TimeValue tickLength = TimeValue.ZERO;
@@ -6221,6 +7144,107 @@ public class IndexShardTests extends IndexShardTestCase {
                 consumer,
                 listener
             )
+        );
+    }
+
+    /**
+     * Sources that parse as their declared content type, but whose first bytes do not show any type.
+     */
+    private static final List<Tuple<XContentType, String>> UNDETECTABLE_SOURCES = List.of(
+        // YAML without the leading marker, not detected at all
+        Tuple.tuple(XContentType.YAML, "a: 1\nb: [x, y]\n"),
+        // JSON that starts with a comment, not detected at all
+        Tuple.tuple(XContentType.JSON, "/* comment */ {\"a\": 1}"),
+        Tuple.tuple(XContentType.JSON, "// comment\n{\"a\": 1}")
+    );
+
+    public void testEnsureSourceContentTypeIsDetectable() throws IOException {
+        for (Tuple<XContentType, String> source : UNDETECTABLE_SOURCES) {
+            DocumentParsingException e = expectThrows(
+                DocumentParsingException.class,
+                () -> IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray(source.v2()), source.v1(), true))
+            );
+            assertThat(e.getMessage(), containsString("[" + source.v1().mediaTypeWithoutParameters() + "] cannot be detected"));
+            assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+        for (XContentType contentType : XContentType.values()) {
+            BytesReference bytes = BytesReference.bytes(
+                XContentFactory.contentBuilder(contentType).startObject().field("a", 1).endObject()
+            );
+            IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(bytes, contentType, true));
+        }
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("---\na: 1\n"), XContentType.YAML, true));
+        // YAML that is also valid JSON is detected as JSON and read back as JSON
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("{\"a\": 1}"), XContentType.YAML, true));
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("  \n {\"a\": 1}"), XContentType.JSON, true));
+    }
+
+    public void testPrimaryRejectsSourceWithUndetectableContentType() throws IOException {
+        IndexShard primary = newStartedShard(true);
+        for (Tuple<XContentType, String> source : UNDETECTABLE_SOURCES) {
+            Engine.IndexResult result = indexDoc(primary, "1", source.v2(), source.v1(), null);
+            assertThat(source.v2(), result.getResultType(), equalTo(Engine.Result.Type.FAILURE));
+            assertThat(result.getFailure(), instanceOf(DocumentParsingException.class));
+        }
+        // a source that does not parse at all gets the parse error, not the content type one
+        Engine.IndexResult malformed = indexDoc(primary, "1", "a: [x, y\n", XContentType.YAML, null);
+        assertThat(malformed.getResultType(), equalTo(Engine.Result.Type.FAILURE));
+        assertThat(malformed.getFailure(), instanceOf(DocumentParsingException.class));
+        assertThat(malformed.getFailure().getMessage(), not(containsString("cannot be detected")));
+        assertThat(indexDoc(primary, "1", "---\na: 1\n", XContentType.YAML, null).getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        assertDocs(primary, "1");
+        closeShards(primary);
+    }
+
+    /**
+     * A replica applies what its primary accepted, also an operation that an older primary accepted before the check existed.
+     * Failing it there would fail the replica.
+     */
+    public void testReplicaAcceptsSourceWithUndetectableContentType() throws IOException {
+        IndexShard replica = newStartedShard(false);
+        // a replica does not apply dynamic mapping updates, it gets them from the master
+        updateMappings(replica, IndexMetadata.builder(replica.indexSettings().getIndexMetadata()).putMapping("""
+            {"properties": {"a": {"type": "long"}, "b": {"type": "keyword"}}}""").build());
+        for (int i = 0; i < UNDETECTABLE_SOURCES.size(); i++) {
+            Tuple<XContentType, String> source = UNDETECTABLE_SOURCES.get(i);
+            Engine.IndexResult result = indexDoc(replica, Integer.toString(i), source.v2(), source.v1(), null);
+            assertThat(source.v2(), result.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        }
+        closeShards(replica);
+    }
+
+    /**
+     * Simulated writes call {@link IndexShard#prepareIndex} as the primary, so they also see the rejection. Other origins apply
+     * operations that a primary already accepted and do not check.
+     */
+    public void testPrepareIndexChecksSourceContentTypeOnlyOnPrimary() throws IOException {
+        IndexShard shard = newStartedShard(true);
+        Tuple<XContentType, String> source = randomFrom(UNDETECTABLE_SOURCES);
+        SourceToParse sourceToParse = new SourceToParse("1", new BytesArray(source.v2()), source.v1());
+        for (Engine.Operation.Origin origin : Engine.Operation.Origin.values()) {
+            if (origin == Engine.Operation.Origin.PRIMARY) {
+                expectThrows(DocumentParsingException.class, () -> prepareIndexWithOrigin(shard, sourceToParse, origin));
+            } else {
+                assertNotNull(prepareIndexWithOrigin(shard, sourceToParse, origin));
+            }
+        }
+        closeShards(shard);
+    }
+
+    private static Engine.Index prepareIndexWithOrigin(IndexShard shard, SourceToParse source, Engine.Operation.Origin origin) {
+        return IndexShard.prepareIndex(
+            shard.mapperService(),
+            source,
+            origin == Engine.Operation.Origin.PRIMARY ? SequenceNumbers.UNASSIGNED_SEQ_NO : 0,
+            1,
+            Versions.MATCH_ANY,
+            origin == Engine.Operation.Origin.PRIMARY ? VersionType.INTERNAL : null,
+            origin,
+            IndexRequest.UNSET_AUTO_GENERATED_TIMESTAMP,
+            false,
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            0,
+            System.nanoTime()
         );
     }
 }

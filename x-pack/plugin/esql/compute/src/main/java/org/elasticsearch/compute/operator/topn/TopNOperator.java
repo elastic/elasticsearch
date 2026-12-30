@@ -12,6 +12,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocOriginTable;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
@@ -43,6 +44,13 @@ public class TopNOperator implements Operator, Accountable {
 
     /** Opts the operator into parallel workers; promotion is one-way once {@code promotionThresholdRows} is crossed. */
     public record ParallelWorkerConfig(Executor executor, int workerCount, int maxInFlightPages, long promotionThresholdRows) {}
+
+    /**
+     * Configures the cross-driver global top-K merge: a {@link SharedGlobalTopK} shared across all
+     * drivers, merged every {@code batchPages} pages or whenever a driver's pending-keys list reaches
+     * {@code maxPendingKeys} entries, whichever comes first.
+     */
+    public record GlobalTopKMergeConfig(SharedGlobalTopK.Supplier globalTopK, int batchPages, int maxPendingKeys) {}
 
     public enum InputOrdering {
         SORTED,
@@ -152,8 +160,10 @@ public class TopNOperator implements Operator, Accountable {
         long jumboPageBytes,
         InputOrdering inputOrdering,
         @Nullable SharedMinCompetitive.Supplier minCompetitive,
+        @Nullable GlobalTopKMergeConfig globalTopKMerge,
         @Nullable ParallelWorkerConfig parallelWorkerConfig
     ) implements OperatorFactory {
+        /** Backward-compat: no global merge, no parallel workers. */
         public TopNOperatorFactory(
             int topCount,
             List<ElementType> elementTypes,
@@ -164,7 +174,33 @@ public class TopNOperator implements Operator, Accountable {
             InputOrdering inputOrdering,
             @Nullable SharedMinCompetitive.Supplier minCompetitive
         ) {
-            this(topCount, elementTypes, encoders, sortOrders, maxPageRows, jumboPageBytes, inputOrdering, minCompetitive, null);
+            this(topCount, elementTypes, encoders, sortOrders, maxPageRows, jumboPageBytes, inputOrdering, minCompetitive, null, null);
+        }
+
+        /** Backward-compat: no global merge. */
+        public TopNOperatorFactory(
+            int topCount,
+            List<ElementType> elementTypes,
+            List<TopNEncoder> encoders,
+            List<SortOrder> sortOrders,
+            int maxPageRows,
+            long jumboPageBytes,
+            InputOrdering inputOrdering,
+            @Nullable SharedMinCompetitive.Supplier minCompetitive,
+            @Nullable ParallelWorkerConfig parallelWorkerConfig
+        ) {
+            this(
+                topCount,
+                elementTypes,
+                encoders,
+                sortOrders,
+                maxPageRows,
+                jumboPageBytes,
+                inputOrdering,
+                minCompetitive,
+                null,
+                parallelWorkerConfig
+            );
         }
 
         public TopNOperatorFactory {
@@ -188,6 +224,7 @@ public class TopNOperator implements Operator, Accountable {
                 jumboPageBytes,
                 inputOrdering,
                 minCompetitive,
+                globalTopKMerge,
                 parallelWorkerConfig
             );
         }
@@ -225,7 +262,15 @@ public class TopNOperator implements Operator, Accountable {
     private final long jumboPageBytes;
 
     private final List<ElementType> elementTypes;
+    /**
+     * The encoders of this operator, with detached {@code _doc} columns bound to {@link #originTable}.
+     */
     private final List<TopNEncoder> encoders;
+    /**
+     * Numbers the origins of detached {@code _doc} rows, {@code null} if no column holds them.
+     */
+    @Nullable
+    private final DocOriginTable originTable;
     private final List<SortOrder> sortOrders;
     private final boolean[] channelInKey;
 
@@ -238,6 +283,28 @@ public class TopNOperator implements Operator, Accountable {
 
     @Nullable
     private final SharedMinCompetitive.Supplier minCompetitiveSupplier;
+
+    @Nullable
+    private final GlobalTopKMergeConfig globalTopKMergeConfig;
+
+    @Nullable
+    private SharedGlobalTopK globalTopK;
+
+    /**
+     * Reusable scratch list of uncontributed sort-key views gathered from {@link #inputQueue}
+     * during {@link #flushPendingGlobalKeys()}. Walking only surviving uncontributed heap entries
+     * bounds each merge to at most {@code topCount} keys rather than all rows that ever entered
+     * the local heap.
+     * <p>
+     * {@code null} when no {@link GlobalTopKMergeConfig} is active.
+     */
+    @Nullable
+    private final List<BytesRef> pendingGlobalKeys;
+
+    private int uncontributedGlobalKeys;
+    private int globalTopKBatchPages;
+    private int globalTopKMaxPendingKeys;
+
     /**
      * How many times {@link #minCompetitive} was updated.
      */
@@ -296,6 +363,7 @@ public class TopNOperator implements Operator, Accountable {
             jumboPageBytes,
             inputOrdering,
             minCompetitiveSupplier,
+            null,
             null
         );
     }
@@ -311,29 +379,42 @@ public class TopNOperator implements Operator, Accountable {
         long jumboPageBytes,
         InputOrdering inputOrdering,
         @Nullable SharedMinCompetitive.Supplier minCompetitiveSupplier,
+        @Nullable GlobalTopKMergeConfig globalTopKMergeConfig,
         @Nullable ParallelWorkerConfig parallelWorkerConfig
     ) {
         TopNQueue inputQueue = null;
         SharedMinCompetitive minCompetitive = null;
+        SharedGlobalTopK globalTopK = null;
+        DocOriginTable originTable = null;
         boolean success = false;
         try {
+            originTable = DocVectorEncoder.originTableFor(encoders, breaker);
             inputQueue = TopNQueue.build(breaker, topCount);
             minCompetitive = minCompetitiveSupplier == null ? null : minCompetitiveSupplier.get();
+            if (globalTopKMergeConfig != null) {
+                globalTopK = globalTopKMergeConfig.globalTopK().get();
+                globalTopKBatchPages = globalTopKMergeConfig.batchPages();
+                globalTopKMaxPendingKeys = globalTopKMergeConfig.maxPendingKeys();
+            }
             success = true;
         } finally {
             if (success == false) {
-                Releasables.close(inputQueue, minCompetitive);
+                Releasables.close(inputQueue, minCompetitive, globalTopK, originTable);
             }
         }
+        this.originTable = originTable;
+        this.encoders = originTable == null ? encoders : DocVectorEncoder.withOrigins(encoders, originTable);
         this.inputQueue = inputQueue;
         this.minCompetitive = minCompetitive;
         this.minCompetitiveSupplier = minCompetitiveSupplier;
+        this.globalTopKMergeConfig = globalTopKMergeConfig;
+        this.globalTopK = globalTopK;
+        this.pendingGlobalKeys = globalTopK != null ? new ArrayList<>() : null;
         this.blockFactory = blockFactory;
         this.breaker = breaker;
         this.maxPageRows = maxPageRows;
         this.jumboPageBytes = jumboPageBytes;
         this.elementTypes = elementTypes;
-        this.encoders = encoders;
         this.sortOrders = sortOrders;
         this.inputOrdering = inputOrdering;
         this.channelInKey = new boolean[elementTypes.size()];
@@ -382,16 +463,33 @@ public class TopNOperator implements Operator, Accountable {
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
                     rowFiller.writeValues(i, spare);
+                    if (globalTopK != null) {
+                        spare.contributed = false;
+                        uncontributedGlobalKeys++;
+                    }
                     inputQueue.add(spare);
                     spare = null;
                     modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
                 } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
                     rowFiller.writeValues(i, spare);
+                    if (globalTopK != null) {
+                        boolean evictedWasUncontributed = nextSpare.contributed == false;
+                        spare.contributed = false;
+                        if (evictedWasUncontributed == false) {
+                            uncontributedGlobalKeys++;
+                        }
+                    }
                     inputQueue.updateTop(spare);
                     spare = nextSpare;
                     modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
                 } else if (inputOrdering == InputOrdering.SORTED) {
                     /*
                      The queue (min-heap) is full and we have sorted input for the input page. Any other element that comes after the one
@@ -413,7 +511,36 @@ public class TopNOperator implements Operator, Accountable {
             page.releaseBlocks();
             pagesReceived++;
             rowsReceived += page.getPositionCount();
-            receiveNanos += System.nanoTime() - start;
+            try {
+                maybeMergeGlobalTopK();
+            } finally {
+                receiveNanos += System.nanoTime() - start;
+            }
+        }
+    }
+
+    private void maybeMergeGlobalTopK() {
+        if (globalTopK == null || globalTopKBatchPages <= 0 || pagesReceived % globalTopKBatchPages != 0) {
+            return;
+        }
+        flushPendingGlobalKeys();
+    }
+
+    void flushPendingGlobalKeys() {
+        if (globalTopK == null || pendingGlobalKeys == null || inputQueue == null || uncontributedGlobalKeys == 0) {
+            return;
+        }
+        pendingGlobalKeys.clear();
+        inputQueue.collectUncontributedKeys(pendingGlobalKeys);
+        uncontributedGlobalKeys = 0;
+        if (pendingGlobalKeys.isEmpty() == false) {
+            try {
+                if (globalTopK.mergeKeys(pendingGlobalKeys)) {
+                    minCompetitiveUpdates++;
+                }
+            } finally {
+                pendingGlobalKeys.clear();
+            }
         }
     }
 
@@ -431,8 +558,13 @@ public class TopNOperator implements Operator, Accountable {
             return;
         }
         BytesRef worstKept = inputQueue.top().keys.bytesRefView();
-        if (minCompetitive.offer(worstKept)) {
-            minCompetitiveUpdates++;
+        // When global merge is active, the competitive bound flows through SharedGlobalTopK rather
+        // than directly from each driver. Per-driver publishing is suppressed to avoid conflicting
+        // with the global merge path.
+        if (globalTopK == null) {
+            if (minCompetitive.offer(worstKept)) {
+                minCompetitiveUpdates++;
+            }
         }
         if (sortOrders.size() == 1) {
             SortOrder order = sortOrders.get(0);
@@ -444,9 +576,13 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public void finish() {
-        if (output == null) {
-            long start = System.nanoTime();
-            output = buildResult();
+        long start = System.nanoTime();
+        try {
+            flushPendingGlobalKeys();
+            if (output == null) {
+                output = buildResult();
+            }
+        } finally {
             emitNanos += System.nanoTime() - start;
         }
     }
@@ -477,6 +613,10 @@ public class TopNOperator implements Operator, Accountable {
         if (parallelWorkerConfig == null) {
             return this;
         }
+        if (originTable != null) {
+            // Each worker numbers origins in a table of its own, so the merged queue would mix numbers from different tables
+            return this;
+        }
         if (rowsReceived > parallelWorkerConfig.promotionThresholdRows()) {
             return new ParallelTopNOperator(parallelWorkerConfig, driverContext, this);
         }
@@ -494,7 +634,9 @@ public class TopNOperator implements Operator, Accountable {
             maxPageRows,
             jumboPageBytes,
             inputOrdering,
-            minCompetitiveSupplier
+            minCompetitiveSupplier,
+            globalTopKMergeConfig,
+            null
         );
     }
 
@@ -517,7 +659,9 @@ public class TopNOperator implements Operator, Accountable {
              * allocated but un-emitted rows.
              */
             output,
-            minCompetitive
+            minCompetitive,
+            globalTopK,
+            originTable
         );
         // Aggressively null these so they can be GCed more quickly, and so that close() is idempotent.
         spare = null;
@@ -541,6 +685,9 @@ public class TopNOperator implements Operator, Accountable {
         size += sortOrders.size() * SortOrder.SHALLOW_SIZE;
         if (inputQueue != null) {
             size += inputQueue.ramBytesUsed();
+        }
+        if (originTable != null) {
+            size += originTable.ramBytesUsed();
         }
         return size;
     }
@@ -595,19 +742,48 @@ public class TopNOperator implements Operator, Accountable {
         Collections.reverse(rows);
         inputQueue.close();
         inputQueue = null;
-        return new Result(rows);
+        long boundGeneration = pruneDominatedRows(rows, 0, 0L);
+        if (rows.isEmpty()) {
+            return ReleasableIterator.empty();
+        }
+        return new Result(rows, boundGeneration);
+    }
+
+    /**
+     * Drops trailing rows at index {@code >= minKeep} whose full encoded sort key is strictly
+     * worse than the published competitive bound. {@code rows} is sorted best-first in unsigned
+     * bytewise key order, matching {@link SharedMinCompetitive} and {@link TopNRow#compareTo}, so
+     * once a row is strictly worse every subsequent row is too. Ties ({@code compareTo == 0}) are
+     * kept intact.
+     */
+    private long pruneDominatedRows(List<TopNRow> rows, int minKeep, long lastGeneration) {
+        if (minCompetitive == null || rows.size() <= minKeep) {
+            return lastGeneration;
+        }
+        long gen = minCompetitive.generation();
+        if (gen == 0L || gen == lastGeneration) {
+            return lastGeneration;
+        }
+        int drop = minCompetitive.countStrictlyWorseTrailing(rows, minKeep);
+        for (int i = 0; i < drop; i++) {
+            rows.remove(rows.size() - 1).close();
+        }
+        return gen;
     }
 
     private class Result implements ReleasableIterator<Page> {
         private final List<TopNRow> rows;
         private int r;
+        private long boundGeneration;
 
-        private Result(List<TopNRow> rows) {
+        private Result(List<TopNRow> rows, long boundGeneration) {
             this.rows = rows;
+            this.boundGeneration = boundGeneration;
         }
 
         @Override
         public boolean hasNext() {
+            boundGeneration = pruneDominatedRows(rows, r, boundGeneration);
             return r < rows.size();
         }
 

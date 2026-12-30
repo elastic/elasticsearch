@@ -18,7 +18,10 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.PathUtils;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibrationProfile;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
+import org.elasticsearch.index.mapper.vectors.DenseVectorAutoCalibrate;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.test.knn.data.DatasetConfig;
 import org.elasticsearch.xcontent.ObjectParser;
@@ -73,18 +76,28 @@ public record TestConfiguration(
     int writerMaxBufferedDocs,
     int forceMergeMaxNumSegments,
     boolean onDiskRescore,
+    boolean onDiskMerge,
     List<SearchParameters> searchParams,
     int numMergeWorkers,
+    int numQuantizerWorkers,
     boolean doPrecondition,
     int preconditioningBlockDims,
     int flatVectorThreshold,
     int secondaryClusterSize,
-    boolean autoCalibrate,
+    IvfAutoCalibrationProfile autoCalibrationProfile,
     String directoryType,
     DatasetConfig datasetConfig,
     int numDeletedDocs,
-    long deleteSeed
+    long deleteSeed,
+    Float projectedDimsFraction,
+    Integer maxProjectedDims,
+    String quantizationType
 ) {
+
+    /** Whether this configuration uses the sliced IVF on-disk layout and query path. */
+    public boolean usesSlicedIvf() {
+        return indexType == KnnIndexTester.IndexType.IVF && datasetConfig.isSliced();
+    }
 
     static final ParseField DATASET_FIELD = new ParseField("dataset");
     static final ParseField DATA_DIR_FIELD = new ParseField("data_dir");
@@ -113,6 +126,7 @@ public record TestConfiguration(
     static final ParseField VECTOR_ENCODING_FIELD = new ParseField("vector_encoding");
     static final ParseField DIMENSIONS_FIELD = new ParseField("dimensions");
     static final ParseField EARLY_TERMINATION_FIELD = new ParseField("early_termination");
+    static final ParseField POST_FILTER_FIELD = new ParseField("post_filter");
     static final ParseField FILTER_SELECTIVITY_FIELD = new ParseField("filter_selectivity");
     static final ParseField SEED_FIELD = new ParseField("seed");
     static final ParseField MERGE_POLICY_FIELD = new ParseField("merge_policy");
@@ -120,6 +134,7 @@ public record TestConfiguration(
     static final ParseField WRITER_BUFFER_MB_FIELD = new ParseField("writer_buffer_mb");
     static final ParseField WRITER_BUFFER_DOCS_FIELD = new ParseField("writer_buffer_docs");
     static final ParseField ON_DISK_RESCORE_FIELD = new ParseField("on_disk_rescore");
+    static final ParseField ON_DISK_MERGE_FIELD = new ParseField("on_disk_merge");
     static final ParseField DO_PRECONDITION = new ParseField("precondition");
     static final ParseField PRECONDITIONING_BLOCK_DIMS = new ParseField("preconditioning_block_dims");
     static final ParseField FILTER_CACHED = new ParseField("filter_cache");
@@ -131,6 +146,9 @@ public record TestConfiguration(
     static final ParseField DELETE_SEED_FIELD = new ParseField("delete_seed");
     static final ParseField EXACT_FIELD = new ParseField("exact");
     static final ParseField EXACT_QUANTIZED_FIELD = new ParseField("exact_quantized");
+    private static final ParseField PROJECTED_DIMS_FRACTION_FIELD = new ParseField("projected_dims_fraction");
+    private static final ParseField MAX_PROJECTED_DIMS_FIELD = new ParseField("max_projected_dims");
+    private static final ParseField QUANTIZATION_TYPE_FIELD = new ParseField("quantization_type");
 
     /** By default, in ES the default writer buffer size is 10% of the heap space
      * (see {@code IndexingMemoryController.INDEX_BUFFER_SIZE_SETTING}).
@@ -187,6 +205,7 @@ public record TestConfiguration(
             EARLY_TERMINATION_FIELD,
             ObjectParser.ValueType.VALUE_ARRAY
         );
+        PARSER.declareFieldArray(Builder::setPostFilter, (p, c) -> p.booleanValue(), POST_FILTER_FIELD, ObjectParser.ValueType.VALUE_ARRAY);
         PARSER.declareFloatArray(Builder::setFilterSelectivity, FILTER_SELECTIVITY_FIELD);
         PARSER.declareLongArray(Builder::setSeed, SEED_FIELD);
         PARSER.declareString(Builder::setMergePolicy, MERGE_POLICY_FIELD);
@@ -194,6 +213,7 @@ public record TestConfiguration(
         PARSER.declareInt(Builder::setWriterMaxBufferedDocs, WRITER_BUFFER_DOCS_FIELD);
         PARSER.declareInt(Builder::setForceMergeMaxNumSegments, FORCE_MERGE_MAX_NUM_SEGMENTS_FIELD);
         PARSER.declareBoolean(Builder::setOnDiskRescore, ON_DISK_RESCORE_FIELD);
+        PARSER.declareBoolean(Builder::setOnDiskMerge, ON_DISK_MERGE_FIELD);
         PARSER.declareBoolean(Builder::setDoPrecondition, DO_PRECONDITION);
         PARSER.declareInt(Builder::setPreconditioningBlockDims, PRECONDITIONING_BLOCK_DIMS);
         PARSER.declareFieldArray(Builder::setFilterCached, (p, c) -> p.booleanValue(), FILTER_CACHED, ObjectParser.ValueType.VALUE_ARRAY);
@@ -201,7 +221,7 @@ public record TestConfiguration(
         PARSER.declareInt(Builder::setMergeWorkers, MERGE_WORKERS_FIELD);
         PARSER.declareInt(Builder::setFlatVectorThreshold, FLAT_VECTOR_THRESHOLD);
         PARSER.declareInt(Builder::setSecondaryClusterSize, SECONDARY_CLUSTER_SIZE);
-        PARSER.declareBoolean(Builder::setAutoCalibrate, AUTO_CALIBRATE_FIELD);
+        PARSER.declareField(Builder::setAutoCalibrate, XContentParser::text, AUTO_CALIBRATE_FIELD, ObjectParser.ValueType.BOOLEAN);
         PARSER.declareString(Builder::setDirectoryType, DIRECTORY_TYPE_FIELD);
         PARSER.declareInt(Builder::setNumDeletedDocs, NUM_DELETED_DOCS_FIELD);
         PARSER.declareLong(Builder::setDeleteSeed, DELETE_SEED_FIELD);
@@ -212,6 +232,13 @@ public record TestConfiguration(
             EXACT_QUANTIZED_FIELD,
             ObjectParser.ValueType.VALUE_ARRAY
         );
+        PARSER.declareFloat(Builder::setProjectedDimsFraction, PROJECTED_DIMS_FRACTION_FIELD);
+        PARSER.declareInt(Builder::setMaxProjectedDims, MAX_PROJECTED_DIMS_FIELD);
+        PARSER.declareString(Builder::setQuantizationType, QUANTIZATION_TYPE_FIELD);
+    }
+
+    public boolean autoCalibrate() {
+        return autoCalibrationProfile != IvfAutoCalibrationProfile.DISABLED;
     }
 
     public int numberOfSearchRuns() {
@@ -277,13 +304,15 @@ public record TestConfiguration(
             new ParameterHelp("writer_buffer_mb", "double", "Index writer RAM buffer size in MB."),
             new ParameterHelp("writer_buffer_docs", "int", "Max buffered docs before flush; -1 disables auto flush by docs."),
             new ParameterHelp("on_disk_rescore", "boolean", "Search: enable on-disk rescore for search."),
+            new ParameterHelp("on_disk_merge", "boolean", "GPU HNSW bbq: read the source raw vectors with direct I/O on merge."),
             new ParameterHelp("precondition", "boolean", "IVF: apply preconditioning prior to indexing."),
             new ParameterHelp("preconditioning_block_dims", "int", "IVF: block dimensions used for preconditioning."),
             new ParameterHelp(
                 "auto_calibrate",
-                "boolean",
+                "boolean|string",
                 "ivf only: enable per-segment manifold calibration on merge (experimental; "
-                    + "requires sufficient vectors per segment for calibration to take effect)."
+                    + "requires sufficient vectors per segment for calibration to take effect). "
+                    + "true uses the default profile for the current index version; or one of disabled, iso_sizing, quality."
             ),
             new ParameterHelp("num_candidates", "array[int]", "HNSW: number of candidates (efSearch) to consider per query."),
             new ParameterHelp("k", "array[int]", "Search: top K results to return."),
@@ -314,7 +343,9 @@ public record TestConfiguration(
             new ParameterHelp(
                 "directory_type",
                 "string",
-                "Directory type: default (mmap), frozen (searchable snapshot), or custom types registered by external wrappers."
+                "Directory type: default (mmap), frozen (searchable snapshot), stateless (stateless search-node read path), "
+                    + "stateless-index (stateless indexing-node read path; requires reindex=true and rebuilds its own index path "
+                    + "on every run), or custom types registered by external wrappers."
             )
         );
 
@@ -434,7 +465,7 @@ public record TestConfiguration(
         private int ivfClusterSize = ESNextDiskBBQVectorsFormat.DEFAULT_VECTORS_PER_CLUSTER;
         private List<Float> overSamplingFactor = List.of(0f);
         private int hnswM = 16;
-        private int hnswEfConstruction = 200;
+        private int hnswEfConstruction = 100;
         private List<Integer> searchThreads = List.of(1);
         private List<Integer> numSearchers = List.of(1);
         private int indexThreads = 1;
@@ -446,26 +477,33 @@ public record TestConfiguration(
         private Integer queryQuantizeBits = null;
         private KnnIndexTester.VectorEncoding vectorEncoding = KnnIndexTester.VectorEncoding.FLOAT32;
         private int dimensions;
-        private List<Boolean> earlyTermination = List.of(Boolean.FALSE);
+        private List<Boolean> earlyTermination = List.of(Boolean.TRUE);
+        private List<Boolean> postFilter = List.of(Boolean.FALSE);
         private List<Float> filterSelectivity = List.of(1f);
         private List<Long> seed = List.of(1751900822751L);
         private KnnIndexTester.MergePolicyType mergePolicy = null;
         private double writerBufferSizeInMb = DEFAULT_WRITER_BUFFER_MB;
         private boolean onDiskRescore = false;
+        private boolean onDiskMerge = false;
         private boolean doPrecondition = false;
         private int preconditioningBlockDims = 64;
         private List<Boolean> filterCached = List.of(Boolean.TRUE);
         private List<SearchParameters.Builder> searchParams = null;
         private int numMergeWorkers = 1;
+        private int numQuantizerWorkers = Runtime.getRuntime().availableProcessors() / 2;
         private int flatVectorThreshold = -1; // -1 mean use default (vectorPerCluster * 3)
         private int secondaryClusterSize = -1;
-        private boolean autoCalibrate = false;
+        private IvfAutoCalibrationProfile autoCalibrationProfile = IvfAutoCalibrationProfile.DISABLED;
         private int flatIndexThreshold = -1; // use format's default threshold
         private String directoryType = "default";
         private int numDeletedDocs = 0;
         private long deleteSeed = 1751900822751L;
         private List<Boolean> exact = List.of(Boolean.FALSE);
         private List<Boolean> exactQuantized = List.of(Boolean.FALSE);
+        // unset means ASH derives the bits and projected dims from the vector dimension, as the mapping does by default
+        private Float projectedDimsFraction = null;
+        private Integer maxProjectedDims = null;
+        private String quantizationType = "osq";
 
         /**
          * Elasticsearch does not set this explicitly, and in Lucene this setting is
@@ -621,6 +659,11 @@ public record TestConfiguration(
             return this;
         }
 
+        public Builder setPostFilter(List<Boolean> postFilter) {
+            this.postFilter = postFilter;
+            return this;
+        }
+
         public Builder setFilterSelectivity(List<Float> filterSelectivity) {
             this.filterSelectivity = filterSelectivity;
             return this;
@@ -656,6 +699,11 @@ public record TestConfiguration(
             return this;
         }
 
+        public Builder setOnDiskMerge(boolean onDiskMerge) {
+            this.onDiskMerge = onDiskMerge;
+            return this;
+        }
+
         public Builder setDoPrecondition(boolean doPrecondition) {
             this.doPrecondition = doPrecondition;
             return this;
@@ -681,8 +729,13 @@ public record TestConfiguration(
             return this;
         }
 
-        public Builder setAutoCalibrate(boolean autoCalibrate) {
-            this.autoCalibrate = autoCalibrate;
+        public Builder setAutoCalibrate(String autoCalibrate) {
+            this.autoCalibrationProfile = DenseVectorAutoCalibrate.parse(
+                autoCalibrate,
+                IndexVersion.current(),
+                feature -> true,
+                KnnIndexer.VECTOR_FIELD
+            ).profile();
             return this;
         }
 
@@ -709,6 +762,18 @@ public record TestConfiguration(
         public Builder setExactQuantized(List<Boolean> exactQuantized) {
             this.exactQuantized = exactQuantized;
             return this;
+        }
+
+        public void setProjectedDimsFraction(float projectedDimsFraction) {
+            this.projectedDimsFraction = projectedDimsFraction;
+        }
+
+        public void setMaxProjectedDims(int maxProjectedDims) {
+            this.maxProjectedDims = maxProjectedDims;
+        }
+
+        public void setQuantizationType(String quantizationType) {
+            this.quantizationType = quantizationType;
         }
 
         /*
@@ -920,7 +985,7 @@ public record TestConfiguration(
             if (vectorSpace == VectorSimilarityFunction.COSINE && vectorEncoding == KnnIndexTester.VectorEncoding.BYTE) {
                 KnnIndexTester.logger.info("vector_space=cosine with byte vectors: using cosine directly (no normalization)");
             }
-            if (autoCalibrate && indexType != KnnIndexTester.IndexType.IVF) {
+            if (autoCalibrationProfile != IvfAutoCalibrationProfile.DISABLED && indexType != KnnIndexTester.IndexType.IVF) {
                 throw new IllegalArgumentException("auto_calibrate is only supported when index_type is ivf");
             }
             if (exactQuantized.contains(Boolean.TRUE) && quantizeBits == null && indexType != KnnIndexTester.IndexType.IVF) {
@@ -963,6 +1028,7 @@ public record TestConfiguration(
                     filterSelectivity.getFirst(),
                     filterCached.getFirst(),
                     earlyTermination.getFirst(),
+                    postFilter.getFirst(),
                     seed.getFirst(),
                     exact.getFirst(),
                     exactQuantized.getFirst()
@@ -996,17 +1062,22 @@ public record TestConfiguration(
                 writerMaxBufferedDocs,
                 forceMergeMaxNumSegments,
                 onDiskRescore,
+                onDiskMerge,
                 searchRuns,
                 numMergeWorkers,
+                numQuantizerWorkers,
                 doPrecondition,
                 preconditioningBlockDims,
                 flatVectorThreshold,
                 secondaryClusterSize,
-                autoCalibrate,
+                autoCalibrationProfile,
                 directoryType,
                 datasetConfig,
                 numDeletedDocs,
-                deleteSeed
+                deleteSeed,
+                projectedDimsFraction,
+                maxProjectedDims,
+                quantizationType
             );
         }
 
@@ -1053,12 +1124,14 @@ public record TestConfiguration(
             builder.field(VECTOR_ENCODING_FIELD.getPreferredName(), vectorEncoding.name().toLowerCase(Locale.ROOT));
             builder.field(DIMENSIONS_FIELD.getPreferredName(), dimensions);
             builder.field(EARLY_TERMINATION_FIELD.getPreferredName(), earlyTermination);
+            builder.field(POST_FILTER_FIELD.getPreferredName(), postFilter);
             builder.field(FILTER_SELECTIVITY_FIELD.getPreferredName(), filterSelectivity);
             builder.field(SEED_FIELD.getPreferredName(), seed);
             builder.field(WRITER_BUFFER_MB_FIELD.getPreferredName(), writerBufferSizeInMb);
             builder.field(WRITER_BUFFER_DOCS_FIELD.getPreferredName(), writerMaxBufferedDocs);
             builder.field(FORCE_MERGE_MAX_NUM_SEGMENTS_FIELD.getPreferredName(), forceMergeMaxNumSegments);
             builder.field(ON_DISK_RESCORE_FIELD.getPreferredName(), onDiskRescore);
+            builder.field(ON_DISK_MERGE_FIELD.getPreferredName(), onDiskMerge);
             builder.field(FILTER_CACHED.getPreferredName(), filterCached);
             if (mergePolicy != null) {
                 builder.field(MERGE_POLICY_FIELD.getPreferredName(), mergePolicy.name().toLowerCase(Locale.ROOT));
@@ -1067,7 +1140,7 @@ public record TestConfiguration(
                 builder.field(SEARCH_PARAMS.getPreferredName(), searchParams);
             }
             builder.field(FLAT_VECTOR_THRESHOLD.getPreferredName(), flatVectorThreshold);
-            builder.field(AUTO_CALIBRATE_FIELD.getPreferredName(), autoCalibrate);
+            builder.field(AUTO_CALIBRATE_FIELD.getPreferredName(), autoCalibrationProfile.toString());
             builder.field(DIRECTORY_TYPE_FIELD.getPreferredName(), directoryType);
             if (numDeletedDocs > 0) {
                 builder.field(NUM_DELETED_DOCS_FIELD.getPreferredName(), numDeletedDocs);
@@ -1091,6 +1164,7 @@ public record TestConfiguration(
                 filterSelectivity.size(),
                 filterCached.size(),
                 earlyTermination.size(),
+                postFilter.size(),
                 seed.size(),
                 exact.size(),
                 exactQuantized.size()
@@ -1110,6 +1184,7 @@ public record TestConfiguration(
                     filterSelectivity,
                     filterCached,
                     earlyTermination,
+                    postFilter,
                     seed,
                     exact,
                     exactQuantized
@@ -1126,9 +1201,10 @@ public record TestConfiguration(
                         (Float) params.get(6),
                         (Boolean) params.get(7),
                         (Boolean) params.get(8),
-                        (Long) params.get(9),
-                        (Boolean) params.get(10),
-                        (Boolean) params.get(11)
+                        (Boolean) params.get(9),
+                        (Long) params.get(10),
+                        (Boolean) params.get(11),
+                        (Boolean) params.get(12)
                     )
                 )
                 .filter(sp -> sp.exact() || sp.exactQuantized() == false)

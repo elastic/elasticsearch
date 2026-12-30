@@ -19,6 +19,7 @@ import org.elasticsearch.action.admin.indices.create.CreateIndexRequestBuilder;
 import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
 import org.elasticsearch.action.admin.indices.template.delete.TransportDeleteComponentTemplateAction;
 import org.elasticsearch.action.admin.indices.template.delete.TransportDeleteComposableIndexTemplateAction;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.datastreams.DeleteDataStreamAction;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.ingest.DeletePipelineRequest;
@@ -39,7 +40,6 @@ import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
-import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
@@ -75,8 +75,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -94,7 +94,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  */
 public abstract class ESSingleNodeTestCase extends ESTestCase {
 
-    private static Node NODE = null;
+    private static MockNode NODE = null;
 
     protected void startNode(long seed) throws Exception {
         assert NODE == null;
@@ -116,19 +116,12 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
             .get();
     }
 
-    private static void stopNode() throws IOException, InterruptedException {
-        Node node = NODE;
+    private static void stopNode() throws IOException {
+        MockNode node = NODE;
         NODE = null;
-        IOUtils.close(node);
-        if (node != null && node.awaitClose(10, TimeUnit.SECONDS) == false) {
-            throw new AssertionError("Node couldn't close within 10 seconds.");
+        if (node != null) {
+            node.closeAndAwait(() -> {});
         }
-    }
-
-    @Override
-    public final void setUp() throws Exception {
-        // do not override setUp, use an @Before
-        super.setUp();
     }
 
     @Before
@@ -140,12 +133,6 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
         if (NODE == null) {
             startNode(seed);
         }
-    }
-
-    @Override
-    public final void tearDown() throws Exception {
-        // do not override tearDown, use an @After
-        super.tearDown();
     }
 
     @After
@@ -262,7 +249,7 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
         ).collect(Collectors.toList());
     }
 
-    private Node newNode() {
+    private MockNode newNode() {
         final Path tempDir = createTempDir();
         final String nodeName = nodeSettings().get(Node.NODE_NAME_SETTING.getKey(), "node_s_0");
         Settings.Builder settingBuilder = Settings.builder()
@@ -287,8 +274,12 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
             // turn it off for these tests.
             .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
             .putList(DISCOVERY_SEED_HOSTS_SETTING.getKey()) // empty list disables a port scan for other nodes
-            .putList(INITIAL_MASTER_NODES_SETTING.getKey(), nodeName)
-            .put(nodeSettings());// allow test cases to provide their own settings or override these
+            .putList(INITIAL_MASTER_NODES_SETTING.getKey(), nodeName);
+        // covers the non-batch path for indices that opt into batch indexing by default, such as columnar ones
+        if (randomBoolean()) {
+            settingBuilder.put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false);
+        }
+        settingBuilder.put(nodeSettings());// allow test cases to provide their own settings or override these
 
         boolean enableConcurrentSearch = enableConcurrentSearch();
         if (enableConcurrentSearch) {
@@ -312,7 +303,12 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
         if (randomizeColumnarIdMode()) {
             plugins.add(ESIntegTestCase.RandomizeColumnarIdModePlugin.class);
         }
-        Node node = new MockNode(settings, plugins, forbidPrivateIndexSettings(), TEST_ENTITLEMENTS.addEntitledNodePaths(settings, null));
+        MockNode node = new MockNode(
+            settings,
+            plugins,
+            forbidPrivateIndexSettings(),
+            TEST_ENTITLEMENTS.addEntitledNodePaths(settings, null)
+        );
         try {
             node.start();
         } catch (NodeValidationException e) {
@@ -367,6 +363,11 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
      */
     protected Node node() {
         return NODE;
+    }
+
+    /** Asserts that the node's analyzer cache holds no references beyond those of its indices, e.g. from an unclosed MapperService. */
+    protected void assertNoLeakedAnalyzerReferences() throws Exception {
+        assertBusy(() -> assertEquals(OptionalLong.of(0), getInstanceFromNode(IndicesService.class).leakedAnalyzerReferences()));
     }
 
     /**

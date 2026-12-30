@@ -9,7 +9,7 @@
 
 package org.elasticsearch.benchmark.index.mapper;
 
-import org.elasticsearch.benchmark.Utils;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
@@ -57,7 +57,7 @@ public class ColumnarIndexingThroughputBenchmark {
     private static final String MAPPING = """
         {
           "_doc": {
-            "dynamic": false,
+            "dynamic": "strict",
             "properties": {
               "host":       { "type": "keyword" },
               "message":    { "type": "keyword" },
@@ -94,7 +94,7 @@ public class ColumnarIndexingThroughputBenchmark {
 
     @Setup
     public void setUp() {
-        Utils.configureBenchmarkLogging();
+        BenchmarkLogging.configure();
 
         assert IndexMode.COLUMNAR.supportedSourceModes()
             .stream()

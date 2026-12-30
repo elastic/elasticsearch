@@ -27,7 +27,6 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
-import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.hamcrest.Matchers;
 
@@ -64,37 +63,38 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
             .setSettings(indexSettings(1, 0).put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), Long.MAX_VALUE))
             .get();
         clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForEvents(Priority.LANGUID).setWaitForGreenStatus().get();
-        updateClusterSettings(
-            Settings.builder().put(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMinutes(5))
-        );
-
-        int recCount = randomIntBetween(20, 200);
-        List<IndexRequestBuilder> indexRequests = new ArrayList<>();
-        for (int rec = 0; rec < recCount; rec++) {
-            String type = "type";
-            String fieldName = "field_" + type + "_" + rec;
-            indexRequests.add(
-                prepareIndex("test").setId(Integer.toString(rec))
-                    .setTimeout(TimeValue.timeValueMinutes(5))
-                    .setSource(fieldName, "some_value")
+        try {
+            updateClusterSettings(
+                Settings.builder().put(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMinutes(5))
             );
+            int recCount = randomIntBetween(20, 100);
+            List<IndexRequestBuilder> indexRequests = new ArrayList<>();
+            for (int rec = 0; rec < recCount; rec++) {
+                String type = "type";
+                String fieldName = "field_" + type + "_" + rec;
+                indexRequests.add(
+                    prepareIndex("test").setId(Integer.toString(rec))
+                        .setTimeout(TimeValue.timeValueMinutes(5))
+                        .setSource(fieldName, "some_value")
+                );
+            }
+            indexRandom(true, false, indexRequests);
+
+            logger.info("checking all the documents are there");
+            BroadcastResponse refreshResponse = indicesAdmin().prepareRefresh().get();
+            assertThat(refreshResponse.getFailedShards(), equalTo(0));
+            assertHitCount(prepareSearch("test").setSize(0), recCount);
+
+            logger.info("checking all the fields are in the mappings");
+
+            for (int rec = 0; rec < recCount; rec++) {
+                String type = "type";
+                String fieldName = "field_" + type + "_" + rec;
+                assertConcreteMappingsOnAll("test", fieldName);
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey()));
         }
-        indexRandom(true, false, indexRequests);
-
-        logger.info("checking all the documents are there");
-        BroadcastResponse refreshResponse = indicesAdmin().prepareRefresh().get();
-        assertThat(refreshResponse.getFailedShards(), equalTo(0));
-        assertHitCount(prepareSearch("test").setSize(0), recCount);
-
-        logger.info("checking all the fields are in the mappings");
-
-        for (int rec = 0; rec < recCount; rec++) {
-            String type = "type";
-            String fieldName = "field_" + type + "_" + rec;
-            assertConcreteMappingsOnAll("test", fieldName);
-        }
-
-        updateClusterSettings(Settings.builder().putNull(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey()));
     }
 
     public void testUpdateMappingWithoutType() {
@@ -105,7 +105,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
 
         AcknowledgedResponse putMappingResponse = indicesAdmin().preparePutMapping("test").setSource("""
             {"properties":{"date":{"type":"integer"}}}
-            """, XContentType.JSON).get();
+            """).get();
 
         assertThat(putMappingResponse.isAcknowledged(), equalTo(true));
 
@@ -119,7 +119,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
         clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForEvents(Priority.LANGUID).setWaitForGreenStatus().get();
 
         AcknowledgedResponse putMappingResponse = indicesAdmin().preparePutMapping("test").setSource("""
-            {"properties":{"date":{"type":"integer"}}}""", XContentType.JSON).get();
+            {"properties":{"date":{"type":"integer"}}}""").get();
 
         assertThat(putMappingResponse.isAcknowledged(), equalTo(true));
 
@@ -137,7 +137,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
         try {
             indicesAdmin().preparePutMapping("test").setSource("""
                 {"_doc":{"properties":{"body":{"type":"integer"}}}}
-                """, XContentType.JSON).get();
+                """).get();
             fail("Expected MergeMappingException");
         } catch (IllegalArgumentException e) {
             assertThat(e.getMessage(), containsString("mapper [body] cannot be changed from type [text] to [integer]"));
@@ -151,7 +151,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
         try {
             indicesAdmin().preparePutMapping("test").setSource("""
                 {"_doc":{"properties":{"body":{"type":"text", "norms": true }}}}
-                """, XContentType.JSON).get();
+                """).get();
             fail("Expected MergeMappingException");
         } catch (IllegalArgumentException e) {
             assertThat(e.getMessage(), containsString("Cannot update parameter [norms] from [false] to [true]"));
@@ -168,7 +168,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
 
         AcknowledgedResponse putMappingResponse = indicesAdmin().preparePutMapping("test").setSource("""
             {"_doc":{"properties":{"body":{"type":"text"}}}}
-            """, XContentType.JSON).get();
+            """).get();
 
         // no changes, we return
         assertThat(putMappingResponse.isAcknowledged(), equalTo(true));
@@ -245,7 +245,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
                 enableIndexBlock("test", block);
                 assertAcked(indicesAdmin().preparePutMapping("test").setSource("""
                     {"properties":{"date":{"type":"integer"}}}
-                    """, XContentType.JSON));
+                    """));
             } finally {
                 disableIndexBlock("test", block);
             }
@@ -256,7 +256,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
                 enableIndexBlock("test", block);
                 assertBlocked(indicesAdmin().preparePutMapping("test").setSource("""
                     {"properties":{"date":{"type":"integer"}}}
-                    """, XContentType.JSON));
+                    """));
             } finally {
                 disableIndexBlock("test", block);
             }

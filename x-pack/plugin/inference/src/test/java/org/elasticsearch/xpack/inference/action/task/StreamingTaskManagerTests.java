@@ -16,7 +16,6 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.junit.After;
 import org.junit.Before;
 import org.mockito.ArgumentCaptor;
 
@@ -44,8 +43,7 @@ public class StreamingTaskManagerTests extends ESTestCase {
     private StreamingTaskManager streamingTaskManager;
 
     @Before
-    public void setUp() throws Exception {
-        super.setUp();
+    public void createStreamingTaskManager() throws Exception {
         taskManager = mock();
         ThreadPool threadPool = mock();
         streamingTaskManager = new StreamingTaskManager(taskManager, threadPool);
@@ -55,11 +53,6 @@ public class StreamingTaskManagerTests extends ESTestCase {
             TaskAwareRequest taskAwareRequest = ans.getArgument(2);
             return taskAwareRequest.createTask(1L, taskType, taskAction, TaskId.EMPTY_TASK_ID, Map.of());
         }).when(taskManager).register(any(), any(), any(), eq(false));
-    }
-
-    @After
-    public void tearDown() throws Exception {
-        super.tearDown();
     }
 
     public void testSubscribeRegistersTask() {
@@ -90,6 +83,64 @@ public class StreamingTaskManagerTests extends ESTestCase {
 
         verify(downstream, times(1)).onComplete();
         verify(upstream, times(1)).cancel();
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    public void testCancelBeforeDownstreamSubscribesUnregistersTask() {
+        var task = captureRegisteredTask();
+
+        Flow.Subscription upstream = mock();
+        var processor = streamingTaskManager.create(taskType, taskAction);
+        processor.onSubscribe(upstream);
+
+        TaskCancelHelper.cancel(task.get(), "for testing");
+
+        verify(upstream, times(1)).cancel();
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    public void testStreamEndingAfterCancelDoesNotUnregisterTwice() {
+        var task = captureRegisteredTask();
+
+        var processor = streamingTaskManager.create(taskType, taskAction);
+        establishFlow(processor);
+
+        TaskCancelHelper.cancel(task.get(), "for testing");
+        if (randomBoolean()) {
+            processor.onComplete();
+        } else {
+            processor.onError(new IllegalStateException("upstream closed"));
+        }
+
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    public void testDownstreamCancelUnregistersTask() {
+        var task = captureRegisteredTask();
+
+        Flow.Subscription upstream = mock();
+        var processor = streamingTaskManager.create(taskType, taskAction);
+        processor.onSubscribe(upstream);
+        Flow.Subscriber<Object> downstream = mock();
+        processor.subscribe(downstream);
+
+        var subscription = ArgumentCaptor.forClass(Flow.Subscription.class);
+        verify(downstream, times(1)).onSubscribe(subscription.capture());
+        subscription.getValue().cancel();
+
+        verify(upstream, times(1)).cancel();
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    private AtomicReference<CancellableTask> captureRegisteredTask() {
+        var task = new AtomicReference<CancellableTask>();
+        doAnswer(ans -> {
+            TaskAwareRequest taskAwareRequest = ans.getArgument(2);
+            var registeredTask = (CancellableTask) taskAwareRequest.createTask(1L, taskType, taskAction, TaskId.EMPTY_TASK_ID, Map.of());
+            task.set(registeredTask);
+            return registeredTask;
+        }).when(taskManager).register(any(), any(), any(), eq(false));
+        return task;
     }
 
     public void testRequestBeforeOnSubscribe() {

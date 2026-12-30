@@ -1,0 +1,5 @@
+id:keyword,rank:integer,items
+a,1,[{"note":"hello world"\,"tag":"x1"\,"qty":1\,"flag":true},{"note":"goodbye"\,"tag":"y"\,"qty":2\,"flag":false}]
+b,2,[{"note":"say Hello there"\,"tag":"x2"\,"qty":2\,"flag":true}]
+c,,
+d,1,[{"note":"nothing"\,"tag":"x1"\,"qty":1\,"flag":false}]

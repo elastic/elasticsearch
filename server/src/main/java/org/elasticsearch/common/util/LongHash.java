@@ -9,6 +9,7 @@
 
 package org.elasticsearch.common.util;
 
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.core.Releasable;
 
 /**
@@ -20,6 +21,8 @@ import org.elasticsearch.core.Releasable;
  */
 // IDs are internally stored as id + 1 so that 0 encodes for an empty slot
 public final class LongHash extends AbstractHash implements LongHashTable {
+
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(LongHash.class);
 
     private LongArray keys;
 
@@ -103,8 +106,9 @@ public final class LongHash extends AbstractHash implements LongHashTable {
     public long add(long key) {
         if (size >= maxSize) {
             assert size == maxSize;
+            keys = bigArrays.resize(keys, maxSizeAfterGrow());
             grow();
-            keys = bigArrays.resize(keys, maxSize);
+            assert keys.size() >= maxSize;
         }
         assert size < maxSize;
         return set(key, size);
@@ -118,10 +122,21 @@ public final class LongHash extends AbstractHash implements LongHashTable {
     }
 
     @Override
+    public void clear() {
+        ids.fill(0, ids.size(), 0);
+        size = 0;
+    }
+
+    @Override
     public void close() {
         try (Releasable releasable = keys) {
             super.close();
         }
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        return BASE_RAM_BYTES_USED + keys.ramBytesUsed() + ids.ramBytesUsed();
     }
 
 }

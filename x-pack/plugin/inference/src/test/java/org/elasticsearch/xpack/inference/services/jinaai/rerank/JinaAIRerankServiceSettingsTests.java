@@ -9,40 +9,51 @@ package org.elasticsearch.xpack.inference.services.jinaai.rerank;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.ServiceFields;
-import org.elasticsearch.xpack.inference.services.jinaai.JinaAICommonServiceSettings;
-import org.elasticsearch.xpack.inference.services.jinaai.JinaAICommonServiceSettingsTests;
+import org.elasticsearch.xpack.inference.services.jinaai.AbstractJinaAIServiceSettingsTests;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettingsTests;
 
 import java.io.IOException;
-import java.util.HashMap;
+import java.net.URI;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.MatchersUtils.equalToIgnoringWhitespaceInJsonString;
+import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 
-public class JinaAIRerankServiceSettingsTests extends AbstractBWCWireSerializationTestCase<JinaAIRerankServiceSettings> {
-
-    private static final String TEST_MODEL_ID = "test-model";
-    private static final String INITIAL_TEST_MODEL_ID = "initial-model";
-
-    private static final int TEST_RATE_LIMIT = 500;
-    private static final int INITIAL_TEST_RATE_LIMIT = 100;
-    private static final int DEFAULT_RATE_LIMIT = 2000;
+public class JinaAIRerankServiceSettingsTests extends AbstractJinaAIServiceSettingsTests<JinaAIRerankServiceSettings> {
 
     public static JinaAIRerankServiceSettings createRandom() {
-        return new JinaAIRerankServiceSettings(
-            new JinaAICommonServiceSettings(randomAlphaOfLength(10), RateLimitSettingsTests.createRandom())
-        );
+        var url = randomBoolean() ? null : randomUrl();
+        return new JinaAIRerankServiceSettings(randomAlphaOfLength(10), url, RateLimitSettingsTests.createRandom());
+    }
+
+    private static URI randomUrl() {
+        return URI.create("https://" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT) + ".example.com/v1/rerank");
+    }
+
+    @Override
+    protected JinaAIRerankServiceSettings fromMap(Map<String, Object> map, ConfigurationParseContext context) {
+        return JinaAIRerankServiceSettings.fromMap(map, context);
+    }
+
+    @Override
+    protected Map<String, Object> buildCommonServiceSettingsMap(@Nullable String modelId, @Nullable Integer rateLimit) {
+        return buildServiceSettingsMap(modelId, rateLimit);
+    }
+
+    @Override
+    protected JinaAIRerankServiceSettings createServiceSettings(String modelId, @Nullable URI url, RateLimitSettings rateLimitSettings) {
+        return new JinaAIRerankServiceSettings(modelId, url, rateLimitSettings);
     }
 
     public void testFromMap_AllFields_CreatesSettingsCorrectly() {
@@ -50,66 +61,11 @@ public class JinaAIRerankServiceSettingsTests extends AbstractBWCWireSerializati
 
         var serviceSettings = JinaAIRerankServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
 
-        assertThat(
-            serviceSettings,
-            is(new JinaAIRerankServiceSettings(new JinaAICommonServiceSettings(TEST_MODEL_ID, new RateLimitSettings(TEST_RATE_LIMIT))))
-        );
-    }
-
-    public void testFromMap_OnlyMandatoryFields_UsesDefaultRateLimit_Success() {
-        var settingsMap = buildServiceSettingsMap(TEST_MODEL_ID, null);
-
-        var serviceSettings = JinaAIRerankServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
-
-        assertThat(
-            serviceSettings,
-            is(new JinaAIRerankServiceSettings(new JinaAICommonServiceSettings(TEST_MODEL_ID, new RateLimitSettings(DEFAULT_RATE_LIMIT))))
-        );
-    }
-
-    public void testFromMap_NoModelId_ThrowsValidationError() {
-        var settingsMap = buildServiceSettingsMap(null, TEST_RATE_LIMIT);
-
-        var thrownException = expectThrows(
-            ValidationException.class,
-            () -> JinaAIRerankServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()))
-        );
-
-        assertThat(thrownException.validationErrors().size(), is(1));
-        assertThat(
-            thrownException.validationErrors().getFirst(),
-            is(Strings.format("[service_settings] does not contain the required setting [%s]", ServiceFields.MODEL_ID))
-        );
-    }
-
-    public void testUpdateServiceSettings_AllFields_OnlyMutableFieldsAreUpdated() {
-        var settingsMap = buildServiceSettingsMap(TEST_MODEL_ID, TEST_RATE_LIMIT);
-        var originalServiceSettings = new JinaAIRerankServiceSettings(
-            new JinaAICommonServiceSettings(INITIAL_TEST_MODEL_ID, new RateLimitSettings(INITIAL_TEST_RATE_LIMIT))
-        );
-        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(settingsMap);
-
-        assertThat(
-            updatedServiceSettings,
-            is(
-                new JinaAIRerankServiceSettings(
-                    new JinaAICommonServiceSettings(INITIAL_TEST_MODEL_ID, new RateLimitSettings(TEST_RATE_LIMIT))
-                )
-            )
-        );
-    }
-
-    public void testUpdateServiceSettings_EmptyMap_DoesNotChangeSettings() {
-        var originalServiceSettings = new JinaAIRerankServiceSettings(
-            new JinaAICommonServiceSettings(INITIAL_TEST_MODEL_ID, new RateLimitSettings(INITIAL_TEST_RATE_LIMIT))
-        );
-        assertThat(originalServiceSettings.updateServiceSettings(new HashMap<>()), is(originalServiceSettings));
+        assertThat(serviceSettings, is(new JinaAIRerankServiceSettings(TEST_MODEL_ID, new RateLimitSettings(TEST_RATE_LIMIT))));
     }
 
     public void testToXContent_WritesAllValues() throws IOException {
-        var serviceSettings = new JinaAIRerankServiceSettings(
-            new JinaAICommonServiceSettings(TEST_MODEL_ID, new RateLimitSettings(TEST_RATE_LIMIT))
-        );
+        var serviceSettings = new JinaAIRerankServiceSettings(TEST_MODEL_ID, new RateLimitSettings(TEST_RATE_LIMIT));
 
         XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
         serviceSettings.toXContent(builder, null);
@@ -125,6 +81,34 @@ public class JinaAIRerankServiceSettingsTests extends AbstractBWCWireSerializati
             """, TEST_MODEL_ID, TEST_RATE_LIMIT)));
     }
 
+    public void testFromMap_WithUrl_ParsesUrl() {
+        var url = "https://my-host.example.com/v1/rerank";
+        var settingsMap = buildServiceSettingsMap(TEST_MODEL_ID, TEST_RATE_LIMIT);
+        settingsMap.put(ServiceFields.URL, url);
+
+        var serviceSettings = JinaAIRerankServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(serviceSettings.url(), is(URI.create(url)));
+    }
+
+    public void testFromMap_WithoutUrl_UrlIsNull() {
+        var settingsMap = buildServiceSettingsMap(TEST_MODEL_ID, TEST_RATE_LIMIT);
+
+        var serviceSettings = JinaAIRerankServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
+
+        assertNull(serviceSettings.url());
+    }
+
+    public void testToXContent_WithUrl_WritesUrl() throws IOException {
+        var url = "https://my-host.example.com/v1/rerank";
+        var serviceSettings = new JinaAIRerankServiceSettings(TEST_MODEL_ID, URI.create(url), new RateLimitSettings(TEST_RATE_LIMIT));
+
+        XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
+        serviceSettings.toXContent(builder, null);
+
+        assertThat(Strings.toString(builder), containsString("\"url\":\"" + url + "\""));
+    }
+
     @Override
     protected Writeable.Reader<JinaAIRerankServiceSettings> instanceReader() {
         return JinaAIRerankServiceSettings::new;
@@ -137,19 +121,24 @@ public class JinaAIRerankServiceSettingsTests extends AbstractBWCWireSerializati
 
     @Override
     protected JinaAIRerankServiceSettings mutateInstance(JinaAIRerankServiceSettings instance) throws IOException {
-        JinaAICommonServiceSettings commonSettings = randomValueOtherThan(
-            instance.getCommonSettings(),
-            JinaAICommonServiceSettingsTests::createRandom
-        );
-        return new JinaAIRerankServiceSettings(commonSettings);
+        var modelId = instance.modelId();
+        var rateLimitSettings = instance.rateLimitSettings();
+        var url = instance.url();
+        switch (randomInt(2)) {
+            case 0 -> modelId = randomValueOtherThan(modelId, () -> randomAlphaOfLength(10));
+            case 1 -> rateLimitSettings = randomValueOtherThan(rateLimitSettings, RateLimitSettingsTests::createRandom);
+            case 2 -> url = randomValueOtherThan(url, () -> randomBoolean() ? null : randomUrl());
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new JinaAIRerankServiceSettings(modelId, url, rateLimitSettings);
     }
 
     @Override
     protected JinaAIRerankServiceSettings mutateInstanceForVersion(JinaAIRerankServiceSettings instance, TransportVersion version) {
-        return instance;
-    }
-
-    public static Map<String, Object> buildServiceSettingsMap(@Nullable String modelId, @Nullable Integer rateLimit) {
-        return JinaAICommonServiceSettingsTests.buildServiceSettingsMap(modelId, rateLimit);
+        if (version.supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED)) {
+            return instance;
+        }
+        // default to null url if node is on a version before custom url support was introduced
+        return new JinaAIRerankServiceSettings(instance.modelId(), null, instance.rateLimitSettings());
     }
 }

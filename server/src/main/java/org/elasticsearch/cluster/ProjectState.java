@@ -9,6 +9,7 @@
 
 package org.elasticsearch.cluster;
 
+import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlocks;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -18,6 +19,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -65,6 +67,18 @@ public final class ProjectState {
         return projectSettings;
     }
 
+    /**
+     * Rejects project mutations when the project is marked for deletion.
+     * This check is intended for cluster state update tasks, which must validate the latest
+     * cluster state rather than relying only on an earlier transport-action block check.
+     */
+    public void ensureProjectNotUnderDeletion() {
+        // The default project is not managed by the project soft-deletion lifecycle.
+        if (ProjectId.DEFAULT.equals(projectId()) == false && ProjectMetadata.isProjectUnderDeletion(blocks(), projectId())) {
+            throw new ClusterBlockException(Set.of(ProjectMetadata.PROJECT_UNDER_DELETION_BLOCK));
+        }
+    }
+
     @Override
     public boolean equals(Object obj) {
         if (obj == this) return true;
@@ -85,9 +99,12 @@ public final class ProjectState {
     }
 
     /**
-     * Build a new {@link ClusterState} with the updated project.
+     * Build a new {@link ClusterState} with the updated project, or return the current one if the project is unchanged.
      */
     public ClusterState updatedState(ProjectMetadata updatedProject) {
+        if (metadata() == updatedProject) {
+            return cluster;
+        }
         return ClusterState.builder(cluster).metadata(cluster.metadata().withUpdatedProject(updatedProject)).build();
     }
 

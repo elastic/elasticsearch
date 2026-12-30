@@ -65,30 +65,54 @@ public class VersionEncoderTests extends ESTestCase {
         assertFalse(VersionEncoder.encodeVersion("1.2.3+buildSufix-withDash").isPreRelease);
     }
 
-    public void testVersionPartExtraction() {
-        int numParts = randomIntBetween(1, 6);
-        String[] parts = new String[numParts];
-        for (int i = 0; i < numParts; i++) {
-            parts[i] = String.valueOf(randomIntBetween(1, 1000));
+    public void testDigitGroupsBeyondIntRange() {
+        String beyondInt = "2147483648.0.0";
+        EncodedVersion encoded = VersionEncoder.encodeVersion(beyondInt);
+        assertTrue(encoded.isLegal);
+        assertEquals(beyondInt, decodeVersion(encoded.bytesRef).utf8ToString());
+        assertTrue(encodeVersion("2147483647.0.0").compareTo(encoded.bytesRef) < 0);
+        assertTrue(encoded.bytesRef.compareTo(encodeVersion("2147483649.0.0")) < 0);
+
+        for (String version : new String[] { "1.2147483648.0", "1.0.2147483648", "1.0.0-2147483648", "1.0.0-alpha.2147483648" }) {
+            assertTrue("should be valid: " + version, VersionEncoder.encodeVersion(version).isLegal);
+            assertEquals(version, decodeVersion(encodeVersion(version)).utf8ToString());
         }
-        EncodedVersion encodedVersion = VersionEncoder.encodeVersion(String.join(".", parts));
-        assertEquals(parts[0], encodedVersion.major.toString());
-        if (numParts > 1) {
-            assertEquals(parts[1], encodedVersion.minor.toString());
-        } else {
-            assertNull(encodedVersion.minor);
-        }
-        if (numParts > 2) {
-            assertEquals(parts[2], encodedVersion.patch.toString());
-        } else {
-            assertNull(encodedVersion.patch);
-        }
+        assertTrue(encodeVersion("1.0.0-2147483647").compareTo(encodeVersion("1.0.0-2147483648")) < 0);
     }
 
     public void testMaxDigitGroupLength() {
         String versionString = "1.0." + "1".repeat(128);
         IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> decodeVersion(encodeVersion(versionString)));
         assertEquals("Groups of digits cannot be longer than 127, but found: 128", ex.getMessage());
+    }
+
+    public void testTooManyIdentifiersIsMarkedIllegal() {
+        // One more identifier than allowed is rejected before the recursive validation runs, so a
+        // crafted value cannot drive the matcher into a StackOverflowError.
+        String tooMany = "1.".repeat(VersionEncoder.MAX_LEGAL_VERSION_IDENTIFIERS) + "1";
+        EncodedVersion encoded = VersionEncoder.encodeVersion(tooMany);
+        assertFalse(encoded.isLegal);
+        assertEquals(tooMany, decodeVersion(encoded.bytesRef).utf8ToString());
+
+        // The same shape at the limit is still validated normally and is a legal numeric version.
+        String atLimit = "1.".repeat(VersionEncoder.MAX_LEGAL_VERSION_IDENTIFIERS - 1) + "1";
+        assertTrue(VersionEncoder.encodeVersion(atLimit).isLegal);
+    }
+
+    public void testTooManyIdentifiersInPreReleaseAndBuildAreMarkedIllegal() {
+        // The limit applies to the pre-release and build parts too, since their patterns are recursive.
+        int over = VersionEncoder.MAX_LEGAL_VERSION_IDENTIFIERS + 1;
+        assertFalse(VersionEncoder.encodeVersion("1.0.0-" + "a.".repeat(over) + "a").isLegal);
+        assertFalse(VersionEncoder.encodeVersion("1.0.0+" + "a.".repeat(over) + "a").isLegal);
+    }
+
+    public void testIdentifierLimitAppliesPerPartNotInTotal() {
+        // The limit is per part, so a version that stays within it in every part is still legal even
+        // when the parts together hold more than the limit.
+        int atLimit = VersionEncoder.MAX_LEGAL_VERSION_IDENTIFIERS;
+        String main = "1.".repeat(atLimit - 1) + "1";       // atLimit numeric identifiers
+        String preRelease = "a.".repeat(atLimit - 1) + "a"; // atLimit identifiers
+        assertTrue(VersionEncoder.encodeVersion(main + "-" + preRelease).isLegal);
     }
 
     /**

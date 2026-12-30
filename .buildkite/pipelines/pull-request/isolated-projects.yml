@@ -1,0 +1,19 @@
+config:
+  allow-labels: build-validation
+steps:
+  - label: isolated-projects
+    command: |
+      .buildkite/scripts/gradle-isolated-projects-validation.sh
+    timeout_in_minutes: 300
+    retry:
+      automatic:
+        - signal_reason: agent_stop
+          limit: 2
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
+      buildDirectory: /dev/shm/bk
+      preemptible: true
+      spotZones: '${GCP_SPOT_32_ZONES?}'

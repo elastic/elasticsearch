@@ -21,11 +21,8 @@ import org.elasticsearch.action.support.replication.ReplicationResponse;
 import org.elasticsearch.action.support.replication.TransportWriteAction;
 import org.elasticsearch.action.support.replication.TransportWriteActionTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
-import org.elasticsearch.cluster.routing.ShardRoutingHelper;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -50,6 +47,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.repositories.IndexId;
@@ -86,7 +84,6 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
-import static java.util.Collections.emptySet;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
@@ -390,7 +387,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                         fromSeqNo,
                         numOps,
                         leadingPrimary.getHistoryUUID(),
-                        ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                        ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                        RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                     );
 
                     IndexShard followingPrimary = followerGroup.getPrimary();
@@ -564,20 +562,20 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
             }
 
             @Override
-            protected synchronized void recoverPrimary(IndexShard primaryShard) {
-                DiscoveryNode localNode = DiscoveryNodeUtils.builder("foo").roles(emptySet()).build();
-                Snapshot snapshot = new Snapshot("foo", new SnapshotId("bar", UUIDs.randomBase64UUID()));
-                ShardRouting routing = ShardRoutingHelper.newWithRestoreSource(
-                    primaryShard.routingEntry(),
-                    new RecoverySource.SnapshotRecoverySource(
-                        UUIDs.randomBase64UUID(),
-                        snapshot,
-                        IndexVersion.current(),
-                        new IndexId("test", UUIDs.randomBase64UUID(random()))
-                    )
+            protected RecoverySource primaryRecoverySource() {
+                // The primary is "restored from a snapshot" of the leader index (see recoverPrimary).
+                return new RecoverySource.SnapshotRecoverySource(
+                    UUIDs.randomBase64UUID(),
+                    new Snapshot("foo", new SnapshotId("bar", UUIDs.randomBase64UUID())),
+                    IndexVersion.current(),
+                    new IndexId("test", UUIDs.randomBase64UUID(random()))
                 );
-                primaryShard.markAsRecovering("remote recovery from leader", new RecoveryState(routing, localNode, null));
-                final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            }
+
+            @Override
+            protected synchronized void recoverPrimary(IndexShard primaryShard) {
+                primaryShard.markAsRecovering("remote recovery from leader");
+                final PlainActionFuture<Void> future = new PlainActionFuture<>();
                 primaryShard.restoreFromRepository(new RestoreOnlyRepository(randomProjectIdOrDefault(), index.getName()) {
                     @Override
                     public void restoreShard(
@@ -636,7 +634,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                     false,
                     randomBoolean(),
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
         ) {
             Translog.Operation op;
@@ -663,7 +662,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                     false,
                     randomBoolean(),
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 Translog.Operation op;
@@ -887,7 +887,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                             from,
                             maxOperationCount,
                             recordedLeaderIndexHistoryUUID,
-                            params.getMaxReadRequestSize()
+                            params.getMaxReadRequestSize(),
+                            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                         );
                         // hard code mapping version; this is ok, as mapping updates are not tested here
                         final ShardChangesAction.Response response = new ShardChangesAction.Response(

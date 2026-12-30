@@ -10,6 +10,10 @@ package org.elasticsearch.index.query;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -21,6 +25,8 @@ import java.util.concurrent.Executor;
  * A basic interface for rewriteable classes.
  */
 public interface Rewriteable<T> {
+
+    Logger logger = LogManager.getLogger(Rewriteable.class);
 
     int MAX_REWRITE_ROUNDS = 16;
 
@@ -80,7 +86,14 @@ public interface Rewriteable<T> {
      * {@link #rewriteAndFetch(Rewriteable, QueryRewriteContext, Executor, ActionListener)} instead.
      */
     static <T extends Rewriteable<T>> void rewriteAndFetch(T original, QueryRewriteContext context, ActionListener<T> rewriteResponse) {
-        rewriteAndFetch(original, context, rewriteResponse, 0);
+        // The values that lookups resolve stay charged at least until the rewrite completes, see LookupReservation
+        final LookupReservation lookups = context.lookupReservation();
+        rewriteAndFetch(
+            original,
+            context,
+            lookups == null ? rewriteResponse : ActionListener.releaseBefore(lookups.hold(), rewriteResponse),
+            0
+        );
     }
 
     /**
@@ -104,13 +117,14 @@ public interface Rewriteable<T> {
         // Thread context is passed as null, meaning the listener will execute in the thread context
         // of the completing thread rather than capturing the caller's context. This is consistent
         // with the behavior of rewriteAndFetch(original, context, listener)
-        SubscribableListener.<T>newForked(l -> rewriteAndFetch(original, context, l, 0))
+        SubscribableListener.<T>newForked(l -> rewriteAndFetch(original, context, l))
             .addListener(rewriteResponse, Objects.requireNonNull(responseExecutor), null);
     }
 
     /**
      * Rewrites the given rewriteable and fetches pending async tasks for each round before rewriting again.
      */
+    @SuppressForbidden(reason = "TODO: replace with manual depth tracking before the overflow occurs")
     static <T extends Rewriteable<T>> void rewriteAndFetch(
         T original,
         QueryRewriteContext context,
@@ -118,6 +132,7 @@ public interface Rewriteable<T> {
         int iteration
     ) {
         T builder = original;
+        final T rewritten;
         try {
             for (T rewrittenBuilder = builder.rewrite(context); rewrittenBuilder != builder; rewrittenBuilder = builder.rewrite(context)) {
                 builder = rewrittenBuilder;
@@ -137,10 +152,16 @@ public interface Rewriteable<T> {
                     return;
                 }
             }
-            rewriteResponse.onResponse(builder);
+            rewritten = builder;
         } catch (Exception ex) {
             rewriteResponse.onFailure(ex);
+            return;
+        } catch (StackOverflowError ex) { // TODO: unsafe - replace with manual depth tracking
+            logger.warn(() -> Strings.format("stack overflow while rewriting [%s]", original.getClass().getName()), ex);
+            rewriteResponse.onFailure(new IllegalArgumentException("The request is too deeply nested to rewrite"));
+            return;
         }
+        rewriteResponse.onResponse(rewritten);
     }
 
     /**

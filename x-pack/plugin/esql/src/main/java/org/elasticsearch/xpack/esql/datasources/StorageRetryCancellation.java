@@ -7,11 +7,29 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.CheckedSupplier;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 
+import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Ambient, thread-local cancellation signal consulted by the synchronous storage-retry backoff sites
@@ -27,8 +45,9 @@ import java.util.function.BooleanSupplier;
  * exit; when no scope is active {@link #isCancelled()} returns {@code false}.
  *
  * <p><b>Scope.</b> Scopes are installed around coordinator-side split-discovery and source-resolution footer
- * reads (see {@code ExternalSourceResolver}) and around the data-node runtime producer read (see
- * {@code AsyncExternalSourceOperatorFactory} and {@code ExternalSourceDrainUtils}). The runtime scope is keyed
+ * reads (see {@code ExternalSourceResolver}), around the data-node runtime producer read (see
+ * {@code AsyncExternalSourceOperatorFactory} and {@code ExternalSourceDrainUtils}), and around deferred
+ * column materialization (see {@code ExternalFieldExtractOperator}). The runtime producer scope is keyed
  * to {@code AsyncExternalSourceBuffer.readCancelled()} — a hard cut of a still-running producer (task cancel /
  * async DELETE / LIMIT teardown), but <em>not</em> async STOP, which keeps buffered pages for a partial
  * response and must therefore let an in-flight read complete cooperatively rather than abort it mid-backoff.
@@ -46,8 +65,7 @@ import java.util.function.BooleanSupplier;
  * discovery / resolution worker, and for the runtime open / drain steps that pull pages on the same thread the
  * scope wraps. It does NOT reach reads outside that synchronous Java retry layer: the bzip2 parallel
  * block-boundary scan and other parallel-parse workers run chunk reads on separate executor threads (the
- * thread-local does not propagate to those threads), and the parquet-rs reader performs footer I/O in a
- * native runtime that bypasses the Java retry layer entirely. Both fall back to their own, non-cancellable
+ * thread-local does not propagate to those threads). These fall back to their own, non-cancellable
  * backoff.
  *
  * <p><b>Degenerate-query cancellation (what the scope does NOT fix).</b> The scope only shortcuts the Java
@@ -64,13 +82,23 @@ import java.util.function.BooleanSupplier;
  * uncancellable operation off the scoped thread; that residual case is bounded only by the underlying layer's
  * own timeout, not by cancellation. Closing that gap needs interrupt-/stream-abort-based cancellation and is a
  * separate change.
+ *
+ * <p><b>Parked, not blocked.</b> Everything above concerns a producer <em>blocked</em> inside a page pull. A
+ * producer that instead <em>parks</em> on the iterator's {@code waitForReady()} (async Parquet: a byte-budget
+ * ticket or an in-flight GET) never enters this scope's sleep; it is woken by
+ * {@code AsyncExternalSourceBuffer#waitForReadyOrFinished} on any finish — STOP included — and exits between
+ * pages, closing the iterator and with it the pending ticket / GET. Neither the STOP lag nor the degenerate case
+ * described above applies to that park.
  */
-final class StorageRetryCancellation {
+public final class StorageRetryCancellation {
 
+    private static final Logger logger = LogManager.getLogger(StorageRetryCancellation.class);
     private static final ThreadLocal<BooleanSupplier> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<Speculation> SPECULATION = new ThreadLocal<>();
+    private static final ThreadLocal<List<Releasable>> CANCEL_HOOKS = new ThreadLocal<>();
 
     /** Message used for the {@link TaskCancelledException} thrown when a backoff sleep is cut short by cancellation. */
-    static final String CANCELLED_MESSAGE = "ES|QL storage retry cancelled";
+    public static final String CANCELLED_MESSAGE = "ES|QL storage retry cancelled";
 
     /**
      * Granularity of the cancellation-aware sleep: the requested delay is consumed in chunks no larger
@@ -82,10 +110,90 @@ final class StorageRetryCancellation {
     private StorageRetryCancellation() {}
 
     /**
+     * Captures the issuing thread's ES|QL storage context (cancellation, speculation, cancel hooks,
+     * warming gates, planning I/O accounting, and row-group affinity) so worker threads can restore
+     * it around callbacks, allocations, and fallback initiation.
+     */
+    public static ContextSnapshot captureContext() {
+        return new ContextSnapshot(
+            CURRENT.get(),
+            SPECULATION.get(),
+            CANCEL_HOOKS.get(),
+            StorageRequestGate.currentAsyncGate(),
+            BudgetedStorageProvider.currentGate(),
+            StorageIoAffinity.current(),
+            ExternalPlanningIo.current()
+        );
+    }
+
+    /** Immutable snapshot of ambient ES|QL storage thread-locals captured on an issuing thread. */
+    public static final class ContextSnapshot {
+        @Nullable
+        private final BooleanSupplier cancelled;
+        @Nullable
+        private final Speculation speculation;
+        @Nullable
+        private final List<Releasable> cancelHooks;
+        @Nullable
+        private final StorageRequestGate.AsyncGate asyncGate;
+        @Nullable
+        private final FileSplitProvider.WarmingGate warmingGate;
+        @Nullable
+        private final StorageIoAffinity.Scope affinity;
+        @Nullable
+        private final ExternalPlanningIo planningIo;
+
+        private ContextSnapshot(
+            @Nullable BooleanSupplier cancelled,
+            @Nullable Speculation speculation,
+            @Nullable List<Releasable> cancelHooks,
+            @Nullable StorageRequestGate.AsyncGate asyncGate,
+            @Nullable FileSplitProvider.WarmingGate warmingGate,
+            @Nullable StorageIoAffinity.Scope affinity,
+            @Nullable ExternalPlanningIo planningIo
+        ) {
+            this.cancelled = cancelled;
+            this.speculation = speculation;
+            this.cancelHooks = cancelHooks;
+            this.asyncGate = asyncGate;
+            this.warmingGate = warmingGate;
+            this.affinity = affinity;
+            this.planningIo = planningIo;
+        }
+
+        /** Runs {@code action} with every captured thread-local installed, restoring prior values on exit. */
+        public void run(Runnable action) {
+            Speculation prevSpeculation = SPECULATION.get();
+            if (speculation == null) {
+                SPECULATION.remove();
+            } else {
+                SPECULATION.set(speculation);
+            }
+            try (
+                Releasable ignoredAsync = StorageRequestGate.activateAsync(asyncGate);
+                Releasable ignoredGate = BudgetedStorageProvider.activateGate(warmingGate);
+                Releasable ignoredAffinity = StorageIoAffinity.activate(affinity);
+                Releasable ignoredIo = ExternalPlanningIo.activate(planningIo)
+            ) {
+                runWithCancellation(cancelled, () -> callWithCancelHooks(cancelHooks, () -> {
+                    action.run();
+                    return null;
+                }));
+            } finally {
+                if (prevSpeculation == null) {
+                    SPECULATION.remove();
+                } else {
+                    SPECULATION.set(prevSpeculation);
+                }
+            }
+        }
+    }
+
+    /**
      * Runs {@code body} with {@code isCancelled} installed as the ambient cancellation signal for the
      * current thread, restoring any previously installed supplier on exit (so nested scopes compose).
      */
-    static <E extends Exception> void runWithCancellation(BooleanSupplier isCancelled, CheckedRunnable<E> body) throws E {
+    public static <E extends Exception> void runWithCancellation(BooleanSupplier isCancelled, CheckedRunnable<E> body) throws E {
         BooleanSupplier previous = CURRENT.get();
         CURRENT.set(isCancelled);
         try {
@@ -118,9 +226,259 @@ final class StorageRetryCancellation {
     }
 
     /** Returns {@code true} when an ambient cancellation signal is installed and reports cancelled. */
-    static boolean isCancelled() {
+    public static boolean isCancelled() {
         BooleanSupplier current = CURRENT.get();
         return current != null && current.getAsBoolean();
+    }
+
+    /**
+     * The ambient cancellation supplier on this thread, or {@code null} when no scope is
+     * installed. Grant threads re-install this around GET start.
+     */
+    public static BooleanSupplier current() {
+        return CURRENT.get();
+    }
+
+    /** Returns the ambient cancel-hook list on this thread, or {@code null} when no scope is installed. */
+    @Nullable
+    public static List<Releasable> currentCancelHooks() {
+        return CANCEL_HOOKS.get();
+    }
+
+    /** Whether the read can be abandoned rather than waiting for node-local I/O admission. */
+    public static boolean isSpeculativeRead() {
+        return SPECULATION.get() != null;
+    }
+
+    /**
+     * A provider-owned retry that should run only if the resolver adopts the speculative read. The
+     * retry layer uses the provider's backoff without keeping the speculative read's permit.
+     */
+    public static final class DeferredRetryException extends Exception {
+        private final Exception failure;
+        private final long delayMillis;
+
+        /** Carries the original read failure and the backoff the provider would have waited. */
+        public DeferredRetryException(Exception failure, long delayMillis) {
+            super(failure);
+            this.failure = failure;
+            this.delayMillis = delayMillis;
+        }
+
+        Exception failure() {
+            return failure;
+        }
+
+        long delayMillis() {
+            return delayMillis;
+        }
+    }
+
+    static Speculation currentSpeculation() {
+        return SPECULATION.get();
+    }
+
+    static void runWithSpeculation(@Nullable Speculation speculation, Runnable action) {
+        if (speculation != null) {
+            speculation.run(action);
+        } else if (isSpeculativeRead()) {
+            Speculation.withScope(null, null, action);
+        } else {
+            action.run();
+        }
+    }
+
+    /** An optional metadata read with a cancellation signal independent of the rest of its query. */
+    static final class Speculation {
+        private final BooleanSupplier queryCancelled;
+        private final AtomicBoolean abandoned = new AtomicBoolean();
+        private final List<Releasable> aborts = new CopyOnWriteArrayList<>();
+        private volatile boolean needsFallback;
+        private volatile RetryDelay retryDelay;
+
+        private record RetryDelay(long deadlineNanos, RetryScheduler scheduler, LongSupplier clock) {}
+
+        Speculation(BooleanSupplier queryCancelled) {
+            this.queryCancelled = queryCancelled;
+        }
+
+        void abandon() {
+            abandoned.set(true);
+            for (Releasable abort : aborts) {
+                if (aborts.remove(abort)) {
+                    closeAbortBestEffort(abort);
+                }
+            }
+        }
+
+        boolean cancelled() {
+            return abandoned.get() || queryCancelled.getAsBoolean();
+        }
+
+        void ensureQueryNotCancelled() {
+            if (queryCancelled.getAsBoolean()) {
+                throw new TaskCancelledException(CANCELLED_MESSAGE);
+            }
+        }
+
+        RuntimeException admissionMiss() {
+            requireFallback();
+            return new ConcurrencyLimiter.SpeculativeAdmissionException();
+        }
+
+        void requireFallback() {
+            needsFallback = true;
+        }
+
+        void retryAfter(long delayMillis, RetryScheduler scheduler, LongSupplier clock) {
+            retryDelay = new RetryDelay(clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(delayMillis), scheduler, clock);
+            requireFallback();
+        }
+
+        // Only an adopted read honors the failed attempt's cooldown; an abandoned guess has no timer to cancel.
+        void scheduleFallback(Runnable fallback) {
+            ensureQueryNotCancelled();
+            RetryDelay delay = retryDelay;
+            long remaining = delay == null ? 0 : delay.deadlineNanos() - delay.clock().getAsLong();
+            if (remaining > 0) {
+                delay.scheduler().schedule(fallback, 1 + TimeUnit.NANOSECONDS.toMillis(remaining - 1), Runnable::run);
+            } else {
+                fallback.run();
+            }
+        }
+
+        boolean needsFallback() {
+            return needsFallback;
+        }
+
+        void run(Runnable action) {
+            withScope(this, this::cancelled, action);
+        }
+
+        void finish(Runnable action) {
+            withScope(null, queryCancelled, action);
+        }
+
+        private static void withScope(@Nullable Speculation scope, @Nullable BooleanSupplier cancelled, Runnable action) {
+            Speculation previous = SPECULATION.get();
+            if (scope == null) {
+                SPECULATION.remove();
+            } else {
+                SPECULATION.set(scope);
+            }
+            try {
+                runWithCancellation(cancelled, () -> callWithCancelHooks(scope == null ? null : scope.aborts, () -> {
+                    action.run();
+                    return null;
+                }));
+            } finally {
+                if (previous == null) {
+                    SPECULATION.remove();
+                } else {
+                    SPECULATION.set(previous);
+                }
+            }
+        }
+
+        <T> ActionListener<T> preserve(ActionListener<T> listener) {
+            return new ActionListener<>() {
+                @Override
+                public void onResponse(T value) {
+                    run(() -> listener.onResponse(value));
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    run(() -> listener.onFailure(e));
+                }
+            };
+        }
+    }
+
+    /** Runs {@code body} with {@code hooks} bound for cancel-hook registration. */
+    public static <T, E extends Exception> T callWithCancelHooks(@Nullable List<Releasable> hooks, CheckedSupplier<T, E> body) throws E {
+        List<Releasable> previous = CANCEL_HOOKS.get();
+        if (hooks == null) {
+            CANCEL_HOOKS.remove();
+        } else {
+            CANCEL_HOOKS.set(hooks);
+        }
+        try {
+            return body.get();
+        } finally {
+            if (previous == null) {
+                CANCEL_HOOKS.remove();
+            } else {
+                CANCEL_HOOKS.set(previous);
+            }
+        }
+    }
+
+    /** Registers an abort hook on the active cancel list, returning an unregister handle. */
+    public static Releasable registerCancel(Releasable cancel) {
+        List<Releasable> hooks = CANCEL_HOOKS.get();
+        if (hooks == null || cancel == null) {
+            return () -> {};
+        }
+        hooks.add(cancel);
+        if (isCancelled() && hooks.remove(cancel)) {
+            closeAbortBestEffort(cancel);
+            return () -> {};
+        }
+        return () -> hooks.remove(cancel);
+    }
+
+    /**
+     * Closes an abort hook best-effort: logs and absorbs {@link RuntimeException} so cleanup
+     * (reservation refunds, waiter notifications, sibling hooks) always completes, while letting
+     * {@link Error} propagate.
+     */
+    static void closeAbortBestEffort(@Nullable Releasable cancel) {
+        if (cancel == null) {
+            return;
+        }
+        try {
+            cancel.close();
+        } catch (RuntimeException e) {
+            logger.debug("Ignoring exception while closing abort hook", e);
+        }
+    }
+
+    /**
+     * Waits for {@code future} while remaining responsive to {@link #isCancelled()}. The delay is
+     * consumed in {@link #POLL_INTERVAL_MS} chunks so a cancel that arrives while the caller is
+     * blocked aborts instead of waiting for the GET to finish. A cancelled future is surfaced as
+     * {@link TaskCancelledException} so callers do not treat it as a prefetch miss and start a
+     * replacement GET.
+     */
+    public static <T> T getWithCancellationChecks(CompletableFuture<T> future) {
+        while (true) {
+            if (isCancelled()) {
+                FutureUtils.cancel(future);
+                throw new TaskCancelledException(CANCELLED_MESSAGE);
+            }
+            try {
+                return future.get(POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ignored) {
+                // poll again
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                FutureUtils.cancel(future);
+                throw new TaskCancelledException(CANCELLED_MESSAGE);
+            } catch (CancellationException e) {
+                FutureUtils.cancel(future);
+                throw new TaskCancelledException(CANCELLED_MESSAGE);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                if (cause instanceof Error error) {
+                    throw error;
+                }
+                throw new CompletionException(cause);
+            }
+        }
     }
 
     /**

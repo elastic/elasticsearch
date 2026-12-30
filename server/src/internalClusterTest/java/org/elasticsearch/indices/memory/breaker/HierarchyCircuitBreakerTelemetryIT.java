@@ -34,6 +34,8 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.BREAKER_METRIC_TYPE_ATTRIBUTE;
+import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.CATEGORY_UNCATEGORIZED;
+import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE;
 import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE;
 import static org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_LIMIT_SETTING;
 import static org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_OVERHEAD_SETTING;
@@ -107,7 +109,12 @@ public class HierarchyCircuitBreakerTelemetryIT extends ESIntegTestCase {
             // and we only assert the breaker tripped at least once.
             assertThat(measurement.getLong(), Matchers.greaterThanOrEqualTo(1L));
             assertThat(measurement.value().longValue(), Matchers.greaterThanOrEqualTo(1L));
-            assertThat(measurement.attributes(), Matchers.equalTo(Map.of(CIRCUIT_BREAKER_TYPE_ATTRIBUTE, "inflight_requests")));
+            assertThat(
+                measurement.attributes(),
+                Matchers.equalTo(
+                    Map.of(CIRCUIT_BREAKER_TYPE_ATTRIBUTE, "inflight_requests", CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE, CATEGORY_UNCATEGORIZED)
+                )
+            );
             assertThat(measurement.isLong(), Matchers.equalTo(true));
             return;
         }
@@ -121,8 +128,8 @@ public class HierarchyCircuitBreakerTelemetryIT extends ESIntegTestCase {
         final TestTelemetryPlugin plugin = telemetryPlugin(dataNodeName);
         plugin.collect();
 
-        final List<Measurement> limits = plugin.getLongGaugeMeasurement(CircuitBreakerMetrics.ES_BREAKER_MEMORY_LIMIT);
-        final List<Measurement> estimates = plugin.getLongGaugeMeasurement(CircuitBreakerMetrics.ES_BREAKER_MEMORY_ESTIMATED);
+        final List<Measurement> limits = plugin.getLongAsyncGaugeMeasurement(CircuitBreakerMetrics.ES_BREAKER_MEMORY_LIMIT);
+        final List<Measurement> estimates = plugin.getLongAsyncGaugeMeasurement(CircuitBreakerMetrics.ES_BREAKER_MEMORY_ESTIMATED);
 
         final Set<String> expectedTypes = Set.of(
             CircuitBreaker.PARENT,

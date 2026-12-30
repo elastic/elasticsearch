@@ -13,9 +13,9 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.set.Sets;
-import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.common.oauth2.BaseOAuth2Settings;
@@ -30,6 +30,7 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.inference.common.oauth2.OAuth2Settings.getOAuth2Configurations;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalString;
+import static org.elasticsearch.xpack.inference.services.SettingsScope.SERVICE_SETTINGS;
 
 /**
  * Represents the OAuth2 service-level settings required for Azure OpenAI client credentials flow authentication,
@@ -51,7 +52,7 @@ public class AzureOpenAiOAuth2Settings extends BaseOAuth2Settings {
 
     public static AzureOpenAiOAuth2Settings fromMap(Map<String, Object> map, ValidationException validationException) {
         var oauth2ServiceSettings = OAuth2Settings.fromMap(map, validationException);
-        var tenantId = extractOptionalString(map, TENANT_ID_FIELD, ModelConfigurations.SERVICE_SETTINGS, validationException);
+        var tenantId = extractOptionalString(map, TENANT_ID_FIELD, SERVICE_SETTINGS, validationException);
 
         var hasAllFields = validateFields(oauth2ServiceSettings, tenantId, TENANT_ID_FIELD, SERVICE_DESCRIPTION, validationException);
 
@@ -91,12 +92,7 @@ public class AzureOpenAiOAuth2Settings extends BaseOAuth2Settings {
         ValidationException validationException
     ) {
         var updatedOauth2ServiceSettings = oAuth2Settings.updateServiceSettings(serviceSettingsMap, validationException);
-        var extractedTenantId = extractOptionalString(
-            serviceSettingsMap,
-            TENANT_ID_FIELD,
-            ModelConfigurations.SERVICE_SETTINGS,
-            validationException
-        );
+        var extractedTenantId = extractOptionalString(serviceSettingsMap, TENANT_ID_FIELD, SERVICE_SETTINGS, validationException);
 
         return new AzureOpenAiOAuth2Settings(updatedOauth2ServiceSettings, extractedTenantId != null ? extractedTenantId : this.tenantId);
     }
@@ -142,6 +138,7 @@ public class AzureOpenAiOAuth2Settings extends BaseOAuth2Settings {
                     .setSensitive(false)
                     .setUpdatable(true)
                     .setType(SettingsConfigurationFieldType.STRING)
+                    .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                     .build()
             )
         );

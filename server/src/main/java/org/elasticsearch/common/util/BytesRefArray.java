@@ -13,6 +13,8 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -143,7 +145,15 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             fixedLength = length;
             return;
         }
-        transitionFixedLengthToOffsets(newOffset);
+        try {
+            transitionFixedLengthToOffsets(newOffset);
+        } catch (CircuitBreakingException e) {
+            Releasables.close(intOffsets, longOffsets);
+            intOffsets = null;
+            longOffsets = null;
+            throw e;
+        }
+        fixedLength = -1;
     }
 
     private void transitionFixedLengthToOffsets(long newOffset) {
@@ -159,7 +169,6 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
                 longOffsets.append(off);
             }
         }
-        fixedLength = -1;
         if (newOffset <= maxIntOffset) {
             intOffsets.append((int) newOffset);
         } else {
@@ -171,18 +180,114 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
     }
 
     public void append(BytesRef value) {
-        lastOffset += value.length;
-        appendOffset(lastOffset, value.length);
-        bytes.append(value.bytes, value.offset, value.length);
+        final long newOffset = lastOffset + value.length;
+        try {
+            bytes.append(value.bytes, value.offset, value.length);
+            appendOffset(newOffset, value.length);
+        } catch (CircuitBreakingException e) {
+            bytes.truncateTo(lastOffset);
+            throw e;
+        }
+        lastOffset = newOffset;
+        ++size;
+    }
+
+    /**
+     * Appends two {@link BytesRef} values as one entry, allowing callers to avoid an intermediate copy.
+     */
+    public void append(BytesRef v1, BytesRef v2) {
+        final int length = Math.toIntExact(v1.length + v2.length);
+        final long newOffset = lastOffset + length;
+        try {
+            bytes.append(v1.bytes, v1.offset, v1.length);
+            bytes.append(v2.bytes, v2.offset, v2.length);
+            appendOffset(newOffset, length);
+        } catch (CircuitBreakingException e) {
+            bytes.truncateTo(lastOffset);
+            throw e;
+        }
+        lastOffset = newOffset;
+        ++size;
+    }
+
+    /**
+     * Appends a potentially fragmented reference as one entry, copying its chunks directly into the array's storage.
+     */
+    public void append(BytesReference value) {
+        final int length = value.length();
+        final long newOffset = lastOffset + length;
+        try {
+            if (value.hasArray()) {
+                bytes.append(value.array(), value.arrayOffset(), length);
+            } else {
+                bytes.ensureCapacity(newOffset);
+                var iterator = value.iterator();
+                BytesRef chunk;
+                while ((chunk = iterator.next()) != null) {
+                    bytes.append(chunk.bytes, chunk.offset, chunk.length);
+                }
+            }
+            appendOffset(newOffset, length);
+        } catch (IOException e) {
+            // BytesReference iterators do not perform I/O.
+            throw new AssertionError("won't happen", e);
+        } catch (CircuitBreakingException e) {
+            bytes.truncateTo(lastOffset);
+            throw e;
+        }
+        lastOffset = newOffset;
         ++size;
     }
 
     public void append(PagedBytesCursor cursor) {
         final int length = cursor.remaining();
-        lastOffset += length;
-        appendOffset(lastOffset, length);
-        bytes.append(cursor);
+        final long newOffset = lastOffset + length;
+        try {
+            bytes.append(cursor);
+            appendOffset(newOffset, length);
+        } catch (CircuitBreakingException e) {
+            bytes.truncateTo(lastOffset);
+            throw e;
+        }
+        lastOffset = newOffset;
         ++size;
+    }
+
+    /**
+     * Deep copy this array and return a new independent instance
+     */
+    public BytesRefArray deepCopy() {
+        final BytesRefArray copy = new BytesRefArray(size, bigArrays, lastOffset);
+        boolean success = false;
+        try {
+            long remaining = bytes.size();
+            for (int p = 0; remaining > 0; p++) {
+                final int length = (int) Math.min(remaining, bytes.pages[p].length);
+                copy.bytes.append(bytes.pages[p], 0, length);
+                remaining -= length;
+            }
+            if (intOffsets != null) {
+                copy.intOffsets = new IntOffsets(bigArrays, intOffsets.size);
+                for (long i = 0; i < intOffsets.size; i++) {
+                    copy.intOffsets.append(intOffsets.get(i));
+                }
+            }
+            if (longOffsets != null) {
+                copy.longOffsets = new LongOffsets(bigArrays, longOffsets.size);
+                for (long i = 0; i < longOffsets.size; i++) {
+                    copy.longOffsets.append(longOffsets.get(i));
+                }
+            }
+            copy.fixedLength = fixedLength;
+            copy.lastOffset = lastOffset;
+            copy.size = size;
+            success = true;
+            return copy;
+        } finally {
+            if (success == false) {
+                copy.close();
+            }
+        }
     }
 
     /**
@@ -201,11 +306,11 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         bytes.truncateTo(lastOffset);
         if (intOffsets != null) {
             // Offset tables hold (oldSize + 1) entries; after truncation we need exactly (newSize + 1).
-            long entriesToKeep = newSize + 1;
-            long intEntriesToKeep = Math.min(intOffsets.size, entriesToKeep);
+            final long entriesToKeep = newSize + 1;
+            final long intEntriesToKeep = Math.min(intOffsets.size, entriesToKeep);
             intOffsets.truncateTo(intEntriesToKeep);
             if (longOffsets != null) {
-                long longEntriesToKeep = entriesToKeep - intEntriesToKeep;
+                final long longEntriesToKeep = entriesToKeep - intEntriesToKeep;
                 if (longEntriesToKeep <= 0) {
                     longOffsets.close();
                     longOffsets = null;
@@ -248,6 +353,37 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         return max;
     }
 
+    /**
+     * Decides whether one contiguous slice of this array's backing storage, {@code bytes[offset, offset + length)},
+     * has some property. The slice is the data under test, not a pattern to search for. The property is fixed by
+     * the implementation (for example "does the slice contain a line-terminator lead byte?"). The slice is shared
+     * storage, so the implementation must not modify it or keep a reference to it. See {@link #anyBackingRun}.
+     */
+    @FunctionalInterface
+    public interface BackingRunPredicate {
+        /**
+         * @return {@code true} if the slice has the property being looked for
+         */
+        boolean test(byte[] bytes, int offset, int length);
+    }
+
+    /**
+     * Passes each contiguous run of bytes that backs this array's values to {@code predicate}, stopping at the
+     * first run it accepts. Returns {@code true} if {@code predicate} accepted a run, otherwise {@code false}.
+     *
+     * <p> This lets a caller answer a question about <em>every</em> value at once (for example "does any value
+     * contain a line-terminator lead byte?") with a few long, predictable scans rather than one short scan per
+     * value.
+     *
+     * <p> The runs are the underlying storage pages, so a value can be split across two runs and the runs
+     * do not respect value boundaries. The predicate must therefore only ask questions whose answer for a
+     * whole run can't be changed by where the values begin and end, such as "is this byte present". Every
+     * byte of every value is covered by exactly one run; no other bytes are.
+     */
+    public boolean anyBackingRun(BackingRunPredicate predicate) {
+        return bytes.anyBackingRun(predicate);
+    }
+
     public boolean bytesEqual(long id, BytesRef other) {
         final long startOffset = getOffset(id);
         final long length = getOffset(id + 1) - startOffset;
@@ -264,6 +400,15 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
         return size;
     }
 
+    public long totalBytes() {
+        return lastOffset;
+    }
+
+    /** Returns the fixed byte length of all entries, or {@code -1} if entry lengths vary. */
+    public int fixedLength() {
+        return fixedLength;
+    }
+
     @Override
     public void close() {
         decRef();
@@ -271,7 +416,10 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
     @Override
     protected void closeInternal() {
+        fixedLength = -1;
         Releasables.close(bytes, intOffsets, longOffsets);
+        intOffsets = null;
+        longOffsets = null;
     }
 
     @Override
@@ -426,10 +574,13 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
         @Override
         public void close() {
+            final long bytesUsed = ramBytesUsed();
+            pages = null;
+            currentPage = null;
             for (int i = 0; i < pageCount; i++) {
                 Releasables.close(caches[i]);
             }
-            bigArrays.adjustBreaker(-ramBytesUsed(), true);
+            bigArrays.adjustBreaker(-bytesUsed, true);
         }
 
         @Override
@@ -460,7 +611,8 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             PageCacheRecycler r = bigArrays.recycler();
             this.recycler = r != null ? r : PageCacheRecycler.NON_RECYCLING_INSTANCE;
             int numPages = Math.toIntExact(Math.max(1, (initialCapacity + LONGS_PER_PAGE - 1) / LONGS_PER_PAGE));
-            bigArrays.adjustBreaker(SHALLOW_SIZE + estimateUseByPagesArray(numPages), true);
+            // Must be false: nothing is allocated yet, and true would keep the reservation on a refusal
+            bigArrays.adjustBreaker(SHALLOW_SIZE + estimateUseByPagesArray(numPages), false);
             this.pages = new byte[numPages][];
             this.caches = new Recycler.V<?>[numPages];
             boolean success = false;
@@ -545,10 +697,13 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
         @Override
         public void close() {
+            final long bytesUsed = ramBytesUsed();
+            pages = null;
+            currentPage = null;
             for (int i = 0; i < pageCount; i++) {
                 Releasables.close(caches[i]);
             }
-            bigArrays.adjustBreaker(-ramBytesUsed(), true);
+            bigArrays.adjustBreaker(-bytesUsed, true);
         }
     }
 
@@ -573,7 +728,7 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             this.bigArrays = bigArrays;
             PageCacheRecycler r = bigArrays.recycler();
             this.recycler = r != null ? r : PageCacheRecycler.NON_RECYCLING_INSTANCE;
-            int numPages = Math.max(1, (int) ((initialSize + PAGE_SIZE - 1) >> PAGE_SHIFT));
+            int numPages = Math.max(1, Math.toIntExact(((initialSize + PAGE_SIZE - 1) >> PAGE_SHIFT)));
             bigArrays.adjustBreaker(SHALLOW_SIZE + estimateUseByPagesArray(numPages), false);
             this.pages = new byte[numPages][];
             this.caches = new Recycler.V<?>[numPages];
@@ -620,6 +775,17 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             bigArrays.adjustBreaker(-estimateUseByPagesArray(oldSize), true);
         }
 
+        // Prepare for a chunked append without allocating subsequent byte pages until they are needed.
+        private void ensureCapacity(long minSize) {
+            if (currentPage.length < PAGE_SIZE && minSize > currentPage.length) {
+                growFirstPage(minSize);
+            }
+            int numPages = Math.toIntExact((minSize + PAGE_SIZE - 1) >> PAGE_SHIFT);
+            if (numPages > pages.length) {
+                grow(numPages);
+            }
+        }
+
         private byte[] grabNextPage() {
             if (pageCount >= pages.length) {
                 grow(pageCount + 1);
@@ -664,6 +830,18 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
                 out.writeBytes(pages[p], 0, chunk);
                 remaining -= chunk;
             }
+        }
+
+        boolean anyBackingRun(BackingRunPredicate predicate) {
+            long remaining = size();
+            for (int p = 0; p < pageCount && remaining > 0; p++) {
+                int chunk = (int) Math.min(remaining, pages[p].length);
+                if (predicate.test(pages[p], 0, chunk)) {
+                    return true;
+                }
+                remaining -= chunk;
+            }
+            return false;
         }
 
         public void append(byte[] src, int offset, int len) {
@@ -818,20 +996,27 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
 
         @Override
         public long ramBytesUsed() {
-            long used = SHALLOW_SIZE + estimateUseByPagesArray(pages.length);
-            if (pageCount > 0) {
-                used += pages[0].length;
-                used += (long) (pageCount - 1) * PAGE_SIZE;
+            long used = SHALLOW_SIZE;
+            if (pages != null) {
+                used += estimateUseByPagesArray(pages.length);
+                if (pageCount > 0) {
+                    used += pages[0].length;
+                    used += (long) (pageCount - 1) * PAGE_SIZE;
+                }
             }
             return used;
         }
 
         @Override
         public void close() {
+            final long bytesUsed = ramBytesUsed();
+            pages = null;
+            currentPage = null;
             for (int i = 0; i < pageCount; i++) {
                 Releasables.close(caches[i]);
             }
-            bigArrays.adjustBreaker(-ramBytesUsed(), true);
+            pageCount = 0;
+            bigArrays.adjustBreaker(-bytesUsed, true);
         }
     }
 

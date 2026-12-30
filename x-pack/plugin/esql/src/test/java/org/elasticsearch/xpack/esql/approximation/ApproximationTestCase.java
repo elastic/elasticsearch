@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
@@ -42,7 +43,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.optimizer;
 public abstract class ApproximationTestCase extends ESTestCase {
 
     private static final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
-        .breaker(new NoopCircuitBreaker("none"))
+        .breaker(NoopCircuitBreaker.INSTANCE)
         .build();
 
     private static final TestOptimizer optimizer = optimizer().addDefaultIndex().addTestLookup().addK8s();
@@ -71,7 +72,7 @@ public abstract class ApproximationTestCase extends ESTestCase {
 
     static Result newCountResult(long count) {
         LongBlock block = blockFactory.newConstantLongBlockWith(count, 1);
-        return new Result(null, List.of(new Page(block)), null, null, null, null);
+        return new Result(null, List.of(new Page(block)), null, null, null, null, null);
     }
 
     /**
@@ -85,7 +86,7 @@ public abstract class ApproximationTestCase extends ESTestCase {
             IntBlock forkBlock = blockFactory.newConstantIntBlockWith(i, 1);
             pages.add(new Page(countBlock, forkBlock));
         }
-        return new Result(null, pages, null, null, null, null);
+        return new Result(null, pages, null, null, null, null, null);
     }
 
     static Predicate<? super Aggregate> withAggs(Class<?>... aggs) {
@@ -100,6 +101,13 @@ public abstract class ApproximationTestCase extends ESTestCase {
     }
 
     static Predicate<SampledAggregate> withProbability(double probability) {
+        return sampledAggregate -> {
+            double actualProbability = (double) Foldables.literalValueOf(sampledAggregate.sampleProbability());
+            return Math.abs(actualProbability - probability) / probability < 1e-9;
+        };
+    }
+
+    static Predicate<SampledTimeSeriesAggregate> withTimeSeriesProbability(double probability) {
         return sampledAggregate -> {
             double actualProbability = (double) Foldables.literalValueOf(sampledAggregate.sampleProbability());
             return Math.abs(actualProbability - probability) / probability < 1e-9;

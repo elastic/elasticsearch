@@ -9,12 +9,14 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramScratch;
 import org.elasticsearch.compute.data.FloatBlock;
@@ -39,6 +41,7 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.DEFAULT_DA
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.DEFAULT_DATE_TIME_FORMATTER;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.aggregateMetricDoubleBlockToString;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateRangeToString;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.doubleRangeToString;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.geoGridToString;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.histogramBlockToString;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.ipToString;
@@ -54,6 +57,12 @@ public abstract class PositionToXContent {
     }
 
     public XContentBuilder positionToXContent(XContentBuilder builder, ToXContent.Params params, int position) throws IOException {
+        if (builder.isFilteredOut()) {
+            // A response filtered with filter_path drops this value. Do not render it: for a _source or _unmapped_fields value that would
+            // be
+            // parsing it token by token on the network thread only to drop it.
+            return builder;
+        }
         if (block.isNull(position)) {
             return builder.nullValue();
         }
@@ -72,6 +81,16 @@ public abstract class PositionToXContent {
 
     protected abstract XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
         throws IOException;
+
+    /**
+     * Re-emits an already serialised value token by token, converting between content types on the way if needed.
+     */
+    private static XContentBuilder copyStructure(XContentBuilder builder, BytesArray bytes) throws IOException {
+        try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes)) {
+            parser.nextToken();
+            return builder.copyCurrentStructure(parser);
+        }
+    }
 
     public static PositionToXContent positionToXContent(ColumnInfoImpl columnInfo, Block block, ZoneId zoneId, BytesRef scratch) {
         return switch (columnInfo.type()) {
@@ -218,6 +237,15 @@ public abstract class PositionToXContent {
                     return builder.value(dateRangeToString(from, to));
                 }
             };
+            case DOUBLE_RANGE -> new PositionToXContent(block) {
+                @Override
+                protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
+                    throws IOException {
+                    var from = ((DoubleRangeBlock) block).getDoubleFromBlock().getDouble(valueIndex);
+                    var to = ((DoubleRangeBlock) block).getDoubleToBlock().getDouble(valueIndex);
+                    return builder.value(doubleRangeToString(from, to));
+                }
+            };
             case NULL -> new PositionToXContent(block) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
@@ -232,15 +260,51 @@ public abstract class PositionToXContent {
                     return builder.value((String) null);
                 }
             };
-            case SOURCE, FLATTENED -> new PositionToXContent(block) {
+            case SOURCE -> new PositionToXContent(block) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
                     throws IOException {
                     BytesRef val = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
-                    try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, new BytesArray(val))) {
-                        parser.nextToken();
-                        return builder.copyCurrentStructure(parser);
+                    BytesArray bytes = new BytesArray(val);
+                    XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
+                    if (sourceType == null) {
+                        // Not recognisable as xcontent, even as YAML stored without its leading "---", e.g. a compressed
+                        // _source. Leave it to the general-purpose parser factory.
+                        try {
+                            return copyStructure(builder, bytes);
+                        } catch (NotXContentException e) {
+                            // Neither: e.g. corrupt bytes. An exception here would reach the response after it has started,
+                            // and the client would get neither a result nor an error, so this is a null.
+                            return builder.nullValue();
+                        }
                     }
+                    if (XContentHelper.xContentType(bytes) == null) {
+                        // Only the fallback recognised it: YAML stored without its leading "---", or JSON that starts with a
+                        // comment. Copying the bytes as they are could put a comment into the response, so write the tokens.
+                        try (
+                            XContentParser parser = XContentHelper.createParserNotCompressed(
+                                XContentParserConfiguration.EMPTY,
+                                bytes,
+                                sourceType
+                            )
+                        ) {
+                            parser.nextToken();
+                            return builder.copyCurrentStructure(parser);
+                        }
+                    }
+                    /*
+                     * _source is already serialised, so copy its bytes into the response instead of parsing and
+                     * re-emitting every token. rawValue only does the raw copy when the output is JSON of the same content
+                     * type, without pretty printing or filtering; otherwise it falls back to a token-by-token copy.
+                     */
+                    return builder.rawValue(bytes.streamInput(), sourceType);
+                }
+            };
+            case FLATTENED -> new PositionToXContent(block) {
+                @Override
+                protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
+                    throws IOException {
+                    return copyStructure(builder, new BytesArray(((BytesRefBlock) block).getBytesRef(valueIndex, scratch)));
                 }
             };
             case DENSE_VECTOR -> new PositionToXContent(block) {
@@ -258,8 +322,10 @@ public abstract class PositionToXContent {
                     return builder.value(TimeSeriesIdFieldMapper.encodeTsid(bytesRef));
                 }
             };
-            case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG ->
-                throw new IllegalArgumentException("can't convert values of type [" + columnInfo.type() + "]");
+            case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,
+                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
+                    "can't convert values of type [" + columnInfo.type() + "]"
+                );
         };
     }
 }

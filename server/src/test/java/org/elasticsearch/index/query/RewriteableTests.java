@@ -8,10 +8,17 @@
  */
 package org.elasticsearch.index.query;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
@@ -23,10 +30,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class RewriteableTests extends ESTestCase {
@@ -67,6 +77,151 @@ public class RewriteableTests extends ESTestCase {
             }
         });
         assertEquals("too many rewrite rounds, rewriteable might return new objects even if they are not rewritten", ise.getMessage());
+    }
+
+    public void testRewriteAndFetchStackOverflow() {
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        PlainActionFuture<TestRewriteable> future = new PlainActionFuture<>();
+        Rewriteable.rewriteAndFetch(new StackOverflowingTestRewriteable(), context, future);
+
+        Throwable failure = expectThrows(ExecutionException.class, future::get).getCause();
+        assertThat(failure, instanceOf(IllegalArgumentException.class));
+        assertEquals("The request is too deeply nested to rewrite", failure.getMessage());
+        assertTrue("no Error may be reachable from the failure", ExceptionsHelper.maybeError(failure).isEmpty());
+    }
+
+    public void testRewriteAndFetchLogsTheStackOverflowBeforeDiscardingIt() {
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        PlainActionFuture<TestRewriteable> future = new PlainActionFuture<>();
+
+        MockLog.assertThatLogger(
+            () -> Rewriteable.rewriteAndFetch(new StackOverflowingTestRewriteable(), context, future),
+            Rewriteable.class,
+            new MockLog.SeenEventExpectation(
+                "stack overflow warning",
+                Rewriteable.class.getCanonicalName(),
+                Level.WARN,
+                "stack overflow while rewriting [" + StackOverflowingTestRewriteable.class.getName() + "]"
+            ) {
+                @Override
+                public boolean innerMatch(LogEvent event) {
+                    return event.getThrown() instanceof StackOverflowError;
+                }
+            }
+        );
+
+        expectThrows(ExecutionException.class, future::get);
+    }
+
+    public void testRewriteAndFetchDoesNotConvertFailuresRaisedByTheListener() {
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        AtomicBoolean failureNotified = new AtomicBoolean();
+        ActionListener<TestRewriteable> listener = new ActionListener<>() {
+            @Override
+            public void onResponse(TestRewriteable rewritten) {
+                throw new StackOverflowError();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failureNotified.set(true);
+            }
+        };
+
+        TestRewriteable rewriteable = new TestRewriteable(randomIntBetween(0, Rewriteable.MAX_REWRITE_ROUNDS));
+        expectThrows(StackOverflowError.class, () -> Rewriteable.rewriteAndFetch(rewriteable, context, listener));
+        assertFalse("the listener must not be completed a second time", failureNotified.get());
+    }
+
+    /**
+     * What the lookups of a rewrite reserve stays charged from one round to the next, and is released before the listener is notified.
+     */
+    public void testRewriteAndFetchHoldsTheLookupReservation() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(new LookupReservation(breaker));
+        int rounds = between(1, Rewriteable.MAX_REWRITE_ROUNDS);
+        long bytesPerRound = randomLongBetween(1, 1000);
+
+        AtomicLong chargedWhenNotified = new AtomicLong(-1);
+        PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+        Rewriteable.rewriteAndFetch(
+            new ReservingTestRewriteable(rounds, bytesPerRound, breaker),
+            context,
+            ActionListener.runBefore(future, () -> chargedWhenNotified.set(breaker.getUsed()))
+        );
+        assertEquals(0, safeGet(future).roundsLeft);
+        assertEquals(0L, chargedWhenNotified.get());
+    }
+
+    public void testRewriteAndFetchReleasesTheLookupReservationOnFailure() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(new LookupReservation(breaker));
+
+        AtomicLong chargedWhenNotified = new AtomicLong(-1);
+        PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+        // more rounds than a rewrite may take, so that it fails once its lookups have reserved
+        Rewriteable.rewriteAndFetch(
+            new ReservingTestRewriteable(Rewriteable.MAX_REWRITE_ROUNDS + 1, randomLongBetween(1, 1000), breaker),
+            context,
+            ActionListener.runBefore(future, () -> chargedWhenNotified.set(breaker.getUsed()))
+        );
+        expectThrows(IllegalStateException.class, future::actionGet);
+        assertEquals(0L, chargedWhenNotified.get());
+    }
+
+    /**
+     * A caller that keeps the rewritten query holds the reservation itself, which keeps the charge after the rewrite has completed.
+     */
+    public void testLookupReservationOutlivesTheRewriteWhileHeld() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        LookupReservation reservation = new LookupReservation(breaker);
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(reservation);
+        int rounds = between(1, Rewriteable.MAX_REWRITE_ROUNDS);
+        long bytesPerRound = randomLongBetween(1, 1000);
+
+        try (Releasable ignored = reservation.hold()) {
+            PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+            Rewriteable.rewriteAndFetch(new ReservingTestRewriteable(rounds, bytesPerRound, breaker), context, future);
+            safeGet(future);
+            assertEquals(rounds * bytesPerRound, breaker.getUsed());
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * A listener from {@link QueryRewriteContext#holdLookupsUntilCompleted} keeps what the lookups of the rewrite reserve charged after
+     * the rewrite has completed, until it completes itself.
+     */
+    public void testHoldLookupsUntilCompleted() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(new LookupReservation(breaker));
+        int rounds = between(1, Rewriteable.MAX_REWRITE_ROUNDS);
+        long bytesPerRound = randomLongBetween(1, 1000);
+
+        PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+        ActionListener<ReservingTestRewriteable> heldListener = context.holdLookupsUntilCompleted(future);
+        PlainActionFuture<ReservingTestRewriteable> rewritten = new PlainActionFuture<>();
+        Rewriteable.rewriteAndFetch(new ReservingTestRewriteable(rounds, bytesPerRound, breaker), context, rewritten);
+        ReservingTestRewriteable result = safeGet(rewritten);
+        assertEquals(rounds * bytesPerRound, breaker.getUsed());
+
+        if (randomBoolean()) {
+            heldListener.onResponse(result);
+            safeGet(future);
+        } else {
+            heldListener.onFailure(new IllegalStateException("failed after the rewrite"));
+            expectThrows(IllegalStateException.class, future::actionGet);
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    public void testHoldLookupsUntilCompletedWithoutReservation() {
+        ActionListener<Void> listener = ActionListener.noop();
+        assertSame(listener, new QueryRewriteContext(null, null, null).holdLookupsUntilCompleted(listener));
     }
 
     public void testRewriteList() throws IOException {
@@ -273,6 +428,58 @@ public class RewriteableTests extends ESTestCase {
         }
     }
 
+    /**
+     * Resolves a lookup in each of its rounds, which reserves the bytes of its values on the reservation of the rewrite.
+     */
+    private static class ReservingTestRewriteable implements Rewriteable<ReservingTestRewriteable> {
+
+        final int roundsLeft;
+        final long bytesPerRound;
+        final CircuitBreaker breaker;
+        final long reservedBefore;
+        final Supplier<Boolean> resolved;
+
+        ReservingTestRewriteable(int rounds, long bytesPerRound, CircuitBreaker breaker) {
+            this(rounds, bytesPerRound, breaker, 0, () -> true);
+        }
+
+        private ReservingTestRewriteable(
+            int roundsLeft,
+            long bytesPerRound,
+            CircuitBreaker breaker,
+            long reservedBefore,
+            Supplier<Boolean> resolved
+        ) {
+            this.roundsLeft = roundsLeft;
+            this.bytesPerRound = bytesPerRound;
+            this.breaker = breaker;
+            this.reservedBefore = reservedBefore;
+            this.resolved = resolved;
+        }
+
+        @Override
+        public ReservingTestRewriteable rewrite(QueryRewriteContext ctx) {
+            if (roundsLeft == 0 || resolved.get() == null) {
+                return this;
+            }
+            SetOnce<Boolean> lookup = new SetOnce<>();
+            ctx.registerAsyncAction((client, listener) -> {
+                Runnable resolve = () -> {
+                    assertEquals("the earlier rounds are still charged", reservedBefore, breaker.getUsed());
+                    ctx.lookupReservation().reserve(bytesPerRound);
+                    lookup.set(Boolean.TRUE);
+                    listener.onResponse(null);
+                };
+                if (randomBoolean()) {
+                    new Thread(resolve).start();
+                } else {
+                    resolve.run();
+                }
+            });
+            return new ReservingTestRewriteable(roundsLeft - 1, bytesPerRound, breaker, reservedBefore + bytesPerRound, lookup::get);
+        }
+    }
+
     private static class FailingTestRewriteable extends TestRewriteable {
 
         FailingTestRewriteable(int numRewrites) {
@@ -290,6 +497,18 @@ public class RewriteableTests extends ESTestCase {
                 new Thread(() -> { l.onFailure(new RuntimeException("Simulated async failure")); }).start();
             });
             return new FailingTestRewriteable(numRewrites - 1);
+        }
+    }
+
+    private static class StackOverflowingTestRewriteable extends TestRewriteable {
+
+        StackOverflowingTestRewriteable() {
+            super(1);
+        }
+
+        @Override
+        public TestRewriteable rewrite(QueryRewriteContext ctx) {
+            throw new StackOverflowError();
         }
     }
 

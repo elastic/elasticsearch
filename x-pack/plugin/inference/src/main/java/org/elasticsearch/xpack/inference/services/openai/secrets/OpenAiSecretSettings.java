@@ -15,6 +15,7 @@ import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SecretSettings;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 
 import java.util.Collections;
@@ -23,9 +24,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
-import static org.elasticsearch.inference.ModelSecrets.SECRET_SETTINGS;
 import static org.elasticsearch.xpack.inference.common.oauth2.OAuth2Secrets.CLIENT_SECRET_FIELD;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalSecureString;
+import static org.elasticsearch.xpack.inference.services.SettingsScope.SECRET_SETTINGS;
+import static org.elasticsearch.xpack.inference.services.SettingsScope.SERVICE_SETTINGS;
 import static org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings.API_KEY;
 
 /**
@@ -41,7 +43,7 @@ public abstract class OpenAiSecretSettings implements SecretSettings {
     private static final Set<String> SECRET_FIELDS = Set.of(API_KEY, CLIENT_SECRET_FIELD);
 
     public static final String EXACTLY_ONE_SECRETS_FIELD_ERROR = SecretSettings.exactlyOneFieldError(
-        ModelConfigurations.SERVICE_SETTINGS,
+        SERVICE_SETTINGS.toString(),
         SECRET_FIELDS
     );
 
@@ -72,16 +74,17 @@ public abstract class OpenAiSecretSettings implements SecretSettings {
      */
     public static Map<String, SettingsConfiguration> configurations(EnumSet<TaskType> supportedTaskTypes) {
         var configurationMap = new HashMap<String, SettingsConfiguration>();
-        configurationMap.putAll(
-            DefaultSecretSettings.toSettingsConfigurationWithDescription(
-                Strings.format(
-                    "The OpenAI API authentication key. For more details about generating OpenAI API keys, "
-                        + "refer to the https://platform.openai.com/account/api-keys. %s",
-                    EXACTLY_ONE_CONFIG_DESCRIPTION
-                ),
-                supportedTaskTypes,
-                false
-            )
+        var apiKeyConfigurations = DefaultSecretSettings.toSettingsConfigurationWithDescription(
+            Strings.format(
+                "The OpenAI API authentication key. For more details about generating OpenAI API keys, "
+                    + "refer to the https://platform.openai.com/account/api-keys. %s",
+                EXACTLY_ONE_CONFIG_DESCRIPTION
+            ),
+            supportedTaskTypes,
+            false
+        );
+        apiKeyConfigurations.forEach(
+            (name, configuration) -> configurationMap.put(name, configuration.withAuthenticationMethod(AuthenticationMethod.API_KEY))
         );
         configurationMap.putAll(OpenAiOAuth2SecretsSettings.getClientSecretConfiguration(supportedTaskTypes));
         return Collections.unmodifiableMap(configurationMap);

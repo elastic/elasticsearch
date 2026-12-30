@@ -11,7 +11,8 @@
 | date_nanos | integer |
 | date_range {applies_to}`stack: preview 9.5.0` | integer |
 | double | integer |
-| flattened {applies_to}`stack: preview 9.5.0` | integer |
+| double_range {applies_to}`stack: preview 9.6.0` | integer |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | integer |
 | geo_point | integer |
 | geo_shape | integer |
 | geohash | integer |

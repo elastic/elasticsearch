@@ -16,7 +16,11 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -39,27 +43,36 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
 
     private final BytesRef term;
 
-    public ScanningBinaryDocValuesTermQuery(String fieldName, BytesRef term, boolean arrayOrderInlineNull) {
-        super(fieldName, term::equals, arrayOrderInlineNull);
-        this.term = Objects.requireNonNull(term);
+    public ScanningBinaryDocValuesTermQuery(String fieldName, BytesRef term, BinaryDocValuesFormat binaryFormat) {
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(term)), fieldName, binaryFormat);
+    }
+
+    /** Takes a term this query owns, so the matcher and the field share the same copy. */
+    private ScanningBinaryDocValuesTermQuery(BytesRef ownedTerm, String fieldName, BinaryDocValuesFormat binaryFormat) {
+        super(fieldName, ownedTerm::equals, binaryFormat);
+        this.term = ownedTerm;
     }
 
     @Override
     public Query rewrite(IndexSearcher searcher) throws IOException {
         if (term.length == 0) {
-            return new BinaryDocValuesLengthQuery(fieldName, 0, arrayOrderInlineNull);
+            return new BinaryDocValuesLengthQuery(fieldName, 0, binaryFormat);
         }
         return this;
     }
 
     @Override
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
-        String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;
-        DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(countsFieldName);
+        charger.charge(
+            context,
+            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+        );
+        DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(fieldName + COUNT_FIELD_SUFFIX);
         // tryTermEqualIterator is only valid for single-valued fields (see its javadoc on
         // BlockLoader.OptionalColumnAtATimeReader). It returns a TwoPhaseIterator-backed iterator,
         // so sub-segment slicing (DataPartitioning.DOC) scales with cores.
@@ -70,7 +83,7 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
             }
         }
         // Fall back to the scanning two-phase path (handles multi-valued via the counts field).
-        return super.getDocIdSetIterator(context, matchCost);
+        return scanIterator(context, values, matchCost);
     }
 
     @Override
@@ -92,11 +105,11 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
             return false;
         }
         ScanningBinaryDocValuesTermQuery that = (ScanningBinaryDocValuesTermQuery) o;
-        return Objects.equals(fieldName, that.fieldName) && Objects.equals(term, that.term);
+        return Objects.equals(fieldName, that.fieldName) && Objects.equals(term, that.term) && binaryFormat == that.binaryFormat;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(classHash(), fieldName, term);
+        return Objects.hash(classHash(), fieldName, term, binaryFormat);
     }
 }

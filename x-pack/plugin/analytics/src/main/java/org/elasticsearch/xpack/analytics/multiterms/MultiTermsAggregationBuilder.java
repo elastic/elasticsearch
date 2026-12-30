@@ -22,6 +22,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilde
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregator;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.MultiValuesSourceFieldConfig;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
@@ -36,12 +37,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<MultiTermsAggregationBuilder> {
     public static final String NAME = "multi_terms";
     public static final ParseField TERMS_FIELD = new ParseField("terms");
+    /** Hard cap on the number of fields/scripts in a multi_terms aggregation. */
+    public static final int MAX_TERMS_SIZE = 128;
     public static final ParseField ORDER_FIELD = new ParseField("order");
     public static final ParseField SHARD_SIZE_FIELD_NAME = new ParseField("shard_size");
     public static final ParseField MIN_DOC_COUNT_FIELD_NAME = new ParseField("min_doc_count");
@@ -155,12 +157,15 @@ public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<Mul
     }
 
     @Override
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
         for (MultiValuesSourceFieldConfig sourceFieldConfig : terms) {
             if (sourceFieldConfig.getScript() != null) {
                 return false;
             }
-            long cardinality = fieldCardinalityResolver.applyAsLong(sourceFieldConfig.getFieldName());
+            long cardinality = fieldCardinalityResolver.cardinality(
+                sourceFieldConfig.getFieldName(),
+                TermsAggregationBuilder.parallelCollectionCardinalityLimit(order, bucketCountThresholds)
+            );
             if (TermsAggregationBuilder.supportsParallelCollection(cardinality, order, bucketCountThresholds) == false) {
                 return false;
             }
@@ -182,6 +187,17 @@ public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<Mul
                     + "] must be present and have at least "
                     + "2 fields or scripts."
                     + (terms.size() == 1 ? " For a single field user terms aggregation." : "")
+            );
+        }
+        if (terms.size() > MAX_TERMS_SIZE) {
+            throw new IllegalArgumentException(
+                "The [terms] parameter in the aggregation ["
+                    + name
+                    + "] cannot have more than "
+                    + MAX_TERMS_SIZE
+                    + " fields or scripts. Found ["
+                    + terms.size()
+                    + "]."
             );
         }
         this.terms = terms;

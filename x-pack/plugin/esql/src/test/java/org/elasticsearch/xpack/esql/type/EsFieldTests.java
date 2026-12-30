@@ -7,20 +7,30 @@
 
 package org.elasticsearch.xpack.esql.type;
 
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.EsField.TimeSeriesFieldType;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomEsField;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomProperties;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
 
 public class EsFieldTests extends AbstractEsFieldTypeTests<EsField> {
     @Override
     protected EsField createTestInstance() {
         return randomEsField(4);
+    }
+
+    public void testOnlyAFieldOfTheNestedTypeIsACollection() {
+        assertTrue(new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE).isCollection());
+        for (DataType type : List.of(DataType.OBJECT, DataType.KEYWORD, DataType.SOURCE, DataType.UNSUPPORTED)) {
+            assertFalse(type.typeName(), new EsField("items", type, Map.of(), false, EsField.TimeSeriesFieldType.NONE).isCollection());
+        }
     }
 
     public void testTimeSeriesFieldTypeMergeMetricWithDimensionThrows() {
@@ -69,6 +79,22 @@ public class EsFieldTests extends AbstractEsFieldTypeTests<EsField> {
         }
     }
 
+    public void testPassthroughSerialization() throws Exception {
+        EsField field = new EsField("attributes", DataType.OBJECT, Map.of(), false, false, TimeSeriesFieldType.NONE, true);
+        assertThat(copyInstance(field, EsField.ESQL_SERIALIZE_PASSTHROUGH_FIELD).isPassthrough(), is(true));
+    }
+
+    public void testSingleValuedSerialization() throws Exception {
+        EsField field = new EsField("age", DataType.LONG, Map.of(), true, false, TimeSeriesFieldType.NONE, false, true);
+        assertThat(copyInstance(field, EsField.ESQL_SERIALIZE_SINGLE_VALUED_FIELD).isStaticallySingleValued(), is(true));
+        // A node that cannot read the flag sees "not guaranteed".
+        assertThat(
+            copyInstance(field, TransportVersionUtils.getPreviousVersion(EsField.ESQL_SERIALIZE_SINGLE_VALUED_FIELD))
+                .isStaticallySingleValued(),
+            is(false)
+        );
+    }
+
     @Override
     protected EsField mutateInstance(EsField instance) {
         String name = instance.getName();
@@ -77,15 +103,19 @@ public class EsFieldTests extends AbstractEsFieldTypeTests<EsField> {
         boolean aggregatable = instance.isAggregatable();
         boolean isAlias = instance.isAlias();
         EsField.TimeSeriesFieldType tsType = instance.getTimeSeriesFieldType();
-        switch (between(0, 5)) {
+        boolean isPassthrough = instance.isPassthrough();
+        boolean isStaticallySingleValued = instance.isStaticallySingleValued();
+        switch (between(0, 7)) {
             case 0 -> name = randomAlphaOfLength(name.length() + 1);
             case 1 -> esDataType = randomValueOtherThan(esDataType, () -> randomFrom(DataType.types()));
             case 2 -> properties = randomValueOtherThan(properties, () -> randomProperties(4));
             case 3 -> aggregatable = false == aggregatable;
             case 4 -> isAlias = false == isAlias;
             case 5 -> tsType = randomValueOtherThan(tsType, () -> randomFrom(EsField.TimeSeriesFieldType.values()));
+            case 6 -> isPassthrough = false == isPassthrough;
+            case 7 -> isStaticallySingleValued = false == isStaticallySingleValued;
             default -> throw new IllegalArgumentException();
         }
-        return new EsField(name, esDataType, properties, aggregatable, isAlias, tsType);
+        return new EsField(name, esDataType, properties, aggregatable, isAlias, tsType, isPassthrough, isStaticallySingleValued);
     }
 }

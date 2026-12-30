@@ -9,16 +9,26 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.miscellaneous.EmptyTokenStream;
+import org.apache.lucene.document.InvertableType;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefBuilder;
 import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamOutputHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
@@ -34,7 +44,7 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
 
     // vints are unlike normal ints in that they may require 5 bytes instead of 4
     // see BytesStreamOutput.writeVInt()
-    private static final int VINT_MAX_BYTES = 5;
+    public static final int VINT_MAX_BYTES = 5;
 
     /**
      * Controls how values are collected and ordered in a multi-valued binary doc values field.
@@ -113,6 +123,15 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
     }
 
     /**
+     * Whether an index created on {@code indexVersion} writes multi-valued binary doc values in the {@link SeparateCount} layout (the
+     * value field plus a {@code .counts} companion) rather than the deprecated {@link IntegratedCount} one. Everything that writes the
+     * layout, including the columnar batch path, has to decide through this one predicate so that they cannot disagree.
+     */
+    static boolean useSeparateCount(IndexVersion indexVersion) {
+        return indexVersion.onOrAfter(IndexVersions.DEPRECATE_INTEGRATED_COUNTS_BINARY_DOC_VALUES);
+    }
+
+    /**
      * This function exists for backwards compatibility with old indices that used {@link IntegratedCount}.
      * <p>
      * For indices created on or after {@link IndexVersions#DEPRECATE_INTEGRATED_COUNTS_BINARY_DOC_VALUES}, the {@link SeparateCount}
@@ -125,7 +144,7 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
         ValueOrdering ordering,
         IndexVersion indexVersion
     ) {
-        if (indexVersion.onOrAfter(IndexVersions.DEPRECATE_INTEGRATED_COUNTS_BINARY_DOC_VALUES)) {
+        if (useSeparateCount(indexVersion)) {
             SeparateCount.addToDoc(doc, fieldName, value, ordering);
         } else {
             IntegratedCount.addToDoc(doc, fieldName, value, ordering);
@@ -155,7 +174,7 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
         } else {
             // In the non-nested case all ignored source values only need to be added to one Lucene document,
             // and then we can avoid the usage of LuceneDocument#addWithKey(...), which results in redundant hash map interaction.
-            final boolean useSeparateCount = indexVersion.onOrAfter(IndexVersions.DEPRECATE_INTEGRATED_COUNTS_BINARY_DOC_VALUES);
+            final boolean useSeparateCount = useSeparateCount(indexVersion);
             var ignoredSourceField = useSeparateCount ? new SeparateCount(fieldName, ordering) : new IntegratedCount(fieldName, ordering);
             var luceneDocument = ignoredFieldValues.iterator().next().doc();
             for (var value : ignoredFieldValues) {
@@ -239,6 +258,12 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
     public static class SeparateCount extends MultiValuedBinaryDocValuesField {
 
         public static final String COUNT_FIELD_SUFFIX = ".counts";
+
+        /**
+         * The field type of the {@code .counts} companion, as produced by {@link NumericDocValuesField#indexedField}. Exposed so the
+         * columnar batch-mapping path can attach a {@code .counts} output column carrying exactly the type the row path writes.
+         */
+        public static final IndexableFieldType COUNT_FIELD_TYPE = NumericDocValuesField.indexedField("_sentinel", 0).fieldType();
 
         // Held here so addToDoc can update the count on each value without a second keyedFields lookup.
         NumericDocValuesField countField;
@@ -517,6 +542,28 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
         }
 
         /**
+         * Appends one slot to a document blob under construction in {@code blob}, growing it as needed, and returns
+         * the write position just past the slot. A {@code null} {@code value} denotes a null slot. Same wire format
+         * as {@link #encode(Collection)}: {@code [len+1][val]}, with {@code [0]} for a null slot.
+         *
+         * <p>Note this always writes the length prefix, including for the first slot. A document that turns out to
+         * hold exactly one non-null slot is stored raw (see {@link #encode(Collection)}); the caller handles that by
+         * emitting a view that starts after the prefix, which sits at {@code returnedPos - value.length}.
+         */
+        public static int appendSlot(BytesRefBuilder blob, int pos, BytesRef value) {
+            final int valueLength = value == null ? 0 : value.length;
+            // grow (not growNoCopy): earlier slots of this document must survive.
+            blob.grow(pos + VINT_MAX_BYTES + valueLength);
+            final byte[] buffer = blob.bytes();
+            pos = StreamOutputHelper.putVInt(buffer, value == null ? 0 : valueLength + 1, pos);
+            if (value != null) {
+                System.arraycopy(value.bytes, value.offset, buffer, pos, valueLength);
+                pos += valueLength;
+            }
+            return pos;
+        }
+
+        /**
          * Decodes the minimum ({@code maxMode=false}) or maximum ({@code maxMode=true}) non-null value from a multi-slot
          * ({@code slotCount > 1}) {@code ArrayOrderInlineNull} blob. Values are stored in document order (not sorted) with
          * inline nulls, so unlike {@link SeparateCount#decodeExtreme}, this must scan every slot and compare values;
@@ -573,6 +620,9 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
         // Held so record* helpers can update the count on each slot without re-deriving the companion from the document.
         private NumericDocValuesField countField;
 
+        // Reported instead of the doc-values type when every slot is null, or null if the keyed values are not indexed. See fieldType().
+        private IndexableFieldType typeWhenValueless;
+
         public KeyedArrayOrderInlineNull(String name) {
             // Use eagerAllocate=false so the base-class `values` field stays null; slot state is managed here.
             super(name, ValueOrdering.UNSORTED, false);
@@ -594,11 +644,20 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
         /**
          * Records a null slot for {@code fieldName}. {@code keyPlusSep} must be {@code key\0} (key bytes followed by the separator byte).
          * The key is preserved inline so synthetic source can reconstruct which key had a null value.
+         *
+         * @param typeWhenValueless the doc-values type plus the index options of the keyed terms, or {@code null} if they are not indexed.
+         *                          Only consulted if the document ends up holding no value; a later value makes it moot.
          */
-        public static void recordNull(LuceneDocument doc, String fieldName, BytesRef keyPlusSep) {
+        public static void recordNull(
+            LuceneDocument doc,
+            String fieldName,
+            BytesRef keyPlusSep,
+            @Nullable IndexableFieldType typeWhenValueless
+        ) {
             var field = getOrCreate(doc, fieldName);
             field.addSlot(keyPlusSep, true);
             field.countField.setLongValue(field.count());
+            field.typeWhenValueless = typeWhenValueless;
         }
 
         /**
@@ -629,6 +688,27 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
             return slotBytesList.size();
         }
 
+        /**
+         * The doc-values type, or, for a document whose slots are all null under an indexed field, that type plus the index options of the
+         * keyed terms. The keyed terms share this field's name, so a document that indexed no term would otherwise present the field
+         * without them, and Lucene rejects a document whose index options differ from the ones the field already has.
+         */
+        @Override
+        public IndexableFieldType fieldType() {
+            return typeWhenValueless != null && nullMarkers.cardinality() == count() ? typeWhenValueless : super.fieldType();
+        }
+
+        /** Inverted into nothing, so reporting {@link #typeWhenValueless} adds no postings. */
+        @Override
+        public InvertableType invertableType() {
+            return InvertableType.TOKEN_STREAM;
+        }
+
+        @Override
+        public TokenStream tokenStream(Analyzer analyzer, TokenStream reuse) {
+            return new EmptyTokenStream();
+        }
+
         @Override
         public BytesRef binaryValue() {
             assert slotBytesList.isEmpty() == false : "binaryValue called on an empty KeyedArrayOrderInlineNull field";
@@ -649,8 +729,7 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
             for (BytesRef slot : slots) {
                 byteCount += slot.length;
             }
-            int streamSize = byteCount + slotCount * VINT_MAX_BYTES;
-            try (BytesStreamOutput out = new BytesStreamOutput(streamSize)) {
+            try (BytesStreamOutput out = new BytesStreamOutput(streamSize(byteCount, slotCount))) {
                 for (int i = 0; i < slotCount; i++) {
                     BytesRef slot = slots.get(i);
                     if (nullMarkers.get(i)) {
@@ -671,6 +750,108 @@ public abstract class MultiValuedBinaryDocValuesField extends CustomDocValuesFie
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed to encode keyed inline null binary value", e);
             }
+        }
+
+        /**
+         * Appends one keyed slot to a document blob under construction in {@code blob}, growing it as needed, and
+         * returns the write position just past the slot. {@code keyPrefix} is {@code key\0}; a {@code null}
+         * {@code value} denotes a null slot.
+         *
+         * <p>Same wire format as {@link #encode(ArrayList, BitSet)}: {@code [valueLen+1][key\0value]}, with
+         * {@code [0][key\0]} for a null slot. Every slot carries a VInt prefix (no single-slot raw passthrough);
+         * the separator byte is always written; slot order is load-bearing.
+         */
+        public static int appendSlot(BytesRefBuilder blob, int pos, BytesRef keyPrefix, BytesRef value) {
+            assert keyPrefix.length > 0 && keyPrefix.bytes[keyPrefix.offset + keyPrefix.length - 1] == 0
+                : "key prefix must be non-empty and end with \\0";
+            final int valueLength = value == null ? 0 : value.length;
+            // grow (not growNoCopy): earlier slots of this document must survive.
+            blob.grow(pos + VINT_MAX_BYTES + keyPrefix.length + valueLength);
+            final byte[] buffer = blob.bytes();
+            // Null slot: [0]key\0. Non-null slot: [valueLen+1]key\0value.
+            pos = StreamOutputHelper.putVInt(buffer, value == null ? 0 : valueLength + 1, pos);
+            System.arraycopy(keyPrefix.bytes, keyPrefix.offset, buffer, pos, keyPrefix.length);
+            pos += keyPrefix.length;
+            if (value != null) {
+                System.arraycopy(value.bytes, value.offset, buffer, pos, valueLength);
+                pos += valueLength;
+            }
+            return pos;
+        }
+
+        /**
+         * Reads the slots of one document in the order they are stored. A slot that runs past the end of the document fails with a
+         * {@link CorruptIndexException} rather than being read from whatever follows it.
+         */
+        public static final class SlotReader {
+            private final ByteArrayStreamInput in = new ByteArrayStreamInput();
+            private final BytesRef value = new BytesRef();
+            private byte[] bytes;
+            private int end;
+            private int remaining;
+            private int slotStart;
+            private int keyStart;
+            private int keyLength;
+            private int valueLength;
+
+            /** Positions before the first of the {@code count} slots of {@code slots}. */
+            public void reset(BytesRef slots, int count) {
+                bytes = slots.bytes;
+                end = slots.offset + slots.length;
+                remaining = count;
+                in.reset(slots.bytes, slots.offset, slots.length);
+            }
+
+            /** Moves to the next slot, and returns whether there is one. */
+            public boolean next() throws IOException {
+                if (remaining == 0) {
+                    return false;
+                }
+                remaining--;
+                slotStart = in.getPosition();
+                int prefix = in.readVInt();
+                keyStart = in.getPosition();
+                keyLength = ESVectorUtil.indexOf(bytes, keyStart, end - keyStart, (byte) 0);
+                valueLength = prefix - 1;
+                if (keyLength == -1 || prefix < 0 || valueLength > end - (keyStart + keyLength + 1)) {
+                    throw new CorruptIndexException("keyed slot runs past the end of the document", "binary doc values");
+                }
+                in.setPosition(slotEnd());
+                return true;
+            }
+
+            /** The key of the current slot. */
+            public String key() {
+                return new String(bytes, keyStart, keyLength, StandardCharsets.UTF_8);
+            }
+
+            /** Whether the current slot holds a null. */
+            public boolean isNull() {
+                return valueLength == -1;
+            }
+
+            /** The value of the current slot, shared with the next calls; only valid if it isn't {@link #isNull() null}. */
+            public BytesRef value() {
+                assert isNull() == false;
+                value.bytes = bytes;
+                value.offset = keyStart + keyLength + 1;
+                value.length = valueLength;
+                return value;
+            }
+
+            /** Where the current slot starts in the bytes of the document, its length prefix included. */
+            public int slotStart() {
+                return slotStart;
+            }
+
+            /** Where the current slot ends in the bytes of the document. */
+            public int slotEnd() {
+                return keyStart + keyLength + 1 + Math.max(valueLength, 0);
+            }
+        }
+
+        private static int streamSize(int byteCount, int slotCount) {
+            return byteCount + slotCount * VINT_MAX_BYTES;
         }
 
     }

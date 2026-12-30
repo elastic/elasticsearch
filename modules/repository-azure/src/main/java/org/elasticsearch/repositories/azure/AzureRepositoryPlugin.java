@@ -47,13 +47,6 @@ public class AzureRepositoryPlugin extends Plugin implements RepositoryPlugin, R
 
     // protected for testing
     final SetOnce<AzureStorageService> azureStoreService = new SetOnce<>();
-    private final Settings settings;
-
-    public AzureRepositoryPlugin(Settings settings) {
-        // eagerly load client settings so that secure settings are read
-        AzureStorageSettings.load(settings);
-        this.settings = settings;
-    }
 
     @Override
     public Map<String, Repository.Factory> getRepositories(
@@ -84,6 +77,7 @@ public class AzureRepositoryPlugin extends Plugin implements RepositoryPlugin, R
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
+        Settings settings = services.environment().settings();
         AzureClientProvider azureClientProvider = AzureClientProvider.create(services.threadPool(), settings);
         azureStoreService.set(
             createAzureStorageService(settings, azureClientProvider, services.clusterService(), services.projectResolver())
@@ -113,13 +107,15 @@ public class AzureRepositoryPlugin extends Plugin implements RepositoryPlugin, R
             AzureStorageSettings.SAS_TOKEN_SETTING,
             AzureStorageSettings.ENDPOINT_SUFFIX_SETTING,
             AzureStorageSettings.TIMEOUT_SETTING,
+            AzureStorageSettings.MAX_CONNECTIONS_SETTING,
             AzureStorageSettings.MAX_RETRIES_SETTING,
             AzureStorageSettings.PROXY_TYPE_SETTING,
             AzureStorageSettings.PROXY_HOST_SETTING,
             AzureStorageSettings.PROXY_PORT_SETTING,
             AzureStorageSettings.ENDPOINT_SETTING,
             AzureStorageSettings.SECONDARY_ENDPOINT_SETTING,
-            AzureStorageSettings.READ_TIMEOUT_SETTING
+            AzureStorageSettings.READ_TIMEOUT_SETTING,
+            AzureStorageSettings.WRITE_TIMEOUT_SETTING
         );
     }
 

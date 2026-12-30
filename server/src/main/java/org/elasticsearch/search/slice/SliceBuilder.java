@@ -269,10 +269,15 @@ public class SliceBuilder implements Writeable, ToXContentObject {
     }
 
     private Query createSliceQuery(int id, int max, SearchExecutionContext context, boolean isScroll) {
+        // A slice-enabled index indexes two _id terms per doc, so the _id terms-slicer must hash only the per-document
+        // search term; otherwise it hashes every term, which assumes a single term per document.
+        final TermsSliceQuery.TermFilter idTermFilter = context.getIndexSettings().isSliceEnabled()
+            ? TermsSliceQuery.TermFilter.SLICED_ID_TERMS
+            : TermsSliceQuery.TermFilter.ALL_TERMS;
         if (field == null) {
-            return isScroll ? new TermsSliceQuery(IdFieldMapper.NAME, id, max) : new DocIdSliceQuery(id, max);
+            return isScroll ? new TermsSliceQuery(IdFieldMapper.NAME, id, max, idTermFilter) : new DocIdSliceQuery(id, max);
         } else if (IdFieldMapper.NAME.equals(field)) {
-            return new TermsSliceQuery(IdFieldMapper.NAME, id, max);
+            return new TermsSliceQuery(IdFieldMapper.NAME, id, max, idTermFilter);
         } else {
             MappedFieldType type = context.getFieldType(field);
             if (type == null) {
@@ -282,10 +287,10 @@ public class SliceBuilder implements Writeable, ToXContentObject {
                 throw new IllegalArgumentException("cannot load numeric doc values on " + field);
             } else {
                 IndexFieldData<?> ifm = context.getForField(type, MappedFieldType.FielddataOperation.SEARCH);
-                if (ifm instanceof IndexNumericFieldData == false) {
-                    throw new IllegalArgumentException("cannot load numeric doc values on " + field);
+                if (ifm instanceof IndexNumericFieldData numericFieldData) {
+                    return new DocValuesSliceQuery(numericFieldData.getFieldName(), id, max, numericFieldData::storedLongValues);
                 }
-                return new DocValuesSliceQuery(field, id, max);
+                throw new IllegalArgumentException("cannot load numeric doc values on " + field);
             }
         }
     }

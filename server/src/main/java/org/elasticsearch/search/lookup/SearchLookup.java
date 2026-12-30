@@ -13,6 +13,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.common.TriFunction;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -53,6 +54,7 @@ public class SearchLookup implements SourceProvider {
         MappedFieldType.FielddataOperation,
         IndexFieldData<?>> fieldDataLookup;
     private final Function<LeafReaderContext, LeafFieldLookupProvider> fieldLookupProvider;
+    private final LeafCharger leafCharger;
 
     /**
      * Create a new SearchLookup, using the default stored fields provider
@@ -65,7 +67,14 @@ public class SearchLookup implements SourceProvider {
         TriFunction<MappedFieldType, Supplier<SearchLookup>, MappedFieldType.FielddataOperation, IndexFieldData<?>> fieldDataLookup,
         SourceProvider sourceProvider
     ) {
-        this(fieldTypeLookup, fieldName -> false, fieldDataLookup, sourceProvider, LeafFieldLookupProvider.fromStoredFields());
+        this(
+            fieldTypeLookup,
+            fieldName -> false,
+            fieldDataLookup,
+            sourceProvider,
+            LeafFieldLookupProvider.fromStoredFields(),
+            LeafCharger.NONE
+        );
     }
 
     /**
@@ -82,12 +91,32 @@ public class SearchLookup implements SourceProvider {
         SourceProvider sourceProvider,
         Function<LeafReaderContext, LeafFieldLookupProvider> fieldLookupProvider
     ) {
+        this(fieldTypeLookup, onlyMappedAsRuntimeField, fieldDataLookup, sourceProvider, fieldLookupProvider, LeafCharger.NONE);
+    }
+
+    /**
+     * Create a new SearchLookup
+     * @param fieldTypeLookup           defines how to look up field types
+     * @param fieldDataLookup           defines how to look up field data
+     * @param sourceProvider            defines how to look up the source
+     * @param fieldLookupProvider       defines how to look up stored fields
+     * @param leafCharger            reserves the heap script doc-values readers retain, on the request circuit breaker
+     */
+    public SearchLookup(
+        Function<String, MappedFieldType> fieldTypeLookup,
+        Function<String, Boolean> onlyMappedAsRuntimeField,
+        TriFunction<MappedFieldType, Supplier<SearchLookup>, MappedFieldType.FielddataOperation, IndexFieldData<?>> fieldDataLookup,
+        SourceProvider sourceProvider,
+        Function<LeafReaderContext, LeafFieldLookupProvider> fieldLookupProvider,
+        LeafCharger leafCharger
+    ) {
         this.fieldTypeLookup = fieldTypeLookup;
         this.onlyMappedAsRuntimeField = onlyMappedAsRuntimeField;
         this.fieldChain = Collections.emptySet();
         this.sourceProvider = sourceProvider;
         this.fieldDataLookup = fieldDataLookup;
         this.fieldLookupProvider = fieldLookupProvider;
+        this.leafCharger = leafCharger;
     }
 
     /**
@@ -104,6 +133,7 @@ public class SearchLookup implements SourceProvider {
         this.onlyMappedAsRuntimeField = searchLookup.onlyMappedAsRuntimeField;
         this.fieldDataLookup = searchLookup.fieldDataLookup;
         this.fieldLookupProvider = searchLookup.fieldLookupProvider;
+        this.leafCharger = searchLookup.leafCharger;
     }
 
     private SearchLookup(SearchLookup searchLookup, SourceProvider sourceProvider) {
@@ -113,6 +143,7 @@ public class SearchLookup implements SourceProvider {
         this.onlyMappedAsRuntimeField = searchLookup.onlyMappedAsRuntimeField;
         this.fieldDataLookup = searchLookup.fieldDataLookup;
         this.fieldLookupProvider = searchLookup.fieldLookupProvider;
+        this.leafCharger = searchLookup.leafCharger;
     }
 
     /**
@@ -139,7 +170,7 @@ public class SearchLookup implements SourceProvider {
     public LeafSearchLookup getLeafSearchLookup(LeafReaderContext context) {
         return new LeafSearchLookup(
             context,
-            new LeafDocLookup(fieldTypeLookup, this::getForField, context),
+            new LeafDocLookup(fieldTypeLookup, this::getForField, context, leafCharger),
             sourceProvider,
             new LeafStoredFieldsLookup(fieldTypeLookup, fieldLookupProvider.apply(context))
         );

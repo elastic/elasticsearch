@@ -14,6 +14,7 @@ import org.elasticsearch.ElasticsearchRoleRestrictionException;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.DelegatingActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.IndicesRequest;
@@ -21,6 +22,11 @@ import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.admin.indices.alias.TransportIndicesAliasesAction;
 import org.elasticsearch.action.admin.indices.create.CreateIndexRequest;
+import org.elasticsearch.action.admin.indices.create.TransportCreateIndexAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
+import org.elasticsearch.action.admin.indices.shrink.ResizeRequest;
+import org.elasticsearch.action.admin.indices.shrink.TransportResizeAction;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
@@ -67,6 +73,7 @@ import org.elasticsearch.transport.LinkedProjectConfigService;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.TransportActionProxy;
 import org.elasticsearch.transport.TransportRequest;
+import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.action.apikey.QueryApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.QueryApiKeyRequest;
@@ -169,6 +176,7 @@ public class AuthorizationService {
     private final DlsFlsFeatureTrackingIndicesAccessControlWrapper indicesAccessControlWrapper;
     private final AuthorizedProjectsResolver authorizedProjectsResolver;
     private final ProjectRoutingResolver projectRoutingResolver;
+    private final UsageService usageService;
 
     public AuthorizationService(
         Settings settings,
@@ -190,7 +198,8 @@ public class AuthorizationService {
         ProjectResolver projectResolver,
         AuthorizedProjectsResolver authorizedProjectsResolver,
         CrossProjectModeDecider crossProjectModeDecider,
-        ProjectRoutingResolver projectRoutingResolver
+        ProjectRoutingResolver projectRoutingResolver,
+        UsageService usageService
     ) {
         this.clusterService = clusterService;
         this.auditTrailService = auditTrailService;
@@ -223,6 +232,7 @@ public class AuthorizationService {
         this.authorizationDenialMessages = authorizationDenialMessages;
         this.projectResolver = projectResolver;
         this.authorizedProjectsResolver = authorizedProjectsResolver;
+        this.usageService = usageService;
     }
 
     public void checkPrivileges(
@@ -638,13 +648,22 @@ public class AuthorizationService {
                 }
                 return existing;
             }
-            final TargetProjects targetProjects = projectRoutingResolver.resolve(
-                crossProjectCandidate.getProjectRouting(),
-                projectMetadata,
-                authorizedProjects
-            );
-            crossProjectCandidate.setResolvedTargetProjects(targetProjects);
-            return targetProjects;
+            try {
+                final TargetProjects targetProjects = projectRoutingResolver.resolve(
+                    crossProjectCandidate.getProjectRouting(),
+                    projectMetadata,
+                    authorizedProjects
+                );
+                crossProjectCandidate.setResolvedTargetProjects(targetProjects);
+                return targetProjects;
+            } catch (InvalidProjectRoutingException e) {
+                // Set the list of authorized projects on the crossProjectCandidate for purposes of telemetry gathering,
+                // even though we are going to return an error. authorizedProjects.hasLinkedProjects() is already set
+                // by ServerlessAuthorizedProjectsResolver, so store it directly.
+                // onAuthorizedResourceLoadFailure() can read hasLinkedProjects from it.
+                crossProjectCandidate.setResolvedTargetProjects(authorizedProjects);
+                throw e;
+            }
         }
         assert authorizedProjects == TargetProjects.LOCAL_ONLY_FOR_CPS_DISABLED
             : "expected LOCAL_ONLY_FOR_CPS_DISABLED when CPS does not apply but got [" + authorizedProjects + "]";
@@ -663,6 +682,14 @@ public class AuthorizationService {
         final TransportRequest request = requestInfo.getRequest();
         final Authentication authentication = requestInfo.getAuthentication();
 
+        // Only these two exceptions represent project-routing failures: the request carried a project_routing
+        // expression and routing itself failed. The failures counter is a subset of queries_project_routing,
+        // so only routing-caused failures belong here. InvalidIndexNameException, InvalidSelectorException, and
+        // UnsupportedSelectorException are about malformed index names or selectors and can occur on any request
+        // regardless of whether a project_routing expression was present — counting them here would be incorrect.
+        if (ex instanceof InvalidProjectRoutingException || ex instanceof NoMatchingProjectException) {
+            recordProjectRoutingFailure(action, request);
+        }
         if (ex instanceof InvalidIndexNameException
             || ex instanceof InvalidSelectorException
             || ex instanceof UnsupportedSelectorException
@@ -680,12 +707,56 @@ public class AuthorizationService {
             return;
         }
         auditTrail.accessDenied(requestId, authentication, action, request, authzInfo);
-        if (ex instanceof IndexNotFoundException
+        if (ex instanceof NoMatchingProjectException && authentication.isApiKey()) {
+            listener.onFailure(
+                new NoMatchingProjectException(
+                    ex.getMessage()
+                        + "; the request was authenticated with an Elasticsearch API key, which can only "
+                        + "access the origin project and never linked projects; to access linked projects, use a Cloud API key instead"
+                )
+            );
+        } else if (ex instanceof IndexNotFoundException
             || ex instanceof NoMatchingProjectException
             || ex instanceof NoSuchRemoteClusterException) {
-            listener.onFailure(ex);
-        } else {
-            listener.onFailure(actionDenied(authentication, authzInfo, action, request, ex));
+                listener.onFailure(ex);
+            } else {
+                listener.onFailure(actionDenied(authentication, authzInfo, action, request, ex));
+            }
+    }
+
+    /**
+     * Records a project routing failure against the appropriate endpoint counter
+     * in {@link org.elasticsearch.action.admin.cluster.stats.ProjectRoutingUsageHolder}.
+     *
+     * <p>The search counter covers all endpoints whose authorization-time request object is a plain
+     * {@link org.elasticsearch.action.search.SearchRequest}: {@code _search}, {@code _async_search},
+     * {@code _count}, {@code _cat/count}, {@code _msearch} sub-requests, {@code _search/template},
+     * {@code _msearch/template}, and {@code _sql} (which translates its query into an internal
+     * {@code SearchRequest} that carries the {@code project_routing} value and is authorized
+     * independently). Detected via {@code instanceof} rather than action name, which is robust to
+     * action-name changes and covers all of those endpoints in one check. Note: {@code _eql} uses
+     * EqlSearchRequest (not a SearchRequest) so it is excluded; searches using a Point-in-Time
+     * are also excluded because SearchRequest validation rejects combining project_routing with a PIT.
+     *
+     * <p>The {@code esql} counter covers ES|QL field-resolution requests
+     * ({@code indices:data/read/esql/resolve_fields}), which implement
+     * {@link org.elasticsearch.action.IndicesRequest.Replaceable} but are defined in a module that
+     * security does not depend on, so detection falls back to the action name string.
+     *
+     * <p>Action types not in either bucket (e.g. {@code indices:data/read/get}) are silently ignored.
+     */
+    private void recordProjectRoutingFailure(String action, TransportRequest request) {
+        boolean hasLinkedProjects = false;
+        if (request instanceof IndicesRequest.CrossProjectCandidate candidate) {
+            TargetProjects tp = candidate.getResolvedTargetProjects();
+            if (tp != null) {
+                hasLinkedProjects = tp.hasLinkedProjects();
+            }
+        }
+        if (request instanceof SearchRequest) {
+            usageService.getProjectRoutingUsageHolder().recordSearchProjectRoutingFailure(hasLinkedProjects);
+        } else if ("indices:data/read/esql/resolve_fields".equals(action)) {
+            usageService.getProjectRoutingUsageHolder().recordEsqlProjectRoutingFailure(hasLinkedProjects);
         }
     }
 
@@ -719,6 +790,8 @@ public class AuthorizationService {
                 projectMetadata,
                 listener
             );
+        } else if (action.equals(RolloverAction.NAME) || action.equals(TransportResizeAction.TYPE.name())) {
+            authorizeRolloverOrResizeNames(requestInfo, requestId, authzEngine, authzContext, projectMetadata, listener);
         } else if (action.equals(ModifyDataStreamsAction.NAME)) {
             authorizeModifyDataStreams(requestInfo, requestId, authzInfo, authzEngine, projectMetadata, listener);
 
@@ -794,6 +867,126 @@ public class AuthorizationService {
                         authorizationResult -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, listener),
                         listener::onFailure,
                         aliasesRequestInfo,
+                        requestId,
+                        authzInfo
+                    ),
+                    threadContext
+                )
+            );
+    }
+
+    /**
+     * A rollover or a resize (clone, shrink, split) creates an index and can attach it to the aliases defined in its request body,
+     * but the first authorization pass only covers the request's own index (the rollover target or the resize source). So the
+     * names the request adds are authorized in further passes:
+     * <ul>
+     *   <li>an explicitly named rollover index is authorized for {@code indices:admin/create}</li>
+     *   <li>when the request adds body aliases, those aliases, the rollover target or resize destination, and any explicit rollover
+     *   index are authorized for {@code indices:admin/aliases}</li>
+     * </ul>
+     * Whether the body aliases give access to more than the caller has on the rollover target or resize destination is checked by the
+     * request interceptors that run afterwards, as for the aliases API. The resize target index name itself is not authorized for
+     * {@code indices:admin/create}, because that would also deny resizes that are allowed today. Requests that add no names are not
+     * affected.
+     */
+    private void authorizeRolloverOrResizeNames(
+        final RequestInfo requestInfo,
+        final String requestId,
+        final AuthorizationEngine authzEngine,
+        final AuthorizationContext authzContext,
+        final ProjectMetadata projectMetadata,
+        final ActionListener<Void> listener
+    ) {
+        final TransportRequest request = requestInfo.getRequest();
+        final Set<Alias> requestAliases;
+        final List<String> createNames;
+        // the name that the body aliases are authorized and compared against: the rollover target or the resize target index
+        final String aliasTarget;
+        if (request instanceof RolloverRequest rolloverRequest) {
+            requestAliases = rolloverRequest.getCreateIndexRequest().aliases();
+            final String newIndexName = rolloverRequest.getNewIndexName();
+            createNames = newIndexName == null ? List.of() : List.of(IndexNameExpressionResolver.resolveDateMathExpression(newIndexName));
+            aliasTarget = rolloverRequest.getRolloverTarget();
+        } else if (request instanceof ResizeRequest resizeRequest) {
+            requestAliases = resizeRequest.getTargetIndexRequest().aliases();
+            createNames = List.of();
+            aliasTarget = resizeRequest.getTargetIndexRequest().index();
+        } else {
+            throw new IllegalStateException(
+                "unexpected request type [" + request.getClass() + "] for action [" + requestInfo.getAction() + "]"
+            );
+        }
+
+        final List<String> aliasNames = new ArrayList<>();
+        if (requestAliases.isEmpty() == false) {
+            aliasNames.add(
+                IndexNameExpressionResolver.resolveDateMathExpression(IndexNameExpressionResolver.splitSelectorExpression(aliasTarget).v1())
+            );
+            aliasNames.addAll(createNames);
+            requestAliases.forEach(alias -> aliasNames.add(IndexNameExpressionResolver.resolveDateMathExpression(alias.name())));
+        }
+
+        SubscribableListener.<Void>newForked(
+            next -> authorizeRolloverOrResizePass(
+                requestInfo,
+                requestId,
+                authzEngine,
+                authzContext,
+                TransportCreateIndexAction.TYPE,
+                createNames,
+                projectMetadata,
+                next
+            )
+        )
+            .<Void>andThen(
+                next -> authorizeRolloverOrResizePass(
+                    requestInfo,
+                    requestId,
+                    authzEngine,
+                    authzContext,
+                    TransportIndicesAliasesAction.TYPE,
+                    aliasNames,
+                    projectMetadata,
+                    next
+                )
+            )
+            .<Void>andThen(next -> runRequestInterceptors(requestInfo, authzContext.getAuthorizationInfo(), authzEngine, next))
+            .addListener(listener);
+    }
+
+    /**
+     * Runs one additional authorization pass of a rollover or a resize for the given names, as {@code action}. Completes the
+     * {@code passListener} if the pass is granted or has no names, and fails it with the denial otherwise.
+     */
+    private void authorizeRolloverOrResizePass(
+        final RequestInfo requestInfo,
+        final String requestId,
+        final AuthorizationEngine authzEngine,
+        final AuthorizationContext authzContext,
+        final ActionType<?> action,
+        final List<String> names,
+        final ProjectMetadata projectMetadata,
+        final ActionListener<Void> passListener
+    ) {
+        if (names.isEmpty()) {
+            passListener.onResponse(null);
+            return;
+        }
+        final SecondaryAuthorizationRequest request = SecondaryAuthorizationRequest.forRolloverOrResize(requestInfo.getRequest(), names);
+        final AuthorizationInfo authzInfo = authzContext.getAuthorizationInfo();
+        final RequestInfo additionalRequestInfo = new RequestInfo(requestInfo.getAuthentication(), request, action.name(), authzContext);
+        authzEngine.authorizeIndexAction(
+            additionalRequestInfo,
+            authzInfo,
+            () -> SubscribableListener.newSucceeded(new ResolvedIndices(names, List.of())),
+            projectMetadata
+        )
+            .addListener(
+                wrapPreservingContext(
+                    new AuthorizationResultListener<>(
+                        authorizationResult -> passListener.onResponse(null),
+                        passListener::onFailure,
+                        additionalRequestInfo,
                         requestId,
                         authzInfo
                     ),
@@ -1361,32 +1554,82 @@ public class AuthorizationService {
     }
 
     /**
-     * Thin wrapper so that authorization denial messages reference data stream names
-     * instead of the indices being added or removed returned by {@link ModifyDataStreamsAction.Request#indices()}.
+     * Thin wrapper so that authorization denial messages and audit events reference the names checked by an additional
+     * authorization pass instead of the {@code indices()} of the original request. The audit trail logs the simple class name of the
+     * request, so each kind of pass has its own subclass.
      */
-    private static class DataStreamAuthorizationRequest extends AbstractTransportRequest implements IndicesRequest {
+    private abstract static class SecondaryAuthorizationRequest extends AbstractTransportRequest implements IndicesRequest {
 
-        private final ModifyDataStreamsAction.Request delegate;
-        private final String[] dataStreamNames;
+        private final String[] names;
+        private final IndicesOptions indicesOptions;
 
-        DataStreamAuthorizationRequest(ModifyDataStreamsAction.Request delegate, String[] dataStreamNames) {
-            this.delegate = delegate;
-            this.dataStreamNames = dataStreamNames;
+        SecondaryAuthorizationRequest(String[] names) {
+            // Rollover and resize names have already been resolved. Treat any wildcard characters as literal.
+            this(names, IndicesOptions.strictNoExpandForbidClosed());
+        }
+
+        SecondaryAuthorizationRequest(String[] names, IndicesOptions indicesOptions) {
+            this.names = names;
+            this.indicesOptions = indicesOptions;
+        }
+
+        /**
+         * The request that is audited for an additional authorization pass of a rollover or a resize, so that the audit trail names the
+         * kind of pass.
+         */
+        static SecondaryAuthorizationRequest forRolloverOrResize(TransportRequest request, List<String> names) {
+            final String[] namesArray = names.toArray(String[]::new);
+            if (request instanceof RolloverRequest) {
+                return new RolloverAuthorizationRequest(namesArray);
+            }
+            assert request instanceof ResizeRequest : "unexpected request type [" + request.getClass() + "]";
+            return new ResizeAuthorizationRequest(namesArray);
         }
 
         @Override
         public String[] indices() {
-            return dataStreamNames;
+            return names;
         }
 
         @Override
         public IndicesOptions indicesOptions() {
-            return delegate.indicesOptions();
+            return indicesOptions;
         }
 
         @Override
         public boolean includeDataStreams() {
             return true;
+        }
+    }
+
+    /**
+     * Thin wrapper so that authorization denial messages reference data stream names
+     * instead of the indices being added or removed returned by {@link ModifyDataStreamsAction.Request#indices()}.
+     */
+    private static final class DataStreamAuthorizationRequest extends SecondaryAuthorizationRequest {
+
+        DataStreamAuthorizationRequest(ModifyDataStreamsAction.Request delegate, String[] dataStreamNames) {
+            super(dataStreamNames, delegate.indicesOptions());
+        }
+    }
+
+    /**
+     * Identifies an additional rollover authorization pass in the audit trail.
+     */
+    private static final class RolloverAuthorizationRequest extends SecondaryAuthorizationRequest {
+
+        RolloverAuthorizationRequest(String[] names) {
+            super(names);
+        }
+    }
+
+    /**
+     * Identifies an additional resize authorization pass in the audit trail.
+     */
+    private static final class ResizeAuthorizationRequest extends SecondaryAuthorizationRequest {
+
+        ResizeAuthorizationRequest(String[] names) {
+            super(names);
         }
     }
 

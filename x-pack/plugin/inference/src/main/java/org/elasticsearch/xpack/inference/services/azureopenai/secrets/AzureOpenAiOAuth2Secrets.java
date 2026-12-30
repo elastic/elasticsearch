@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.common.oauth2.OAuth2Secrets;
@@ -22,8 +23,8 @@ import java.util.EnumSet;
 import java.util.Map;
 import java.util.Objects;
 
-import static org.elasticsearch.inference.ModelConfigurations.SERVICE_SETTINGS;
 import static org.elasticsearch.xpack.inference.common.oauth2.OAuth2Secrets.CLIENT_SECRET_FIELD;
+import static org.elasticsearch.xpack.inference.services.SettingsScope.SERVICE_SETTINGS;
 import static org.elasticsearch.xpack.inference.services.azureopenai.AzureOpenAiOAuth2Settings.AZURE_OPENAI_OAUTH_SETTINGS;
 
 /**
@@ -92,12 +93,19 @@ public class AzureOpenAiOAuth2Secrets extends AzureOpenAiSecretSettings {
                 .setSensitive(true)
                 .setUpdatable(true)
                 .setType(SettingsConfigurationFieldType.STRING)
+                .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                 .build()
         );
     }
 
     @Override
     protected AzureOpenAiSecretSettings updated(Map<String, SecureString> provided) {
-        return updateExactlyOneField(SERVICE_SETTINGS, CLIENT_SECRET_FIELD, getClientSecret(), provided, AzureOpenAiOAuth2Secrets::new);
+        return updateExactlyOneField(
+            SERVICE_SETTINGS.toString(),
+            CLIENT_SECRET_FIELD,
+            getClientSecret(),
+            provided,
+            AzureOpenAiOAuth2Secrets::new
+        );
     }
 }

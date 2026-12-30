@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.compute.ann.Evaluator;
+import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -23,6 +24,7 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.function.scalar.BinaryScalarFunction;
@@ -48,6 +50,7 @@ import java.io.IOException;
 import java.util.LinkedHashSet;
 import java.util.List;
 
+import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isRepresentableExceptCountersDenseVectorAggregateMetricDoubleAndHistogram;
@@ -92,8 +95,9 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
             @Example(file = "string", tag = "mv_contains"),
             @Example(file = "string", tag = "mv_contains_bothsides"),
             @Example(file = "string", tag = "mv_contains_where"), },
-        preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.2.0") }
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.2-9.6"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.7+") }
     )
     public MvContains(
         Source source,
@@ -196,7 +200,20 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
 
     @Override
     public Object fold(FoldContext ctx) {
+        if (Expressions.isGuaranteedNull(right())) {
+            return true;
+        }
+
         return EvaluatorMapper.super.fold(source(), ctx);
+    }
+
+    @Override
+    public boolean foldable() {
+        if (Expressions.isGuaranteedNull(right())) {
+            return true;
+        }
+
+        return super.foldable();
     }
 
     @Override
@@ -220,7 +237,12 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
 
         return switch (supersetType) {
             case BOOLEAN -> new MvContainsBooleanEvaluator.Factory(source(), toEvaluator.apply(left()), toEvaluator.apply(right()));
-            case BYTES_REF -> new MvContainsBytesRefEvaluator.Factory(source(), toEvaluator.apply(left()), toEvaluator.apply(right()));
+            case BYTES_REF -> new MvContainsBytesRefEvaluator.Factory(
+                source(),
+                context -> new BytesRef(),
+                toEvaluator.apply(left()),
+                toEvaluator.apply(right())
+            );
             case DOUBLE -> new MvContainsDoubleEvaluator.Factory(source(), toEvaluator.apply(left()), toEvaluator.apply(right()));
             case INT -> new MvContainsIntEvaluator.Factory(source(), toEvaluator.apply(left()), toEvaluator.apply(right()));
             case LONG -> new MvContainsLongEvaluator.Factory(source(), toEvaluator.apply(left()), toEvaluator.apply(right()));
@@ -298,7 +320,12 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
     }
 
     @Evaluator(extraName = "BytesRef", allNullsIsNull = false)
-    static boolean process(@Position int position, BytesRefBlock superset, BytesRefBlock subset) {
+    static boolean process(
+        @Position int position,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) BytesRef scratch,
+        BytesRefBlock superset,
+        BytesRefBlock subset
+    ) {
         if (superset == subset || subset.areAllValuesNull()) {
             return true;
         }
@@ -306,7 +333,6 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
         final var valueCount = subset.getValueCount(position);
         final var startIndex = subset.getFirstValueIndex(position);
         var value = new BytesRef();
-        var scratch = new BytesRef();
         for (int valueIndex = startIndex; valueIndex < startIndex + valueCount; valueIndex++) {
             // we pass in a reference, but sometimes we only get a return value, see ConstantBytesRefVector.getBytesRef
             value = subset.getBytesRef(valueIndex, value);
@@ -320,7 +346,6 @@ public class MvContains extends BinaryScalarFunction implements EvaluatorMapper,
     @Override
     public Translatable translatable(LucenePushdownPredicates pushdownPredicates) {
         // TODO: Add Lucene pushdown for spatial types too
-        // TODO: When the right argument is NULL, we always return true. We should fold early in this case.
         DataType dataType = right().dataType();
         if (dataType.isNumeric() == false
             && DataType.isString(dataType) == false

@@ -24,6 +24,10 @@ import static org.hamcrest.Matchers.is;
 
 public class TimeSeriesBareAggregationsTests extends AbstractLogicalPlanOptimizerTests {
 
+    public TimeSeriesBareAggregationsTests(VersionMode versionMode) {
+        super(versionMode);
+    }
+
     protected LogicalPlan planK8s(String query) {
         return logicalOptimizer.optimize(analyzerWithEnrichPolicies().addK8s().query(query));
     }
@@ -224,6 +228,26 @@ public class TimeSeriesBareAggregationsTests extends AbstractLogicalPlanOptimize
             equalTo(
                 "Only grouping functions are supported (e.g. tbucket) when the time series aggregation function "
                     + "[rate(network.total_bytes_out)] is not wrapped with another aggregation function. Found [region]."
+            )
+        );
+    }
+
+    /**
+     * The grouping would replace the implicit {@code _timeseries} grouping and merge all time series into one group.
+     */
+    public void testGroupingNamedLikeImplicitTimeSeriesGroupingThrowsError() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL.isEnabled());
+
+        var error = expectThrows(IllegalArgumentException.class, () -> planK8s("""
+            TS k8s
+            | STATS rate(network.total_bytes_out) BY _timeseries = TBUCKET(1hour)
+            """));
+
+        assertThat(
+            error.getMessage(),
+            equalTo(
+                "Cannot name grouping [_timeseries = TBUCKET(1hour)] [_timeseries] when the time series aggregation function "
+                    + "[rate(network.total_bytes_out)] is not wrapped with another aggregation function."
             )
         );
     }

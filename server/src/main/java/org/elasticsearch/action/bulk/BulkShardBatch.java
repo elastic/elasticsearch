@@ -16,12 +16,21 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.sourcebatch.SourceBatch;
+import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
+import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 
 import java.io.IOException;
+import java.util.List;
 
 public class BulkShardBatch implements Writeable {
 
     private final SourceBatch batch;
+    // Built on first use by the sequential path and shared by every row of the batch.
+    private SourceRowXContentParser.SchemaNode schemaTree;
+    // Walked along by row(int) and replaced when it is asked for an earlier row.
+    private SourceRowCursor rows;
+    private int lastRow;
 
     public BulkShardBatch(SourceBatch batch) {
         if (batch == null) {
@@ -43,6 +52,28 @@ public class BulkShardBatch implements Writeable {
         return batch;
     }
 
+    public SourceRowXContentParser.SchemaNode schemaTree() {
+        if (schemaTree == null) {
+            schemaTree = SourceRowXContentParser.buildSchemaTree(batch.schema());
+        }
+        return schemaTree;
+    }
+
+    /**
+     * Returns row {@code rowIndex} for the sequential path. Ascending calls share one walk over the batch, and a call for an earlier
+     * row, such as the retry of an item after its mapping update looked ahead, starts a new walk from the first row. The row is only
+     * valid until the next call. Not thread-safe: the items of a request are executed one after the other.
+     */
+    // TODO: hand row cursors through the sequential path instead, so that a backwards read can't restart the walk unnoticed
+    SourceRow row(int rowIndex) {
+        if (rows == null || rowIndex < lastRow) {
+            rows = batch.rowCursor();
+        }
+        final SourceRow row = rows.advanceTo(rowIndex);
+        lastRow = rowIndex;
+        return row;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -54,6 +85,25 @@ public class BulkShardBatch implements Writeable {
     @Override
     public int hashCode() {
         return batch.data().hashCode();
+    }
+
+    /**
+     * Returns true if {@code items} map 1:1 and in order onto {@code batch}'s rows.
+     */
+    static boolean rowsAlignWithItems(SourceBatch batch, List<BulkItemRequest> items) {
+        if (items.size() != batch.docCount()) {
+            return false;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).request() instanceof IndexRequest indexRequest) {
+                if (indexRequest.indexSource().rowIndex() != i) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -72,22 +122,5 @@ public class BulkShardBatch implements Writeable {
             indexSource.setSourceRow(batch, rowNumber++);
         }
         assert rowNumber == batch.docCount();
-    }
-
-    /**
-     * For each item converted to an EIRF row, serializes that row back into its original content type and restores it as the
-     * inline source, then detaches the batch from the request. No-op if no batch is attached.
-     */
-    public static void ensureInlineSources(BulkShardRequest request) throws IOException {
-        BulkShardBatch shardBatch = request.getBulkShardBatch();
-        if (shardBatch == null) {
-            return;
-        }
-        for (BulkItemRequest item : request.items()) {
-            IndexRequest indexRequest = (IndexRequest) item.request();
-            IndexSource indexSource = indexRequest.indexSource();
-            indexSource.ensureInlineSource();
-        }
-        request.setBulkShardBatch(null);
     }
 }

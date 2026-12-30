@@ -21,9 +21,9 @@ public class DiskBBQClientYamlTestSuiteIT extends ESClientYamlSuiteTestCase {
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
         .module("diskbbq")
+        .feature(FeatureFlag.ASH_QUANTIZATION)
         .setting("xpack.license.self_generated.type", "trial")
         .setting("xpack.security.enabled", "false")
-        .feature(FeatureFlag.SLICE_INDEXING)
         .build();
 
     public DiskBBQClientYamlTestSuiteIT(@Name("yaml") ClientYamlTestCandidate testCandidate) {

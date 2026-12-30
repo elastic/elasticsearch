@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168867
+summary: "Remove the WARN for lookup join batches abandoned on early close, which is expected"
+type: bug

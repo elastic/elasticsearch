@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.routing.RecoverySource.EmptyStoreRecoverySource
 import org.elasticsearch.cluster.routing.RecoverySource.ExistingStoreRecoverySource;
 import org.elasticsearch.cluster.routing.RecoverySource.LocalShardsRecoverySource;
 import org.elasticsearch.cluster.routing.RecoverySource.PeerRecoverySource;
+import org.elasticsearch.cluster.routing.RecoverySource.ReshardSplitRecoverySource;
 import org.elasticsearch.cluster.routing.RecoverySource.SnapshotRecoverySource;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -54,14 +55,6 @@ import java.util.stream.Stream;
  */
 public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
 
-    private static final List<Predicate<ShardRouting>> PRIORITY_REMOVE_CLAUSES = Stream.<Predicate<ShardRouting>>of(
-        shardRouting -> shardRouting.isPromotableToPrimary() == false,
-        Predicates.always()
-    )
-        .flatMap(
-            p1 -> Stream.<Predicate<ShardRouting>>of(ShardRouting::unassigned, ShardRouting::initializing, Predicates.always()).map(p1::and)
-        )
-        .toList();
     private final Index index;
     private final ShardShuffler shuffler;
 
@@ -169,6 +162,32 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                                 + " is a primary that is recovering from a known allocation id but has no corresponding "
                                 + "entry in the in-sync allocation set "
                                 + inSyncAllocationIds
+                        );
+                    }
+                }
+
+                if (shardRouting.recoverySource() instanceof ReshardSplitRecoverySource reshardSplitRecoverySource) {
+                    final IndexReshardingMetadata reshardingMetadata = indexMetadata.getReshardingMetadata();
+                    if (IndexReshardingMetadata.isSplitTarget(shardRouting.shardId(), reshardingMetadata) == false) {
+                        throw new IllegalStateException(
+                            "shard routing "
+                                + shardRouting
+                                + " has a reshard split recovery source but is not a split target in the resharding metadata "
+                                + reshardingMetadata
+                        );
+                    }
+                    final ShardId expectedSourceShardId = new ShardId(
+                        shardRouting.index(),
+                        reshardingMetadata.getSplit().sourceShard(shardRouting.id())
+                    );
+                    if (reshardSplitRecoverySource.getSourceShardId().equals(expectedSourceShardId) == false) {
+                        throw new IllegalStateException(
+                            "shard routing "
+                                + shardRouting
+                                + " has a reshard split recovery source with source shard "
+                                + reshardSplitRecoverySource.getSourceShardId()
+                                + " but the resharding metadata expects source shard "
+                                + expectedSourceShardId
                         );
                     }
                 }
@@ -387,35 +406,66 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
          * Initializes a new empty index, as if it was created from an API.
          */
         public Builder initializeAsNew(IndexMetadata indexMetadata) {
-            return initializeEmpty(indexMetadata, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null), null);
+            return initializeEmpty(
+                indexMetadata,
+                new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
+                RecoveryPriority.UNASSIGNED_NEW_PRIMARY,
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                null
+            );
         }
 
         /**
          * Initializes an existing index.
          */
         public Builder initializeAsRecovery(IndexMetadata indexMetadata) {
-            return initializeEmpty(indexMetadata, new UnassignedInfo(UnassignedInfo.Reason.CLUSTER_RECOVERED, null), null);
+            UnassignedInfo unassignedInfo = new UnassignedInfo(UnassignedInfo.Reason.CLUSTER_RECOVERED, null);
+            return initializeEmpty(
+                indexMetadata,
+                unassignedInfo,
+                RecoveryPriority.UNASSIGNED_UNEXPECTED,
+                RecoveryPriority.UNASSIGNED_UNEXPECTED,
+                null
+            );
         }
 
         /**
          * Initializes a new index caused by dangling index imported.
          */
         public Builder initializeAsFromDangling(IndexMetadata indexMetadata) {
-            return initializeEmpty(indexMetadata, new UnassignedInfo(UnassignedInfo.Reason.DANGLING_INDEX_IMPORTED, null), null);
+            return initializeEmpty(
+                indexMetadata,
+                new UnassignedInfo(UnassignedInfo.Reason.DANGLING_INDEX_IMPORTED, null),
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                null
+            );
         }
 
         /**
          * Initializes a new empty index, as a result of opening a closed index.
          */
         public Builder initializeAsFromCloseToOpen(IndexMetadata indexMetadata, IndexRoutingTable indexRoutingTable) {
-            return initializeEmpty(indexMetadata, new UnassignedInfo(UnassignedInfo.Reason.INDEX_REOPENED, null), indexRoutingTable);
+            return initializeEmpty(
+                indexMetadata,
+                new UnassignedInfo(UnassignedInfo.Reason.INDEX_REOPENED, null),
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                indexRoutingTable
+            );
         }
 
         /**
          * Initializes a new empty index, as a result of closing an opened index.
          */
         public Builder initializeAsFromOpenToClose(IndexMetadata indexMetadata, IndexRoutingTable indexRoutingTable) {
-            return initializeEmpty(indexMetadata, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CLOSED, null), indexRoutingTable);
+            return initializeEmpty(
+                indexMetadata,
+                new UnassignedInfo(UnassignedInfo.Reason.INDEX_CLOSED, null),
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                RecoveryPriority.UNASSIGNED_EXPECTED,
+                indexRoutingTable
+            );
         }
 
         /**
@@ -486,7 +536,8 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                                 primary,
                                 primary ? EmptyStoreRecoverySource.INSTANCE : PeerRecoverySource.INSTANCE,
                                 unassignedInfo,
-                                shardRoutingRoleStrategy.newRestoredRole(i)
+                                shardRoutingRoleStrategy.newRestoredRole(i),
+                                RecoveryPriority.UNASSIGNED_RESTORING
                             )
                         );
                     } else {
@@ -496,7 +547,8 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                                 primary,
                                 primary ? recoverySource : PeerRecoverySource.INSTANCE,
                                 withLastAllocatedNodeId(unassignedInfo, previousNodes, i),
-                                shardRoutingRoleStrategy.newRestoredRole(i)
+                                shardRoutingRoleStrategy.newRestoredRole(i),
+                                RecoveryPriority.UNASSIGNED_RESTORING
                             )
                         );
                     }
@@ -507,11 +559,13 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
         }
 
         /**
-         * Initializes a new empty index, with an option to control if its from an API or not.
+         * Initializes a new empty index.
          */
         private Builder initializeEmpty(
             IndexMetadata indexMetadata,
             UnassignedInfo unassignedInfo,
+            RecoveryPriority primaryRecoveryPriority,
+            RecoveryPriority replicaRecoveryPriority,
             @Nullable IndexRoutingTable previousIndexRoutingTable
         ) {
             assert indexMetadata.getIndex().equals(index);
@@ -550,7 +604,8 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                             primary,
                             primary ? primaryRecoverySource : PeerRecoverySource.INSTANCE,
                             withLastAllocatedNodeId(shardUnassignedInfo, previousNodes, i),
-                            shardRoutingRoleStrategy.newEmptyRole(i)
+                            shardRoutingRoleStrategy.newEmptyRole(i),
+                            primary ? primaryRecoveryPriority : replicaRecoveryPriority
                         )
                     );
                 }
@@ -607,6 +662,10 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
             assert shards != null;
             for (IndexShardRoutingTable.Builder existing : shards) {
                 assert existing != null;
+                // If the shard already has an active replica then the new replica just adds capacity
+                final RecoveryPriority recoveryPriority = existing.hasActiveReplica()
+                    ? RecoveryPriority.UNASSIGNED_PERFORMANCE_SCALING
+                    : RecoveryPriority.UNASSIGNED_EXPECTED;
                 // version 0, will get updated when reroute will happen
                 existing.addShard(
                     ShardRouting.newUnassigned(
@@ -614,15 +673,45 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                         false,
                         PeerRecoverySource.INSTANCE,
                         new UnassignedInfo(UnassignedInfo.Reason.REPLICA_ADDED, null),
-                        role
+                        role,
+                        recoveryPriority
                     )
                 );
             }
             return this;
         }
 
+        /**
+         * Removes one replica of every shard, see {@link #removeReplica(Predicate)}.
+         */
         public Builder removeReplica() {
+            return removeReplica(Predicates.never());
+        }
+
+        /**
+         * Removes one replica of every shard: an unassigned one first, then an initializing one, then one on a leaving node or
+         * moving to one, then any. Replicas that cannot be promoted to primary go before the others.
+         *
+         * @param leaving whether a node is leaving the cluster
+         */
+        public Builder removeReplica(Predicate<String> leaving) {
             assert shards != null;
+            final Predicate<ShardRouting> onLeavingNode = shardRouting -> (shardRouting.assignedToNode()
+                && leaving.test(shardRouting.currentNodeId()))
+                || (shardRouting.relocating() && leaving.test(shardRouting.relocatingNodeId()));
+            final List<Predicate<ShardRouting>> removeClauses = Stream.<Predicate<ShardRouting>>of(
+                shardRouting -> shardRouting.isPromotableToPrimary() == false,
+                Predicates.always()
+            )
+                .flatMap(
+                    p1 -> Stream.<Predicate<ShardRouting>>of(
+                        ShardRouting::unassigned,
+                        ShardRouting::initializing,
+                        onLeavingNode,
+                        Predicates.always()
+                    ).map(p1::and)
+                )
+                .toList();
             for (int shardId = 0; shardId < shards.length; shardId++) {
                 IndexShardRoutingTable.Builder found = shards[shardId];
                 assert found != null;
@@ -638,7 +727,7 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                     builder.addShard(shardRouting);
                 }
 
-                findAndRemove: for (Predicate<ShardRouting> removeClause : PRIORITY_REMOVE_CLAUSES) {
+                findAndRemove: for (Predicate<ShardRouting> removeClause : removeClauses) {
                     for (int copy = 0; copy < indexShard.size(); copy++) {
                         ShardRouting shardRouting = indexShard.shard(copy);
                         if (shardRouting.primary() == false && removeClause.test(shardRouting)) {

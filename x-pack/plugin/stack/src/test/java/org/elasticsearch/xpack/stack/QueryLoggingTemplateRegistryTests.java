@@ -11,6 +11,7 @@ import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
@@ -51,7 +52,8 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             clusterService,
             threadPool,
             new NoOpClient(threadPool),
-            NamedXContentRegistry.EMPTY
+            NamedXContentRegistry.EMPTY,
+            new FeatureService(List.of())
         );
         assertThat(registry.getComposableTemplateConfigs(), anEmptyMap());
         assertThat(registry.getComponentTemplateConfigs(), anEmptyMap());
@@ -65,7 +67,8 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             clusterService,
             threadPool,
             new NoOpClient(threadPool),
-            NamedXContentRegistry.EMPTY
+            NamedXContentRegistry.EMPTY,
+            new FeatureService(List.of())
         );
         assertThat(registry.getComposableTemplateConfigs(), not(anEmptyMap()));
         assertThat(registry.getComponentTemplateConfigs(), not(anEmptyMap()));
@@ -79,7 +82,8 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             clusterService,
             threadPool,
             new NoOpClient(threadPool),
-            NamedXContentRegistry.EMPTY
+            NamedXContentRegistry.EMPTY,
+            new FeatureService(List.of())
         );
         ComponentTemplate mappingsTemplate = registry.getComponentTemplateConfigs()
             .get(QueryLoggingTemplateRegistry.QUERY_LOGGING_MAPPINGS_NAME);
@@ -130,5 +134,56 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testEcsKeywordFieldsAreMappedWithoutTextSubfield() throws IOException {
+        Object properties = loadMappings().get("properties");
+        assertNotNull("mappings are missing properties", properties);
+        assertKeywordWithoutTextSubfield(castMap(properties), "log", "file", "path");
+        assertKeywordWithoutTextSubfield(castMap(properties), "process", "thread", "name");
+        assertKeywordWithoutTextSubfield(castMap(properties), "service", "name");
+    }
+
+    private Map<String, Object> loadMappings() throws IOException {
+        threadPool = new TestThreadPool(getClass().getName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        QueryLoggingTemplateRegistry registry = new QueryLoggingTemplateRegistry(
+            Settings.EMPTY,
+            clusterService,
+            threadPool,
+            new NoOpClient(threadPool),
+            NamedXContentRegistry.EMPTY,
+            new FeatureService(List.of())
+        );
+        ComponentTemplate mappingsTemplate = registry.getComponentTemplateConfigs()
+            .get(QueryLoggingTemplateRegistry.QUERY_LOGGING_MAPPINGS_NAME);
+        assertNotNull(mappingsTemplate);
+        CompressedXContent mappings = mappingsTemplate.template().mappings();
+        assertNotNull(mappings);
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(XContentParserConfiguration.EMPTY, mappings.string())) {
+            return parser.map();
+        }
+    }
+
+    private void assertKeywordWithoutTextSubfield(Map<String, Object> properties, String... path) {
+        Map<String, Object> current = properties;
+        for (int i = 0; i < path.length - 1; i++) {
+            Object node = current.get(path[i]);
+            assertNotNull("missing object [" + path[i] + "]", node);
+            Object childProperties = castMap(node).get("properties");
+            assertNotNull("missing properties under [" + path[i] + "]", childProperties);
+            current = castMap(childProperties);
+        }
+        Object field = current.get(path[path.length - 1]);
+        assertNotNull("missing field [" + String.join(".", path) + "]", field);
+        Map<String, Object> fieldMapping = castMap(field);
+        assertEquals("keyword", fieldMapping.get("type"));
+        assertNull("field [" + String.join(".", path) + "] must not set ignore_above", fieldMapping.get("ignore_above"));
+        assertNull("field [" + String.join(".", path) + "] must not define sub-fields", fieldMapping.get("fields"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> castMap(Object value) {
+        return (Map<String, Object>) value;
     }
 }

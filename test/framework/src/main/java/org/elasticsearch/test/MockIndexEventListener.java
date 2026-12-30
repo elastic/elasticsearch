@@ -69,10 +69,10 @@ public final class MockIndexEventListener {
     }
 
     public static class TestEventListener implements IndexEventListener {
-        private volatile IndexEventListener delegate = new IndexEventListener() {};
+        private volatile IndexEventListener delegate = NOOP;
 
         public void setNewDelegate(IndexEventListener listener) {
-            delegate = listener == null ? new IndexEventListener() {} : listener;
+            delegate = listener == null ? NOOP : listener;
         }
 
         @Override
@@ -173,6 +173,11 @@ public final class MockIndexEventListener {
         @Override
         public void afterIndexShardRecovery(IndexShard indexShard, ActionListener<Void> listener) {
             delegate.afterIndexShardRecovery(indexShard, listener);
+        }
+
+        @Override
+        public void onRecoveryCancellationRequested(IndexShard indexShard) {
+            delegate.onRecoveryCancellationRequested(indexShard);
         }
 
         @Override

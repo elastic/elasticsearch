@@ -9,21 +9,19 @@
 
 package org.elasticsearch.cluster;
 
-import com.carrotsearch.hppc.ObjectDoubleHashMap;
-
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.routing.ExpectedShardSizeEstimator;
-import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
-import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -37,10 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.DoubleSupplier;
 
-import static org.elasticsearch.cluster.routing.ShardRouting.newUnassigned;
-import static org.elasticsearch.cluster.routing.UnassignedInfo.Reason.REINITIALIZED;
 import static org.elasticsearch.common.xcontent.ChunkedToXContentHelper.chunk;
 import static org.elasticsearch.common.xcontent.ChunkedToXContentHelper.endArray;
 import static org.elasticsearch.common.xcontent.ChunkedToXContentHelper.startObject;
@@ -71,6 +66,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         "default_shard_heap_usage_when_missing_in_cluster_info"
     );
     static final TransportVersion CACHE_METADATA_IN_CLUSTER_INFO = TransportVersion.fromName("cache_metadata_in_cluster_info");
+    static final TransportVersion PARTITION_SIZES_IN_CLUSTER_INFO = TransportVersion.fromName("partition_sizes_in_cluster_info");
+    static final TransportVersion SEARCH_LANE_REQUIREMENTS_IN_CLUSTER_INFO = TransportVersion.fromName(
+        "search_lane_requirements_in_cluster_info"
+    );
+    static final TransportVersion SHARD_SEARCH_LOAD_IN_CLUSTER_INFO = TransportVersion.fromName("shard_search_load_in_cluster_info");
+    static final TransportVersion SEARCH_LOAD_METRICS_IN_CLUSTER_INFO = TransportVersion.fromName("search_load_metrics_in_cluster_info");
+    static final TransportVersion PER_SHARD_DEMANDS_IN_CLUSTER_INFO = TransportVersion.fromName("per_shard_demands_in_cluster_info");
+    static final TransportVersion COORDINATOR_DEMANDS_IN_CLUSTER_INFO = TransportVersion.fromName("search_coordinator_load");
 
     private final Map<String, DiskUsage> leastAvailableSpaceUsage;
     private final Map<String, DiskUsage> mostAvailableSpaceUsage;
@@ -78,24 +81,28 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     final Map<ShardId, Long> shardDataSetSizes;
     private final Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements;
     private final Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments;
+    private final Map<String, Long> hostedShardsPartitionSizeByNodeId;
     final Map<NodeAndShard, String> dataPath;
     final Map<NodeAndPath, ReservedSpace> reservedSpace;
     final Map<String, NodeHeapMetrics> nodeHeapMetrics;
     final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
+    private final IndexHeapUsages estimatedIndexHeapUsages;
     final Map<String, NodeUsageStatsForThreadPools> nodeUsageStatsForThreadPools;
     final Map<ShardId, Double> shardWriteLoads;
+    // per-shard search-lane requirement in vCPU, populated by a SearchLaneRequirementsCollector and read by an allocation decider.
+    final Map<ShardId, Double> shardSearchLaneRequirements;
+    final Map<ShardId, Double> shardSearchLoads;
+    // the search demand for an individual shard on a node
+    final Map<NodeAndShard, SearchCopyDemand> searchCopyDemands;
+    // the search capacity of each node
+    final Map<String, NodeSearchCapacity> nodeSearchCapacities;
+    // the total search demand for a shard
+    final Map<ShardId, SearchCopyDemand> perShardDemands;
+    final Map<Index, SearchCopyDemand> coordinatorDemands;
     // max heap size per node ID
     final Map<String, ByteSizeValue> maxHeapSizePerNode;
     final Set<String> nodeIdsWriteLoadHotspotting;
-    /**
-     * Cache the write load of the largest shard, per node, as a proportion of the sum of all the
-     * shard write loads on that node. Computed as an online cache.
-     * This is not serialized or compared within ClusterInfo, as its values are computed
-     * from {@link #shardWriteLoads} by an AllocationDecider.
-
-     */
-    final ObjectDoubleHashMap<String> nodeMaxShardWriteLoadProportion;
     private final Map<ShardId, Set<String>> shardToNodeIds;
 
     protected ClusterInfo() {
@@ -113,6 +120,12 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             Map.of(),
             Map.of(),
             Set.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
             Map.of(),
             Map.of()
         );
@@ -136,6 +149,12 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
      * @param nodeIdsWriteLoadHotspotting set of node ids that are hotspotting
      * @param nodeCacheSizeAndCommitments cache size and cache commitment stats per node
      * @param shardCacheRequirements boosted and unboosted cache requirements per shard
+     * @param hostedShardsPartitionSizeByNodeId hosted-shards partition size in bytes per node ID
+     * @param shardSearchLaneRequirements per-shard search-lane requirement in vCPU, for an allocation decider
+     * @param shardSearchLoads the search load per shard, for an allocation decider
+     * @param searchCopyDemands the search demand of a specific search copy, keyed by node and shard
+     * @param nodeSearchCapacities the search capacity of each node, keyed by node id
+     * @param perShardDemands the sum of the search load of all search copies of the shard, keyed by shard id
      */
     public ClusterInfo(
         Map<String, DiskUsage> leastAvailableSpaceUsage,
@@ -152,7 +171,66 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<String, ByteSizeValue> maxHeapSizePerNode,
         Set<String> nodeIdsWriteLoadHotspotting,
         Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments,
-        Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements
+        Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements,
+        Map<String, Long> hostedShardsPartitionSizeByNodeId,
+        Map<ShardId, Double> shardSearchLaneRequirements,
+        Map<ShardId, Double> shardSearchLoads,
+        Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        Map<ShardId, SearchCopyDemand> perShardDemands
+    ) {
+        this(
+            leastAvailableSpaceUsage,
+            mostAvailableSpaceUsage,
+            shardSizes,
+            shardDataSetSizes,
+            dataPath,
+            reservedSpace,
+            nodeHeapMetrics,
+            estimatedShardHeapUsages,
+            defaultShardHeapUsageForShardsWithoutMetrics,
+            nodeUsageStatsForThreadPools,
+            shardWriteLoads,
+            maxHeapSizePerNode,
+            nodeIdsWriteLoadHotspotting,
+            nodeCacheSizeAndCommitments,
+            shardCacheRequirements,
+            hostedShardsPartitionSizeByNodeId,
+            shardSearchLaneRequirements,
+            shardSearchLoads,
+            searchCopyDemands,
+            nodeSearchCapacities,
+            perShardDemands,
+            Map.of()
+        );
+    }
+
+    /**
+     * As above, with {@code coordinatorDemands}, see {@link #getCoordinatorDemands()}.
+     */
+    public ClusterInfo(
+        Map<String, DiskUsage> leastAvailableSpaceUsage,
+        Map<String, DiskUsage> mostAvailableSpaceUsage,
+        Map<String, Long> shardSizes,
+        Map<ShardId, Long> shardDataSetSizes,
+        Map<NodeAndShard, String> dataPath,
+        Map<NodeAndPath, ReservedSpace> reservedSpace,
+        Map<String, NodeHeapMetrics> nodeHeapMetrics,
+        Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages,
+        ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics,
+        Map<String, NodeUsageStatsForThreadPools> nodeUsageStatsForThreadPools,
+        Map<ShardId, Double> shardWriteLoads,
+        Map<String, ByteSizeValue> maxHeapSizePerNode,
+        Set<String> nodeIdsWriteLoadHotspotting,
+        Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments,
+        Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements,
+        Map<String, Long> hostedShardsPartitionSizeByNodeId,
+        Map<ShardId, Double> shardSearchLaneRequirements,
+        Map<ShardId, Double> shardSearchLoads,
+        Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        Map<ShardId, SearchCopyDemand> perShardDemands,
+        Map<Index, SearchCopyDemand> coordinatorDemands
     ) {
         this(
             leastAvailableSpaceUsage,
@@ -170,7 +248,15 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             nodeIdsWriteLoadHotspotting,
             computeShardToNodeIds(dataPath),
             nodeCacheSizeAndCommitments,
-            shardCacheRequirements
+            shardCacheRequirements,
+            hostedShardsPartitionSizeByNodeId,
+            shardSearchLaneRequirements,
+            shardSearchLoads,
+            searchCopyDemands,
+            nodeSearchCapacities,
+            perShardDemands,
+            coordinatorDemands,
+            IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
         );
     }
 
@@ -190,25 +276,42 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Set<String> nodeIdsWriteLoadHotspotting,
         Map<ShardId, Set<String>> shardToNodeIds,
         Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments,
-        Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements
+        Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements,
+        Map<String, Long> hostedShardsPartitionSizeByNodeId,
+        Map<ShardId, Double> shardSearchLaneRequirements,
+        Map<ShardId, Double> shardSearchLoads,
+        Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        Map<ShardId, SearchCopyDemand> perShardDemands,
+        Map<Index, SearchCopyDemand> coordinatorDemands,
+        IndexHeapUsages estimatedIndexHeapUsages
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
         this.mostAvailableSpaceUsage = Map.copyOf(mostAvailableSpaceUsage);
-        this.shardSizes = Map.copyOf(shardSizes);
+        // We retain the LayeredMap because we know it's immutable and it's cheap to add to
+        // in subsequent iterations. Any other map we must copy to ensure it's immutable.
+        this.shardSizes = shardSizes instanceof LayeredMap ? shardSizes : Map.copyOf(shardSizes);
         this.shardDataSetSizes = Map.copyOf(shardDataSetSizes);
         this.dataPath = Map.copyOf(dataPath);
         this.reservedSpace = Map.copyOf(reservedSpace);
         this.nodeHeapMetrics = Map.copyOf(nodeHeapMetrics);
         this.estimatedShardHeapUsages = Map.copyOf(estimatedShardHeapUsages);
         this.defaultShardHeapUsageForShardsWithoutMetrics = defaultShardHeapUsageForShardsWithoutMetrics;
+        this.estimatedIndexHeapUsages = estimatedIndexHeapUsages;
         this.nodeUsageStatsForThreadPools = Map.copyOf(nodeUsageStatsForThreadPools);
         this.shardWriteLoads = Map.copyOf(shardWriteLoads);
         this.maxHeapSizePerNode = Map.copyOf(maxHeapSizePerNode);
         this.nodeIdsWriteLoadHotspotting = Set.copyOf(nodeIdsWriteLoadHotspotting);
-        this.nodeMaxShardWriteLoadProportion = new ObjectDoubleHashMap<>(nodeIdsWriteLoadHotspotting.size());
         this.shardToNodeIds = shardToNodeIds;
         this.nodeCacheSizeAndCommitments = Map.copyOf(nodeCacheSizeAndCommitments);
         this.shardCacheRequirements = Map.copyOf(shardCacheRequirements);
+        this.hostedShardsPartitionSizeByNodeId = Map.copyOf(hostedShardsPartitionSizeByNodeId);
+        this.shardSearchLaneRequirements = Map.copyOf(shardSearchLaneRequirements);
+        this.shardSearchLoads = Map.copyOf(shardSearchLoads);
+        this.searchCopyDemands = Map.copyOf(searchCopyDemands);
+        this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
+        this.perShardDemands = Map.copyOf(perShardDemands);
+        this.coordinatorDemands = Map.copyOf(coordinatorDemands);
     }
 
     public ClusterInfo(StreamInput in) throws IOException {
@@ -253,7 +356,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         } else {
             this.defaultShardHeapUsageForShardsWithoutMetrics = ShardAndIndexHeapUsage.ZERO;
         }
-        this.nodeMaxShardWriteLoadProportion = new ObjectDoubleHashMap<>(this.nodeIdsWriteLoadHotspotting.size());
+        this.estimatedIndexHeapUsages = IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics);
         this.shardToNodeIds = computeShardToNodeIds(dataPath);
         if (in.getTransportVersion().supports(CACHE_METADATA_IN_CLUSTER_INFO)) {
             this.shardCacheRequirements = in.readImmutableMap(ShardId::new, BoostedAndUnboostedCacheRequirements::new);
@@ -262,38 +365,71 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             this.shardCacheRequirements = Map.of();
             this.nodeCacheSizeAndCommitments = Map.of();
         }
+        if (in.getTransportVersion().supports(PARTITION_SIZES_IN_CLUSTER_INFO)) {
+            this.hostedShardsPartitionSizeByNodeId = in.readImmutableMap(StreamInput::readLong);
+        } else {
+            this.hostedShardsPartitionSizeByNodeId = Map.of();
+        }
+        if (in.getTransportVersion().supports(SEARCH_LANE_REQUIREMENTS_IN_CLUSTER_INFO)) {
+            this.shardSearchLaneRequirements = in.readImmutableMap(ShardId::new, StreamInput::readDouble);
+        } else {
+            this.shardSearchLaneRequirements = Map.of();
+        }
+        if (in.getTransportVersion().supports(SHARD_SEARCH_LOAD_IN_CLUSTER_INFO)) {
+            this.shardSearchLoads = in.readImmutableMap(ShardId::new, StreamInput::readDouble);
+        } else {
+            this.shardSearchLoads = Map.of();
+        }
+        if (in.getTransportVersion().supports(SEARCH_LOAD_METRICS_IN_CLUSTER_INFO)) {
+            this.searchCopyDemands = in.readImmutableMap(NodeAndShard::new, SearchCopyDemand::new);
+            this.nodeSearchCapacities = in.readImmutableMap(StreamInput::readString, NodeSearchCapacity::new);
+        } else {
+            this.searchCopyDemands = Map.of();
+            this.nodeSearchCapacities = Map.of();
+        }
+        if (in.getTransportVersion().supports(PER_SHARD_DEMANDS_IN_CLUSTER_INFO)) {
+            this.perShardDemands = in.readImmutableMap(ShardId::new, SearchCopyDemand::new);
+        } else {
+            this.perShardDemands = Map.of();
+        }
+        if (in.getTransportVersion().supports(COORDINATOR_DEMANDS_IN_CLUSTER_INFO)) {
+            this.coordinatorDemands = in.readImmutableMap(Index::new, SearchCopyDemand::new);
+        } else {
+            this.coordinatorDemands = Map.of();
+        }
     }
 
-    ClusterInfo updateWith(
-        Map<String, DiskUsage> leastAvailableSpaceUsage,
-        Map<String, DiskUsage> mostAvailableSpaceUsage,
-        Map<String, Long> shardSizes,
-        Map<NodeAndPath, ReservedSpace> reservedSpace,
-        Map<String, NodeHeapMetrics> nodeHeapMetrics,
-        Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages,
-        Map<String, NodeUsageStatsForThreadPools> nodeUsageStatsForThreadPools,
-        Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements,
-        Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments
-    ) {
-        return new ClusterInfo(
-            leastAvailableSpaceUsage,
-            mostAvailableSpaceUsage,
-            shardSizes,
-            shardDataSetSizes,
-            dataPath,
-            reservedSpace,
-            nodeHeapMetrics,
-            estimatedShardHeapUsages,
-            this.defaultShardHeapUsageForShardsWithoutMetrics,
-            nodeUsageStatsForThreadPools,
-            shardWriteLoads,
-            maxHeapSizePerNode,
-            // nodes with write load hotspotting remain unchanged during simulation, as they reflect the original state
-            nodeIdsWriteLoadHotspotting,
-            shardToNodeIds,
-            nodeCacheSizeAndCommitments,
-            shardCacheRequirements
-        );
+    /**
+     * A {@link Builder} pre-populated with this instance's data, including the derived {@code shardToNodeIds} and index heap usages,
+     * which are reused by {@link Builder#build} unless the data they are derived from is replaced.
+     */
+    Builder toBuilder() {
+        final var builder = new Builder();
+        builder.leastAvailableSpaceUsage = leastAvailableSpaceUsage;
+        builder.mostAvailableSpaceUsage = mostAvailableSpaceUsage;
+        builder.shardSizes = shardSizes;
+        builder.shardDataSetSizes = shardDataSetSizes;
+        builder.dataPath = dataPath;
+        builder.reservedSpace = reservedSpace;
+        builder.nodeHeapMetrics = nodeHeapMetrics;
+        builder.estimatedShardHeapUsages = estimatedShardHeapUsages;
+        builder.defaultShardHeapUsageForShardsWithoutMetrics = defaultShardHeapUsageForShardsWithoutMetrics;
+        builder.nodeUsageStatsForThreadPools = nodeUsageStatsForThreadPools;
+        builder.shardWriteLoads = shardWriteLoads;
+        builder.maxHeapSizePerNode = maxHeapSizePerNode;
+        builder.nodeIdsWriteLoadHotspotting = nodeIdsWriteLoadHotspotting;
+        builder.nodeCacheSizeAndCommitments = nodeCacheSizeAndCommitments;
+        builder.shardCacheRequirements = shardCacheRequirements;
+        builder.hostedShardsPartitionSizeByNodeId = hostedShardsPartitionSizeByNodeId;
+        builder.shardSearchLaneRequirements = shardSearchLaneRequirements;
+        builder.shardSearchLoads = shardSearchLoads;
+        builder.searchCopyDemands = searchCopyDemands;
+        builder.nodeSearchCapacities = nodeSearchCapacities;
+        builder.shardToNodeIds = shardToNodeIds;
+        builder.perShardDemands = perShardDemands;
+        builder.coordinatorDemands = coordinatorDemands;
+        builder.estimatedIndexHeapUsages = estimatedIndexHeapUsages;
+        return builder;
     }
 
     private static Map<ShardId, Set<String>> computeShardToNodeIds(Map<NodeAndShard, String> dataPath) {
@@ -345,22 +481,25 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             out.writeMap(this.shardCacheRequirements, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
             out.writeMap(this.nodeCacheSizeAndCommitments, StreamOutput::writeString, StreamOutput::writeWriteable);
         }
-    }
-
-    /**
-     * This creates a fake ShardRouting from limited info available in NodeAndShard.
-     * This will not be the same as real shard, however this is fine as ClusterInfo is only written
-     * in TransportClusterAllocationExplainAction when handling an allocation explain request with includeDiskInfo during upgrade
-     * that is later presented to the user and is not used by any code.
-     */
-    private static ShardRouting createFakeShardRoutingFromNodeAndShard(NodeAndShard nodeAndShard) {
-        return newUnassigned(
-            nodeAndShard.shardId,
-            true,
-            RecoverySource.EmptyStoreRecoverySource.INSTANCE,
-            new UnassignedInfo(REINITIALIZED, "fake"),
-            ShardRouting.Role.DEFAULT // ok, this is only used prior to DATA_PATH_NEW_KEY_VERSION which has no other roles
-        ).initialize(nodeAndShard.nodeId, null, 0L).moveToStarted(0L);
+        if (out.getTransportVersion().supports(PARTITION_SIZES_IN_CLUSTER_INFO)) {
+            out.writeMap(this.hostedShardsPartitionSizeByNodeId, StreamOutput::writeLong);
+        }
+        if (out.getTransportVersion().supports(SEARCH_LANE_REQUIREMENTS_IN_CLUSTER_INFO)) {
+            out.writeMap(this.shardSearchLaneRequirements, StreamOutput::writeWriteable, StreamOutput::writeDouble);
+        }
+        if (out.getTransportVersion().supports(SHARD_SEARCH_LOAD_IN_CLUSTER_INFO)) {
+            out.writeMap(this.shardSearchLoads, StreamOutput::writeWriteable, StreamOutput::writeDouble);
+        }
+        if (out.getTransportVersion().supports(SEARCH_LOAD_METRICS_IN_CLUSTER_INFO)) {
+            out.writeMap(this.searchCopyDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
+            out.writeMap(this.nodeSearchCapacities, StreamOutput::writeString, StreamOutput::writeWriteable);
+        }
+        if (out.getTransportVersion().supports(PER_SHARD_DEMANDS_IN_CLUSTER_INFO)) {
+            out.writeMap(this.perShardDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
+        }
+        if (out.getTransportVersion().supports(COORDINATOR_DEMANDS_IN_CLUSTER_INFO)) {
+            out.writeMap(this.coordinatorDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
+        }
     }
 
     @Override
@@ -426,8 +565,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             }),
             endArray() // end "reserved_sizes"
             // NOTE: We don't serialize estimatedHeapUsages/nodeUsageStatsForThreadPools/shardWriteLoads/maxHeapSizePerNode/
-            // nodeIdsWriteLoadHotspotting/estimatedShardHeapUsages/nodeCacheSizeAndCommitments/shardCacheRequirements at this stage, to
-            // avoid committing to API
+            // nodeIdsWriteLoadHotspotting/estimatedShardHeapUsages/nodeCacheSizeAndCommitments/shardCacheRequirements/shardSearchLoads/
+            // searchCopyDemands/nodeSearchCapacities/perShardDemands/coordinatorDemands at
+            // this stage, to avoid committing to API
             // payloads until the features are settled
         );
     }
@@ -452,6 +592,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     }
 
     /**
+     * Returns the hosted-shards partition size in bytes per node ID. Entries are present only for nodes for which
+     * this information has been collected; absence of an entry should be treated as unknown.
+     */
+    public Map<String, Long> getHostedShardsPartitionSizeByNodeId() {
+        return hostedShardsPartitionSizeByNodeId;
+    }
+
+    /**
      * Get the shard heap usage estimate for the specified shard, returning the default if no estimate is
      * present for that shard
      *
@@ -464,6 +612,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
 
     public Map<ShardId, ShardAndIndexHeapUsage> getEstimatedShardHeapUsages() {
         return estimatedShardHeapUsages;
+    }
+
+    /**
+     * Returns the largest index heap estimate reported by any shard of the index, so allocation projections use the same conservative
+     * overhead as {@link NodeHeapUsageCalculator}. Uses the default index overhead when no shard of the index has metrics.
+     */
+    public long getEstimatedIndexHeapUsage(Index index) {
+        return estimatedIndexHeapUsages.get(index);
     }
 
     /**
@@ -507,6 +663,52 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     }
 
     /**
+     * Returns a map of the per-shard search-lane requirement in vCPU, used by an allocation decider. The absence of a shard
+     * from the map should be interpreted as "unknown", so the shard occupies no lane.
+     */
+    public Map<ShardId, Double> getShardSearchLaneRequirements() {
+        return shardSearchLaneRequirements;
+    }
+
+    /**
+     * Returns a map of the per-shard search load, recently consumed by searches on the shard, used by an
+     * allocation decider. The absence of a shard from the map should be interpreted as "unknown", not as zero load.
+     */
+    public Map<ShardId, Double> getShardSearchLoads() {
+        return shardSearchLoads;
+    }
+
+    /**
+     * Returns per-copy search demand keyed by node and shard. The absence of a copy should be interpreted as no measurement.
+     */
+    public Map<NodeAndShard, SearchCopyDemand> getSearchCopyDemands() {
+        return searchCopyDemands;
+    }
+
+    /**
+     * Returns per-node search capacity keyed by node id. The absence of a node should be interpreted as unknown capacity.
+     */
+    public Map<String, NodeSearchCapacity> getNodeSearchCapacities() {
+        return nodeSearchCapacities;
+    }
+
+    /**
+     * Returns per-shard search demand, the shard total supplied by the collector. The absence of a shard means the collector
+     * reported no shard demand.
+     */
+    public Map<ShardId, SearchCopyDemand> getPerShardDemands() {
+        return perShardDemands;
+    }
+
+    /**
+     * Returns the demand of the coordination work of the queries of each index, as reported with the search load metrics. An index
+     * that is absent has no coordination demand reported.
+     */
+    public Map<Index, SearchCopyDemand> getCoordinatorDemands() {
+        return coordinatorDemands;
+    }
+
+    /**
      * Returns the shard size for the given shardId or <code>null</code> if that metric is not available.
      */
     @Override
@@ -543,34 +745,6 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
 
     public boolean nodeIsWriteLoadHotspotting(String nodeId) {
         return nodeIdsWriteLoadHotspotting.contains(nodeId);
-    }
-
-    public double nodeMaxShardWriteLoadProportion(String nodeId, DoubleSupplier computeIfMissing) {
-        if (nodeMaxShardWriteLoadProportion.containsKey(nodeId)) {
-            assert cachedValueIsConsistent(nodeId, computeIfMissing);
-            return nodeMaxShardWriteLoadProportion.get(nodeId);
-        } else {
-            double shardWriteLoadProportion = computeIfMissing.getAsDouble();
-            nodeMaxShardWriteLoadProportion.put(nodeId, shardWriteLoadProportion);
-            return shardWriteLoadProportion;
-        }
-    }
-
-    private boolean cachedValueIsConsistent(String nodeId, DoubleSupplier computeIfMissing) {
-        final double computed = computeIfMissing.getAsDouble();
-        final double cached = nodeMaxShardWriteLoadProportion.get(nodeId);
-        assert Math.abs(cached - computed) < 1e-9
-            : "We cached a different value than we calculated for "
-                + nodeId
-                + ", this shouldn't happen. cached != computed: "
-                + cached
-                + " != "
-                + computed;
-        return true;
-    }
-
-    public void invalidateNodeMaxShardWriteLoadProportion(String nodeId) {
-        nodeMaxShardWriteLoadProportion.remove(nodeId);
     }
 
     /**
@@ -614,7 +788,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             && maxHeapSizePerNode.equals(that.maxHeapSizePerNode)
             && nodeIdsWriteLoadHotspotting.equals(that.nodeIdsWriteLoadHotspotting)
             && nodeCacheSizeAndCommitments.equals(that.nodeCacheSizeAndCommitments)
-            && shardCacheRequirements.equals(that.shardCacheRequirements);
+            && shardCacheRequirements.equals(that.shardCacheRequirements)
+            && hostedShardsPartitionSizeByNodeId.equals(that.hostedShardsPartitionSizeByNodeId)
+            && shardSearchLaneRequirements.equals(that.shardSearchLaneRequirements)
+            && shardSearchLoads.equals(that.shardSearchLoads)
+            && searchCopyDemands.equals(that.searchCopyDemands)
+            && nodeSearchCapacities.equals(that.nodeSearchCapacities)
+            && perShardDemands.equals(that.perShardDemands)
+            && coordinatorDemands.equals(that.coordinatorDemands);
     }
 
     @Override
@@ -634,7 +815,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             maxHeapSizePerNode,
             nodeIdsWriteLoadHotspotting,
             nodeCacheSizeAndCommitments,
-            shardCacheRequirements
+            shardCacheRequirements,
+            hostedShardsPartitionSizeByNodeId,
+            shardSearchLaneRequirements,
+            shardSearchLoads,
+            searchCopyDemands,
+            nodeSearchCapacities,
+            perShardDemands,
+            coordinatorDemands
         );
     }
 
@@ -764,6 +952,17 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         private Set<String> nodeIdsWriteLoadHotspotting = Set.of();
         private Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments = Map.of();
         private Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements = Map.of();
+        private Map<String, Long> hostedShardsPartitionSizeByNodeId = Map.of();
+        private Map<ShardId, Double> shardSearchLaneRequirements = Map.of();
+        private Map<ShardId, Double> shardSearchLoads = Map.of();
+        private Map<NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of();
+        private Map<String, NodeSearchCapacity> nodeSearchCapacities = Map.of();
+        private Map<ShardId, SearchCopyDemand> perShardDemands = Map.of();
+        private Map<Index, SearchCopyDemand> coordinatorDemands = Map.of();
+        // Derived from dataPath, carried over by toBuilder(); null means compute at build time
+        private Map<ShardId, Set<String>> shardToNodeIds;
+        // Derived from the shard heap estimates, carried over by toBuilder(); null means compute at build time
+        private IndexHeapUsages estimatedIndexHeapUsages;
 
         public ClusterInfo build() {
             return new ClusterInfo(
@@ -780,12 +979,26 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
                 shardWriteLoads,
                 maxHeapSizePerNode,
                 nodeIdsWriteLoadHotspotting,
+                shardToNodeIds != null ? shardToNodeIds : computeShardToNodeIds(dataPath),
                 nodeCacheSizeAndCommitments,
-                shardCacheRequirements
+                shardCacheRequirements,
+                hostedShardsPartitionSizeByNodeId,
+                shardSearchLaneRequirements,
+                shardSearchLoads,
+                searchCopyDemands,
+                nodeSearchCapacities,
+                perShardDemands,
+                coordinatorDemands,
+                estimatedIndexHeapUsages != null
+                    ? estimatedIndexHeapUsages
+                    : IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
             );
         }
 
         public Builder defaultShardHeapUsageForShardsWithoutMetrics(ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics) {
+            if (defaultShardHeapUsageForShardsWithoutMetrics != this.defaultShardHeapUsageForShardsWithoutMetrics) {
+                this.estimatedIndexHeapUsages = null;
+            }
             this.defaultShardHeapUsageForShardsWithoutMetrics = defaultShardHeapUsageForShardsWithoutMetrics;
             return this;
         }
@@ -811,6 +1024,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         }
 
         public Builder dataPath(Map<NodeAndShard, String> dataPath) {
+            if (dataPath != this.dataPath) {
+                this.shardToNodeIds = null;
+            }
             this.dataPath = dataPath;
             return this;
         }
@@ -826,6 +1042,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         }
 
         public Builder estimatedShardHeapUsages(Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages) {
+            if (estimatedShardHeapUsages != this.estimatedShardHeapUsages) {
+                this.estimatedIndexHeapUsages = null;
+            }
             this.estimatedShardHeapUsages = estimatedShardHeapUsages;
             return this;
         }
@@ -857,6 +1076,41 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
 
         public Builder nodeCacheSizeAndCommitments(Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments) {
             this.nodeCacheSizeAndCommitments = nodeCacheSizeAndCommitments;
+            return this;
+        }
+
+        public Builder hostedShardsPartitionSizeByNodeId(Map<String, Long> hostedShardsPartitionSizeByNodeId) {
+            this.hostedShardsPartitionSizeByNodeId = hostedShardsPartitionSizeByNodeId;
+            return this;
+        }
+
+        public Builder shardSearchLaneRequirements(Map<ShardId, Double> shardSearchLaneRequirements) {
+            this.shardSearchLaneRequirements = shardSearchLaneRequirements;
+            return this;
+        }
+
+        public Builder shardSearchLoads(Map<ShardId, Double> shardSearchLoads) {
+            this.shardSearchLoads = shardSearchLoads;
+            return this;
+        }
+
+        public Builder searchCopyDemands(Map<NodeAndShard, SearchCopyDemand> searchCopyDemands) {
+            this.searchCopyDemands = searchCopyDemands;
+            return this;
+        }
+
+        public Builder nodeSearchCapacities(Map<String, NodeSearchCapacity> nodeSearchCapacities) {
+            this.nodeSearchCapacities = nodeSearchCapacities;
+            return this;
+        }
+
+        public Builder perShardDemands(Map<ShardId, SearchCopyDemand> perShardDemands) {
+            this.perShardDemands = perShardDemands;
+            return this;
+        }
+
+        public Builder coordinatorDemands(Map<Index, SearchCopyDemand> coordinatorDemands) {
+            this.coordinatorDemands = coordinatorDemands;
             return this;
         }
     }

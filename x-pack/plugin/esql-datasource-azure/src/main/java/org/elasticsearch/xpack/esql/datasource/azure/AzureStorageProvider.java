@@ -11,6 +11,8 @@ import reactor.netty.resources.ConnectionProvider;
 
 import com.azure.core.credential.TokenCredential;
 import com.azure.core.http.netty.NettyAsyncHttpClientBuilder;
+import com.azure.core.http.rest.PagedIterable;
+import com.azure.core.http.rest.PagedResponse;
 import com.azure.identity.ClientAssertionCredentialBuilder;
 import com.azure.identity.ManagedIdentityCredentialBuilder;
 import com.azure.identity.WorkloadIdentityCredentialBuilder;
@@ -20,6 +22,7 @@ import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceAsyncClient;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
+import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobItem;
 import com.azure.storage.blob.models.BlobRange;
 import com.azure.storage.blob.models.BlobStorageException;
@@ -31,12 +34,17 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
@@ -46,6 +54,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -128,6 +137,7 @@ public final class AzureStorageProvider implements StorageProvider {
      */
     private volatile ConnectionProvider connectionProvider;
     private final AzureConfiguration config;
+    private final StorageIdentity storageIdentity;
     private final Environment environment;
 
     /**
@@ -157,13 +167,27 @@ public final class AzureStorageProvider implements StorageProvider {
      */
     public AzureStorageProvider(AzureConfiguration config, Environment environment, ExecutorService executor, int maxConnections) {
         this.config = config;
+        this.storageIdentity = config == null ? StorageIdentity.unique() : AzureCredentialIdentity.of(config);
         this.environment = environment;
         this.executor = executor;
         this.maxConnections = maxConnections;
-        // Build the client eagerly so misconfigurations are caught early — except auth=managed_identity, whose
-        // endpoint can be derived from the per-query wasbs://<account>... path (unavailable at construction), so it
-        // is deferred to first use like on the pre-refactor path. With no configuration (config is null), also defer.
-        if (config != null && config.resolveAuthMode() != FileDataSourceConfiguration.AuthMode.MANAGED_IDENTITY) {
+        // Build the client eagerly so misconfigurations are caught early — with three exceptions that defer
+        // to first use via clients(accountFromPath):
+        //
+        // auth=managed_identity and auth=federated_identity: the account endpoint is derived from the
+        // per-query wasbs://<account>... path (unavailable at construction), so the client cannot be built
+        // without it when neither account nor endpoint appears in the settings.
+        //
+        // auth=anonymous: the account endpoint is similarly path-derived. Additionally, anonymous is always
+        // a no-op for testConnection() (it short-circuits before calling clients()),
+        // so eager construction would throw ISE needlessly. Prior to this deferral, anonymous datasources
+        // with no endpoint/account in settings threw at construction, breaking all queries through them.
+        //
+        // null config: defer so the plugin can load even without a configuration present.
+        if (config != null
+            && config.resolveAuthMode() != FileDataSourceConfiguration.AuthMode.MANAGED_IDENTITY
+            && config.resolveAuthMode() != FileDataSourceConfiguration.AuthMode.FEDERATED_IDENTITY
+            && config.resolveAuthMode() != FileDataSourceConfiguration.AuthMode.ANONYMOUS) {
             BlobServiceClientBuilder builder = configureBlobServiceClientBuilder(config, null);
             this.clients = new Clients(builder.buildClient(), builder.buildAsyncClient());
         }
@@ -174,6 +198,7 @@ public final class AzureStorageProvider implements StorageProvider {
      */
     public AzureStorageProvider(BlobServiceClient blobServiceClient) {
         this.config = null;
+        this.storageIdentity = StorageIdentity.unique();
         this.environment = null;
         this.executor = null;
         this.maxConnections = ExternalSourceSettings.blobStoreConcurrency(Settings.EMPTY);
@@ -192,6 +217,61 @@ public final class AzureStorageProvider implements StorageProvider {
             }
         }
         return clients;
+    }
+
+    /**
+     * Tests connectivity by fetching account information from the configured account.
+     * Uses {@code Get Account Information} ({@code ?restype=account&comp=properties}), a data-plane
+     * operation that succeeds with any data-plane credential (account key, SAS token, or
+     * {@code Storage Blob Data Reader} RBAC at the account scope). Unlike {@code getProperties()}
+     * (which is a management-plane call requiring {@code Storage Account Contributor}), this probe
+     * works with account-scoped read permissions. No container name is required.
+     * Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
+     *
+     * <p>Configurations with nothing to verify return normally: anonymous access, and
+     * {@code auth=managed_identity} / {@code auth=federated_identity} without an account or endpoint in the data source
+     * settings (the account is only resolvable from the per-query {@code wasbs://account…} URI). A 403 from
+     * {@code Get Account Information} with the {@code AuthorizationPermissionMismatch} error code also returns normally:
+     * the principal may have {@code Storage Blob Data Reader} at the container scope, which is valid for reading blobs
+     * but insufficient for this account-level probe.
+     * Any other failure (e.g. incomplete static credentials, workload identity disabled on the node, an authentication
+     * failure, a 403 without an Azure error code such as one from an egress proxy) propagates, and its message is shown
+     * to the caller.
+     */
+    public void testConnection() {
+        if (config != null && config.isAnonymous()) {
+            return;
+        }
+        if (config != null) {
+            FileDataSourceConfiguration.AuthMode mode = config.resolveAuthMode();
+            if ((mode == FileDataSourceConfiguration.AuthMode.MANAGED_IDENTITY
+                || mode == FileDataSourceConfiguration.AuthMode.FEDERATED_IDENTITY)
+                && Strings.hasText(config.account()) == false
+                && Strings.hasText(config.endpoint()) == false) {
+                return;
+            }
+        }
+        try {
+            clients(null).sync().getAccountInfo();
+        } catch (BlobStorageException e) {
+            if (e.getStatusCode() == 403 && isContainerScoped403(e)) {
+                return;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Returns {@code true} when a 403 from Get Account Information indicates container-scoped credentials
+     * (which are valid for the actual container but lack the account-wide listing privilege), and {@code false}
+     * when the credentials are definitively wrong (e.g. {@link BlobErrorCode#AUTHENTICATION_FAILED}).
+     * <p>
+     * A 403 without an error code is not container-scoped: it may come from a proxy that never reached Azure, so
+     * it is reported as a failure.
+     */
+    static boolean isContainerScoped403(BlobStorageException e) {
+        BlobErrorCode errorCode = e.getErrorCode();
+        return errorCode == BlobErrorCode.AUTHORIZATION_PERMISSION_MISMATCH;
     }
 
     /**
@@ -271,8 +351,8 @@ public final class AzureStorageProvider implements StorageProvider {
 
     private BlobServiceClientBuilder configureBlobServiceClientBuilder(AzureConfiguration config, String accountFromPath) {
         if (config == null) {
-            // The datasource layer always builds a provider from a validated configuration.
-            throw new IllegalArgumentException("Azure data source requires a configuration");
+            // No settings: default provider, or a data source stored empty.
+            throw new IllegalArgumentException(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE);
         }
         BlobServiceClientBuilder builder = new BlobServiceClientBuilder().httpClient(buildSizedHttpClient());
 
@@ -413,7 +493,9 @@ public final class AzureStorageProvider implements StorageProvider {
     static TokenCredential buildClientAssertionCredential(AzureConfiguration config, ExecutorService executor) {
         WorkloadIdentityIssuerClient issuerClient = WorkloadIdentityRegistry.getSharedIssuerClient();
         if (issuerClient.isEnabled() == false) {
-            throw new IllegalStateException(
+            // Operator misconfiguration, not a broken invariant: the data source asked for federated
+            // identity on a node where the feature is off.
+            throw new IllegalArgumentException(
                 "Azure federated authentication requires the workload-identity feature to be enabled on this node"
             );
         }
@@ -452,7 +534,7 @@ public final class AzureStorageProvider implements StorageProvider {
         Clients c = clients(account);
         BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
         BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
-        return new AzureStorageObject(blobClient, blobAsyncClient, parsed.container, parsed.blobName, path);
+        return new AzureStorageObject(storageIdentity, blobClient, blobAsyncClient, parsed.container, parsed.blobName, path);
     }
 
     @Override
@@ -463,7 +545,29 @@ public final class AzureStorageProvider implements StorageProvider {
         Clients c = clients(account);
         BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
         BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
-        return new AzureStorageObject(blobClient, blobAsyncClient, parsed.container, parsed.blobName, path, length);
+        return new AzureStorageObject(storageIdentity, blobClient, blobAsyncClient, parsed.container, parsed.blobName, path, length);
+    }
+
+    @Override
+    public StorageObject newObject(StoragePath path, long length, Instant lastModified, String version) {
+        validateAzureScheme(path);
+        ParsedPath parsed = parsePath(path);
+        String account = extractAccountFromHost(parsed.host);
+        Clients c = clients(account);
+        BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
+        BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
+        AzureStorageObject object = new AzureStorageObject(
+            storageIdentity,
+            blobClient,
+            blobAsyncClient,
+            parsed.container,
+            parsed.blobName,
+            path,
+            length,
+            lastModified
+        );
+        object.seedVersion(version);
+        return object;
     }
 
     @Override
@@ -474,7 +578,16 @@ public final class AzureStorageProvider implements StorageProvider {
         Clients c = clients(account);
         BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
         BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
-        return new AzureStorageObject(blobClient, blobAsyncClient, parsed.container, parsed.blobName, path, length, lastModified);
+        return new AzureStorageObject(
+            storageIdentity,
+            blobClient,
+            blobAsyncClient,
+            parsed.container,
+            parsed.blobName,
+            path,
+            length,
+            lastModified
+        );
     }
 
     private static BlobAsyncClient resolveAsyncClient(Clients c, ParsedPath parsed) {
@@ -499,6 +612,119 @@ public final class AzureStorageProvider implements StorageProvider {
     }
 
     @Override
+    public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
+        validateAzureScheme(prefix);
+        ParsedPath parsed = parsePathForListing(prefix);
+        String account = extractAccountFromHost(parsed.host);
+        BlobContainerClient containerClient = clients(account).sync().getBlobContainerClient(parsed.container);
+        ListBlobsOptions options = new ListBlobsOptions().setPrefix(parsed.blobName);
+
+        try {
+            return collectChildren(
+                containerClient.listBlobsByHierarchy("/", options, null),
+                blobPathPrefix(prefix, parsed.container),
+                limit
+            );
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Failed to list children in the configured path" + credentialHint(), e);
+        }
+    }
+
+    /**
+     * Splits one hierarchy-listing level into files and subdirectories ({@code isPrefix} items), or {@code null}
+     * past {@code limit}. Package-private so tests can drive it from a synthetic {@code Iterable<BlobItem>}, like
+     * {@link AzureStorageIterator}.
+     */
+    static StorageChildren collectChildren(Iterable<BlobItem> items, String pathPrefix, int limit) {
+        List<StorageEntry> files = new ArrayList<>();
+        List<StoragePath> directories = new ArrayList<>();
+        if (items instanceof PagedIterable<BlobItem> paged) {
+            Iterator<PagedResponse<BlobItem>> pages = paged.iterableByPage().iterator();
+            while (true) {
+                PagedResponse<BlobItem> page;
+                try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                    if (pages.hasNext() == false) {
+                        break;
+                    }
+                    ExternalPlanningIo.addMetadataGet(0);
+                    page = pages.next();
+                }
+                for (BlobItem item : page.getElements()) {
+                    if (appendChild(item, pathPrefix, limit, files, directories) == false) {
+                        return null;
+                    }
+                }
+                String token = page.getContinuationToken();
+                if (token == null || token.isEmpty()) {
+                    break;
+                }
+            }
+            return new StorageChildren(files, directories);
+        }
+        ExternalPlanningIo.addMetadataGet(0);
+        for (BlobItem item : items) {
+            if (appendChild(item, pathPrefix, limit, files, directories) == false) {
+                return null; // too wide to buffer; the caller falls back to listObjects, which pages lazily
+            }
+        }
+        return new StorageChildren(files, directories);
+    }
+
+    private static boolean appendChild(
+        BlobItem item,
+        String pathPrefix,
+        int limit,
+        List<StorageEntry> files,
+        List<StoragePath> directories
+    ) {
+        if (files.size() + directories.size() >= limit) {
+            return false; // too wide to buffer; the caller falls back to listObjects, which pages lazily
+        }
+        String name = item.getName();
+        if (name == null) {
+            return true;
+        }
+        if (Boolean.TRUE.equals(item.isPrefix())) {
+            String dirName = name.endsWith(StoragePath.PATH_SEPARATOR) ? name.substring(0, name.length() - 1) : name;
+            directories.add(StoragePath.of(pathPrefix + dirName));
+        } else if (name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+            files.add(toStorageEntry(item, pathPrefix));
+        }
+        return true;
+    }
+
+    /**
+     * The prefix full blob paths are built from, preserving the input URI form: Hadoop form (container@host) emits
+     * {@code scheme://container@host/blob}; path-style emits {@code scheme://host/container/blob}. Shared with
+     * {@link AzureStorageIterator} so both listing shapes name a blob identically.
+     */
+    static String blobPathPrefix(StoragePath basePath, String container) {
+        StringBuilder base = new StringBuilder().append(basePath.scheme()).append(StoragePath.SCHEME_SEPARATOR);
+        if (basePath.userInfo() != null) {
+            base.append(basePath.userInfo()).append('@').append(basePath.host()).append(StoragePath.PATH_SEPARATOR);
+        } else {
+            base.append(basePath.host()).append(StoragePath.PATH_SEPARATOR).append(container).append(StoragePath.PATH_SEPARATOR);
+        }
+        return base.toString();
+    }
+
+    /** One conversion from an SDK blob item to a {@link StorageEntry}, shared by both listing shapes. */
+    static StorageEntry toStorageEntry(BlobItem item, String pathPrefix) {
+        var props = item.getProperties();
+        Instant lastModified = props != null && props.getLastModified() != null ? props.getLastModified().toInstant() : null;
+        long size = props != null && props.getContentLength() != null ? props.getContentLength() : 0L;
+        String etag = AzureStorageObject.quotedEtag(props != null ? props.getETag() : null);
+        return new StorageEntry(StoragePath.of(pathPrefix + item.getName()), size, lastModified, etag);
+    }
+
+    @Override
+    public boolean listsInKeyOrder() {
+        return true;
+    }
+
+    @Override
     public boolean exists(StoragePath path) throws IOException {
         validateAzureScheme(path);
         ParsedPath parsed = parsePath(path);
@@ -510,7 +736,7 @@ public final class AzureStorageProvider implements StorageProvider {
             if (e instanceof BlobStorageException bse && bse.getStatusCode() == 403) {
                 return existsViaRangeGet(blobClient, path);
             }
-            throw new IOException("Failed to check existence of " + path + credentialHint(), e);
+            throw new IOException("Failed to check existence of external object" + credentialHint(), e);
         }
     }
 
@@ -522,7 +748,7 @@ public final class AzureStorageProvider implements StorageProvider {
                 return false;
             }
             throw new IOException(
-                "Failed to check existence of " + path + " (properties denied, range GET also failed)" + credentialHint(),
+                "Failed to check existence of external object (properties denied, range GET also failed)" + credentialHint(),
                 e
             );
         }
@@ -639,7 +865,7 @@ public final class AzureStorageProvider implements StorageProvider {
             return new ParsedPath(host, userInfo, pathStr);
         }
         if (pathStr.isEmpty()) {
-            throw new IllegalArgumentException("Invalid Azure path: container and blob name required: " + path);
+            throw new IllegalArgumentException("Invalid Azure path: container and blob name required");
         }
         int firstSlash = pathStr.indexOf(StoragePath.PATH_SEPARATOR);
         String container;
@@ -652,7 +878,7 @@ public final class AzureStorageProvider implements StorageProvider {
             blobName = pathStr.substring(firstSlash + 1);
         }
         if (container.isEmpty()) {
-            throw new IllegalArgumentException("Invalid Azure path: container is required: " + path);
+            throw new IllegalArgumentException("Invalid Azure path: container is required");
         }
         return new ParsedPath(host, container, blobName);
     }
@@ -678,49 +904,81 @@ public final class AzureStorageProvider implements StorageProvider {
         private final Iterable<BlobItem> blobItems;
         private final StoragePath basePath;
         private final String container;
-        private final String scheme;
-        private final String userInfo;
 
+        private Iterator<PagedResponse<BlobItem>> pages;
         private Iterator<BlobItem> iterator;
         private BlobItem current;
+        private boolean initialized;
 
         AzureStorageIterator(Iterable<BlobItem> blobItems, StoragePath basePath, String container) {
             this.blobItems = blobItems;
             this.basePath = basePath;
             this.container = container;
-            this.scheme = basePath.scheme();
-            this.userInfo = basePath.userInfo();
+        }
+
+        @Override
+        public boolean hasPendingLazyRequest() {
+            if (initialized == false) {
+                return true;
+            }
+            if (current != null) {
+                return false;
+            }
+            return pages != null && (iterator == null || iterator.hasNext() == false);
         }
 
         @Override
         public boolean hasNext() {
             try {
-                if (iterator == null) {
-                    iterator = blobItems.iterator();
+                if (initialized == false) {
+                    if (blobItems instanceof PagedIterable<BlobItem> paged) {
+                        pages = paged.iterableByPage().iterator();
+                    } else {
+                        ExternalPlanningIo.addMetadataGet(0);
+                        iterator = blobItems.iterator();
+                    }
+                    initialized = true;
                 }
                 if (current != null) {
                     return true;
                 }
-                while (iterator.hasNext()) {
-                    BlobItem item = iterator.next();
-                    if (Boolean.TRUE.equals(item.isPrefix())) {
-                        continue;
+                while (true) {
+                    while (iterator != null && iterator.hasNext()) {
+                        BlobItem item = iterator.next();
+                        if (Boolean.TRUE.equals(item.isPrefix())) {
+                            continue;
+                        }
+                        String name = item.getName();
+                        if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+                            current = item;
+                            return true;
+                        }
                     }
-                    String name = item.getName();
-                    if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
-                        current = item;
-                        return true;
+                    if (pages == null) {
+                        return false;
+                    }
+                    try (StorageRequestGate.PhysicalRequest ignored = StorageRequestGate.enterPhysicalRequest()) {
+                        if (pages.hasNext() == false) {
+                            pages = null;
+                            return false;
+                        }
+                        ExternalPlanningIo.addMetadataGet(0);
+                        PagedResponse<BlobItem> page = pages.next();
+                        iterator = page.getElements().iterator();
+                        String token = page.getContinuationToken();
+                        if (token == null || token.isEmpty()) {
+                            pages = null;
+                        }
                     }
                 }
-                return false;
+            } catch (TaskCancelledException e) {
+                throw e;
             } catch (Exception e) {
                 String msg = (e instanceof BlobStorageException bse && bse.getStatusCode() == 403)
-                    ? "Access denied listing blobs in container ["
-                        + container
-                        + "]. "
+                    ? "Access denied listing blobs in the configured container. "
                         + "Verify that the configured credentials have listing permission on this container, "
                         + "or use exact file paths instead of glob patterns."
-                    : "Failed to list blobs in container [" + container + "]";
+                    : "Failed to list blobs in the configured container";
                 throw new RuntimeException(msg, e);
             }
         }
@@ -732,21 +990,7 @@ public final class AzureStorageProvider implements StorageProvider {
             }
             BlobItem item = current;
             current = null;
-            // Preserve the input URI form: Hadoop form (container@host) emits
-            // scheme://container@host/blob; path-style emits scheme://host/container/blob.
-            String name = item.getName();
-            StringBuilder fullPath = new StringBuilder().append(scheme).append(StoragePath.SCHEME_SEPARATOR);
-            if (userInfo != null) {
-                fullPath.append(userInfo).append('@').append(basePath.host()).append(StoragePath.PATH_SEPARATOR);
-            } else {
-                fullPath.append(basePath.host()).append(StoragePath.PATH_SEPARATOR).append(container).append(StoragePath.PATH_SEPARATOR);
-            }
-            fullPath.append(name);
-            StoragePath objectPath = StoragePath.of(fullPath.toString());
-            var props = item.getProperties();
-            Instant lastModified = props != null && props.getLastModified() != null ? props.getLastModified().toInstant() : null;
-            long size = props != null && props.getContentLength() != null ? props.getContentLength() : 0L;
-            return new StorageEntry(objectPath, size, lastModified);
+            return toStorageEntry(item, blobPathPrefix(basePath, container));
         }
 
         @Override

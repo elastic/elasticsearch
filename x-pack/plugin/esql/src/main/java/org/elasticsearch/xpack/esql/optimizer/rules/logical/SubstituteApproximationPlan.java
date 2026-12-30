@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
@@ -22,23 +24,28 @@ public final class SubstituteApproximationPlan extends ParameterizedRule<Logical
 
     @Override
     public LogicalPlan apply(LogicalPlan logicalPlan, LogicalOptimizerContext context) {
-        if (QuerySettings.APPROXIMATION.get(context.configuration().resolvedSettings()) == null) {
+        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(context.configuration().resolvedSettings())) == false) {
             // Approximation is not enabled
             return logicalPlan;
         } else {
-            ApproximationVerifier.QueryProperties queryProperties = ApproximationVerifier.verifyPlan(logicalPlan, context.minimumVersion());
+            LogicalPlan approximated = ApproximationVerifier.approximated(logicalPlan);
+            ApproximationVerifier.QueryProperties queryProperties = ApproximationVerifier.verifyPlan(
+                approximated,
+                context.minimumVersion()
+            );
             if (queryProperties == null) {
                 // Plan is not suitable for approximation
                 return logicalPlan;
-            } else {
-                // Returns an approximation plan with placeholders for the sample probabilities.
-                // This placeholder will be replaced after executing the corresponding subplans.
-                return ApproximationPlan.get(
-                    logicalPlan,
-                    queryProperties,
-                    QuerySettings.APPROXIMATION.get(context.configuration().resolvedSettings())
-                );
             }
+            // Returns an approximation plan with placeholders for the sample probabilities.
+            // This placeholder will be replaced after executing the corresponding subplans.
+            LogicalPlan approximationPlan = ApproximationPlan.get(
+                approximated,
+                queryProperties,
+                QuerySettings.APPROXIMATION.get(context.configuration().resolvedSettings())
+            );
+            // An INTO writes what its query returns, which is now the approximated rows, with their confidence intervals
+            return logicalPlan instanceof Into into ? into.replaceChild(approximationPlan) : approximationPlan;
         }
     }
 }

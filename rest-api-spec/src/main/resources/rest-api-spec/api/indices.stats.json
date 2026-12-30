@@ -1,7 +1,7 @@
 {
   "indices.stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-stats",
       "description": "Get index statistics"
     },
     "stability": "stable",
@@ -144,6 +144,11 @@
       "include_unloaded_segments": {
         "type": "boolean",
         "description": "If set to true segment stats will include stats for segments that are not currently loaded into memory",
+        "default": false
+      },
+      "include_auto_calibration": {
+        "type": "boolean",
+        "description": "If set to true, auto-calibration parameters are included in dense_vector field stats (only applies at index or shard level)",
         "default": false
       },
       "expand_wildcards": {

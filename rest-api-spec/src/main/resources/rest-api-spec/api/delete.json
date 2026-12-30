@@ -1,7 +1,7 @@
 {
   "delete": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete",
       "description": "Delete a document"
     },
     "stability": "stable",
@@ -26,6 +26,26 @@
             "index": {
               "type": "string",
               "description": "The name of the index"
+            }
+          }
+        },
+        {
+          "path": "/{index}/{_slice}/_doc/{id}",
+          "methods": [
+            "DELETE"
+          ],
+          "parts": {
+            "id": {
+              "type": "string",
+              "description": "The document ID"
+            },
+            "index": {
+              "type": "string",
+              "description": "The name of the index"
+            },
+            "_slice": {
+              "type": "string",
+              "description": "Slice identifier for a slice-enabled index (`index.slice.enabled=true`); scopes the operation to that slice"
             }
           }
         }

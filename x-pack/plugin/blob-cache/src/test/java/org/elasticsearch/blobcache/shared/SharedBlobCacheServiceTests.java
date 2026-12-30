@@ -26,8 +26,10 @@ import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RatioValue;
 import org.elasticsearch.common.unit.RelativeByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.StoppableExecutorServiceWrapper;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.CheckedConsumer;
@@ -37,6 +39,7 @@ import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.node.Node;
 import org.elasticsearch.node.NodeRoleSettings;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
@@ -45,6 +48,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.foreign.MemorySegment;
@@ -55,6 +59,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -64,6 +69,8 @@ import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -78,9 +85,13 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_COUNT_OF_EVICTED_REGIONS_TOTAL;
+import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_COUNT_OF_EVICTED_USED_REGIONS_TOTAL;
+import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_EVICTED_REGIONS_MAX_FREQ;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_EVICTION_SCANNED_ENTRIES;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_EVICTION_SCAN_TIME;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_LOCK_ACQUIRE_TIME;
+import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_MISS_AGE;
+import static org.elasticsearch.blobcache.BlobCacheMetrics.BLOB_CACHE_READ_AGE;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.EvictionScanMode.AllFrequencies;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.EvictionScanMode.LowestFrequency;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.EvictionScanOutcome.Evicted;
@@ -94,6 +105,9 @@ import static org.elasticsearch.blobcache.BlobCacheMetrics.LockAcquireSite.Force
 import static org.elasticsearch.blobcache.BlobCacheMetrics.LockAcquireSite.LowestFrequencyEviction;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.LockAcquireSite.Promote;
 import static org.elasticsearch.blobcache.BlobCacheMetrics.LockAcquireSite.SlotAssignment;
+import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP;
+import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.UNKNOWN_TIMESTAMP;
+import static org.elasticsearch.blobcache.shared.SharedBlobCacheServiceTestUtils.NOOP_TIME_PROVIDER;
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 import static org.elasticsearch.telemetry.InstrumentType.DOUBLE_HISTOGRAM;
 import static org.elasticsearch.telemetry.InstrumentType.LONG_HISTOGRAM;
@@ -116,6 +130,10 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         return numPages * SharedBytes.PAGE_SIZE;
     }
 
+    private static long irrelevantTimestamp() {
+        return UNKNOWN_TIMESTAMP;
+    }
+
     private static <E extends Exception> void completeWith(ActionListener<Void> listener, CheckedRunnable<E> runnable) {
         ActionListener.completeWith(listener, () -> {
             runnable.run();
@@ -133,7 +151,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             .build();
         final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
         RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
-        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry);
+        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER);
         try (
             NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
             var cacheService = new SharedBlobCacheService<TestCacheKey>(
@@ -146,13 +164,13 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         ) {
             final var cacheKey = generateCacheKey();
             assertEquals(5, cacheService.freeRegionCount());
-            final var region0 = cacheService.get(cacheKey, size(250), 0);
+            final var region0 = cacheService.get(cacheKey, size(250), 0, irrelevantTimestamp());
             assertEquals(size(100), region0.tracker.getLength());
             assertEquals(4, cacheService.freeRegionCount());
-            final var region1 = cacheService.get(cacheKey, size(250), 1);
+            final var region1 = cacheService.get(cacheKey, size(250), 1, irrelevantTimestamp());
             assertEquals(size(100), region1.tracker.getLength());
             assertEquals(3, cacheService.freeRegionCount());
-            final var region2 = cacheService.get(cacheKey, size(250), 2);
+            final var region2 = cacheService.get(cacheKey, size(250), 2, irrelevantTimestamp());
             assertEquals(size(50), region2.tracker.getLength());
             assertEquals(2, cacheService.freeRegionCount());
 
@@ -160,6 +178,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 assertTrue(tryEvict(region1));
             }
             assertEquals(3, cacheService.freeRegionCount());
+            assertThat(region1.maxReachedFreq(), is(1));
             // one eviction should be reflected in the telemetry for total count of evicted regions
             assertThat(
                 recordingMeterRegistry.getRecorder()
@@ -167,6 +186,11 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     .size(),
                 is(1)
             );
+            // LFU-style tryEvict also records the evicted region's max freq
+            var evictedMaxFreq = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_HISTOGRAM, BLOB_CACHE_EVICTED_REGIONS_MAX_FREQ);
+            assertThat(evictedMaxFreq, hasSize(1));
+            assertThat(evictedMaxFreq.getFirst().getLong(), is(1L));
             synchronized (cacheService) {
                 assertFalse(tryEvict(region1));
             }
@@ -205,6 +229,13 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     .size(),
                 is(3)
             );
+            // and the LFU max-freq histogram to 3 recordings, all at the initial freq
+            evictedMaxFreq = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_HISTOGRAM, BLOB_CACHE_EVICTED_REGIONS_MAX_FREQ);
+            assertThat(evictedMaxFreq, hasSize(3));
+            assertThat(evictedMaxFreq.stream().map(Measurement::getLong).toList(), equalTo(List.of(1L, 1L, 1L)));
+            assertThat(region0.maxReachedFreq(), is(1));
+            assertThat(region2.maxReachedFreq(), is(1));
 
             assertTrue(bytesReadFuture.isDone());
             assertEquals(Integer.valueOf(1), bytesReadFuture.actionGet());
@@ -227,7 +258,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(new RecordingMeterRegistry())
+                new BlobCacheMetrics(new RecordingMeterRegistry(), NOOP_TIME_PROVIDER)
             )
         ) {
             final var cacheKey = generateCacheKey();
@@ -242,9 +273,98 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertSame(region0, region0Again);
             assertEquals(timestamp, region0Again.timestampMillis());
 
-            // a region created without a timestamp defaults to UNKNOWN_TIMESTAMP
-            final var region1 = cacheService.get(cacheKey, size(250), 1);
-            assertEquals(SharedBlobCacheService.UNKNOWN_TIMESTAMP, region1.timestampMillis());
+            // a region created with UNKNOWN_TIMESTAMP is stamped with it
+            final var region1 = cacheService.get(cacheKey, size(250), 1, UNKNOWN_TIMESTAMP);
+            assertEquals(UNKNOWN_TIMESTAMP, region1.timestampMillis());
+        }
+    }
+
+    public void testBackfillRegionTimestamps() throws IOException {
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(500)))
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100)))
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                new BlobCacheMetrics(new RecordingMeterRegistry(), NOOP_TIME_PROVIDER)
+            )
+        ) {
+            final var cacheKey = generateCacheKey();
+
+            // region 0 and region 2 start BACKFILL_IN_PROGRESS and should be backfilled
+            final var region0 = cacheService.get(cacheKey, size(500), 0, SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP);
+            assertEquals(SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP, region0.timestampMillis());
+            final var region2 = cacheService.get(cacheKey, size(500), 2, SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP);
+            assertEquals(SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP, region2.timestampMillis());
+
+            // region 1 already carries a real timestamp; the guard must keep it
+            final long realTs = randomLongBetween(1, Long.MAX_VALUE - 1);
+            final var region1 = cacheService.get(cacheKey, size(500), 1, realTs);
+            assertEquals(realTs, region1.timestampMillis());
+
+            // UNKNOWN regions must not be modified by backfill
+            final var unknownRegion = cacheService.get(cacheKey, size(500), 3, UNKNOWN_TIMESTAMP);
+            assertEquals(UNKNOWN_TIMESTAMP, unknownRegion.timestampMillis());
+
+            // Backfill all present regions of the blob with a single timestamp.
+            final long backfill = randomLongBetween(1, Long.MAX_VALUE - 1);
+            cacheService.backfillRegionTimestamps(cacheKey.shardId(), key -> key.equals(cacheKey) ? backfill : null);
+
+            assertEquals(backfill, region0.timestampMillis());
+            assertEquals(realTs, region1.timestampMillis()); // the guard kept the pre-existing real value
+            assertEquals(backfill, region2.timestampMillis());
+            assertEquals(UNKNOWN_TIMESTAMP, unknownRegion.timestampMillis());
+
+            // backfilling an already-resolved region is a no-op (transition only from BACKFILL_IN_PROGRESS)
+            cacheService.backfillRegionTimestamps(cacheKey.shardId(), key -> key.equals(cacheKey) ? backfill + 1 : null);
+            assertEquals(backfill, region0.timestampMillis());
+        }
+    }
+
+    public void testRegionStartOffsetIsRegionTimesRegionSize() throws IOException {
+        final long regionSize = size(4L);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100)))
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize))
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var cacheKey = generateCacheKey();
+            // At least two regions, so an implementation that always returns 0 cannot pass.
+            final int regions = randomIntBetween(2, 10);
+            final long exactBlobLength = regionSize * regions;
+            for (int region = 0; region < regions; region++) {
+                assertEquals(region * regionSize, cacheService.get(cacheKey, exactBlobLength, region, irrelevantTimestamp()).startOffset());
+            }
+
+            // A short final region still starts on the region boundary, not at the blob length.
+            final long shortTail = randomLongBetween(1, regionSize - 1);
+            final long shortBlobLength = regionSize + shortTail;
+            final var shortKey = generateCacheKey();
+            assertEquals(0L, cacheService.get(shortKey, shortBlobLength, 0, irrelevantTimestamp()).startOffset());
+            assertEquals(regionSize, cacheService.get(shortKey, shortBlobLength, 1, irrelevantTimestamp()).startOffset());
         }
     }
 
@@ -288,16 +408,17 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
                 cacheService.fetchRegion(cacheKey, 0, regionSize, writer, bulkExecutor, true, ts, future);
                 assertThat(future.get(10, TimeUnit.SECONDS), is(true));
-                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0).timestampMillis());
+                // The timestamps passed in the get() call is ignored as the region is already populated and the initial timestamp is kept.
+                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0, UNKNOWN_TIMESTAMP).timestampMillis());
             }
             {
                 final var cacheKey = generateCacheKey();
                 final long ts = randomLongBetween(1, Long.MAX_VALUE - 1);
                 final var range = ByteRange.of(0, regionSize);
                 final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-                cacheService.fetchRange(cacheKey, 0, range, regionSize, writer, bulkExecutor, true, ts, future);
+                cacheService.fetchRange(cacheKey, 0, range, regionSize, writer, bulkExecutor, true, ts, randomBoolean(), future);
                 assertThat(future.get(10, TimeUnit.SECONDS), is(true));
-                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0).timestampMillis());
+                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0, UNKNOWN_TIMESTAMP).timestampMillis());
             }
             {
                 final var cacheKey = generateCacheKey();
@@ -305,16 +426,16 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
                 cacheService.maybeFetchRegion(cacheKey, 0, regionSize, writer, bulkExecutor, ts, future);
                 assertThat(future.get(10, TimeUnit.SECONDS), is(true));
-                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0).timestampMillis());
+                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0, UNKNOWN_TIMESTAMP).timestampMillis());
             }
             {
                 final var cacheKey = generateCacheKey();
                 final long ts = randomLongBetween(1, Long.MAX_VALUE - 1);
                 final var range = ByteRange.of(0, regionSize);
                 final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-                cacheService.maybeFetchRange(cacheKey, 0, range, regionSize, writer, bulkExecutor, ts, future);
+                cacheService.maybeFetchRange(cacheKey, 0, range, regionSize, writer, bulkExecutor, ts, randomBoolean(), future);
                 assertThat(future.get(10, TimeUnit.SECONDS), is(true));
-                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0).timestampMillis());
+                assertEquals(ts, cacheService.get(cacheKey, regionSize, 0, UNKNOWN_TIMESTAMP).timestampMillis());
             }
         } finally {
             TestThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
@@ -373,12 +494,223 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 writer,
                 bulkExecutor,
                 secondTimestamp,
+                randomBoolean(),
                 secondFuture
             );
             secondFuture.get(10, TimeUnit.SECONDS);
 
-            assertEquals(firstTimestamp, cacheService.get(cacheKey, regionSize, 0).timestampMillis());
+            assertEquals(firstTimestamp, cacheService.get(cacheKey, regionSize, 0, UNKNOWN_TIMESTAMP).timestampMillis());
         } finally {
+            TestThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testCaptureManifest() throws Exception {
+        final long regionSize = size(100L);
+        try (var testCache = new ManifestTestCache(regionSize)) {
+            final var keyA = generateCacheKey();
+            final var keyB = generateCacheKey();
+            final var keyC = generateCacheKey();
+
+            testCache.populate(keyA, 0, ByteRange.of(0, regionSize), 111L);
+            // adjacent ranges join into one, ranges with a gap stay apart
+            testCache.populate(keyA, 1, ByteRange.of(0, size(10)), 222L);
+            testCache.populate(keyA, 1, ByteRange.of(size(10), size(20)), 222L);
+            testCache.populate(keyA, 1, ByteRange.of(size(30), size(40)), 222L);
+            testCache.populate(keyB, 0, ByteRange.of(0, size(5)), UNKNOWN_TIMESTAMP);
+            testCache.populate(keyC, 2, ByteRange.of(0, size(5)), 333L);
+
+            final var manifest = testCache.cacheService.captureManifest(key -> true);
+
+            assertThat(
+                manifest.get(keyA, 0),
+                equalTo(new CacheManifest.RegionPopulationMetadata(111L, List.of(ByteRange.of(0, regionSize))))
+            );
+            assertThat(
+                manifest.get(keyA, 1),
+                equalTo(
+                    new CacheManifest.RegionPopulationMetadata(222L, List.of(ByteRange.of(0, size(20)), ByteRange.of(size(30), size(40))))
+                )
+            );
+            assertThat(manifest.get(keyB, 0).timestampMillis(), equalTo(UNKNOWN_TIMESTAMP));
+            assertThat(manifest.get(keyC, 2).timestampMillis(), equalTo(333L));
+            assertNull(manifest.get(keyC, 0));
+            assertThat(manifest.regionCount(), equalTo(4));
+            assertThat(manifest.totalBytes(), equalTo(regionSize + size(30) + size(5) + size(5)));
+
+            // only keys that match the predicate are recorded
+            assertThat(testCache.cacheService.captureManifest(keyA::equals).regions().keySet(), equalTo(Set.of(keyA)));
+
+            // evicted regions are not recorded
+            testCache.cacheService.forceEvict(keyC::equals);
+            assertThat(testCache.cacheService.captureManifest(key -> true).regionCount(), equalTo(3));
+
+            // the manifest is a copy, so later changes to the cache do not alter it
+            assertThat(manifest.regionCount(), equalTo(4));
+        }
+    }
+
+    public void testEvictNotCoveredByManifest() throws Exception {
+        final long regionSize = size(100L);
+        try (var testCache = new ManifestTestCache(regionSize)) {
+            final var wholeRegion = ByteRange.of(0, regionSize);
+            final var firstHalf = ByteRange.of(0, size(50));
+            final var secondHalf = ByteRange.of(size(50), regionSize);
+            final var same = generateCacheKey();
+            final var extra = generateCacheKey();
+            final var smaller = generateCacheKey();
+            final var missing = generateCacheKey();
+            final var late = generateCacheKey();
+
+            testCache.populate(same, 0, wholeRegion, 1L);
+            testCache.populate(extra, 0, firstHalf, 2L);
+            testCache.populate(smaller, 0, wholeRegion, 3L);
+            testCache.populate(missing, 0, wholeRegion, 4L);
+            final var manifest = testCache.cacheService.captureManifest(key -> true);
+
+            // the cache then drifts from the manifest
+            testCache.populate(extra, 0, secondHalf, 2L);
+            testCache.cacheService.forceEvict(smaller::equals);
+            testCache.populate(smaller, 0, firstHalf, 3L);
+            testCache.cacheService.forceEvict(missing::equals);
+            testCache.populate(late, 0, wholeRegion, 5L);
+
+            // evicted: a region the manifest lacks, and a region with data beyond the manifest's ranges
+            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(2));
+
+            assertThat(testCache.cacheService.captureManifest(extra::equals).regionCount(), equalTo(0));
+            assertThat(testCache.cacheService.captureManifest(late::equals).regionCount(), equalTo(0));
+            assertThat(testCache.cacheService.captureManifest(same::equals).regionCount(), equalTo(1));
+            assertThat(testCache.cacheService.captureManifest(smaller::equals).regionCount(), equalTo(1));
+
+            // fetching the manifest ranges fills only the gaps and puts the cache back in the recorded state
+            for (var keyRegions : manifest.regions().entrySet()) {
+                for (var regionEntry : keyRegions.getValue().entrySet()) {
+                    for (ByteRange range : regionEntry.getValue().populatedByteRanges()) {
+                        testCache.populate(keyRegions.getKey(), regionEntry.getKey(), range, regionEntry.getValue().timestampMillis());
+                    }
+                }
+            }
+            assertThat(testCache.cacheService.captureManifest(key -> true), equalTo(manifest));
+            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(0));
+        }
+    }
+
+    public void testEvictNotCoveredByManifestLeavesRegionsOutOfScopeAlone() throws Exception {
+        final long regionSize = size(100L);
+        try (var testCache = new ManifestTestCache(regionSize)) {
+            final var firstHalf = ByteRange.of(0, size(50));
+            final var inScope = generateCacheKey();
+            final var outOfScope = generateCacheKey();
+            assumeFalse("the keys are of different indices", inScope.shardId().getIndex().equals(outOfScope.shardId().getIndex()));
+            testCache.populate(inScope, 0, firstHalf, 1L);
+            testCache.populate(outOfScope, 0, firstHalf, 2L);
+            final var manifest = testCache.cacheService.captureManifest(Set.of(inScope.shardId().getIndex()), key -> true);
+            // the manifest only records the regions of its indices
+            assertThat(manifest.regionCount(), equalTo(1));
+            assertThat(manifest.get(outOfScope, 0), nullValue());
+
+            // both keys now hold a region that the manifest does not describe
+            testCache.populate(inScope, 1, firstHalf, 1L);
+            testCache.populate(outOfScope, 1, firstHalf, 2L);
+
+            // the manifest has no region of the other key at all, but that key is of another index
+            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(1));
+
+            assertThat(testCache.cacheService.captureManifest(inScope::equals).regionCount(), equalTo(1));
+            assertThat(testCache.cacheService.captureManifest(outOfScope::equals).regionCount(), equalTo(2));
+        }
+    }
+
+    public void testEvictNotCoveredByManifestConsidersTimestamps() throws Exception {
+        final long regionSize = size(100L);
+        try (var testCache = new ManifestTestCache(regionSize)) {
+            final var wholeRegion = ByteRange.of(0, regionSize);
+            final var sameTimestamp = generateCacheKey();
+            final var otherTimestamp = generateCacheKey();
+            final var waitingForTimestamp = generateCacheKey();
+
+            testCache.populate(sameTimestamp, 0, wholeRegion, 10L);
+            testCache.populate(otherTimestamp, 0, wholeRegion, 20L);
+            final var manifest = testCache.cacheService.captureManifest(key -> true);
+            testCache.populate(waitingForTimestamp, 0, wholeRegion, BACKFILL_IN_PROGRESS_TIMESTAMP);
+
+            // fetching into an existing region does not change its timestamp, so a region with the same ranges and another timestamp is
+            // evicted for the caller to fetch it again
+            testCache.cacheService.forceEvict(otherTimestamp::equals);
+            testCache.populate(otherTimestamp, 0, wholeRegion, 99L);
+
+            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(2));
+
+            assertThat(testCache.cacheService.captureManifest(otherTimestamp::equals).regionCount(), equalTo(0));
+            // a region that is not in the manifest is evicted, whatever its timestamp
+            assertThat(testCache.cacheService.forceEvict(waitingForTimestamp::equals), equalTo(0));
+            assertThat(testCache.cacheService.captureManifest(sameTimestamp::equals).regionCount(), equalTo(1));
+        }
+    }
+
+    /**
+     * A cache with three regions of a blob that is 3 regions long, filled through {@link SharedBlobCacheService#fetchRange}.
+     */
+    private static class ManifestTestCache implements AutoCloseable {
+        final TestThreadPool threadPool = new TestThreadPool("manifest-test");
+        final NodeEnvironment environment;
+        final SharedBlobCacheService<TestCacheKey> cacheService;
+        private final long regionSize;
+        private final StoppableExecutorServiceWrapper executor = new StoppableExecutorServiceWrapper(threadPool.generic());
+
+        ManifestTestCache(long regionSize) throws IOException {
+            this.regionSize = regionSize;
+            final Settings settings = Settings.builder()
+                .put(NODE_NAME_SETTING.getKey(), "node")
+                .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(10 * regionSize))
+                .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize))
+                .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+                .put("path.home", createTempDir())
+                .build();
+            this.environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            this.cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            );
+        }
+
+        /**
+         * Fills {@code range} of {@code region}, where the range is relative to the start of the region.
+         */
+        void populate(TestCacheKey key, int region, ByteRange range, long timestampMillis) throws Exception {
+            final RangeMissingHandler writer = (
+                channel,
+                channelPos,
+                streamFactory,
+                relativePos,
+                length,
+                progressUpdater,
+                completionListener) -> completeWith(completionListener, () -> progressUpdater.accept(length));
+            final long regionStart = region * regionSize;
+            final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            cacheService.fetchRange(
+                key,
+                region,
+                ByteRange.of(regionStart + range.start(), regionStart + range.end()),
+                3 * regionSize,
+                writer,
+                executor,
+                true,
+                timestampMillis,
+                false,
+                future
+            );
+            future.get(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void close() {
+            cacheService.close();
+            environment.close();
             TestThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
         }
     }
@@ -400,7 +732,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 ioExecutor,
-                new BlobCacheMetrics(new RecordingMeterRegistry())
+                new BlobCacheMetrics(new RecordingMeterRegistry(), NOOP_TIME_PROVIDER)
             )
         ) {
             final var cacheKey = generateCacheKey();
@@ -430,7 +762,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             );
             assertThat(bytesRead, is(1));
 
-            assertEquals(ts, cacheService.get(cacheKey, 1L, 0).timestampMillis());
+            assertEquals(ts, cacheService.get(cacheKey, 1L, 0, UNKNOWN_TIMESTAMP).timestampMillis());
         } finally {
             ThreadPool.terminate(ioExecutor, 10, TimeUnit.SECONDS);
         }
@@ -446,7 +778,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             .build();
         final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
         RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
-        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry);
+        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER);
         ExecutorService ioExecutor = Executors.newCachedThreadPool();
         try (
             NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
@@ -466,7 +798,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 1L,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
@@ -492,7 +825,12 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             Path tempFile2 = createTempFile("test", "cfs");
             resourceDescription = tempFile2.toAbsolutePath().toString();
-            cacheFile = cacheService.getCacheFile(generateCacheKey(), 1L, SharedBlobCacheService.CacheMissHandler.NOOP);
+            cacheFile = cacheService.getCacheFile(
+                generateCacheKey(),
+                1L,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
 
             ByteBuffer writeBuffer2 = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
 
@@ -552,17 +890,17 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         ) {
             final var cacheKey = generateCacheKey();
             assertEquals(2, cacheService.freeRegionCount());
-            final var region0 = cacheService.get(cacheKey, size(250), 0);
+            final var region0 = cacheService.get(cacheKey, size(250), 0, irrelevantTimestamp());
             assertEquals(size(100), region0.tracker.getLength());
             assertEquals(1, cacheService.freeRegionCount());
-            final var region1 = cacheService.get(cacheKey, size(250), 1);
+            final var region1 = cacheService.get(cacheKey, size(250), 1, irrelevantTimestamp());
             assertEquals(size(100), region1.tracker.getLength());
             assertEquals(0, cacheService.freeRegionCount());
             assertFalse(region0.isEvicted());
             assertFalse(region1.isEvicted());
 
             // acquire region 2, which should evict region 0 (oldest)
-            final var region2 = cacheService.get(cacheKey, size(250), 2);
+            final var region2 = cacheService.get(cacheKey, size(250), 2, irrelevantTimestamp());
             assertEquals(size(50), region2.tracker.getLength());
             assertEquals(0, cacheService.freeRegionCount());
             assertTrue(region0.isEvicted());
@@ -598,9 +936,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var cacheKey1 = generateCacheKey();
             final var cacheKey2 = generateCacheKey();
             assertEquals(5, cacheService.freeRegionCount());
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertEquals(4, cacheService.freeRegionCount());
-            final var region1 = cacheService.get(cacheKey2, size(250), 1);
+            final var region1 = cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
             assertEquals(3, cacheService.freeRegionCount());
             assertFalse(region0.isEvicted());
             assertFalse(region1.isEvicted());
@@ -612,6 +950,87 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertTrue(region0.isEvicted());
             assertFalse(region1.isEvicted());
             assertEquals(4, cacheService.freeRegionCount());
+        }
+    }
+
+    public void testEvictedUsedRegionsMetricOnlyTracksCachePressure() throws IOException {
+        final int regionCount = randomIntBetween(1, 10);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100L * regionCount)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        final RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER)
+            )
+        ) {
+            final Map<TestCacheKey, CacheFileRegion<TestCacheKey>> activeRegions = new HashMap<>();
+            for (int i = 0; i < regionCount; i++) {
+                TestCacheKey key;
+                do {
+                    key = generateCacheKey();
+                } while (activeRegions.containsKey(key));
+                activeRegions.put(key, cacheService.get(key, size(100), 0, irrelevantTimestamp()));
+            }
+            assertEquals(0, cacheService.freeRegionCount());
+
+            final int operationCount = randomIntBetween(2, 20);
+            final List<Boolean> forceEvictionOperations = new ArrayList<>(operationCount);
+            forceEvictionOperations.add(true);
+            forceEvictionOperations.add(false);
+            for (int i = 2; i < operationCount; i++) {
+                forceEvictionOperations.add(randomBoolean());
+            }
+            Collections.shuffle(forceEvictionOperations, random());
+
+            long expectedPressureEvictions = 0L;
+            for (boolean forceEviction : forceEvictionOperations) {
+                if (forceEviction) {
+                    final TestCacheKey victim = randomFrom(activeRegions.keySet());
+                    assertEquals(1, cacheService.forceEvict(victim.shardId(), victim::equals));
+                    assertTrue(activeRegions.remove(victim).isEvicted());
+                } else {
+                    expectedPressureEvictions++;
+                }
+
+                TestCacheKey replacementKey;
+                do {
+                    replacementKey = generateCacheKey();
+                } while (activeRegions.containsKey(replacementKey));
+                final var replacementRegion = cacheService.get(replacementKey, size(100), 0, irrelevantTimestamp());
+                activeRegions.entrySet().removeIf(entry -> entry.getValue().isEvicted());
+                activeRegions.put(replacementKey, replacementRegion);
+                assertEquals(regionCount, activeRegions.size());
+                assertEquals(0, cacheService.freeRegionCount());
+            }
+
+            final List<Measurement> measurements = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_COUNTER, BLOB_CACHE_COUNT_OF_EVICTED_USED_REGIONS_TOTAL);
+            assertEquals(expectedPressureEvictions, measurements.stream().mapToLong(Measurement::getLong).sum());
+
+            // Total eviction counter includes force and LFU-pressure evictions.
+            final List<Measurement> totalEvicted = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_COUNTER, BLOB_CACHE_COUNT_OF_EVICTED_REGIONS_TOTAL);
+            assertEquals(operationCount, totalEvicted.stream().mapToLong(Measurement::getLong).sum());
+
+            // Max-freq histogram is LFU-pressure only (including freq 0), not force evictions.
+            final List<Measurement> maxFreqMeasurements = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_HISTOGRAM, BLOB_CACHE_EVICTED_REGIONS_MAX_FREQ);
+            assertThat(maxFreqMeasurements, hasSize((int) expectedPressureEvictions));
+            assertTrue(
+                "never-promoted regions record the insertion frequency",
+                maxFreqMeasurements.stream().allMatch(m -> m.getLong() == 1L)
+            );
         }
     }
 
@@ -637,9 +1056,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var cacheKey1 = generateCacheKey();
             final var cacheKey2 = generateCacheKey();
             assertEquals(5, cacheService.freeRegionCount());
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertEquals(4, cacheService.freeRegionCount());
-            final var region1 = cacheService.get(cacheKey2, size(250), 1);
+            final var region1 = cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
             assertEquals(3, cacheService.freeRegionCount());
             assertFalse(region0.isEvicted());
             assertFalse(region1.isEvicted());
@@ -675,9 +1094,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var cacheKey1 = generateCacheKey();
             final var cacheKey2 = generateCacheKey();
             assertEquals(5, cacheService.freeRegionCount());
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertEquals(4, cacheService.freeRegionCount());
-            final var region1 = cacheService.get(cacheKey2, size(250), 1);
+            final var region1 = cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
             assertEquals(3, cacheService.freeRegionCount());
             assertFalse(region0.isEvicted());
             assertFalse(region1.isEvicted());
@@ -717,9 +1136,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var cacheKey1 = randomTestCacheKey(shard1);
             final var cacheKey2 = randomTestCacheKey(shard2);
 
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
-            final var region1 = cacheService.get(cacheKey1, size(250), 1);
-            final var region2 = cacheService.get(cacheKey2, size(250), 0);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            final var region1 = cacheService.get(cacheKey1, size(250), 1, irrelevantTimestamp());
+            final var region2 = cacheService.get(cacheKey2, size(250), 0, irrelevantTimestamp());
 
             assertEquals(1, cacheService.getFreq(region0));
             assertEquals(1, cacheService.getFreq(region1));
@@ -769,8 +1188,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var protectedKey = randomTestCacheKey(protectedShard);
             final var victimKey = randomTestCacheKey(victimShard);
 
-            final var protectedRegion0 = cacheService.get(protectedKey, size(250), 0);
-            final var protectedRegion1 = cacheService.get(protectedKey, size(250), 1);
+            final var protectedRegion0 = cacheService.get(protectedKey, size(250), 0, irrelevantTimestamp());
+            final var protectedRegion1 = cacheService.get(protectedKey, size(250), 1, irrelevantTimestamp());
             assertThat(cacheService.freeRegionCount(), equalTo(1));
 
             cacheService.computeDecay();
@@ -779,7 +1198,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertEquals(0, cacheService.getFreq(protectedRegion0));
             assertEquals(0, cacheService.getFreq(protectedRegion1));
 
-            final var victimRegion0 = cacheService.get(victimKey, size(250), 0);
+            final var victimRegion0 = cacheService.get(victimKey, size(250), 0, irrelevantTimestamp());
             assertThat(cacheService.freeRegionCount(), equalTo(0));
             assertEquals(1, cacheService.getFreq(victimRegion0));
 
@@ -832,7 +1251,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 final TestCacheKey cacheKey = cacheKeyPerShard.get(entry.getKey());
                 final long blobLength = size(100L * entry.getValue());
                 for (int r = 0; r < entry.getValue(); r++) {
-                    cacheService.get(cacheKey, blobLength, r);
+                    cacheService.get(cacheKey, blobLength, r, irrelevantTimestamp());
                 }
             }
 
@@ -875,9 +1294,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var cacheKey2 = randomTestCacheKey(shard2);
 
             // populate regions: 2 for shard1, 1 for shard2
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
-            final var region1 = cacheService.get(cacheKey1, size(250), 1);
-            final var region2 = cacheService.get(cacheKey2, size(250), 0);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            final var region1 = cacheService.get(cacheKey1, size(250), 1, irrelevantTimestamp());
+            final var region2 = cacheService.get(cacheKey2, size(250), 0, irrelevantTimestamp());
             assertEquals(2, cacheService.freeRegionCount());
 
             // evict only region 0 of shard1
@@ -926,8 +1345,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final ShardId shard1 = randomShardId();
             final var cacheKey1 = randomTestCacheKey(shard1);
 
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
-            final var region1 = cacheService.get(cacheKey1, size(250), 1);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            final var region1 = cacheService.get(cacheKey1, size(250), 1, irrelevantTimestamp());
             assertFalse(region0.isEvicted());
             assertFalse(region1.isEvicted());
 
@@ -951,7 +1370,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
     public void testDecay() throws IOException {
         RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
-        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry);
+        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER);
         // we have 8 regions
         Settings settings = Settings.builder()
             .put(NODE_NAME_SETTING.getKey(), "node")
@@ -978,13 +1397,13 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var cacheKey3 = generateCacheKey();
             final var evictKey = generateCacheKey();
             // add a region that we can evict when provoking first decay
-            cacheService.get(evictKey, size(250), 0);
+            cacheService.get(evictKey, size(250), 0, irrelevantTimestamp());
             assertEquals(3, cacheService.freeRegionCount());
-            final var region0 = cacheService.get(cacheKey1, size(250), 0);
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertEquals(2, cacheService.freeRegionCount());
-            final var region1 = cacheService.get(cacheKey2, size(250), 1);
+            final var region1 = cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
             assertEquals(1, cacheService.freeRegionCount());
-            final var region2 = cacheService.get(cacheKey3, size(250), 1);
+            final var region2 = cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
             assertEquals(0, cacheService.freeRegionCount());
 
             assertEquals(1, cacheService.getFreq(region0));
@@ -993,7 +1412,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             AtomicLong expectedEpoch = new AtomicLong();
             Runnable triggerDecay = () -> {
                 assertThat(taskQueue.hasRunnableTasks(), is(false));
-                cacheService.get(generateCacheKey(), size(250), 0);
+                cacheService.get(generateCacheKey(), size(250), 0, irrelevantTimestamp());
                 assertThat(taskQueue.hasRunnableTasks(), is(true));
                 taskQueue.runAllRunnableTasks();
                 assertThat(cacheService.epoch(), equalTo(expectedEpoch.incrementAndGet()));
@@ -1003,13 +1422,13 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             triggerDecay.run();
 
-            cacheService.get(cacheKey1, size(250), 0);
-            cacheService.get(cacheKey2, size(250), 1);
-            cacheService.get(cacheKey3, size(250), 1);
+            cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
+            cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
 
             triggerDecay.run();
 
-            final var region0Again = cacheService.get(cacheKey1, size(250), 0);
+            final var region0Again = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertSame(region0Again, region0);
             assertEquals(3, cacheService.getFreq(region0));
             assertEquals(1, cacheService.getFreq(region1));
@@ -1017,16 +1436,16 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             triggerDecay.run();
 
-            cacheService.get(cacheKey1, size(250), 0);
+            cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertEquals(4, cacheService.getFreq(region0));
-            cacheService.get(cacheKey1, size(250), 0);
+            cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
             assertEquals(4, cacheService.getFreq(region0));
             assertEquals(0, cacheService.getFreq(region1));
             assertEquals(0, cacheService.getFreq(region2));
 
             // ensure no freq=0 entries
-            cacheService.get(cacheKey2, size(250), 1);
-            cacheService.get(cacheKey3, size(250), 1);
+            cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
+            cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
             assertEquals(2, cacheService.getFreq(region1));
             assertEquals(2, cacheService.getFreq(region2));
 
@@ -1042,8 +1461,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertEquals(0, cacheService.getFreq(region2));
 
             // ensure no freq=0 entries
-            cacheService.get(cacheKey2, size(250), 1);
-            cacheService.get(cacheKey3, size(250), 1);
+            cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
+            cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
             assertEquals(2, cacheService.getFreq(region1));
             assertEquals(2, cacheService.getFreq(region2));
 
@@ -1060,13 +1479,92 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
     }
 
     /**
+     * Eviction records the lifetime peak frequency, not the current (possibly decayed) frequency.
+     * The peak is retained after eviction; CacheFileRegion is not reused.
+     */
+    public void testEvictedRegionRecordsPeakFreq() throws IOException {
+        RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
+        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(400)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                metrics
+            )
+        ) {
+            cacheService.get(generateCacheKey(), size(250), 0, irrelevantTimestamp());
+            final var cacheKey1 = generateCacheKey();
+            final var cacheKey2 = generateCacheKey();
+            final var cacheKey3 = generateCacheKey();
+            final var region0 = cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
+            cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
+            assertEquals(0, cacheService.freeRegionCount());
+            assertThat(region0.maxReachedFreq(), is(1));
+
+            AtomicLong expectedEpoch = new AtomicLong();
+            Runnable triggerDecay = () -> {
+                assertThat(taskQueue.hasRunnableTasks(), is(false));
+                cacheService.get(generateCacheKey(), size(250), 0, irrelevantTimestamp());
+                assertThat(taskQueue.hasRunnableTasks(), is(true));
+                taskQueue.runAllRunnableTasks();
+                assertThat(cacheService.epoch(), equalTo(expectedEpoch.incrementAndGet()));
+            };
+
+            // decay freq 1 → 0, then access to promote to 2, decay, access to promote to 3, decay, access to peak 4
+            triggerDecay.run();
+            cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
+            cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
+            triggerDecay.run();
+            cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            assertEquals(3, cacheService.getFreq(region0));
+            triggerDecay.run();
+            cacheService.get(cacheKey1, size(250), 0, irrelevantTimestamp());
+            assertEquals(4, cacheService.getFreq(region0));
+            assertThat(region0.maxReachedFreq(), is(4));
+
+            // keep freq0 empty so further decays run, then decay current freq below the peak
+            cacheService.get(cacheKey2, size(250), 1, irrelevantTimestamp());
+            cacheService.get(cacheKey3, size(250), 1, irrelevantTimestamp());
+            triggerDecay.run();
+            triggerDecay.run();
+            assertEquals(2, cacheService.getFreq(region0));
+            assertThat("decay must not lower the lifetime peak", region0.maxReachedFreq(), is(4));
+
+            final int measurementsBefore = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_HISTOGRAM, BLOB_CACHE_EVICTED_REGIONS_MAX_FREQ)
+                .size();
+            synchronized (cacheService) {
+                assertTrue(tryEvict(region0));
+            }
+            var evictedMaxFreq = recordingMeterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_HISTOGRAM, BLOB_CACHE_EVICTED_REGIONS_MAX_FREQ);
+            assertThat(evictedMaxFreq, hasSize(measurementsBefore + 1));
+            assertThat(evictedMaxFreq.getLast().getLong(), is(4L));
+            assertThat("eviction must not reset the lifetime peak", region0.maxReachedFreq(), is(4));
+        }
+    }
+
+    /**
      * Verifies that the blob cache free list is partitioned into {@code initial_decays} regions and that
      * a decay is imposed as specified: every {@code numRegions / initial_decays} polls from the initial
      * free list schedule a decay.
      */
     public void testInitialDecaysPartitionsFreeList() throws IOException {
         RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
-        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry);
+        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER);
         final int numRegions = between(10, 100);
         final int initialDecays = between(1, 10);
         int initialDecayPollCount = Math.max(numRegions / initialDecays, 1);
@@ -1099,7 +1597,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             // Decay is triggered when (initialFreeRegions after decrement) % initialDecayPollCount == 0.
             for (int i = 0; i < numRegions; i++) {
                 long epochBefore = cacheService.epoch();
-                cacheService.get(generateCacheKey(), fileLength, 0);
+                cacheService.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
                 taskQueue.runAllRunnableTasks();
                 long epochAfter = cacheService.epoch();
                 boolean decayExpected = (numRegions - (i + 1)) % initialDecayPollCount == 0;
@@ -1138,7 +1636,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
      * With initial_decays=0 no decay is imposed when consuming the initial free list; epoch stays 0 until eviction triggers decay.
      */
     public void testInitialDecaysZeroDisablesFreeListDecay() throws IOException {
-        BlobCacheMetrics metrics = new BlobCacheMetrics(new RecordingMeterRegistry());
+        BlobCacheMetrics metrics = new BlobCacheMetrics(new RecordingMeterRegistry(), NOOP_TIME_PROVIDER);
         final int numRegions = between(10, 100);
         Settings settings = Settings.builder()
             .put(NODE_NAME_SETTING.getKey(), "node")
@@ -1161,7 +1659,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertThat(cacheService.epoch(), equalTo(0L));
             long fileLength = size(numRegions + 10);
             for (int i = 0; i < numRegions; i++) {
-                cacheService.get(generateCacheKey(), fileLength, 0);
+                cacheService.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             }
             taskQueue.runAllRunnableTasks();
             assertThat(
@@ -1203,24 +1701,24 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             for (int i = 0; i < numRegions; i++) {
                 var key = generateCacheKey();
                 keys.add(key);
-                regions.add(cache.get(key, fileLength, 0));
+                regions.add(cache.get(key, fileLength, 0, irrelevantTimestamp()));
             }
-            cache.get(generateCacheKey(), fileLength, 0);
+            cache.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
             for (int i = 0; i < numRegions - 1; i++) {
-                cache.get(keys.get(i), fileLength, 0);
+                cache.get(keys.get(i), fileLength, 0, irrelevantTimestamp());
             }
             long freq0Count = regions.stream().filter(r -> r.isEvicted() == false).filter(r -> cache.getFreq(r) == 0).count();
             assertThat("freq0 count must be below threshold", freq0Count, lessThan((long) threshold));
 
-            var soleFreq0Region = cache.get(keys.get(numRegions - 1), fileLength, 0);
+            var soleFreq0Region = cache.get(keys.get(numRegions - 1), fileLength, 0, irrelevantTimestamp());
             synchronized (cache) {
                 assertTrue(tryEvict(soleFreq0Region));
             }
             taskQueue.runAllRunnableTasks();
             assertThat(cache.freeRegionCount(), equalTo(1));
             long epochBefore = cache.epoch();
-            cache.get(generateCacheKey(), fileLength, 0);
+            cache.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
             assertThat("no decay when freelist is non-empty even though freq0 is below threshold", cache.epoch(), equalTo(epochBefore));
         }
@@ -1257,19 +1755,19 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             for (int i = 0; i < numRegions; i++) {
                 var key = generateCacheKey();
                 keys.add(key);
-                regions.add(cache.get(key, fileLength, 0));
+                regions.add(cache.get(key, fileLength, 0, irrelevantTimestamp()));
             }
-            cache.get(generateCacheKey(), fileLength, 0);
+            cache.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
             for (int i = 0; i < numRegions - 1; i++) {
-                cache.get(keys.get(i), fileLength, 0);
+                cache.get(keys.get(i), fileLength, 0, irrelevantTimestamp());
             }
             long freq0Count = regions.stream().filter(r -> r.isEvicted() == false).filter(r -> cache.getFreq(r) == 0).count();
             assertThat("freq0 below threshold", freq0Count, lessThan((long) threshold));
             assertThat(cache.freeRegionCount(), equalTo(0));
 
             long epochBefore = cache.epoch();
-            cache.get(generateCacheKey(), fileLength, 0);
+            cache.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
             assertThat(
                 "decay is provoked when freelist is empty and freq0 is below threshold (5% of numRegions)",
@@ -1310,14 +1808,14 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             for (int i = 0; i < numRegions; i++) {
                 var key = generateCacheKey();
                 keys.add(key);
-                regions.add(cache.get(key, fileLength, 0));
+                regions.add(cache.get(key, fileLength, 0, irrelevantTimestamp()));
             }
-            cache.get(generateCacheKey(), fileLength, 0);
+            cache.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
             int promoted = 0;
             for (int i = 0; i < numRegions && promoted < numRegions - threshold - 1; i++) {
                 if (regions.get(i).isEvicted() == false) {
-                    cache.get(keys.get(i), fileLength, 0);
+                    cache.get(keys.get(i), fileLength, 0, irrelevantTimestamp());
                     promoted++;
                 }
             }
@@ -1326,7 +1824,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertThat(cache.freeRegionCount(), equalTo(0));
 
             long epochBefore = cache.epoch();
-            cache.get(generateCacheKey(), fileLength, 0);
+            cache.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
             assertThat(
                 "decay is not provoked when freq0 is at or above threshold (5% of numRegions), even with empty freelist",
@@ -1351,7 +1849,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
      */
     public void testMassiveDecay() throws IOException {
         RecordingMeterRegistry recordingMeterRegistry = new RecordingMeterRegistry();
-        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry);
+        BlobCacheMetrics metrics = new BlobCacheMetrics(recordingMeterRegistry, NOOP_TIME_PROVIDER);
         int regions = 1024; // to measure decay time, increase to 1024*1024 and disable assertions.
         Settings settings = Settings.builder()
             .put(NODE_NAME_SETTING.getKey(), "node")
@@ -1381,18 +1879,18 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             long fileLength = size(regions + 100);
             TestCacheKey cacheKey = generateCacheKey();
             for (int i = 0; i < regions; ++i) {
-                cacheService.get(cacheKey, fileLength, i);
+                cacheService.get(cacheKey, fileLength, i, irrelevantTimestamp());
                 if (Integer.bitCount(i) == 1) {
                     logger.debug("did {} gets", i);
                 }
             }
             assertThat(taskQueue.hasRunnableTasks(), is(false));
-            cacheService.get(cacheKey, fileLength, regions);
+            cacheService.get(cacheKey, fileLength, regions, irrelevantTimestamp());
             decay.run();
             int maxRounds = 5;
             for (int round = 2; round <= maxRounds; ++round) {
                 for (int i = round; i < regions + round; ++i) {
-                    cacheService.get(cacheKey, fileLength, i);
+                    cacheService.get(cacheKey, fileLength, i, irrelevantTimestamp());
                     if (Integer.bitCount(i) == 1) {
                         logger.debug("did {} gets", i);
                     }
@@ -1402,7 +1900,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             Map<Integer, Integer> freqs = new HashMap<>();
             for (int i = maxRounds; i < regions + maxRounds; ++i) {
-                int freq = cacheService.getFreq(cacheService.get(cacheKey, fileLength, i)) - 2;
+                int freq = cacheService.getFreq(cacheService.get(cacheKey, fileLength, i, irrelevantTimestamp())) - 2;
                 freqs.compute(freq, (k, v) -> v == null ? 1 : v + 1);
                 if (Integer.bitCount(i) == 1) {
                     logger.debug("did {} gets", i);
@@ -1467,7 +1965,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                             try {
                                 CacheFileRegion<TestCacheKey> cacheFileRegion;
                                 try {
-                                    cacheFileRegion = cacheService.get(cacheKeys[i], fileLength, regions[i]);
+                                    cacheFileRegion = cacheService.get(cacheKeys[i], fileLength, regions[i], irrelevantTimestamp());
                                 } catch (AlreadyClosedException e) {
                                     assert allowAlreadyClosed || e.getMessage().equals("evicted during free region allocation") : e;
                                     throw e;
@@ -1736,7 +2234,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             // use all regions in cache
             for (int i = 0; i < numRegions; i++) {
                 final var cacheKey = generateCacheKey();
-                var entry = cacheService.get(cacheKey, regionSize, 0);
+                var entry = cacheService.get(cacheKey, regionSize, 0, irrelevantTimestamp());
                 entry.populate(
                     ByteRange.of(0L, regionSize),
                     (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completeWith(
@@ -1744,6 +2242,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         () -> progressUpdater.accept(length)
                     ),
                     taskQueue.getThreadPool().generic(),
+                    false,
                     ActionListener.noop()
                 );
                 assertThat(cacheService.getFreq(entry), equalTo(1));
@@ -1769,13 +2268,13 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             cacheService.maybeScheduleDecayAndNewEpoch();
             taskQueue.runAllRunnableTasks();
 
-            cacheEntries.keySet().forEach(key -> cacheService.get(key, regionSize, 0));
+            cacheEntries.keySet().forEach(key -> cacheService.get(key, regionSize, 0, irrelevantTimestamp()));
             cacheService.maybeScheduleDecayAndNewEpoch();
             taskQueue.runAllRunnableTasks();
 
             // touch some random cache entries
             var usedCacheKeys = Set.copyOf(randomSubsetOf(cacheEntries.keySet()));
-            usedCacheKeys.forEach(key -> cacheService.get(key, regionSize, 0));
+            usedCacheKeys.forEach(key -> cacheService.get(key, regionSize, 0, irrelevantTimestamp()));
 
             cacheEntries.forEach(
                 (key, entry) -> assertThat(cacheService.getFreq(entry), usedCacheKeys.contains(key) ? equalTo(3) : equalTo(1))
@@ -1844,14 +2343,14 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recording),
+                new BlobCacheMetrics(recording, NOOP_TIME_PROVIDER),
                 () -> clock.addAndGet(freqScanTimeTakenNanos),
                 new DefaultEvictionPolicy<>()
             )
         ) {
             // fill the cache: every entry lands at frequency 1, leaving the lowest-frequency (0) list empty
             for (int i = 0; i < numRegions; i++) {
-                var entry = cacheService.get(generateCacheKey(), regionSize, 0);
+                var entry = cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
                 entry.populate(
                     ByteRange.of(0L, regionSize),
                     (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completeWith(
@@ -1859,6 +2358,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         () -> progressUpdater.accept(length)
                     ),
                     taskQueue.getThreadPool().generic(),
+                    false,
                     ActionListener.noop()
                 );
                 assertThat(cacheService.getFreq(entry), equalTo(1));
@@ -1941,17 +2441,17 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recordingEvicted)
+                new BlobCacheMetrics(recordingEvicted, NOOP_TIME_PROVIDER)
             )
         ) {
             // fill the cache: every entry lands at frequency 1, leaving the lowest-frequency (0) list empty
             for (int i = 0; i < numRegions; i++) {
-                cacheService.get(generateCacheKey(), regionSize, 0);
+                cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
             }
             assertThat(cacheService.freeRegionCount(), equalTo(0));
 
             // get() of a new key has no free region: the scan walks frequency 0 (empty) then evicts the frequency-1 head
-            cacheService.get(generateCacheKey(), regionSize, 0);
+            cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
 
             var evicted = evictionScanMeasurements(
                 recordingEvicted,
@@ -1999,17 +2499,17 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recordingNone),
+                new BlobCacheMetrics(recordingNone, NOOP_TIME_PROVIDER),
                 neverEvict
             )
         ) {
             for (int i = 0; i < numRegions; i++) {
-                cacheService.get(generateCacheKey(), regionSize, 0);
+                cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
             }
             assertThat(cacheService.freeRegionCount(), equalTo(0));
 
             // no entry is evictable: the scan walks every cached entry once across all frequency buckets and the allocation fails
-            expectThrows(AlreadyClosedException.class, () -> cacheService.get(generateCacheKey(), regionSize, 0));
+            expectThrows(AlreadyClosedException.class, () -> cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp()));
 
             var none = evictionScanMeasurements(recordingNone, LONG_HISTOGRAM, BLOB_CACHE_EVICTION_SCANNED_ENTRIES, AllFrequencies, None);
             assertThat(none, hasSize(1));
@@ -2089,7 +2589,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recording),
+                new BlobCacheMetrics(recording, NOOP_TIME_PROVIDER),
                 () -> clock.addAndGet(freqScanTimeTakenNanos),
                 freeingPolicy
             )
@@ -2097,9 +2597,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             serviceRef.set(cacheService);
 
             // fill the cache: the victim plus numRegions - 1 other keys, all landing at frequency 1
-            cacheService.get(victimKey, regionSize, 0);
+            cacheService.get(victimKey, regionSize, 0, irrelevantTimestamp());
             for (int i = 0; i < numRegions - 1; i++) {
-                cacheService.get(generateCacheKey(), regionSize, 0);
+                cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
             }
             assertThat(cacheService.freeRegionCount(), equalTo(0));
 
@@ -2108,7 +2608,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             taskQueue.runAllRunnableTasks();
 
             // a cache hit promotes the victim to frequency 2, parking it in a bucket the freq-0 scan never walks
-            var victimEntry = cacheService.get(victimKey, regionSize, 0);
+            var victimEntry = cacheService.get(victimKey, regionSize, 0, irrelevantTimestamp());
             assertThat(cacheService.getFreq(victimEntry), equalTo(2));
 
             // the cache is still full, so the only way a region can land in freeRegions mid-scan is the in-scan force-evict below
@@ -2116,7 +2616,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             // get() of a new key has no free region: the freq-0 scan walks all numRegions - 1 entries (predicate false), the first of
             // which force-evicts the freq-2 victim; the freq-1 poll then picks up that freed region, giving the Free outcome
-            cacheService.get(generateCacheKey(), regionSize, 0);
+            cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
 
             var scanned = evictionScanMeasurements(recording, LONG_HISTOGRAM, BLOB_CACHE_EVICTION_SCANNED_ENTRIES, AllFrequencies, Free);
             assertThat(scanned, hasSize(1));
@@ -2188,7 +2688,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recording),
+                new BlobCacheMetrics(recording, NOOP_TIME_PROVIDER),
                 () -> clock.addAndGet(freqScanTimeTakenNanos),
                 protectFirstSkip
             )
@@ -2197,7 +2697,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final List<TestCacheKey> keys = new ArrayList<>();
             for (int i = 0; i < numRegions; i++) {
                 final var key = generateCacheKey();
-                var entry = cacheService.get(key, regionSize, 0);
+                var entry = cacheService.get(key, regionSize, 0, irrelevantTimestamp());
                 entry.populate(
                     ByteRange.of(0L, regionSize),
                     (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completeWith(
@@ -2205,6 +2705,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         () -> progressUpdater.accept(length)
                     ),
                     taskQueue.getThreadPool().generic(),
+                    false,
                     ActionListener.noop()
                 );
                 assertThat(cacheService.getFreq(entry), equalTo(1));
@@ -2302,7 +2803,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recording),
+                new BlobCacheMetrics(recording, NOOP_TIME_PROVIDER),
                 () -> clock.addAndGet(freqScanTimeTakenNanos),
                 protectByKey
             )
@@ -2311,7 +2812,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final List<TestCacheKey> freq0Keys = new ArrayList<>();
             for (int i = 0; i < freq0Regions; i++) {
                 final var key = generateCacheKey();
-                cacheService.get(key, regionSize, 0);
+                cacheService.get(key, regionSize, 0, irrelevantTimestamp());
                 freq0Keys.add(key);
             }
 
@@ -2323,7 +2824,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final List<TestCacheKey> freq1Keys = new ArrayList<>();
             for (int i = 0; i < freq1Regions; i++) {
                 final var key = generateCacheKey();
-                cacheService.get(key, regionSize, 0);
+                cacheService.get(key, regionSize, 0, irrelevantTimestamp());
                 freq1Keys.add(key);
             }
             assertThat(cacheService.freeRegionCount(), equalTo(0));
@@ -2336,7 +2837,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             // get() of a new key has no free region: the freq-0 scan walks all freq0Regions protected entries; the free-region poll at
             // the freq-1 boundary returns nothing (the cache is full and the scan has freed nothing, so this is not the Free path);
             // then the freq-1 scan skips the `skipFreq1Regions` protected entries and evicts freq1Keys.get(skipFreq1Regions)
-            cacheService.get(generateCacheKey(), regionSize, 0);
+            cacheService.get(generateCacheKey(), regionSize, 0, irrelevantTimestamp());
 
             var evicted = evictionScanMeasurements(recording, LONG_HISTOGRAM, BLOB_CACHE_EVICTION_SCANNED_ENTRIES, AllFrequencies, Evicted);
             assertThat(evicted, hasSize(1));
@@ -2364,7 +2865,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
     /// [BlobCacheMetrics.LockAcquireSite#SlotAssignment] sample. No eviction is needed, so the cache-miss eviction site is untouched.
     public void testLockAcquireMetricsSlotAssignment() throws Exception {
         runLockAcquireMetricsTest(ctx -> {
-            ctx.cacheService().get(generateCacheKey(), ctx.regionSize(), 0);
+            ctx.cacheService().get(generateCacheKey(), ctx.regionSize(), 0, irrelevantTimestamp());
 
             assertLockAcquireSamples(ctx.recording(), SlotAssignment, 1, ctx.clockStepMicros());
             // a free slot was available, so no eviction victim had to be scanned for
@@ -2378,7 +2879,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
     public void testLockAcquireMetricsCacheMissEviction() throws Exception {
         runLockAcquireMetricsTest(ctx -> {
             for (int i = 0; i < ctx.numRegions(); i++) {
-                ctx.cacheService().get(generateCacheKey(), ctx.regionSize(), 0);
+                ctx.cacheService().get(generateCacheKey(), ctx.regionSize(), 0, irrelevantTimestamp());
             }
             assertThat(ctx.cacheService().freeRegionCount(), equalTo(0));
             // filling used free slots only, so no eviction has happened yet
@@ -2390,7 +2891,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             ctx.recording().getRecorder().resetCalls();
 
             // brand-new key with no free region: initChunk -> maybeEvictAndTake (CacheMissEviction) -> assignToSlot (SlotAssignment)
-            ctx.cacheService().get(generateCacheKey(), ctx.regionSize(), 0);
+            ctx.cacheService().get(generateCacheKey(), ctx.regionSize(), 0, irrelevantTimestamp());
 
             assertLockAcquireSamples(ctx.recording(), CacheMissEviction, 1, ctx.clockStepMicros());
             assertLockAcquireSamples(ctx.recording(), SlotAssignment, 1, ctx.clockStepMicros());
@@ -2403,14 +2904,14 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
     public void testLockAcquireMetricsPromote() throws Exception {
         runLockAcquireMetricsTest(ctx -> {
             final var key = generateCacheKey();
-            ctx.cacheService().get(key, ctx.regionSize(), 0);
+            ctx.cacheService().get(key, ctx.regionSize(), 0, irrelevantTimestamp());
 
             // advance the epoch so the next access to key promotes it; this decay task records one Decay sample
             ctx.cacheService().maybeScheduleDecayAndNewEpoch();
             ctx.taskQueue().runAllRunnableTasks();
             assertLockAcquireSamples(ctx.recording(), Decay, 1, ctx.clockStepMicros());
 
-            ctx.cacheService().get(key, ctx.regionSize(), 0);
+            ctx.cacheService().get(key, ctx.regionSize(), 0, irrelevantTimestamp());
             assertLockAcquireSamples(ctx.recording(), Promote, 1, ctx.clockStepMicros());
         });
     }
@@ -2431,7 +2932,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
     public void testLockAcquireMetricsForceEvictByKey() throws Exception {
         runLockAcquireMetricsTest(ctx -> {
             final var key = generateCacheKey();
-            ctx.cacheService().get(key, ctx.regionSize(), 0);
+            ctx.cacheService().get(key, ctx.regionSize(), 0, irrelevantTimestamp());
 
             // no matching entries: the lock is never taken
             assertThat(ctx.cacheService().forceEvict(k -> false), equalTo(0));
@@ -2447,7 +2948,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
     public void testLockAcquireMetricsForceEvictByKeyAsync() throws Exception {
         runLockAcquireMetricsTest(ctx -> {
             final var key = generateCacheKey();
-            ctx.cacheService().get(key, ctx.regionSize(), 0);
+            ctx.cacheService().get(key, ctx.regionSize(), 0, irrelevantTimestamp());
 
             ctx.cacheService().forceEvictAsync(key::equals);
             // nothing recorded until the queued task runs
@@ -2465,7 +2966,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         runLockAcquireMetricsTest(ctx -> {
             final ShardId shard = randomShardId();
             final var key = randomTestCacheKey(shard);
-            ctx.cacheService().get(key, ctx.regionSize(), 0);
+            ctx.cacheService().get(key, ctx.regionSize(), 0, irrelevantTimestamp());
 
             // no matching regions for the shard: the lock is never taken
             assertThat(ctx.cacheService().forceEvict(shard, (k, region) -> false), equalTo(0));
@@ -2482,7 +2983,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         runLockAcquireMetricsTest(ctx -> {
             final ShardId shard = randomShardId();
             final var key = randomTestCacheKey(shard);
-            ctx.cacheService().get(key, ctx.regionSize(), 0); // lands at frequency 1
+            ctx.cacheService().get(key, ctx.regionSize(), 0, irrelevantTimestamp()); // lands at frequency 1
 
             // unknown shard, no matching entries: the lock is never taken
             assertThat(ctx.cacheService().demoteAll(randomShardId()), equalTo(0));
@@ -2597,7 +3098,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 settings,
                 taskQueue.getThreadPool(),
                 taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
-                new BlobCacheMetrics(recording),
+                new BlobCacheMetrics(recording, NOOP_TIME_PROVIDER),
                 () -> clock.addAndGet(clockStepNanos),
                 new DefaultEvictionPolicy<>()
             )
@@ -2668,6 +3169,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         }
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
                     future
                 );
 
@@ -2702,6 +3204,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                             }
                         ),
                         bulkExecutor,
+                        irrelevantTimestamp(),
                         listener
                     );
                 }
@@ -2729,6 +3232,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         }
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
                     future
                 );
                 assertThat("Listener is immediately completed", future.isDone(), is(true));
@@ -2756,6 +3260,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         }
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
                     future
                 );
 
@@ -2815,6 +3320,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     ),
                     bulkExecutor(threadPool, bulkTaskCount, executionFinishedLatch),
                     true,
+                    irrelevantTimestamp(),
                     future
                 );
 
@@ -2853,6 +3359,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         ),
                         bulkExecutor(threadPool, bulkTaskCount, executionFinishedLatch),
                         true,
+                        irrelevantTimestamp(),
                         listener
                     );
                 }
@@ -2881,6 +3388,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     ),
                     threadPool.generic(),
                     false,
+                    irrelevantTimestamp(),
                     future
                 );
                 assertThat("Listener is immediately completed", future.isDone(), is(true));
@@ -2912,6 +3420,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         ),
                         bulkExecutor(threadPool, bulkTaskCount, executionFinishedLatch),
                         true,
+                        irrelevantTimestamp(),
                         listener
                     );
                 }
@@ -2949,6 +3458,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     ),
                     bulkExecutor(threadPool, bulkTaskCount, executionFinishedLatch),
                     randomBoolean(),
+                    irrelevantTimestamp(),
                     future
                 );
 
@@ -3050,6 +3560,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         }
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
                 var fetched = future.get(10, TimeUnit.SECONDS);
@@ -3088,6 +3600,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                             () -> bytesCopied.addAndGet(length)
                         ),
                         bulkExecutor,
+                        irrelevantTimestamp(),
+                        false,
                         listener
                     );
                 }
@@ -3116,6 +3630,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         }
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
                 assertThat("Listener is immediately completed", future.isDone(), is(true));
@@ -3140,6 +3656,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         () -> bytesCopied.addAndGet(length)
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
 
@@ -3222,6 +3740,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         }
                     ),
                     bulkExecutor,
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
                 var fetched = future.get(10, TimeUnit.SECONDS);
@@ -3261,6 +3781,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                         ),
                         bulkExecutor,
                         true,
+                        irrelevantTimestamp(),
+                        false,
                         listener
                     );
                 }
@@ -3290,6 +3812,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     ),
                     bulkExecutor,
                     false,
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
                 assertThat("Listener is immediately completed", future.isDone(), is(true));
@@ -3313,6 +3837,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     ),
                     bulkExecutor,
                     true,
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
 
@@ -3342,6 +3868,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     ),
                     bulkExecutor,
                     randomBoolean(),
+                    irrelevantTimestamp(),
+                    false,
                     future
                 );
 
@@ -3380,7 +3908,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var blobLength = size(12L);
 
             // start populating the first region
-            var entry = cacheService.get(cacheKey, blobLength, 0);
+            var entry = cacheService.get(cacheKey, blobLength, 0, irrelevantTimestamp());
             AtomicLong bytesWritten = new AtomicLong(0L);
             final PlainActionFuture<Boolean> future1 = new PlainActionFuture<>();
             entry.populate(
@@ -3393,6 +3921,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     }
                 ),
                 taskQueue.getThreadPool().generic(),
+                false,
                 future1
             );
 
@@ -3401,7 +3930,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertTrue(entry.tracker.waitForRangeIfPending(ByteRange.of(0, regionSize - 1), ActionListener.noop()));
 
             // start populating the second region
-            entry = cacheService.get(cacheKey, blobLength, 1);
+            entry = cacheService.get(cacheKey, blobLength, 1, irrelevantTimestamp());
             final PlainActionFuture<Boolean> future2 = new PlainActionFuture<>();
             entry.populate(
                 ByteRange.of(0, regionSize - 1),
@@ -3413,13 +3942,14 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     }
                 ),
                 taskQueue.getThreadPool().generic(),
+                false,
                 future2
             );
 
             assertTrue(entry.tracker.waitForRangeIfPending(ByteRange.of(0, regionSize - 1), ActionListener.noop()));
 
             // start populating again the first region; async notified
-            entry = cacheService.get(cacheKey, blobLength, 0);
+            entry = cacheService.get(cacheKey, blobLength, 0, irrelevantTimestamp());
             final PlainActionFuture<Boolean> future3 = new PlainActionFuture<>();
             entry.populate(
                 ByteRange.of(0, regionSize - 1),
@@ -3431,6 +3961,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     }
                 ),
                 taskQueue.getThreadPool().generic(),
+                false,
                 future3
             );
 
@@ -3478,7 +4009,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         ) {
             final var cacheKey = generateCacheKey();
             final var blobLength = size(12L);
-            final var entry = cacheService.get(cacheKey, blobLength, 0);
+            final var entry = cacheService.get(cacheKey, blobLength, 0, irrelevantTimestamp());
             final AtomicLong bytesWritten = new AtomicLong(0L);
             final RangeMissingHandler writer = (
                 channel,
@@ -3494,9 +4025,9 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             // Two populate calls for the same range before the executor runs
             final PlainActionFuture<Boolean> future1 = new PlainActionFuture<>();
-            entry.populate(ByteRange.of(0, regionSize - 1), writer, taskQueue.getThreadPool().generic(), future1);
+            entry.populate(ByteRange.of(0, regionSize - 1), writer, taskQueue.getThreadPool().generic(), false, future1);
             final PlainActionFuture<Boolean> future2 = new PlainActionFuture<>();
-            entry.populate(ByteRange.of(0, regionSize - 1), writer, taskQueue.getThreadPool().generic(), future2);
+            entry.populate(ByteRange.of(0, regionSize - 1), writer, taskQueue.getThreadPool().generic(), false, future2);
 
             // Both calls registered listeners immediately; neither future is done yet
             assertThat(future1.isDone(), is(false));
@@ -3508,6 +4039,798 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertThat(future1.get(10L, TimeUnit.SECONDS) || future2.get(10L, TimeUnit.SECONDS), is(true));
             assertThat(future1.get(10L, TimeUnit.SECONDS) && future2.get(10L, TimeUnit.SECONDS), is(false));
             assertThat(bytesWritten.get(), equalTo(regionSize - 1));
+        }
+    }
+
+    /**
+     * A read that defers its claim registers its listener and queues a task without claiming, so a populate for the same range queued
+     * afterwards (e.g. a region warming task on another pool) still sees the gaps. Whichever task runs first claims and fills; the other
+     * finds nothing to claim, and the read completes from either fill.
+     */
+    public void testPopulateAndReadDeferredClaimWhenThePopulateRunsFirst() throws Exception {
+        assertDeferredClaimRacesWithPopulate(true);
+    }
+
+    public void testPopulateAndReadDeferredClaimWhenTheClaimTaskRunsFirst() throws Exception {
+        assertDeferredClaimRacesWithPopulate(false);
+    }
+
+    private void assertDeferredClaimRacesWithPopulate(boolean populateRunsFirst) throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final ByteRange range = ByteRange.of(0, size(1L));
+            final List<Runnable> readTasks = new ArrayList<>();
+            final List<Runnable> populateTasks = new ArrayList<>();
+            final AtomicInteger fills = new AtomicInteger();
+            final RangeMissingHandler writer = fillingWriter(fills);
+
+            final PlainActionFuture<Integer> readFuture = new PlainActionFuture<>();
+            entry.populateAndRead(range, range, READ_ALL, writer, EsExecutors.DIRECT_EXECUTOR_SERVICE, readTasks::add, readFuture);
+            assertThat(readTasks, hasSize(1));
+            assertThat(readFuture.isDone(), is(false));
+
+            // the range is pending but unclaimed, so the populate still has gaps to claim and queues its own task
+            final PlainActionFuture<Boolean> populateFuture = new PlainActionFuture<>();
+            entry.populate(range, writer, populateTasks::add, false, populateFuture);
+            assertThat(populateTasks, hasSize(1));
+            assertThat(populateFuture.isDone(), is(false));
+
+            if (populateRunsFirst) {
+                // If populate runs first, it'll complete the gaps needed by populateAndRead and notify the executor
+                populateTasks.get(0).run();
+                assertThat(safeGet(populateFuture), is(true));
+                assertThat(safeGet(readFuture), equalTo(Math.toIntExact(range.length())));
+                readTasks.get(0).run();
+            } else {
+                // In this case, the populateAndRead will claim the gaps first, and it'll notify the populateTask future once the gaps
+                // are filled
+                readTasks.get(0).run();
+                assertThat(safeGet(readFuture), equalTo(Math.toIntExact(range.length())));
+                populateTasks.get(0).run();
+                assertThat(safeGet(populateFuture), is(false));
+            }
+            assertThat(fills.get(), equalTo(1));
+            assertThat(entry.tracker.checkAvailable(range.end()), is(true));
+        });
+    }
+
+    public void testPopulateAndReadDeferredClaimFailsWhenTheOtherClaimerFails() throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final ByteRange range = ByteRange.of(0, size(1L));
+            final List<Runnable> readTasks = new ArrayList<>();
+            final List<Runnable> warmTasks = new ArrayList<>();
+            final IOException failure = new IOException("simulated");
+
+            final PlainActionFuture<Integer> readFuture = new PlainActionFuture<>();
+            entry.populateAndRead(
+                range,
+                range,
+                READ_ALL,
+                fillingWriter(new AtomicInteger()),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                readTasks::add,
+                readFuture
+            );
+            final PlainActionFuture<Boolean> warmFuture = new PlainActionFuture<>();
+            entry.populate(range, failingWriter(failure), warmTasks::add, false, warmFuture);
+
+            warmTasks.get(0).run();
+            assertThat(warmFuture.isDone(), is(true));
+            assertThat(expectThrows(ExecutionException.class, warmFuture::get).getCause(), sameInstance(failure));
+            // the failure of the claimer propagates through the tracker to the read that was waiting on the same range
+            assertThat(readFuture.isDone(), is(true));
+            assertThat(expectThrows(ExecutionException.class, readFuture::get).getCause(), sameInstance(failure));
+            // the failed range was removed, so the read's task has nothing to claim and a later read can fill the range again
+            readTasks.get(0).run();
+            assertThat(entry.tracker.waitForRangeIfPending(range, ActionListener.noop()), is(false));
+
+            final PlainActionFuture<Integer> retryFuture = new PlainActionFuture<>();
+            entry.populateAndRead(
+                range,
+                range,
+                READ_ALL,
+                fillingWriter(new AtomicInteger()),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                retryFuture
+            );
+            assertThat(safeGet(retryFuture), equalTo(Math.toIntExact(range.length())));
+        });
+    }
+
+    /**
+     * When the executor rejects the claiming task, the read is failed with the rejection. The task never claimed the gaps, so they are left
+     * for whoever reads or warms the range next. (Even though, if the executor starts rejecting tasks, it means that the node is shutting
+     * down, and the node will stop using the cache at that point.)
+     */
+    public void testPopulateAndReadDeferredClaimRejected() throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final ByteRange range = ByteRange.of(0, size(1L));
+            final EsRejectedExecutionException rejection = new EsRejectedExecutionException("simulated", true);
+            // EsThreadPoolExecutor hands rejections to the AbstractRunnable instead of throwing out of execute()
+            final Executor rejectingExecutor = r -> {
+                final AbstractRunnable task = asInstanceOf(AbstractRunnable.class, r);
+                task.onRejection(rejection);
+                task.onAfter();
+            };
+
+            final PlainActionFuture<Integer> readFuture = new PlainActionFuture<>();
+            entry.populateAndRead(
+                range,
+                range,
+                READ_ALL,
+                unreachableWriter(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                rejectingExecutor,
+                readFuture
+            );
+            assertThat(readFuture.isDone(), is(true));
+            assertThat(expectThrows(ExecutionException.class, readFuture::get).getCause(), sameInstance(rejection));
+        });
+    }
+
+    /**
+     * The claimed gaps are filled through the executor given for the fills: here it runs tasks inline, so the claim task fills them itself.
+     */
+    public void testPopulateAndReadClaimTaskFillsTheGapsInlineWhenTheFillExecutorRunsInline() throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final ByteRange range = ByteRange.of(0, size(1L));
+            final AtomicInteger fills = new AtomicInteger();
+            final List<Runnable> claimTasks = new ArrayList<>();
+            final PlainActionFuture<Integer> future = new PlainActionFuture<>();
+            entry.populateAndRead(
+                range,
+                range,
+                READ_ALL,
+                fillingWriter(fills),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                claimTasks::add,
+                future
+            );
+            assertThat(claimTasks, hasSize(1));
+            claimTasks.get(0).run();
+            assertThat(safeGet(future), equalTo(Math.toIntExact(range.length())));
+            assertThat(fills.get(), equalTo(1));
+        });
+    }
+
+    /**
+     * The claimed gaps are filled through the executor given for the fills, as they are for an inline claim, so the claim task dispatches
+     * them to it when it is not the same executor.
+     */
+    public void testPopulateAndReadClaimTaskDispatchesTheGapsToTheFillExecutor() throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final ByteRange range = ByteRange.of(0, size(1L));
+            final AtomicInteger fills = new AtomicInteger();
+            final List<Runnable> claimTasks = new ArrayList<>();
+            final List<Runnable> fillTasks = new ArrayList<>();
+            final PlainActionFuture<Integer> future = new PlainActionFuture<>();
+            entry.populateAndRead(range, range, READ_ALL, fillingWriter(fills), fillTasks::add, claimTasks::add, future);
+            assertThat(claimTasks, hasSize(1));
+            assertThat(fillTasks, hasSize(0));
+            claimTasks.get(0).run();
+            assertThat(fillTasks, hasSize(1));
+            assertThat(future.isDone(), is(false));
+            fillTasks.get(0).run();
+            assertThat(safeGet(future), equalTo(Math.toIntExact(range.length())));
+            assertThat(fills.get(), equalTo(1));
+        });
+    }
+
+    /**
+     * Without a claim executor the gaps are claimed by the calling thread, and the fills are dispatched once to the fill executor.
+     */
+    public void testPopulateAndReadWithoutClaimExecutorClaimsOnTheCallingThread() throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final ByteRange range = ByteRange.of(0, size(1L));
+            final AtomicInteger fills = new AtomicInteger();
+            final List<Runnable> fillTasks = new ArrayList<>();
+            final PlainActionFuture<Integer> future = new PlainActionFuture<>();
+            entry.populateAndRead(range, range, READ_ALL, fillingWriter(fills), fillTasks::add, future);
+            assertThat(fillTasks, hasSize(1));
+            fillTasks.get(0).run();
+            assertThat(safeGet(future), equalTo(Math.toIntExact(range.length())));
+            assertThat(fillTasks, hasSize(1));
+            assertThat(fills.get(), equalTo(1));
+        });
+    }
+
+    /**
+     * A read spanning several regions claims each region in its own task on the claim executor of the cache file, including on a copy of
+     * the cache file.
+     */
+    public void testCacheFileClaimsEveryRegionOfAReadThroughItsClaimExecutor() throws Exception {
+        withCacheServiceOnDirectExecutor(cacheService -> {
+            final List<Runnable> claimTasks = new ArrayList<>();
+            final var original = cacheService.getCacheFile(
+                generateCacheKey(),
+                size(12L),
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp(),
+                claimTasks::add
+            );
+            final var cacheFile = randomBoolean() ? original : original.copy();
+            final ByteRange range = ByteRange.of(0, 2 * size(1L));
+            final AtomicInteger fills = new AtomicInteger();
+            final PlainActionFuture<Integer> future = new PlainActionFuture<>();
+            cacheFile.populate(range, range, READ_ALL, fillingWriter(fills), "test", future);
+            assertThat(claimTasks, hasSize(2));
+            assertThat(future.isDone(), is(false));
+            claimTasks.forEach(Runnable::run);
+            assertThat(safeGet(future), equalTo(Math.toIntExact(range.length())));
+            assertThat(fills.get(), equalTo(2));
+        });
+    }
+
+    private static final SharedBlobCacheService.RangeAvailableHandler READ_ALL = (channel, channelPos, relativePos, length) -> length;
+
+    private void withCacheServiceOnDirectExecutor(CheckedConsumer<SharedBlobCacheService<TestCacheKey>, Exception> test) throws Exception {
+        final Settings settings = Settings.builder()
+            .put(Node.NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(1L)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                new DeterministicTaskQueue().getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            test.accept(cacheService);
+        }
+    }
+
+    private RangeMissingHandler fillingWriter(AtomicInteger fills) {
+        return (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completeWith(
+            completionListener,
+            () -> {
+                fills.incrementAndGet();
+                progressUpdater.accept(length);
+            }
+        );
+    }
+
+    private static RangeMissingHandler failingWriter(Exception failure) {
+        return (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completionListener
+            .onFailure(failure);
+    }
+
+    private static RangeMissingHandler unreachableWriter() {
+        return (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> {
+            throw new AssertionError("should not fill");
+        };
+    }
+
+    /**
+     * A caller that asks to await a pending fill must not learn that the range is not-fetched until the caller that owns the fill is done.
+     * The owner is driven first so that the awaiting caller deterministically leaves {@link CacheFileRegion#populate} through the
+     * "everything overlapping this range is already claimed" exit rather than through an empty claim.
+     */
+    public void testPopulateAwaitPendingFillWaitsForOwnerFill() throws Exception {
+        final long regionSize = size(1L);
+        final Settings settings = cacheSettingsWithRegionSize(regionSize);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final var range = ByteRange.of(0, regionSize - 1);
+            final var parkedFill = new ParkedRangeFill();
+
+            final PlainActionFuture<Boolean> ownerFuture = new PlainActionFuture<>();
+            entry.populate(range, parkedFill, taskQueue.getThreadPool().generic(), false, ownerFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat("the owner claimed the gap, its fill is in flight", parkedFill.isParked(), is(true));
+            assertThat(ownerFuture.isDone(), is(false));
+
+            final PlainActionFuture<Boolean> waiterFuture = new PlainActionFuture<>();
+            entry.populate(range, unreachableWriter(), taskQueue.getThreadPool().generic(), true, waiterFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat("the waiter must not be completed while the owner's fill is in flight", waiterFuture.isDone(), is(false));
+
+            parkedFill.completeFill();
+            taskQueue.runAllRunnableTasks();
+            assertThat(safeGet(ownerFuture), is(true));
+            assertThat("the range is resident, but this caller did not fill it", safeGet(waiterFuture), is(false));
+        }
+    }
+
+    /**
+     * An awaiting caller inherits the failure of the fill it waited for, rather than being told the range is resident. This is what makes
+     * search warming report the range as failed rather than warmed (and retry from the object store only if the failure is a
+     * {@code ResourceAlreadyUploadedException}).
+     */
+    public void testPopulateAwaitPendingFillPropagatesOwnerFailure() throws Exception {
+        final long regionSize = size(1L);
+        final Settings settings = cacheSettingsWithRegionSize(regionSize);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final var range = ByteRange.of(0, regionSize - 1);
+            final var parkedFill = new ParkedRangeFill();
+
+            final PlainActionFuture<Boolean> ownerFuture = new PlainActionFuture<>();
+            entry.populate(range, parkedFill, taskQueue.getThreadPool().generic(), false, ownerFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(parkedFill.isParked(), is(true));
+
+            final PlainActionFuture<Boolean> waiterFuture = new PlainActionFuture<>();
+            entry.populate(range, unreachableWriter(), taskQueue.getThreadPool().generic(), true, waiterFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(waiterFuture.isDone(), is(false));
+
+            final var failure = new IOException(randomAlphaOfLength(10));
+            parkedFill.failFill(failure);
+            taskQueue.runAllRunnableTasks();
+
+            assertSame(failure, expectThrows(ExecutionException.class, () -> ownerFuture.get(10L, TimeUnit.SECONDS)).getCause());
+            assertSame(failure, expectThrows(ExecutionException.class, () -> waiterFuture.get(10L, TimeUnit.SECONDS)).getCause());
+        }
+    }
+
+    /**
+     * Both callers ask to await a pending fill and both register before any gap is claimed, so the one that loses the claim race leaves
+     * {@link CacheFileRegion#populate} through the empty claim exit. Which caller wins is up to the task queue, so assert symmetrically.
+     */
+    public void testPopulateAwaitPendingFillLosesClaimRace() throws Exception {
+        final long regionSize = size(1L);
+        final Settings settings = cacheSettingsWithRegionSize(regionSize);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final var range = ByteRange.of(0, regionSize - 1);
+            final var parkedFill = new ParkedRangeFill();
+
+            final PlainActionFuture<Boolean> future1 = new PlainActionFuture<>();
+            entry.populate(range, parkedFill, taskQueue.getThreadPool().generic(), true, future1);
+            final PlainActionFuture<Boolean> future2 = new PlainActionFuture<>();
+            entry.populate(range, parkedFill, taskQueue.getThreadPool().generic(), true, future2);
+
+            taskQueue.runAllRunnableTasks();
+            assertThat("exactly one caller claimed the gap", parkedFill.isParked(), is(true));
+            assertThat("the caller that lost the claim race must wait for the winner", future1.isDone() || future2.isDone(), is(false));
+
+            parkedFill.completeFill();
+            taskQueue.runAllRunnableTasks();
+            final boolean filled1 = safeGet(future1);
+            final boolean filled2 = safeGet(future2);
+            assertThat("exactly one caller filled the range", filled1 ^ filled2, is(true));
+        }
+    }
+
+    /**
+     * Without {@code awaitPendingFill}, a caller whose range is entirely claimed by another caller is told immediately that it did not
+     * fetch anything, even though the owner's fill is still in flight and the range is not resident yet.
+     */
+    public void testPopulateWithoutAwaitPendingFillDoesNotWaitForOwnerFill() throws Exception {
+        final long regionSize = size(1L);
+        final Settings settings = cacheSettingsWithRegionSize(regionSize);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final var range = ByteRange.of(0, regionSize);
+            final var parkedFill = new ParkedRangeFill();
+
+            final PlainActionFuture<Boolean> ownerFuture = new PlainActionFuture<>();
+            entry.populate(range, parkedFill, taskQueue.getThreadPool().generic(), false, ownerFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(parkedFill.isParked(), is(true));
+
+            final PlainActionFuture<Boolean> otherFuture = new PlainActionFuture<>();
+            entry.populate(range, unreachableWriter(), taskQueue.getThreadPool().generic(), false, otherFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat("the other caller must not wait for the owner's fill", otherFuture.isDone(), is(true));
+            assertThat(safeGet(otherFuture), is(false));
+            assertThat(ownerFuture.isDone(), is(false));
+
+            parkedFill.completeFill();
+            taskQueue.runAllRunnableTasks();
+            assertThat(safeGet(ownerFuture), is(true));
+        }
+    }
+
+    /**
+     * A waiting caller whose range only partly overlaps another caller's claim fills its own gaps, and must still wait for the gaps the
+     * other caller claimed before completing. If the other caller's fill fails, the waiting caller fails with that exception, even though
+     * its own gaps were filled.
+     */
+    public void testPopulateAwaitPendingFillWaitsForOverlappingOwnerAfterOwnFill() throws Exception {
+        final long regionSize = size(2L);
+        final long ownerEnd = size(1L);
+        final Settings settings = cacheSettingsWithRegionSize(regionSize);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var entry = cacheService.get(generateCacheKey(), size(12L), 0, irrelevantTimestamp());
+            final var parkedFill = new ParkedRangeFill();
+
+            final PlainActionFuture<Boolean> ownerFuture = new PlainActionFuture<>();
+            entry.populate(ByteRange.of(0, ownerEnd), parkedFill, taskQueue.getThreadPool().generic(), false, ownerFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(parkedFill.isParked(), is(true));
+
+            final List<ByteRange> waiterFills = new ArrayList<>();
+            final RangeMissingHandler recordingWriter = (
+                channel,
+                channelPos,
+                streamFactory,
+                relativePos,
+                length,
+                progressUpdater,
+                completionListener) -> completeWith(completionListener, () -> {
+                    waiterFills.add(ByteRange.of(relativePos, relativePos + length));
+                    progressUpdater.accept(length);
+                });
+            final PlainActionFuture<Boolean> waiterFuture = new PlainActionFuture<>();
+            entry.populate(ByteRange.of(0, regionSize), recordingWriter, taskQueue.getThreadPool().generic(), true, waiterFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(
+                "the waiter fills only the gap the owner did not claim",
+                waiterFills,
+                equalTo(List.of(ByteRange.of(ownerEnd, regionSize)))
+            );
+            assertThat("the waiter must wait for the owner's half of the range", waiterFuture.isDone(), is(false));
+
+            if (randomBoolean()) {
+                parkedFill.completeFill();
+                taskQueue.runAllRunnableTasks();
+                assertThat(safeGet(ownerFuture), is(true));
+                assertThat(safeGet(waiterFuture), is(true));
+            } else {
+                final var failure = new IOException(randomAlphaOfLength(10));
+                parkedFill.failFill(failure);
+                taskQueue.runAllRunnableTasks();
+                assertSame(failure, expectThrows(ExecutionException.class, () -> ownerFuture.get(10L, TimeUnit.SECONDS)).getCause());
+                assertSame(failure, expectThrows(ExecutionException.class, () -> waiterFuture.get(10L, TimeUnit.SECONDS)).getCause());
+            }
+        }
+    }
+
+    /// With no free region and nothing evictable, a non-forced fetch of a region that is already in cache still fills the missing part
+    /// of the range, since that needs no new region.
+    public void testMaybeFetchRangeFillsRemainingGapOfCachedRegionWhenCacheIsFull() throws Exception {
+        final long regionSize = size(2L);
+        final int numRegions = between(1, 5);
+        final Settings settings = fullCacheSettings(regionSize, numRegions);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var executor = taskQueue.getThreadPool().generic();
+            final var cacheKey = generateCacheKey();
+            final long blobLength = regionSize * numRegions;
+            final var entries = fillCache(cacheService, cacheKey, blobLength, numRegions);
+
+            final int region = between(0, numRegions - 1);
+            final long filledEnd = randomLongBetween(1L, regionSize - 1L);
+            final PlainActionFuture<Boolean> partialFillFuture = new PlainActionFuture<>();
+            entries.get(region)
+                .populate(ByteRange.of(0, filledEnd), fillingWriter(new AtomicInteger()), executor, false, partialFillFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(safeGet(partialFillFuture), is(true));
+
+            final AtomicLong bytesCopied = new AtomicLong();
+            final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            cacheService.maybeFetchRange(
+                cacheKey,
+                region,
+                ByteRange.of(cacheService.getRegionStart(region), cacheService.getRegionEnd(region)),
+                blobLength,
+                (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completeWith(
+                    completionListener,
+                    () -> {
+                        bytesCopied.addAndGet(length);
+                        progressUpdater.accept(length);
+                    }
+                ),
+                executor,
+                irrelevantTimestamp(),
+                randomBoolean(),
+                future
+            );
+            taskQueue.runAllRunnableTasks();
+
+            assertThat("the remaining gap of the cached region is filled", safeGet(future), is(true));
+            assertThat(bytesCopied.get(), equalTo(regionSize - filledEnd));
+            assertThat(cacheService.freeRegionCount(), equalTo(0));
+            assertThat(cacheService.getStats().evictCount(), equalTo(0L));
+        }
+    }
+
+    /// With no free region and nothing evictable, a non-forced fetch with `awaitPendingFill` of a region that is already in cache waits
+    /// for the fill another caller has in flight, rather than completing straight away because the cache is full.
+    public void testMaybeFetchRangeAwaitsPendingFillOfCachedRegionWhenCacheIsFull() throws Exception {
+        final long regionSize = size(2L);
+        final int numRegions = between(1, 5);
+        final Settings settings = fullCacheSettings(regionSize, numRegions);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var executor = taskQueue.getThreadPool().generic();
+            final var cacheKey = generateCacheKey();
+            final long blobLength = regionSize * numRegions;
+            final var entries = fillCache(cacheService, cacheKey, blobLength, numRegions);
+
+            final int region = between(0, numRegions - 1);
+            final var parkedFill = new ParkedRangeFill();
+            final PlainActionFuture<Boolean> ownerFuture = new PlainActionFuture<>();
+            entries.get(region).populate(ByteRange.of(0, regionSize), parkedFill, executor, false, ownerFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat("the owner claimed the region, its fill is in flight", parkedFill.isParked(), is(true));
+
+            final PlainActionFuture<Boolean> waiterFuture = new PlainActionFuture<>();
+            cacheService.maybeFetchRange(
+                cacheKey,
+                region,
+                ByteRange.of(cacheService.getRegionStart(region), cacheService.getRegionEnd(region)),
+                blobLength,
+                unreachableWriter(),
+                executor,
+                irrelevantTimestamp(),
+                true,
+                waiterFuture
+            );
+            taskQueue.runAllRunnableTasks();
+            assertThat("the waiter must not be completed while the owner's fill is in flight", waiterFuture.isDone(), is(false));
+
+            parkedFill.completeFill();
+            taskQueue.runAllRunnableTasks();
+            assertThat(safeGet(ownerFuture), is(true));
+            assertThat("the range is resident, but this caller did not fill it", safeGet(waiterFuture), is(false));
+        }
+    }
+
+    /// A non-forced fetch of a region that is already in cache needs no new region, so it must not evict a freq0 region even when one
+    /// is evictable.
+    public void testMaybeFetchRangeOfCachedRegionDoesNotEvict() throws Exception {
+        final long regionSize = size(2L);
+        final int numRegions = between(1, 5);
+        final Settings settings = fullCacheSettings(regionSize, numRegions);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var cacheKey = generateCacheKey();
+            final long blobLength = regionSize * numRegions;
+            fillCache(cacheService, cacheKey, blobLength, numRegions);
+            // moves every cached region to freq0, hence evictable
+            cacheService.computeDecay();
+
+            final int region = between(0, numRegions - 1);
+            final AtomicInteger fills = new AtomicInteger();
+            final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            cacheService.maybeFetchRange(
+                cacheKey,
+                region,
+                ByteRange.of(cacheService.getRegionStart(region), cacheService.getRegionEnd(region)),
+                blobLength,
+                fillingWriter(fills),
+                taskQueue.getThreadPool().generic(),
+                irrelevantTimestamp(),
+                randomBoolean(),
+                future
+            );
+            taskQueue.runAllRunnableTasks();
+
+            assertThat(safeGet(future), is(true));
+            assertThat(fills.get(), equalTo(1));
+            assertThat("no region was evicted to fetch into an already cached region", cacheService.getStats().evictCount(), equalTo(0L));
+        }
+    }
+
+    /// With no free region and nothing evictable, a non-forced fetch of a whole region that is already in cache still fills the missing
+    /// part of the region, since that needs no new region.
+    public void testMaybeFetchRegionFillsRemainingGapOfCachedRegionWhenCacheIsFull() throws Exception {
+        final long regionSize = size(2L);
+        final int numRegions = between(1, 5);
+        final Settings settings = fullCacheSettings(regionSize, numRegions);
+
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                taskQueue.getThreadPool().executor(ThreadPool.Names.GENERIC),
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var executor = taskQueue.getThreadPool().generic();
+            final var cacheKey = generateCacheKey();
+            final long blobLength = regionSize * numRegions;
+            final var entries = fillCache(cacheService, cacheKey, blobLength, numRegions);
+
+            final int region = between(0, numRegions - 1);
+            final long filledEnd = randomLongBetween(1L, regionSize - 1L);
+            final PlainActionFuture<Boolean> partialFillFuture = new PlainActionFuture<>();
+            entries.get(region)
+                .populate(ByteRange.of(0, filledEnd), fillingWriter(new AtomicInteger()), executor, false, partialFillFuture);
+            taskQueue.runAllRunnableTasks();
+            assertThat(safeGet(partialFillFuture), is(true));
+
+            final AtomicLong bytesCopied = new AtomicLong();
+            final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+            cacheService.maybeFetchRegion(
+                cacheKey,
+                region,
+                blobLength,
+                (channel, channelPos, streamFactory, relativePos, length, progressUpdater, completionListener) -> completeWith(
+                    completionListener,
+                    () -> {
+                        bytesCopied.addAndGet(length);
+                        progressUpdater.accept(length);
+                    }
+                ),
+                executor,
+                irrelevantTimestamp(),
+                future
+            );
+            taskQueue.runAllRunnableTasks();
+
+            assertThat("the remaining gap of the cached region is filled", safeGet(future), is(true));
+            assertThat(bytesCopied.get(), equalTo(regionSize - filledEnd));
+            assertThat(cacheService.freeRegionCount(), equalTo(0));
+            assertThat(cacheService.getStats().evictCount(), equalTo(0L));
+        }
+    }
+
+    private Settings fullCacheSettings(long regionSize, int numRegions) {
+        return Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize * numRegions).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+    }
+
+    /// Maps every region of the cache to a region of `cacheKey`, leaving no free region and, until the next decay, nothing evictable.
+    private static <K extends SharedBlobCacheService.KeyBase> List<CacheFileRegion<K>> fillCache(
+        SharedBlobCacheService<K> cacheService,
+        K cacheKey,
+        long blobLength,
+        int numRegions
+    ) {
+        final List<CacheFileRegion<K>> entries = new ArrayList<>(numRegions);
+        for (int region = 0; region < numRegions; region++) {
+            entries.add(cacheService.get(cacheKey, blobLength, region, irrelevantTimestamp()));
+        }
+        assertThat(cacheService.freeRegionCount(), equalTo(0));
+        return entries;
+    }
+
+    private Settings cacheSettingsWithRegionSize(long regionSize) {
+        return Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(100)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+            .put("path.home", createTempDir())
+            .build();
+    }
+
+    /**
+     * A {@link RangeMissingHandler} that captures the gap fill callbacks instead of completing them, leaving the fill in flight without
+     * blocking a thread. The captured callbacks are released by {@link #completeFill()} or {@link #failFill(Exception)}.
+     */
+    private static class ParkedRangeFill implements RangeMissingHandler {
+
+        private int length;
+        private IntConsumer progressUpdater;
+        private ActionListener<Void> completionListener;
+
+        @Override
+        public void fillCacheRange(
+            SharedBytes.IO channel,
+            int channelPos,
+            SourceInputStreamFactory streamFactory,
+            int relativePos,
+            int length,
+            IntConsumer progressUpdater,
+            ActionListener<Void> completionListener
+        ) {
+            if (this.completionListener != null) {
+                throw new AssertionError("only one caller should ever claim and fill the gap");
+            }
+            this.length = length;
+            this.progressUpdater = progressUpdater;
+            this.completionListener = completionListener;
+        }
+
+        boolean isParked() {
+            return completionListener != null;
+        }
+
+        void completeFill() {
+            progressUpdater.accept(length);
+            completionListener.onResponse(null);
+        }
+
+        void failFill(Exception e) {
+            completionListener.onFailure(e);
         }
     }
 
@@ -3575,7 +4898,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 equalTo(BlobCacheUtils.toIntBytes(regionSize))
             );
             for (int region = 0; region < regions; region++) {
-                var cacheFileRegion = cacheService.get(cacheKey, blobLength, region);
+                var cacheFileRegion = cacheService.get(cacheKey, blobLength, region, irrelevantTimestamp());
                 assertThat(cacheFileRegion.tracker.getLength(), equalTo(regionSize));
             }
         }
@@ -3603,7 +4926,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         ) {
             final var cacheKey = generateCacheKey();
             assertEquals(2, cacheService.freeRegionCount());
-            final var region = cacheService.get(cacheKey, size(250), 0);
+            final var region = cacheService.get(cacheKey, size(250), 0, irrelevantTimestamp());
             assertEquals(regionSizeInBytes, region.tracker.getLength());
 
             // Read disjoint ranges to create holes in the region
@@ -3692,7 +5015,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 assertThat(safeGet(future).longValue(), equalTo(regionSizeInBytes));
             } else {
                 final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-                region.populate(range, rangeMissingHandler, threadPool.generic(), future);
+                region.populate(range, rangeMissingHandler, threadPool.generic(), false, future);
                 assertThat(safeGet(future), equalTo(true));
             }
             assertThat(invocationCounter.get(), equalTo(numberGaps));
@@ -3731,7 +5054,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             // before populating, withMemorySegmentSlice should return false (data not available)
@@ -3747,7 +5071,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -3808,7 +5132,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile1 = cacheService.getCacheFile(
                 cacheKey1,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
             byte[] testData = randomByteArrayOfLength((int) fileLength);
             ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
@@ -3819,7 +5144,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -3835,11 +5160,11 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             boolean available = cacheFile1.withMemorySegmentSlice(0, (int) fileLength, slice -> {
                 // fill the remaining region with a different key, using up all free regions
                 final var cacheKey2 = generateCacheKey();
-                cacheService.get(cacheKey2, fileLength, 0);
+                cacheService.get(cacheKey2, fileLength, 0, irrelevantTimestamp());
 
                 // now all regions are used; requesting yet another key triggers eviction pressure
                 final var cacheKey3 = generateCacheKey();
-                cacheService.get(cacheKey3, fileLength, 0);
+                cacheService.get(cacheKey3, fileLength, 0, irrelevantTimestamp());
                 taskQueue.runAllRunnableTasks();
 
                 // the memory segment should still contain the original data (region not evicted while ref held)
@@ -3882,7 +5207,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile1 = cacheService.getCacheFile(
                 cacheKey1,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             // populate the region
@@ -3895,7 +5221,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -3911,8 +5237,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             assertTrue(cacheFile1.withMemorySegmentSlice(0, (int) fileLength, slice -> {}));
 
             // fill the second region, then request a third key to force eviction of cacheKey1's region
-            cacheService.get(generateCacheKey(), fileLength, 0);
-            cacheService.get(generateCacheKey(), fileLength, 0);
+            cacheService.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
+            cacheService.get(generateCacheKey(), fileLength, 0, irrelevantTimestamp());
             taskQueue.runAllRunnableTasks();
 
             // after eviction the action must not be invoked and the method must return false
@@ -3952,7 +5278,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             // request a slice that spans the region boundary (region 0 -> region 1)
@@ -3994,7 +5321,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             // populate the cache
@@ -4007,7 +5335,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4058,7 +5386,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             // before populating, withSliceAddresses should return false
@@ -4077,7 +5406,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4134,7 +5463,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             byte[] testData = randomByteArrayOfLength((int) fileLength);
@@ -4146,7 +5476,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4207,7 +5537,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             byte[] testData = randomByteArrayOfLength((int) fileLength);
@@ -4219,7 +5550,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4269,7 +5600,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             byte[] testData = randomByteArrayOfLength((int) fileLength);
@@ -4281,7 +5613,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4325,7 +5657,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             // populate only region 0, leaving regions 1 and 2 unpopulated
@@ -4338,7 +5671,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4352,7 +5685,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             // request slices in region 0 (populated) and region 1 (not populated);
             // the loop acquires a ref on region 0, then hits the population check failure on region 1
-            var region0 = cacheService.get(cacheKey, fileLength, 0);
+            var region0 = cacheService.get(cacheKey, fileLength, 0, irrelevantTimestamp());
             long[] offsets = { 50, (long) regionSize + 10 };
             int sliceLen = 50;
             MemorySegment addrsOut = MemorySegment.ofArray(new long[2]);
@@ -4391,7 +5724,8 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile = cacheService.getCacheFile(
                 cacheKey,
                 fileLength,
-                SharedBlobCacheService.CacheMissHandler.NOOP
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
             );
 
             byte[] testData = randomByteArrayOfLength((int) fileLength);
@@ -4403,7 +5737,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4415,7 +5749,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 "test"
             );
 
-            var region = cacheService.get(cacheKey, fileLength, 0);
+            var region = cacheService.get(cacheKey, fileLength, 0, irrelevantTimestamp());
             int freeBeforeCall = cacheService.freeRegionCount();
 
             long[] offsets = { 0, 50 };
@@ -4454,7 +5788,12 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 BlobCacheMetrics.NOOP
             )
         ) {
-            final var cacheFile = cacheService.getCacheFile(generateCacheKey(), fileLength, SharedBlobCacheService.CacheMissHandler.NOOP);
+            final var cacheFile = cacheService.getCacheFile(
+                generateCacheKey(),
+                fileLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
             final int initialFreeRegions = cacheService.freeRegionCount();
 
             assertFalse(cacheFile.tryRead(ByteBuffer.allocate(100), 0));
@@ -4469,6 +5808,75 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             MemorySegment addrsOut1 = MemorySegment.ofArray(new long[1]);
             assertFalse(cacheFile.withSliceAddresses(new long[] { 0L }, 100, 1, addrsOut1, addrs -> fail("should not be invoked")));
             assertThat(cacheService.freeRegionCount(), equalTo(initialFreeRegions));
+        }
+    }
+
+    /**
+     * {@code tryPrefetch} must only report success when the whole requested range is present. Only the first
+     * {@code size(3)} bytes of the region are populated, so a prefetch of a range further into the region
+     * must fail rather than be satisfied by the length of the populated prefix.
+     */
+    public void testTryPrefetchOfAbsentRangeBeyondPopulatedPrefix() throws Exception {
+        final long regionSize = size(10);
+        final long fileLength = regionSize;
+        final long prefixLength = size(3);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(50)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_MMAP.getKey(), randomBoolean())
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var cacheFile = cacheService.getCacheFile(
+                generateCacheKey(),
+                fileLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
+
+            final byte[] testData = randomByteArrayOfLength((int) prefixLength);
+            final ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
+            cacheFile.populateAndRead(
+                ByteRange.of(0L, prefixLength),
+                ByteRange.of(0L, prefixLength),
+                (channel, pos, relativePos, len) -> len,
+                (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
+                    SharedBytes.copyToCacheFileAligned(
+                        channel,
+                        new ByteArrayInputStream(testData, relativePos, len),
+                        channelPos,
+                        relativePos,
+                        len,
+                        progressUpdater,
+                        writeBuffer.clear()
+                    );
+                    ActionListener.completeWith(completionListener, () -> null);
+                },
+                "test"
+            );
+
+            assertTrue(cacheFile.tryPrefetch(0L, prefixLength));
+            // entirely within the populated prefix but not starting at zero
+            assertTrue(cacheFile.tryPrefetch(size(1), size(2)));
+            // same length as the populated prefix, but entirely absent
+            assertFalse(cacheFile.tryPrefetch(size(5), prefixLength));
+            // shorter than the populated prefix, but entirely absent
+            assertFalse(cacheFile.tryPrefetch(size(5), size(1)));
+            // straddles the end of the populated prefix
+            assertFalse(cacheFile.tryPrefetch(size(2), size(2)));
+            // begins exactly at the end of the populated prefix
+            assertFalse(cacheFile.tryPrefetch(prefixLength, size(1)));
         }
     }
 
@@ -4495,7 +5903,12 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             )
         ) {
             final var cacheKey = generateCacheKey();
-            final var cacheFile = cacheService.getCacheFile(cacheKey, fileLength, SharedBlobCacheService.CacheMissHandler.NOOP);
+            final var cacheFile = cacheService.getCacheFile(
+                cacheKey,
+                fileLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
 
             final byte[] testData = randomByteArrayOfLength((int) fileLength);
             final ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
@@ -4506,7 +5919,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                 (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
                     SharedBytes.copyToCacheFileAligned(
                         channel,
-                        new java.io.ByteArrayInputStream(testData, relativePos, len),
+                        new ByteArrayInputStream(testData, relativePos, len),
                         channelPos,
                         relativePos,
                         len,
@@ -4550,6 +5963,84 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         }
     }
 
+    public void testBackfillTimestampIsUsedForAgeHistograms() throws Exception {
+        final long regionSize = size(10);
+        final long fileLength = size(randomIntBetween(5, 10));
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(50)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        final RecordingMeterRegistry recording = new RecordingMeterRegistry();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new BlobCacheMetrics(recording, NOOP_TIME_PROVIDER)
+            )
+        ) {
+            final var cacheKey = generateCacheKey();
+            final var cacheFile = cacheService.getCacheFile(
+                cacheKey,
+                fileLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP
+            );
+            cacheService.get(cacheKey, fileLength, 0, SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP);
+
+            final long backfill = randomLongBetween(1, Long.MAX_VALUE - 1);
+            cacheService.backfillRegionTimestamps(cacheKey.shardId(), key -> key.equals(cacheKey) ? backfill : null);
+            assertEquals(
+                backfill,
+                cacheService.get(cacheKey, fileLength, 0, SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP).timestampMillis()
+            );
+
+            // NOOP_TIME_PROVIDER reports now=0, so a positive backfilled timestamp is a negative age.
+            final byte[] testData = randomByteArrayOfLength((int) fileLength);
+            final ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
+
+            // Cache-miss path (populateAndRead on empty region): both read and miss ages are recorded
+            recording.getRecorder().resetCalls();
+            cacheFile.populateAndRead(
+                ByteRange.of(0L, fileLength),
+                ByteRange.of(0L, fileLength),
+                (channel, pos, relativePos, len) -> len,
+                (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completionListener) -> {
+                    SharedBytes.copyToCacheFileAligned(
+                        channel,
+                        new ByteArrayInputStream(testData, relativePos, len),
+                        channelPos,
+                        relativePos,
+                        len,
+                        progressUpdater,
+                        writeBuffer.clear()
+                    );
+                    ActionListener.completeWith(completionListener, () -> null);
+                },
+                "test"
+            );
+            List<Measurement> readAges = recording.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, BLOB_CACHE_READ_AGE);
+            assertThat(readAges, hasSize(1));
+            assertEquals(0.0, readAges.getFirst().getDouble(), 0.0);
+            List<Measurement> missAges = recording.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, BLOB_CACHE_MISS_AGE);
+            assertThat(missAges, hasSize(1));
+            assertEquals(0.0, missAges.getFirst().getDouble(), 0.0);
+
+            // Cache-hit path (tryRead on now-populated region): only a read age is recorded
+            recording.getRecorder().resetCalls();
+            assertTrue(cacheFile.tryRead(ByteBuffer.wrap(new byte[1]), 0));
+            List<Measurement> readAges2 = recording.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, BLOB_CACHE_READ_AGE);
+            assertThat(readAges2, hasSize(1));
+            assertEquals(0.0, readAges2.getFirst().getDouble(), 0.0);
+            assertThat(recording.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, BLOB_CACHE_MISS_AGE), empty());
+        }
+    }
+
     // Verify that madvise can be applied on the read path (cache hit) even when the region was
     // populated by a warming/prefetch service that did not call madvise. This simulates the pattern
     // where CacheFileReader.doRead calls channel.madvise(advice) in the RangeAvailableHandler.
@@ -4579,7 +6070,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var blobLength = regionSize;
 
             // Step 1: populate the region (simulates warming — no madvise applied)
-            var entry = cacheService.get(cacheKey, blobLength, 0);
+            var entry = cacheService.get(cacheKey, blobLength, 0, irrelevantTimestamp());
             final PlainActionFuture<Boolean> populateFuture = new PlainActionFuture<>();
             entry.populate(
                 ByteRange.of(0, regionSize),
@@ -4588,6 +6079,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     () -> progressUpdater.accept(length)
                 ),
                 taskQueue.getThreadPool().generic(),
+                false,
                 populateFuture
             );
             taskQueue.runAllRunnableTasks();
@@ -4595,7 +6087,12 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             // Step 2: read from cache with madvise in the reader callback (simulates CacheFileReader.doRead).
             // The reader callback asserts the channel starts at MADV_NORMAL then applies MADV_RANDOM.
-            final var cacheFile = cacheService.getCacheFile(cacheKey, blobLength, SharedBlobCacheService.CacheMissHandler.NOOP);
+            final var cacheFile = cacheService.getCacheFile(
+                cacheKey,
+                blobLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
             int bytesRead = cacheFile.populateAndRead(
                 ByteRange.of(0, regionSize),
                 ByteRange.of(0, regionSize),
@@ -4642,7 +6139,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         ) {
             // Step 1: populate a region and set MADV_RANDOM via the fill handler (simulates .vec file)
             final var vecKey = generateCacheKey();
-            var entry = cacheService.get(vecKey, regionSize, 0);
+            var entry = cacheService.get(vecKey, regionSize, 0, irrelevantTimestamp());
             final PlainActionFuture<Boolean> populateFuture1 = new PlainActionFuture<>();
             entry.populate(
                 ByteRange.of(0, regionSize),
@@ -4651,6 +6148,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     completeWith(completionListener, () -> progressUpdater.accept(length));
                 },
                 taskQueue.getThreadPool().generic(),
+                false,
                 populateFuture1
             );
             taskQueue.runAllRunnableTasks();
@@ -4659,7 +6157,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             // Step 2: evict the region by triggering decay and allocating a new key
             cacheService.computeDecay();
             final var docKey = generateCacheKey();
-            var newEntry = cacheService.get(docKey, regionSize, 0);
+            var newEntry = cacheService.get(docKey, regionSize, 0, irrelevantTimestamp());
 
             // Step 3: populate the reused region (simulates warming for .doc file — no madvise)
             final PlainActionFuture<Boolean> populateFuture2 = new PlainActionFuture<>();
@@ -4670,6 +6168,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     () -> progressUpdater.accept(length)
                 ),
                 taskQueue.getThreadPool().generic(),
+                false,
                 populateFuture2
             );
             taskQueue.runAllRunnableTasks();
@@ -4677,7 +6176,12 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
 
             // Step 4: read with MADV_NORMAL in the reader callback (simulates CacheFileReader.doRead for .doc).
             // The channel should still carry stale MADV_RANDOM; the reader overwrites it with MADV_NORMAL.
-            final var cacheFile = cacheService.getCacheFile(docKey, regionSize, SharedBlobCacheService.CacheMissHandler.NOOP);
+            final var cacheFile = cacheService.getCacheFile(
+                docKey,
+                regionSize,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
             cacheFile.populateAndRead(
                 ByteRange.of(0, regionSize),
                 ByteRange.of(0, regionSize),
@@ -4724,7 +6228,7 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
             final var blobLength = regionSize;
 
             // Step 1: populate the region (simulates warming — no madvise applied)
-            var entry = cacheService.get(cacheKey, blobLength, 0);
+            var entry = cacheService.get(cacheKey, blobLength, 0, irrelevantTimestamp());
             final PlainActionFuture<Boolean> populateFuture = new PlainActionFuture<>();
             entry.populate(
                 ByteRange.of(0, regionSize),
@@ -4733,13 +6237,19 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
                     () -> progressUpdater.accept(length)
                 ),
                 taskQueue.getThreadPool().generic(),
+                false,
                 populateFuture
             );
             taskQueue.runAllRunnableTasks();
             assertTrue(populateFuture.get(10, TimeUnit.SECONDS));
 
             // Step 2: use the tryRead fast path with MADV_RANDOM
-            final var cacheFile = cacheService.getCacheFile(cacheKey, blobLength, SharedBlobCacheService.CacheMissHandler.NOOP);
+            final var cacheFile = cacheService.getCacheFile(
+                cacheKey,
+                blobLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
             ByteBuffer buf = ByteBuffer.allocate(Math.toIntExact(regionSize));
             boolean success = cacheFile.tryRead(buf, 0, SharedBytes.MADV_RANDOM);
             assertTrue(success);

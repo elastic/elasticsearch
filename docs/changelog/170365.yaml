@@ -1,0 +1,6 @@
+area: Snapshot/Restore
+issues:
+ - 169911
+pr: 170365
+summary: Back off stuck contented register analysis
+type: enhancement

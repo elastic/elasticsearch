@@ -55,6 +55,12 @@ public interface VectorScorerFactory {
      */
     ES92Int7VectorsScorer newES92Int7VectorsScorer(IndexInput input, int dimension, int bulkSize) throws IOException;
 
+    /** Create a new {@link AshBlockScorer} for ASH codes in the {@link AshFastScan} layout, scored against lookup tables. */
+    AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) throws IOException;
+
+    /** Create a new {@link AshBlockScorer} for 4-bit ASH codes in the {@link AshD4Q8} layout, scored against an int8 query. */
+    AshBlockScorer newAshD4Q8Scorer(IndexInput input, int nDims) throws IOException;
+
     ES93BinaryQuantizedVectorScorer newES93BinaryQuantizedVectorScorer(IndexInput input, int dimensions, int vectorLengthInBytes)
         throws IOException;
 
@@ -62,6 +68,16 @@ public interface VectorScorerFactory {
      * Create a new {@code FlatVectorsScorer} for scoring arbitrary flat vectors.
      */
     FlatVectorsScorer newFlatVectorsScorer();
+
+    /**
+     * Create an instance providing implementations of OSQ
+     */
+    OptimizedScalarQuantization newOptimizedScalarQuantization();
+
+    /**
+     * Create an instance for performing ASH spherical quantization
+     */
+    AshSphericalScalarQuantizer newAshSphericalScalarQuantizer(int bitsPerDim);
 
     /**
      * Returns an optional containing a float vector score supplier

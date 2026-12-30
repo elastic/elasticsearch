@@ -14,6 +14,7 @@ import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.search.aggregations.metrics.CompensatedSum;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -30,13 +31,13 @@ import java.io.IOException;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
-import static org.elasticsearch.xpack.esql.core.type.DataType.isRepresentable;
+import static org.elasticsearch.xpack.esql.core.type.DataType.isRepresentableInExpression;
 import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAddExact;
 
 /**
  * Reduce a multivalued field to a single valued field containing the sum of all values.
  */
-public class MvSum extends AbstractMultivalueFunction {
+public class MvSum extends AbstractMultivalueFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "MvSum", MvSum::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(MvSum.class).unary(MvSum::new).name("mv_sum");
 
@@ -69,7 +70,7 @@ public class MvSum extends AbstractMultivalueFunction {
 
     @Override
     protected TypeResolution resolveFieldType() {
-        return isType(field(), t -> t.isNumeric() && isRepresentable(t), sourceText(), null, "numeric");
+        return isType(field(), t -> t.isNumeric() && isRepresentableInExpression(t), sourceText(), null, "numeric");
     }
 
     @Override

@@ -16,6 +16,7 @@ import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.RefCountingRunnable;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.BlobCacheUtils;
 import org.elasticsearch.blobcache.common.ByteRange;
@@ -42,6 +43,7 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.monitor.fs.FsProbe;
@@ -73,7 +75,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -106,10 +110,12 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     }
 
     /// A cache region's data timestamp (epoch millis) is a plain `long` partitioned into three domains:
-    /// - a positive epoch-millis value (`> 0`) -- real timestamps below that are set to 1;
+    /// - a non-negative epoch-millis value (`>= MINIMAL_CACHE_TIMESTAMP`); real timestamps below the minimal are set to the minimal value
     /// - [#UNKNOWN_TIMESTAMP] (`-1`): the content has no representative timestamp;
     /// - [#BACKFILL_IN_PROGRESS_TIMESTAMP] (`-2`): the timestamp is temporarily unknown, e.g. pending backfill.
     ///
+    public static final long MINIMAL_CACHE_TIMESTAMP = 0L;
+
     public static final long UNKNOWN_TIMESTAMP = -1L;
 
     /// Sentinel used when the timestamp of a cache region is temporarily unknown and will be backfilled later.
@@ -366,6 +372,8 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
 
         int forceEvict(ShardId shard, BiPredicate<K, Integer> regionPredicate);
 
+        void backfillRegionTimestamps(ShardId shard, Function<K, Long> timestampForKey);
+
         int demoteAll(ShardId shard);
     }
 
@@ -381,18 +389,18 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
 
     private static final Logger logger = LogManager.getLogger(SharedBlobCacheService.class);
 
-    private final ThreadPool threadPool;
+    protected final ThreadPool threadPool;
 
     // executor to run reading from the blobstore on
     private final Executor ioExecutor;
 
     private final SharedBytes sharedBytes;
     private final long cacheSize;
-    private final int regionSize;
-    private final int rangeSize;
+    protected final int regionSize;
+    protected final int rangeSize;
     private final int recoveryRangeSize;
 
-    private final int numRegions;
+    protected final int numRegions;
     private final ConcurrentLinkedQueue<SharedBytes.IO> freeRegions = new ConcurrentLinkedQueue<>();
 
     private final Cache<KeyType, CacheFileRegion<KeyType>> cache;
@@ -501,11 +509,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             threadPool.generic()
         );
         logger.info(
-            "initialized shared blob cache with size=[{}], region size=[{}], number of regions=[{}], eviction policy=[{}]",
+            "initialized shared blob cache with size=[{}], region size=[{}], number of regions=[{}]",
             ByteSizeValue.ofBytes(cacheSize),
             ByteSizeValue.ofBytes(regionSize),
-            numRegions,
-            evictionPolicy.getClass().getSimpleName()
+            numRegions
         );
     }
 
@@ -594,16 +601,13 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         return regionSize;
     }
 
-    CacheFileRegion<KeyType> get(KeyType cacheKey, long fileLength, int region) {
-        return get(cacheKey, fileLength, region, UNKNOWN_TIMESTAMP);
-    }
-
     CacheFileRegion<KeyType> get(KeyType cacheKey, long fileLength, int region, long timestampMillis) {
         return cache.get(cacheKey, fileLength, region, timestampMillis).chunk;
     }
 
     /**
-     * Fetch and write in cache a region of a blob if there are enough free pages in the cache to do so.
+     * Fetch and write in cache a region of a blob if the region is already in cache, or if a free region or a freq0 region can be taken
+     * for it.
      * <p>
      * This method returns as soon as the download tasks are instantiated, but the tasks themselves
      * are run on the bulk executor.
@@ -611,27 +615,17 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * If an exception is thrown from the writer then the cache entry being downloaded is freed
      * and unlinked
      *
-     * @param cacheKey      the key to fetch data for
-     * @param region        the region of the blob to fetch
-     * @param blobLength    the length of the blob from which the region is fetched (used to compute the size of the ending region)
-     * @param writer        a writer that handles writing of newly downloaded data to the shared cache
-     * @param fetchExecutor an executor to use for reading from the blob store
-     * @param listener      a listener that is completed with {@code true} if the current thread triggered the fetching of the region, in
-     *                      which case the data is available in cache. The listener is completed with {@code false} in every other cases: if
-     *                      the region to write is already available in cache, if the region is pending fetching via another thread or if
-     *                      there is not enough free pages to fetch the region.
+     * @param cacheKey         the key to fetch data for
+     * @param region           the region of the blob to fetch
+     * @param blobLength       the length of the blob from which the region is fetched (used to compute the size of the ending region)
+     * @param writer           a writer that handles writing of newly downloaded data to the shared cache
+     * @param fetchExecutor    an executor to use for reading from the blob store
+     * @param timestampMillis  representative data timestamp to stamp on the cache region
+     * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the region, in
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
+     *                         if the region to write is already available in cache, if the region is pending fetching via another thread or
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
-    public void maybeFetchRegion(
-        final KeyType cacheKey,
-        final int region,
-        final long blobLength,
-        final RangeMissingHandler writer,
-        final Executor fetchExecutor,
-        final ActionListener<Boolean> listener
-    ) {
-        maybeFetchRegion(cacheKey, region, blobLength, writer, fetchExecutor, UNKNOWN_TIMESTAMP, listener);
-    }
-
     public void maybeFetchRegion(
         final KeyType cacheKey,
         final int region,
@@ -647,7 +641,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     /**
      * Fetch and write in cache a region of a blob.
      * <p>
-     * If {@code force} is {@code true} and no free regions remain, an existing region will be evicted to make room.
+     * If the region is not in cache and no free regions remain, an existing region is evicted to make room. With {@code force == false}
+     * only a freq0 region may be evicted, with {@code force == true} a region of any frequency may be evicted.
+     * In both cases the eviction policy decides which regions are evictable. A region that is already in cache needs no room, so its
+     * missing bytes are fetched without evicting anything.
      * </p>
      *
      * <p>
@@ -657,30 +654,19 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * If an exception is thrown from the writer then the cache entry being downloaded is freed
      * and unlinked
      *
-     * @param cacheKey      the key to fetch data for
-     * @param region        the region of the blob to fetch
-     * @param blobLength    the length of the blob from which the region is fetched (used to compute the size of the ending region)
-     * @param writer        a writer that handles writing of newly downloaded data to the shared cache
-     * @param fetchExecutor an executor to use for reading from the blob store
-     * @param force         flag indicating whether the cache should free an occupied region to accommodate the requested
-     *                      region when none are free.
-     * @param listener      a listener that is completed with {@code true} if the current thread triggered the fetching of the region, in
-     *                      which case the data is available in cache. The listener is completed with {@code false} in every other cases: if
-     *                      the region to write is already available in cache, if the region is pending fetching via another thread or if
-     *                      there is not enough free pages to fetch the region.
+     * @param cacheKey         the key to fetch data for
+     * @param region           the region of the blob to fetch
+     * @param blobLength       the length of the blob from which the region is fetched (used to compute the size of the ending region)
+     * @param writer           a writer that handles writing of newly downloaded data to the shared cache
+     * @param fetchExecutor    an executor to use for reading from the blob store
+     * @param force            flag indicating whether the cache may evict a region of any frequency, rather than only a freq0 one,
+     *                         to accommodate the requested region when none are free.
+     * @param timestampMillis  representative data timestamp to stamp on the cache region
+     * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the region, in
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
+     *                         if the region to write is already available in cache, if the region is pending fetching via another thread or
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
-    public void fetchRegion(
-        final KeyType cacheKey,
-        final int region,
-        final long blobLength,
-        final RangeMissingHandler writer,
-        final Executor fetchExecutor,
-        final boolean force,
-        final ActionListener<Boolean> listener
-    ) {
-        fetchRegion(cacheKey, region, blobLength, writer, fetchExecutor, force, UNKNOWN_TIMESTAMP, listener);
-    }
-
     public void fetchRegion(
         final KeyType cacheKey,
         final int region,
@@ -691,7 +677,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         final long timestampMillis,
         final ActionListener<Boolean> listener
     ) {
-        if (force == false && freeRegions.isEmpty()) {
+        if (force == false && freeRegions.isEmpty() && cache.getIfPresent(cacheKey, region) == null) {
             var incoming = new CacheFileRegion<>(
                 this,
                 new RegionKey<>(cacheKey, region),
@@ -712,14 +698,15 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 return;
             }
             final CacheFileRegion<KeyType> entry = get(cacheKey, blobLength, region, timestampMillis);
-            entry.populate(regionRange, writer, fetchExecutor, listener);
+            entry.populate(regionRange, writer, fetchExecutor, false, listener);
         } catch (Exception e) {
             listener.onFailure(e);
         }
     }
 
     /**
-     * Fetch and write in cache a range within a blob region if there is at least a free page in the cache to do so.
+     * Fetch and write in cache a range within a blob region if the region is already in cache, or if a free region or a freq0 region can
+     * be taken for it.
      * <p>
      * This method returns as soon as the download tasks are instantiated, but the tasks themselves
      * are run on the bulk executor.
@@ -727,16 +714,20 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * If an exception is thrown from the writer then the cache entry being downloaded is freed
      * and unlinked
      *
-     * @param cacheKey      the key to fetch data for
-     * @param region        the region of the blob
-     * @param range         the range of the blob to fetch
-     * @param blobLength    the length of the blob from which the region is fetched (used to compute the size of the ending region)
-     * @param writer        a writer that handles writing of newly downloaded data to the shared cache
-     * @param fetchExecutor an executor to use for reading from the blob store
-     * @param listener      a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
-     *                      which case the data is available in cache. The listener is completed with {@code false} in every other cases: if
-     *                      the range to write is already available in cache, if the range is pending fetching via another thread or if
-     *                      there is not enough free pages to fetch the range.
+     * @param cacheKey         the key to fetch data for
+     * @param region           the region of the blob
+     * @param range            the range of the blob to fetch
+     * @param blobLength       the length of the blob from which the region is fetched (used to compute the size of the ending region)
+     * @param writer           a writer that handles writing of newly downloaded data to the shared cache
+     * @param fetchExecutor    an executor to use for reading from the blob store
+     * @param timestampMillis  representative data timestamp to stamp on the cache region
+     * @param awaitPendingFill when {@code true} and the range is pending fetching via another thread, the listener is not completed until
+     *                         that other thread is done, even when the cache is full. See {@link CacheFileRegion#populate} for the effect
+     *                         on the listener contract.
+     * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
+     *                         if the range to write is already available in cache, if the range is pending fetching via another thread or
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
     public void maybeFetchRange(
         final KeyType cacheKey,
@@ -745,28 +736,20 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         final long blobLength,
         final RangeMissingHandler writer,
         final Executor fetchExecutor,
-        final ActionListener<Boolean> listener
-    ) {
-        maybeFetchRange(cacheKey, region, range, blobLength, writer, fetchExecutor, UNKNOWN_TIMESTAMP, listener);
-    }
-
-    public void maybeFetchRange(
-        final KeyType cacheKey,
-        final int region,
-        final ByteRange range,
-        final long blobLength,
-        final RangeMissingHandler writer,
-        final Executor fetchExecutor,
         final long timestampMillis,
+        final boolean awaitPendingFill,
         final ActionListener<Boolean> listener
     ) {
-        fetchRange(cacheKey, region, range, blobLength, writer, fetchExecutor, false, timestampMillis, listener);
+        fetchRange(cacheKey, region, range, blobLength, writer, fetchExecutor, false, timestampMillis, awaitPendingFill, listener);
     }
 
     /**
      * Fetch and write in cache a range within a blob region.
      * <p>
-     * If {@code force} is {@code true} and no free regions remain, an existing region will be evicted to make room.
+     * If the region is not in cache and no free regions remain, an existing region is evicted to make room. With {@code force == false}
+     * only a freq0 region may be evicted, with {@code force == true} a region of any frequency may be evicted.
+     * In both cases the eviction policy decides which regions are evictable. A region that is already in cache needs no room, so the
+     * missing part of the range is fetched without evicting anything.
      * </p>
      * <p>
      * This method returns as soon as the download tasks are instantiated, but the tasks themselves
@@ -775,18 +758,22 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * If an exception is thrown from the writer then the cache entry being downloaded is freed
      * and unlinked
      *
-     * @param cacheKey      the key to fetch data for
-     * @param region        the region of the blob
-     * @param range         the range of the blob to fetch
-     * @param blobLength    the length of the blob from which the region is fetched (used to compute the size of the ending region)
-     * @param writer        a writer that handles writing of newly downloaded data to the shared cache
-     * @param fetchExecutor an executor to use for reading from the blob store
-     * @param force         flag indicating whether the cache should free an occupied region to accommodate the requested
-     *                      range when none are free.
-     * @param listener      a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
-     *                      which case the data is available in cache. The listener is completed with {@code false} in every other cases: if
-     *                      the range to write is already available in cache, if the range is pending fetching via another thread or if
-     *                      there is not enough free pages to fetch the range.
+     * @param cacheKey         the key to fetch data for
+     * @param region           the region of the blob
+     * @param range            the range of the blob to fetch
+     * @param blobLength       the length of the blob from which the region is fetched (used to compute the size of the ending region)
+     * @param writer           a writer that handles writing of newly downloaded data to the shared cache
+     * @param fetchExecutor    an executor to use for reading from the blob store
+     * @param force            flag indicating whether the cache may evict a region of any frequency, rather than only a freq0 one,
+     *                         to accommodate the requested range when none are free.
+     * @param timestampMillis  representative data timestamp to stamp on the cache region
+     * @param awaitPendingFill when {@code true} and the range is pending fetching via another thread, the listener is not completed until
+     *                         that other thread is done, even when the cache is full. See {@link CacheFileRegion#populate} for the effect
+     *                         on the listener contract.
+     * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
+     *                         if the range to write is already available in cache, if the range is pending fetching via another thread or
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
     public void fetchRange(
         final KeyType cacheKey,
@@ -796,23 +783,11 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         final RangeMissingHandler writer,
         final Executor fetchExecutor,
         final boolean force,
-        final ActionListener<Boolean> listener
-    ) {
-        fetchRange(cacheKey, region, range, blobLength, writer, fetchExecutor, force, UNKNOWN_TIMESTAMP, listener);
-    }
-
-    public void fetchRange(
-        final KeyType cacheKey,
-        final int region,
-        final ByteRange range,
-        final long blobLength,
-        final RangeMissingHandler writer,
-        final Executor fetchExecutor,
-        final boolean force,
         final long timestampMillis,
+        final boolean awaitPendingFill,
         final ActionListener<Boolean> listener
     ) {
-        if (force == false && freeRegions.isEmpty()) {
+        if (force == false && freeRegions.isEmpty() && cache.getIfPresent(cacheKey, region) == null) {
             var incoming = new CacheFileRegion<>(
                 this,
                 new RegionKey<>(cacheKey, region),
@@ -837,6 +812,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 regionRange,
                 writerWithOffset(writer, Math.toIntExact(range.start() - getRegionStart(region))),
                 fetchExecutor,
+                awaitPendingFill,
                 listener
             );
         } catch (Exception e) {
@@ -930,6 +906,27 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         throw new UnsupportedOperationException("cache is not an LFUCache");
     }
 
+    /**
+     * Iterates occupied cache regions that have an assigned IO slot (fully initialized, not merely present in
+     * the key map while still initializing). The consumer receives the region and its current LFU frequency
+     * (may be stale if read without holding the cache monitor; acceptable for metrics).
+     */
+    public void iterateCachedRegions(BiConsumer<CacheRegion<KeyType>, Integer> consumer) {
+        if (cache instanceof LFUCache lfuCache) {
+            lfuCache.iterateCachedRegions(consumer);
+            return;
+        }
+        throw new UnsupportedOperationException("cache is not an LFUCache");
+    }
+
+    // used by periodic metrics and tests
+    public EvictionPolicy<KeyType> getEvictionPolicy() {
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.evictionPolicy;
+        }
+        throw new UnsupportedOperationException("cache is not an LFUCache");
+    }
+
     private static void throwAlreadyClosed(String message) {
         throw new AlreadyClosedException(message);
     }
@@ -982,12 +979,72 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     }
 
     /**
+     * Records the populated ranges of every cached region whose key matches the predicate. Ranges that are still being downloaded are
+     * not recorded, so callers that need an exact record must stop reads and fills first. The result is a copy: later changes to the
+     * cache do not alter it.
+     *
+     * @return the manifest, which holds metadata only
+     */
+    public CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
+        return captureManifest(null, cacheKeyPredicate);
+    }
+
+    /**
+     * Like {@link #captureManifest(Predicate)}, but only records the regions of the given indices,
+     * and the manifest remembers them: {@link #evictNotCoveredBy} then leaves the regions of every
+     * other index alone.
+     *
+     * @param indices the indices that the manifest is about, or {@code null} for every index
+     */
+    public CacheManifest<KeyType> captureManifest(@Nullable Set<Index> indices, Predicate<KeyType> cacheKeyPredicate) {
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.captureManifest(indices, cacheKeyPredicate);
+        }
+        throw new UnsupportedOperationException("capturing a manifest needs the LFU cache");
+    }
+
+    /**
+     * Evicts every region that holds data the manifest does not describe: regions that are missing from the manifest, regions that
+     * hold populated ranges beyond the manifest's ranges, and regions with a different data timestamp, because fetching into an existing
+     * region does not change its timestamp. Regions that hold the same or less than the manifest are kept, so the caller only has to
+     * fetch what is missing. Like the other forced evictions it bypasses the {@link EvictionPolicy}.
+     * <p>
+     * Only the regions of the indices that the manifest is about are considered. The regions of any
+     * other index are not evicted here, whether or not the manifest describes them. Fetching the
+     * ranges that are missing afterwards can still evict them if the cache is full, so a caller
+     * that needs them to stay must make sure that there is room for both.
+     *
+     * @return the number of regions evicted
+     */
+    public int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.evictNotCoveredBy(manifest);
+        }
+        throw new UnsupportedOperationException("evicting by manifest needs the LFU cache");
+    }
+
+    /**
      * Evict entries from the cache that match the given predicate asynchronously
      *
      * @param cacheKeyPredicate
      */
     public void forceEvictAsync(Predicate<KeyType> cacheKeyPredicate) {
         cache.forceEvictAsync(cacheKeyPredicate);
+    }
+
+    /**
+     * Backfills the timestamps of every present {@link #BACKFILL_IN_PROGRESS_TIMESTAMP} region on {@code shard},
+     * transitioning each region only from {@link #BACKFILL_IN_PROGRESS_TIMESTAMP} to the timestamp returned by
+     * {@code timestampForKey}. Regions that carry {@link #UNKNOWN_TIMESTAMP} or already carry a real timestamp are
+     * left unchanged. When {@code timestampForKey} returns {@code null} for a region's blob key, that region is skipped.
+     *
+     * @param shard            the shard whose cached regions to scan
+     * @param timestampForKey  function from blob cache key to the real timestamp (epoch millis,
+     *                         {@code >= MINIMAL_CACHE_TIMESTAMP}) to assign, or {@code null} to leave a
+     *                         {@link #BACKFILL_IN_PROGRESS_TIMESTAMP} region unchanged
+     */
+    public void backfillRegionTimestamps(ShardId shard, Function<KeyType, Long> timestampForKey) {
+        cache.backfillRegionTimestamps(shard, timestampForKey);
     }
 
     /**
@@ -1071,6 +1128,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
 
     @Override
     public void close() {
+        cache.close();
         sharedBytes.decRef();
     }
 
@@ -1162,9 +1220,15 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
 
         final RegionKey<KeyType> regionKey;
         final SparseFileTracker tracker;
-        // Representative data timestamp (epoch millis) of the content in this region, or a sentinel negative value
-        // if it's unknown (temporarily or inexistent).
-        private final long timestampMillis;
+        // Representative data timestamp (epoch millis) of the content in this region, or a negative sentinel value
+        // if it's unknown (temporarily or inexistent). Written at construction and then possibly backfilled away from
+        // BACKFILL_IN_PROGRESS_TIMESTAMP to a real (non-sentinel) value via #backfillTimestampFromBackfillInProgress.
+        private volatile long timestampMillis;
+        // Highest LFU frequency this region has been promoted to during its lifetime. Starts at 1
+        // (the insertion frequency). Decay and demote lower current freq but must not lower this peak.
+        // Written and read under the SharedBlobCacheService monitor (promote / tryEvict / tryEvictNoDecRef);
+        // no extra volatility needed.
+        private int maxReachedFreq = 1;
         // io can be null when not init'ed or after evict/take
         // io does not need volatile access on the read path, since it goes from null to a single value (and then possbily back to null).
         // "cache.get" never returns a `CacheFileRegion` without checking the value is non-null (with a volatile read, ensuring the value is
@@ -1182,8 +1246,9 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         ) {
             this.blobCacheService = blobCacheService;
             this.regionKey = regionKey;
-            assert timestampMillis > 0L || timestampMillis == UNKNOWN_TIMESTAMP || timestampMillis == BACKFILL_IN_PROGRESS_TIMESTAMP
-                : timestampMillis;
+            assert timestampMillis >= MINIMAL_CACHE_TIMESTAMP
+                || timestampMillis == UNKNOWN_TIMESTAMP
+                || timestampMillis == BACKFILL_IN_PROGRESS_TIMESTAMP : timestampMillis;
             this.timestampMillis = timestampMillis;
             assert regionSize > 0;
             // NOTE we use a constant string for description to avoid consume extra heap space
@@ -1224,7 +1289,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             if (refCount() <= 1 && evict()) {
                 logger.trace("evicted {} with channel offset {}", regionKey, physicalStartOffset());
                 blobCacheService.evictCount.increment();
-                blobCacheService.blobCacheMetrics.getTotalEvictedCount().increment();
+                recordLfuPressureEviction();
                 decRef();
                 return true;
             }
@@ -1236,7 +1301,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             if (refCount() <= 1 && evict()) {
                 logger.trace("evicted and take {} with channel offset {}", regionKey, physicalStartOffset());
                 blobCacheService.evictCount.increment();
-                blobCacheService.blobCacheMetrics.getTotalEvictedCount().increment();
+                recordLfuPressureEviction();
                 return true;
             }
 
@@ -1253,6 +1318,24 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 return true;
             }
             return false;
+        }
+
+        private void recordLfuPressureEviction() {
+            assert Thread.holdsLock(blobCacheService) : "must hold lock when reading peak freq";
+            blobCacheService.blobCacheMetrics.getTotalEvictedCount().increment();
+            blobCacheService.blobCacheMetrics.recordEvictedRegionMaxFreq(maxReachedFreq);
+        }
+
+        void maybeUpdateMaxReachedFreq(int freq) {
+            assert Thread.holdsLock(blobCacheService) : "must hold lock when updating peak freq";
+            if (freq > maxReachedFreq) {
+                maxReachedFreq = freq;
+            }
+        }
+
+        // visible for tests
+        int maxReachedFreq() {
+            return maxReachedFreq;
         }
 
         @Override
@@ -1296,6 +1379,23 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         @Override
         public long timestampMillis() {
             return timestampMillis;
+        }
+
+        @Override
+        public long startOffset() {
+            return blobCacheService.getRegionStart(regionKey.region());
+        }
+
+        /**
+         * Backfills the region timestamp, transitioning it only from {@link #BACKFILL_IN_PROGRESS_TIMESTAMP} to a real
+         * (non-sentinel) value.
+         */
+        void backfillTimestampFromBackfillInProgress(long newTimestampMillis) {
+            assert newTimestampMillis >= MINIMAL_CACHE_TIMESTAMP : newTimestampMillis;
+            // There is a benign race here, but either way we end up with a valid timestamp.
+            if (timestampMillis == BACKFILL_IN_PROGRESS_TIMESTAMP) {
+                timestampMillis = newTimestampMillis;
+            }
         }
 
         /**
@@ -1378,16 +1478,23 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
          * @param rangeToWrite the range of bytes to populate
          * @param writer a writer that handles writing of newly downloaded data to the shared cache
          * @param executor the executor used to download and to write new data
-         * @param listener a listener that is completed with {@code true} if the current thread triggered the download and write of the
-         *                 range, in which case the listener is completed once writing is done. The listener is completed with {@code false}
-         *                 if the range to write is already available in cache or if another thread will download and write the range. The
-         *                 listener may be invoked on the current thread, and executor thread or another executor thread used by another
-         *                 caller.
+         * @param awaitPendingFill when {@code true}, the listener is not completed until every byte of the range is resident in cache,
+         *                         including bytes that another caller is downloading and writing. Use this when the caller must not report
+         *                         success for bytes that are not resident in cache yet.
+         * @param listener a listener that is completed with {@code true} if the current thread triggered the download and write of (part
+         *                 of) the range, and with {@code false} if the range is already available in cache or another caller is downloading
+         *                 and writing all of it. Without {@code awaitPendingFill}, {@code true} only covers the gaps this caller wrote,
+         *                 {@code false} says nothing about whether the range is resident, and a failure by another caller is not reported.
+         *                 With {@code awaitPendingFill}, either value is delivered only once the whole range is resident, and the listener
+         *                 is completed with the exception if a download or write anywhere in the range fails, including one by another
+         *                 caller. The listener may be invoked on the current thread, an executor thread or another executor thread used by
+         *                 another caller.
          */
         void populate(
             final ByteRange rangeToWrite,
             final RangeMissingHandler writer,
             final Executor executor,
+            final boolean awaitPendingFill,
             final ActionListener<Boolean> listener
         ) {
             if (rangeToWrite.isEmpty()) {
@@ -1397,15 +1504,28 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             try {
                 incRefEnsureOpen();
                 try (RefCountingRunnable refs = new RefCountingRunnable(CacheFileRegion.this::decRef)) {
+                    ActionListener<Void> wholeRangeAvailableListener;
+                    final ActionListener<Boolean> anythingFetchedListener;
+                    if (awaitPendingFill) {
+                        final var wholeRangeAvailable = new SubscribableListener<Void>();
+                        wholeRangeAvailableListener = wholeRangeAvailable;
+                        anythingFetchedListener = delayResponseUntil(wholeRangeAvailable, listener);
+                    } else {
+                        wholeRangeAvailableListener = ActionListener.noop();
+                        anythingFetchedListener = listener;
+                    }
+                    if (Assertions.ENABLED) {
+                        wholeRangeAvailableListener = ActionListener.runBefore(wholeRangeAvailableListener, () -> {
+                            assert blobCacheService.regionOwners.get(nonVolatileIO()) == this;
+                        });
+                    }
                     final var gapsOpt = tracker.waitForRange(
                         rangeToWrite,
                         rangeToWrite,
-                        Assertions.ENABLED ? ActionListener.releaseAfter(ActionListener.running(() -> {
-                            assert blobCacheService.regionOwners.get(nonVolatileIO()) == this;
-                        }), refs.acquire()) : refs.acquireListener()
+                        ActionListener.releaseAfter(wholeRangeAvailableListener, refs.acquire())
                     );
                     if (gapsOpt.isEmpty()) {
-                        listener.onResponse(false);
+                        anythingFetchedListener.onResponse(false);
                         return;
                     }
                     executor.execute(new AbstractRunnable() {
@@ -1415,7 +1535,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                         protected void doRun() {
                             final List<SparseFileTracker.Gap> gaps = gapsOpt.get().claim();
                             if (gaps.isEmpty()) {
-                                listener.onResponse(false);
+                                anythingFetchedListener.onResponse(false);
                                 return;
                             }
                             final SourceInputStreamFactory streamFactory = writer.sharedInputStreamFactory(gaps);
@@ -1427,8 +1547,8 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                                 )
                             );
                             final ActionListener<Void> gapsDoneListener = streamFactory != null
-                                ? ActionListener.releaseBefore(streamFactory, listener.map(unused -> true))
-                                : listener.map(unused -> true);
+                                ? ActionListener.releaseBefore(streamFactory, anythingFetchedListener.map(unused -> true))
+                                : anythingFetchedListener.map(unused -> true);
                             try (var gapsListener = new RefCountingListener(gapsDoneListener)) {
                                 // Use current thread to fill the gaps in order
                                 for (SparseFileTracker.Gap gap : gaps) {
@@ -1444,7 +1564,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
 
                         @Override
                         public void onFailure(Exception e) {
-                            listener.onFailure(e);
+                            anythingFetchedListener.onFailure(e);
                         }
 
                         @Override
@@ -1458,6 +1578,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             }
         }
 
+        private static <T> ActionListener<T> delayResponseUntil(SubscribableListener<Void> condition, ActionListener<T> listener) {
+            return listener.delegateFailureAndWrap((l, response) -> condition.addListener(l.map(ignored -> response)));
+        }
+
         void populateAndRead(
             final ByteRange rangeToWrite,
             final ByteRange rangeToRead,
@@ -1466,10 +1590,22 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             final Executor executor,
             final ActionListener<Integer> listener
         ) {
+            populateAndRead(rangeToWrite, rangeToRead, reader, writer, executor, null, listener);
+        }
+
+        void populateAndRead(
+            final ByteRange rangeToWrite,
+            final ByteRange rangeToRead,
+            final RangeAvailableHandler reader,
+            final RangeMissingHandler writer,
+            final Executor executor,
+            @Nullable final Executor claimExecutor,
+            final ActionListener<Integer> listener
+        ) {
             try {
                 incRefEnsureOpen();
                 try (RefCountingRunnable refs = new RefCountingRunnable(CacheFileRegion.this::decRef)) {
-                    final List<SparseFileTracker.Gap> gaps = tracker.waitForRange(
+                    final var gapsOpt = tracker.waitForRange(
                         rangeToWrite,
                         rangeToRead,
                         ActionListener.releaseAfter(listener, refs.acquire()).delegateFailureAndWrap((l, success) -> {
@@ -1485,41 +1621,66 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                                     + '-'
                                     + rangeToRead.start()
                                     + ']';
-                            blobCacheService.blobCacheMetrics.recordRead();
+                            blobCacheService.blobCacheMetrics.recordRead(this.timestampMillis());
                             l.onResponse(read);
                         })
-                    ).map(SparseFileTracker.Gaps::claim).orElse(List.of());
+                    );
+                    if (gapsOpt.isEmpty()) {
+                        return;
+                    }
 
-                    if (gaps.isEmpty() == false) {
-                        final SourceInputStreamFactory streamFactory = writer.sharedInputStreamFactory(gaps);
-                        logger.trace(
-                            () -> Strings.format(
-                                "fill gaps %s %s shared input stream factory",
-                                gaps,
-                                streamFactory == null ? "without" : "with"
-                            )
-                        );
-                        if (streamFactory == null) {
-                            for (SparseFileTracker.Gap gap : gaps) {
-                                executor.execute(fillGapRunnable(gap, writer, null, refs.acquireListener()));
+                    if (claimExecutor == null) {
+                        fillGaps(gapsOpt.get().claim(), writer, executor, refs);
+                    } else {
+                        claimExecutor.execute(new AbstractRunnable() {
+                            private final Releasable dispatchRef = refs.acquire();
+
+                            @Override
+                            protected void doRun() {
+                                fillGaps(gapsOpt.get().claim(), writer, executor, refs);
                             }
-                        } else {
-                            var gapFillingListener = refs.acquireListener();
-                            try (var gfRefs = new RefCountingRunnable(ActionRunnable.run(gapFillingListener, streamFactory::close))) {
-                                final List<Runnable> gapFillingTasks = gaps.stream()
-                                    .map(gap -> fillGapRunnable(gap, writer, streamFactory, gfRefs.acquireListener()))
-                                    .toList();
-                                executor.execute(() -> {
-                                    // Fill the gaps in order. If a gap fails to fill for whatever reason, the task for filling the next
-                                    // gap will still be executed.
-                                    gapFillingTasks.forEach(Runnable::run);
-                                });
+
+                            @Override
+                            public void onFailure(Exception e) {
+                                listener.onFailure(e);
                             }
-                        }
+
+                            @Override
+                            public void onAfter() {
+                                dispatchRef.close();
+                            }
+                        });
                     }
                 }
             } catch (Exception e) {
                 listener.onFailure(e);
+            }
+        }
+
+        private void fillGaps(List<SparseFileTracker.Gap> gaps, RangeMissingHandler writer, Executor executor, RefCountingRunnable refs) {
+            if (gaps.isEmpty()) {
+                return;
+            }
+            final SourceInputStreamFactory streamFactory = writer.sharedInputStreamFactory(gaps);
+            logger.trace(
+                () -> Strings.format("fill gaps %s %s shared input stream factory", gaps, streamFactory == null ? "without" : "with")
+            );
+            if (streamFactory == null) {
+                for (SparseFileTracker.Gap gap : gaps) {
+                    executor.execute(fillGapRunnable(gap, writer, null, refs.acquireListener()));
+                }
+            } else {
+                var gapFillingListener = refs.acquireListener();
+                try (var gfRefs = new RefCountingRunnable(ActionRunnable.run(gapFillingListener, streamFactory::close))) {
+                    final List<Runnable> gapFillingTasks = gaps.stream()
+                        .map(gap -> fillGapRunnable(gap, writer, streamFactory, gfRefs.acquireListener()))
+                        .toList();
+                    executor.execute(() -> {
+                        // Fill the gaps in order. If a gap fails to fill for whatever reason, the task for filling the next
+                        // gap will still be executed.
+                        gapFillingTasks.forEach(Runnable::run);
+                    });
+                }
             }
         }
 
@@ -1595,17 +1756,26 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         private final long length;
         private final CacheMissHandler cacheMissMetricHandler;
         private final long timestampMillis;
+        @Nullable
+        private final Executor claimExecutor;
         private CacheEntry<CacheFileRegion<KeyType>> lastAccessedRegion;
 
-        private CacheFile(KeyType cacheKey, long length, CacheMissHandler cacheMissMetricHandler, long timestampMillis) {
+        private CacheFile(
+            KeyType cacheKey,
+            long length,
+            CacheMissHandler cacheMissMetricHandler,
+            long timestampMillis,
+            @Nullable Executor claimExecutor
+        ) {
             this.cacheKey = cacheKey;
             this.length = length;
             this.cacheMissMetricHandler = cacheMissMetricHandler;
             this.timestampMillis = timestampMillis;
+            this.claimExecutor = claimExecutor;
         }
 
         public CacheFile copy() {
-            return new CacheFile(cacheKey, length, cacheMissMetricHandler.copy(), timestampMillis);
+            return new CacheFile(cacheKey, length, cacheMissMetricHandler.copy(), timestampMillis, claimExecutor);
         }
 
         public long getLength() {
@@ -1633,7 +1803,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                     continue;
                 }
                 final var chunk = fileRegion.chunk;
-                if (chunk.tracker.checkAvailable(subRangeToRead.length()) == false) {
+                if (chunk.tracker.checkAvailable(subRangeToRead.end()) == false) {
                     continue;
                 }
                 if (chunk.tryPrefetch(subRangeToRead.start(), subRangeToRead.length())) {
@@ -1674,7 +1844,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             boolean res = region.tryRead(buf, offset, advice);
             lastAccessedRegion = res ? fileRegion : null;
             if (res && incrementReads) {
-                blobCacheMetrics.recordRead();
+                blobCacheMetrics.recordRead(region.timestampMillis());
                 // todo: should we add to readBytes? readBytes.add(end - offset);
             }
             return res;
@@ -1931,8 +2101,12 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 mapSubRangeToRegion(rangeToWrite, region),
                 regionRangeToRead,
                 readerWithOffset(reader, fileRegion, Math.toIntExact(rangeToRead.start() - regionStart)),
-                metricRecordingWriter(writerWithOffset(writer, fileRegion, Math.toIntExact(rangeToWrite.start() - regionStart))),
+                metricRecordingWriter(
+                    writerWithOffset(writer, fileRegion, Math.toIntExact(rangeToWrite.start() - regionStart)),
+                    fileRegion
+                ),
                 ioExecutor,
+                claimExecutor,
                 listener
             );
             return fileRegion.tracker.getAbsentBytesWithin(regionRangeToRead);
@@ -1966,9 +2140,11 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                             subRangeToRead,
                             readerWithOffset(reader, fileRegion, Math.toIntExact(rangeToRead.start() - regionStart)),
                             metricRecordingWriter(
-                                writerWithOffset(writer, fileRegion, Math.toIntExact(rangeToWrite.start() - regionStart))
+                                writerWithOffset(writer, fileRegion, Math.toIntExact(rangeToWrite.start() - regionStart)),
+                                fileRegion
                             ),
                             ioExecutor,
+                            claimExecutor,
                             regionListener
                         );
                     } catch (Exception e) {
@@ -2056,11 +2232,11 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             return adjustedWriter;
         }
 
-        private RangeMissingHandler metricRecordingWriter(RangeMissingHandler writer) {
+        private RangeMissingHandler metricRecordingWriter(RangeMissingHandler writer, CacheFileRegion<KeyType> fileRegion) {
             return new DelegatingRangeMissingHandler(writer) {
                 @Override
                 public SourceInputStreamFactory sharedInputStreamFactory(List<SparseFileTracker.Gap> gaps) {
-                    blobCacheMetrics.recordMiss();
+                    blobCacheMetrics.recordMiss(fileRegion.timestampMillis());
                     return super.sharedInputStreamFactory(gaps);
                 }
             };
@@ -2099,12 +2275,29 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         }
     }
 
-    public CacheFile getCacheFile(KeyType cacheKey, long length, CacheMissHandler cacheMissHandler) {
-        return getCacheFile(cacheKey, length, cacheMissHandler, UNKNOWN_TIMESTAMP);
+    public CacheFile getCacheFile(KeyType cacheKey, long length, CacheMissHandler cacheMissHandler, long timestampMillis) {
+        return getCacheFile(cacheKey, length, cacheMissHandler, timestampMillis, null);
     }
 
-    public CacheFile getCacheFile(KeyType cacheKey, long length, CacheMissHandler cacheMissHandler, long timestampMillis) {
-        return new CacheFile(cacheKey, length, cacheMissHandler, timestampMillis);
+    /**
+     * @param claimExecutor when non-null, cache misses of the returned file claim their gaps in a task on this executor instead of on
+     *                      the reading thread, so that a concurrent warming of the same range can fill it first
+     */
+    public CacheFile getCacheFile(
+        KeyType cacheKey,
+        long length,
+        CacheMissHandler cacheMissHandler,
+        long timestampMillis,
+        @Nullable Executor claimExecutor
+    ) {
+        return new CacheFile(cacheKey, length, cacheMissHandler, timestampMillis, claimExecutor);
+    }
+
+    protected Predicate<CacheRegion<KeyType>> createEvictionPredicate(
+        EvictionPolicy<KeyType> evictionPolicy,
+        CacheRegion<KeyType> incoming
+    ) {
+        return evictionPolicy.createPredicate(incoming);
     }
 
     @FunctionalInterface
@@ -2291,6 +2484,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         @Override
         public void close() {
             decayAndNewEpochTask.close();
+            evictionPolicy.close();
         }
 
         // used by tests
@@ -2422,33 +2616,67 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             return forceEvictEntries(shard, matchingEntries);
         }
 
+        @Override
+        public void backfillRegionTimestamps(ShardId shard, Function<KeyType, Long> timestampForKey) {
+            keyMapping.forEach(shard, (regionKey, entry) -> {
+                Long timestampMillis = timestampForKey.apply(regionKey.file);
+                if (timestampMillis != null) {
+                    entry.chunk.backfillTimestampFromBackfillInProgress(timestampMillis);
+                }
+            });
+        }
+
+        CacheManifest<KeyType> captureManifest(@Nullable Set<Index> indices, Predicate<KeyType> cacheKeyPredicate) {
+            final CacheManifest.Builder<KeyType> builder = CacheManifest.<KeyType>builder().indices(indices);
+            keyMapping.forEach((regionKey, entry) -> {
+                final CacheFileRegion<KeyType> region = entry.chunk;
+                if ((indices == null || indices.contains(regionKey.file.shardId().getIndex()))
+                    && cacheKeyPredicate.test(regionKey.file)
+                    && region.isEvicted() == false
+                    && region.volatileIO() != null) {
+                    builder.add(regionKey.file, regionKey.region, region.timestampMillis(), region.tracker.getCompletedRanges());
+                }
+            });
+            return builder.build();
+        }
+
+        int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
+            final List<LFUCacheEntry> matchingEntries = new ArrayList<>();
+            keyMapping.forEach((regionKey, entry) -> {
+                if (manifest.includes(regionKey.file) == false) {
+                    return;
+                }
+                final CacheManifest.RegionPopulationMetadata wanted = manifest.get(regionKey.file, regionKey.region);
+                if (wanted == null
+                    || wanted.covers(entry.chunk.tracker.getCompletedRanges()) == false
+                    || wanted.timestampMillis() != entry.chunk.timestampMillis()) {
+                    matchingEntries.add(entry);
+                }
+            });
+            return forceEvictEntries(null, matchingEntries);
+        }
+
         private int forceEvictEntries(@Nullable final ShardId shardId, final List<LFUCacheEntry> matchingEntries) {
             assert matchingEntries != null;
 
             var evictedCount = 0;
-            var nonZeroFrequencyEvictedCount = 0;
             if (matchingEntries.isEmpty() == false) {
                 final long afterLockNanoTime;
                 final long beforeLockNanoTime = relativeNanosProvider.getAsLong();
                 synchronized (SharedBlobCacheService.this) {
                     afterLockNanoTime = relativeNanosProvider.getAsLong();
                     for (LFUCacheEntry entry : matchingEntries) {
-                        int frequency = entry.freq;
                         boolean evicted = entry.chunk.forceEvict();
                         if (evicted && entry.chunk.volatileIO() != null) {
                             assert shardId == null || shardId.equals(entry.chunk.regionKey.file.shardId())
                                 : shardId + " != " + entry.chunk.regionKey.file.shardId();
                             unlinkAndRemoveForEviction(entry);
                             evictedCount++;
-                            if (frequency > 0) {
-                                nonZeroFrequencyEvictedCount++;
-                            }
                         }
                     }
                 }
                 blobCacheMetrics.recordLockAcquire(afterLockNanoTime - beforeLockNanoTime, ForceEvict);
             }
-            blobCacheMetrics.getEvictedCountNonZeroFrequency().incrementBy(nonZeroFrequencyEvictedCount);
             return evictedCount;
         }
 
@@ -2647,6 +2875,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                     unlink(entry);
                     // go 2 up per epoch, allowing us to decay 1 every epoch.
                     entry.freq = Math.min(entry.freq + 2, maxFreq - 1);
+                    entry.chunk.maybeUpdateMaxReachedFreq(entry.freq);
                     entry.lastAccessedEpoch = epoch;
                     pushEntryToBack(entry);
                 }
@@ -2742,7 +2971,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             final long startNanos = relativeNanosProvider.getAsLong();
             final int[] entriesScanned = new int[1];
             final long currentEpoch = epoch.get(); // must be captured before attempting to evict a freq 0
-            final Predicate<CacheRegion<KeyType>> canEvict = evictionPolicy.createPredicate(incoming.chunk);
+            final Predicate<CacheRegion<KeyType>> canEvict = createEvictionPredicate(evictionPolicy, incoming.chunk);
             SharedBytes.IO result = maybeEvictAndTakeForFrequency(incoming, evictedNotification, 0, entriesScanned, canEvict);
             if (freqs[0].count < freq0DecayScheduleThreshold && freeRegions.isEmpty()) {
                 maybeScheduleDecayAndNewEpoch(currentEpoch);
@@ -2853,6 +3082,16 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             return count[0];
         }
 
+        void iterateCachedRegions(BiConsumer<CacheRegion<KeyType>, Integer> consumer) {
+            keyMapping.forEach((regionKey, entry) -> {
+                // Exclude still-initializing entries (no IO slot yet) so occupancy metrics cannot exceed capacity.
+                // freq is not volatile and may be stale without the monitor; acceptable for metrics sampling.
+                if (entry.chunk.isEvicted() == false && entry.chunk.volatileIO() != null) {
+                    consumer.accept(entry.chunk, entry.freq);
+                }
+            });
+        }
+
         // used by tests
         Map<Integer, Integer> countCachedRegionsByFreq(Predicate<KeyType> predicate, boolean includeEvicted) {
             final Map<Integer, Integer> freqs = new HashMap<>();
@@ -2877,7 +3116,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             final long beforeLockNanoTime = relativeNanosProvider.getAsLong();
             synchronized (SharedBlobCacheService.this) {
                 afterLockAndBeforeScanningNanoTime = relativeNanosProvider.getAsLong();
-                final Predicate<CacheRegion<KeyType>> canEvict = evictionPolicy.createPredicate(incoming);
+                final Predicate<CacheRegion<KeyType>> canEvict = createEvictionPredicate(evictionPolicy, incoming);
                 for (LFUCacheEntry entry = freqs[0].head; entry != null; entry = entry.next) {
                     entriesScanned++;
                     if (canEvict.test(entry.chunk) == false) {
@@ -2960,7 +3199,6 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             public void onRejection(Exception e) {
                 assert false : e;
                 logger.error("unexpected rejection", e);
-                epoch.incrementAndGet();
             }
 
             @Override

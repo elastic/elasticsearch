@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.convert;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.TypeResolutions;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -46,7 +47,12 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.Param
  * </ul>
  */
 
-public class ToIntegerSurrogate extends EsqlScalarFunction implements OnlySurrogateExpression, OptionalArgument, ConvertFunction {
+public class ToIntegerSurrogate extends EsqlScalarFunction
+    implements
+        OnlySurrogateExpression,
+        OptionalArgument,
+        ConvertFunction,
+        AnyNullIsNull {
 
     private final Expression field;
     private final Expression base;
@@ -214,7 +220,14 @@ public class ToIntegerSurrogate extends EsqlScalarFunction implements OnlySurrog
 
     @Override
     public Set<DataType> supportedTypes() {
-        return ToInteger.EVALUATORS.keySet();
+        // With a base only strings can be converted, see resolveType.
+        return base == null ? ToInteger.EVALUATORS.keySet() : Set.of(DataType.KEYWORD, DataType.TEXT);
+    }
+
+    @Override
+    public boolean isNoop() {
+        // A base is not an input of a conversion from integer, it's an error, so dropping it silently is wrong.
+        return base == null && ConvertFunction.super.isNoop();
     }
 
 }

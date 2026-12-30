@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167719
+pr: 170693
+summary: "Fix `MATCH` on dense `semantic_text` dropping rows when not pushed down, for example after `INLINE STATS`. Previously, these queries kept at most 10 rows per shard and could miss valid matches. They now score every remaining row, so they can return more rows than before."
+type: bug

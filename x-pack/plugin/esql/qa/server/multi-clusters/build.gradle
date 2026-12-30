@@ -6,7 +6,6 @@
  */
 
 import org.elasticsearch.gradle.Version
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
@@ -38,7 +37,7 @@ esqlCsvSpecTests {
 
 def currentVersion = buildParams.bwcVersions.currentVersion
 
-def currentToCurrent = tasks.register("v${currentVersion}#csvSpecTests", StandaloneRestIntegTestTask) {
+def currentToCurrent = restTests.register("csvSpecTestsCurrentToCurrent") {
   systemProperty("tests.version.remote_cluster", currentVersion)
   systemProperty("tests.version.local_cluster", currentVersion)
   maxParallelForks = 1
@@ -47,28 +46,53 @@ def currentToCurrent = tasks.register("v${currentVersion}#csvSpecTests", Standal
   dependsOn generateEsqlSpecTests
 }
 
-tasks.named("bwcTest").configure {
-  if (project.bwc_tests_enabled) {
-    dependsOn currentToCurrent
-  }
-}
-
-// The federation kill-switch remote-dataset gate is a current-to-current CCS test (it registers a dataset while
-// enabled, then bounces the remote with the switch off). The base javaRestTest task is disabled by the bwc-test
-// plugin and every other javaRestTest class here is bwc-only, so this class gets its own current-to-current runner
-// wired into `check`.
-def federationKillSwitchTest = tasks.register("v${currentVersion}#federationKillSwitchTest", StandaloneRestIntegTestTask) {
+// The remote-dataset invisibility suite registers a dataset on the remote and asserts it is absent from what a query
+// on the local cluster resolves. It needs both clusters at a version that has datasets at all. The base javaRestTest
+// task is disabled by the bwc-test plugin, so it gets its own current-to-current runner wired into `check` for the
+// configuration that always applies.
+def remoteDatasetInvisibleTestPattern = "org.elasticsearch.xpack.esql.ccq.RemoteDatasetInvisibleRestIT"
+def remoteDatasetInvisibleTest = restTests.register("remoteDatasetInvisibleTest") {
   systemProperty("tests.version.remote_cluster", currentVersion)
   systemProperty("tests.version.local_cluster", currentVersion)
   maxParallelForks = 1
   testClassesDirs = sourceSets.javaRestTest.output.classesDirs
   classpath = sourceSets.javaRestTest.runtimeClasspath
   filter {
-    includeTestsMatching "org.elasticsearch.xpack.esql.ccq.FederationRemoteDatasetGateRestIT"
+    includeTestsMatching remoteDatasetInvisibleTestPattern
+  }
+}
+// The FILLNULL suites prove the command works across clusters, including against an older remote; the BWC meaning lives
+// in the newToOld matrix run below. The base javaRestTest task is disabled by the bwc-test plugin, so a current-to-current
+// runner keeps the CCS path under `check` on every build (and makes the suites runnable without a BWC distribution).
+def fillNullTestPattern = "org.elasticsearch.xpack.esql.ccq.FillNull*IT"
+def fillNullCurrentToCurrent = restTests.register("fillNullCurrentToCurrent") {
+  systemProperty("tests.version.remote_cluster", currentVersion)
+  systemProperty("tests.version.local_cluster", currentVersion)
+  maxParallelForks = 1
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  filter {
+    includeTestsMatching fillNullTestPattern
+  }
+}
+// NESTED_EXPAND and NESTED_ANY need every cluster a query reads to support them. The newToOld matrix run below proves an older remote
+// is rejected; this runner proves current clusters run them, and keeps the suite under `check` without a BWC distribution.
+def nestedCcsTestPattern = "org.elasticsearch.xpack.esql.ccq.NestedCcsIT"
+def nestedCcsCurrentToCurrent = restTests.register("nestedCcsCurrentToCurrent") {
+  systemProperty("tests.version.remote_cluster", currentVersion)
+  systemProperty("tests.version.local_cluster", currentVersion)
+  maxParallelForks = 1
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  filter {
+    includeTestsMatching nestedCcsTestPattern
   }
 }
 tasks.named("check").configure {
-  dependsOn federationKillSwitchTest
+  dependsOn remoteDatasetInvisibleTest
+  dependsOn currentToCurrent
+  dependsOn fillNullCurrentToCurrent
+  dependsOn nestedCcsCurrentToCurrent
 }
 
 def supportedVersion = bwcVersion -> {
@@ -76,22 +100,35 @@ def supportedVersion = bwcVersion -> {
   return bwcVersion.onOrAfter(Version.fromString("8.13.0")) && bwcVersion != currentVersion
 }
 
+def dataSourcesBwcVersion = Version.fromString("9.5.0")
+def federatedDataBwcTestPattern = "org.elasticsearch.xpack.esql.ccq.FederatedDataBwcIT"
+
 buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseName ->
-  def newToOld = tasks.register("${baseName}#newToOld", StandaloneRestIntegTestTask) {
+  def newToOld = restTests.register("${baseName}#newToOld") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.version.remote_cluster", bwcVersion)
     systemProperty("tests.version.local_cluster", currentVersion)
     maxParallelForks = 1
+    if (bwcVersion.before(dataSourcesBwcVersion)) {
+      filter {
+        excludeTestsMatching federatedDataBwcTestPattern
+      }
+    }
   }
 
-  def oldToNew = tasks.register("${baseName}#oldToNew", StandaloneRestIntegTestTask) {
+  def oldToNew = restTests.register("${baseName}#oldToNew") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.version.local_cluster", bwcVersion)
     systemProperty("tests.version.remote_cluster", currentVersion)
     maxParallelForks = 1
+    if (bwcVersion.before(dataSourcesBwcVersion)) {
+      filter {
+        excludeTestsMatching federatedDataBwcTestPattern
+      }
+    }
   }
 
-  def csvSpecTestsNewToOld = tasks.register("v${bwcVersion}#csvSpecTests#newToOld", StandaloneRestIntegTestTask) {
+  def csvSpecTestsNewToOld = restTests.register("v${bwcVersion}#csvSpecTests#newToOld") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.version.remote_cluster", bwcVersion)
     systemProperty("tests.version.local_cluster", currentVersion)
@@ -101,7 +138,7 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     dependsOn generateEsqlSpecTests
   }
 
-  def csvSpecTestsOldToNew = tasks.register("v${bwcVersion}#csvSpecTests#oldToNew", StandaloneRestIntegTestTask) {
+  def csvSpecTestsOldToNew = restTests.register("v${bwcVersion}#csvSpecTests#oldToNew") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.version.local_cluster", bwcVersion)
     systemProperty("tests.version.remote_cluster", currentVersion)

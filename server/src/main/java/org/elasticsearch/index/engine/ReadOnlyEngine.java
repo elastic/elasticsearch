@@ -246,6 +246,18 @@ public class ReadOnlyEngine extends Engine {
         }
     }
 
+    /**
+     * Closes this engine when a subclass constructor fails after this constructor has acquired a store reference, the index writer
+     * lock and a reader manager. The caller never receives the engine, so it cannot close it, and the store reference (and with it
+     * the shard lock) would otherwise leak until the node shuts down.
+     * <p>
+     * Goes through {@link #close()} so the engine is drained and its own close latch is released. {@link #closeNoLock} requires the
+     * caller to have already drained the engine or to be failing it, and the latch it counts down has to be this engine's latch.
+     */
+    protected final void closeOnFailedConstruction() {
+        IOUtils.closeWhileHandlingException(this);
+    }
+
     private static TranslogStats translogStats(final EngineConfig config, final SegmentInfos infos) throws IOException {
         assert config.getTranslogConfig().hasTranslog();
         final String translogUuid = infos.getUserData().get(Translog.TRANSLOG_UUID_KEY);
@@ -280,6 +292,17 @@ public class ReadOnlyEngine extends Engine {
         Function<Searcher, Searcher> searcherWrapper
     ) {
         return getFromSearcher(get, acquireSearcher("get", SearcherScope.EXTERNAL, splitShardCountSummary, searcherWrapper), false);
+    }
+
+    @Override
+    public GetResult getForUpdate(
+        Get get,
+        MappingLookup mappingLookup,
+        DocumentParser documentParser,
+        Function<Searcher, Searcher> searcherWrapper
+    ) {
+        assert false : "this should not be called";
+        throw new UnsupportedOperationException("updates are not supported on a read-only engine");
     }
 
     @Override
@@ -355,7 +378,7 @@ public class ReadOnlyEngine extends Engine {
 
     @Override
     public int countChanges(String source, long fromSeqNo, long toSeqNo) throws IOException {
-        try (Translog.Snapshot snapshot = newChangesSnapshot(source, fromSeqNo, toSeqNo, false, true, true, -1)) {
+        try (Translog.Snapshot snapshot = newChangesSnapshot(source, fromSeqNo, toSeqNo, false, true, true, -1, 0)) {
             return snapshot.totalOperations();
         }
     }
@@ -368,7 +391,8 @@ public class ReadOnlyEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) {
         return Translog.Snapshot.EMPTY;
     }
@@ -430,8 +454,8 @@ public class ReadOnlyEngine extends Engine {
     }
 
     @Override
-    public List<Segment> segments(boolean includeVectorFormatsInfo) {
-        return Arrays.asList(getSegmentInfo(lastCommittedSegmentInfos, includeVectorFormatsInfo));
+    public List<Segment> segments(boolean includeVectorFormatsInfo, boolean includeAutoCalibration) {
+        return Arrays.asList(getSegmentInfo(lastCommittedSegmentInfos, includeVectorFormatsInfo, includeAutoCalibration));
     }
 
     @Override

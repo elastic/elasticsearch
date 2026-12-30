@@ -24,12 +24,14 @@ import org.apache.lucene.index.FilterCodecReader;
 import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexCommit;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.LiveIndexWriterConfig;
 import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Term;
@@ -45,15 +47,21 @@ import org.apache.lucene.search.TotalHitCountCollectorManager;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.FilterIndexInput;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.replication.ReplicationResponse;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.AllocationId;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.CheckedBiFunction;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
@@ -66,6 +74,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.IOUtils;
@@ -74,6 +83,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.EngineTestUtils;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -103,15 +113,18 @@ import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.EngineResetLock;
 import org.elasticsearch.index.shard.SearcherHelper;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.index.translog.TranslogConfig;
 import org.elasticsearch.index.translog.TranslogDeletionPolicy;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.plugins.MapperPlugin;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
@@ -138,6 +151,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
@@ -150,6 +164,7 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.PEER_RECOVERY;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.PRIMARY;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.REPLICA;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -280,11 +295,6 @@ public abstract class EngineTestCase extends ESTestCase {
         }
     }
 
-    @Override
-    public final void setUp() throws Exception {
-        super.setUp();
-    }
-
     @After
     public void verifyAndCloseEngines() throws Exception {
         try {
@@ -305,11 +315,6 @@ public abstract class EngineTestCase extends ESTestCase {
         } finally {
             IOUtils.close(replicaEngine, storeReplica, engine, store, () -> terminate(threadPool), nodeEnvironment);
         }
-    }
-
-    @Override
-    public final void tearDown() throws Exception {
-        super.tearDown();
     }
 
     protected static LuceneDocument testDocumentWithTextField() {
@@ -973,7 +978,7 @@ public abstract class EngineTestCase extends ESTestCase {
         if (refresh) {
             engine.refresh("test");
         }
-        try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = engine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             Integer totalHits = searcher.search(Queries.ALL_DOCS_INSTANCE, new TotalHitCountCollectorManager(searcher.getSlices()));
             assertThat(totalHits, equalTo(numDocs));
         }
@@ -1190,7 +1195,7 @@ public abstract class EngineTestCase extends ESTestCase {
 
         assertVisibleCount(replicaEngine, lastFieldValue == null ? 0 : 1);
         if (lastFieldValue != null) {
-            try (Engine.Searcher searcher = replicaEngine.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = replicaEngine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 Integer totalHits = searcher.search(
                     new TermQuery(new Term("value", lastFieldValue)),
                     new TotalHitCountCollectorManager(searcher.getSlices())
@@ -1246,7 +1251,7 @@ public abstract class EngineTestCase extends ESTestCase {
      * Gets a collection of tuples of docId, sequence number, and primary term of all live documents in the provided engine.
      */
     protected List<DocIdSeqNoAndSource> getDocIds(Engine engine, boolean refresh) throws IOException {
-        return EngineTestUtils.getDocIds(engine, refresh, false);
+        return EngineTestUtils.getDocIds(engine, refresh);
     }
 
     /**
@@ -1263,7 +1268,8 @@ public abstract class EngineTestCase extends ESTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             Translog.Operation op;
@@ -1383,7 +1389,7 @@ public abstract class EngineTestCase extends ESTestCase {
         if (engine instanceof InternalEngine) {
             try {
                 engine.refresh("test");
-                try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
+                try (Engine.Searcher searcher = engine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                     var indexSettings = engine.config().getIndexSettings();
                     var mapperService = engine.config().getMapperService();
                     assertAtMostOneLuceneDocumentPerSequenceNumber(indexSettings, mapperService, searcher.getDirectoryReader());
@@ -1616,7 +1622,13 @@ public abstract class EngineTestCase extends ESTestCase {
         if (readOnlyEngine.lazilyLoadSoftDeletes == false) {
             throw new IllegalStateException("method should only be called when lazily loading soft-deletes is enabled");
         }
-        try (Engine.Searcher searcher = readOnlyEngine.acquireSearcher("soft-deletes-check", Engine.SearcherScope.INTERNAL)) {
+        try (
+            Engine.Searcher searcher = readOnlyEngine.acquireSearcher(
+                "soft-deletes-check",
+                Engine.SearcherScope.INTERNAL,
+                SplitShardCountSummary.IRRELEVANT
+            )
+        ) {
             for (LeafReaderContext ctx : searcher.getIndexReader().getContext().leaves()) {
                 LazySoftDeletesDirectoryReaderWrapper.LazyBits lazyBits = lazyBits(ctx.reader());
                 if (lazyBits != null && lazyBits.initialized()) {
@@ -1684,5 +1696,194 @@ public abstract class EngineTestCase extends ESTestCase {
 
     public static void ensureOpen(Engine engine) {
         engine.ensureOpen();
+    }
+
+    public static IndexOperationBatch initFromRequests(IndexRequest[] requests) {
+        final BulkItemRequest[] items = new BulkItemRequest[requests.length];
+        for (int d = 0; d < requests.length; d++) {
+            items[d] = new BulkItemRequest(d, requests[d]);
+        }
+        return IndexOperationBatch.initFromBulk(
+            items,
+            0,
+            requests.length,
+            null,
+            IndexMode.STANDARD,
+            Engine.Operation.Origin.PRIMARY,
+            0L,
+            0L,
+            null
+        );
+    }
+
+    public static IndexOperationBatch fromIndexOps(List<Engine.Index> operations, SourceBatch sourceBatch) {
+        assert operations.isEmpty() == false : "an IndexOperationBatch must contain at least one operation";
+        final int docCount = operations.size();
+        final BytesRef[] uids = new BytesRef[docCount];
+        final String[] ids = new String[docCount];
+        BytesRef[] routings = null;
+        final XContentType[] contentTypes = new XContentType[docCount];
+        final BytesReference[] sources = new BytesReference[docCount];
+        final long[] requestedVersion = new long[docCount];
+        final VersionType[] versionType = new VersionType[docCount];
+        long[] ifSeqNoBuf = null;
+        long[] ifPrimaryTermBuf = null;
+        final long[] autoGeneratedIdTimestamp = new long[docCount];
+        final boolean[] isRetry = new boolean[docCount];
+        long[] normalizedSizes = null;
+
+        final Engine.Operation.Origin origin = operations.getFirst().origin();
+        final long primaryTerm = operations.getFirst().primaryTerm();
+        final long startTime = operations.getFirst().startTime();
+
+        for (int d = 0; d < docCount; d++) {
+            final Engine.Index op = operations.get(d);
+            assert op.primaryTerm() == primaryTerm
+                : "all operations in a batch must share the same primary term; expected ["
+                    + primaryTerm
+                    + "] but op["
+                    + d
+                    + "] has ["
+                    + op.primaryTerm()
+                    + "]";
+            uids[d] = op.uid();
+            ids[d] = op.id();
+            final String routing = op.routing();
+            if (routing != null) {
+                if (routings == null) {
+                    routings = new BytesRef[docCount];
+                }
+                routings[d] = new BytesRef(routing);
+            }
+            final XContentType ct = op.parsedDoc().getXContentType();
+            contentTypes[d] = ct != null ? ct : XContentType.JSON;
+            sources[d] = op.source().originalBytes();
+            requestedVersion[d] = op.version();
+            versionType[d] = op.versionType();
+            final long ifSeq = op.getIfSeqNo();
+            if (ifSeq != SequenceNumbers.UNASSIGNED_SEQ_NO) {
+                if (ifSeqNoBuf == null) {
+                    ifSeqNoBuf = new long[docCount];
+                    Arrays.fill(ifSeqNoBuf, SequenceNumbers.UNASSIGNED_SEQ_NO);
+                }
+                ifSeqNoBuf[d] = ifSeq;
+            }
+            final long ifPT = op.getIfPrimaryTerm();
+            if (ifPT != 0L) {
+                if (ifPrimaryTermBuf == null) {
+                    ifPrimaryTermBuf = new long[docCount];
+                }
+                ifPrimaryTermBuf[d] = ifPT;
+            }
+            autoGeneratedIdTimestamp[d] = op.getAutoGeneratedIdTimestamp();
+            isRetry[d] = op.isRetry();
+            final long normalizedSize = op.parsedDoc().getNormalizedSize();
+            if (normalizedSize != XContentMeteringParserDecorator.UNKNOWN_SIZE) {
+                if (normalizedSizes == null) {
+                    normalizedSizes = new long[docCount];
+                    Arrays.fill(normalizedSizes, XContentMeteringParserDecorator.UNKNOWN_SIZE);
+                }
+                normalizedSizes[d] = normalizedSize;
+            }
+        }
+
+        final BytesRef seqNoBytes = new BytesRef(new byte[docCount * 8]);
+        for (int d = 0; d < docCount; d++) {
+            ByteUtils.writeLongLE(SequenceNumbers.UNASSIGNED_SEQ_NO, seqNoBytes.bytes, d * 8);
+        }
+
+        return new IndexOperationBatch(
+            origin,
+            startTime,
+            primaryTerm,
+            0,
+            docCount,
+            uids,
+            ids,
+            routings,
+            true,
+            null,
+            contentTypes,
+            sources,
+            requestedVersion,
+            versionType,
+            ifSeqNoBuf,
+            ifPrimaryTermBuf,
+            autoGeneratedIdTimestamp,
+            isRetry,
+            normalizedSizes,
+            sourceBatch,
+            seqNoBytes,
+            new BytesRef(new byte[docCount * 8]),
+            new BytesRef(new byte[docCount * 8])
+        );
+    }
+
+    /**
+     * Checks that a {@link ReadOnlyEngine} that reads the segments in its constructor, after the {@link ReadOnlyEngine} constructor
+     * acquired a store reference, the index writer lock and a reader manager, releases these resources if reading the segments fails,
+     * either when opening the segment files or when closing the reader over them. Otherwise the store (and with it the shard lock) is
+     * never closed, since the caller never gets hold of the engine to close it. Uses its own store, so callers may close the default
+     * {@link #engine} and {@link #store} first.
+     */
+    protected void assertReleasesResourcesWhenFailingToReadSegments(Function<EngineConfig, Engine> engineFactory) throws IOException {
+        final AtomicBoolean failSegmentReads = new AtomicBoolean(false);
+        final boolean failOnClose = randomBoolean();
+        final Directory directory = new FilterDirectory(newDirectory()) {
+            @Override
+            public IndexInput openInput(String name, IOContext context) throws IOException {
+                // Only fail the files that are read after the ReadOnlyEngine constructor completed, which itself reads only the
+                // segments_N file and the segment infos
+                if (failSegmentReads.get() == false
+                    || name.startsWith(IndexFileNames.SEGMENTS)
+                    || name.endsWith("." + LuceneFilesExtensions.SI.getExtension())) {
+                    return super.openInput(name, context);
+                }
+                if (failOnClose == false) {
+                    throw new IOException("simulated failure to read [" + name + "]");
+                }
+                final IndexInput input = super.openInput(name, context);
+                // Fail closing the compound file or the stored fields data (whichever the segment uses), which the segment reader keeps
+                // open until it is closed itself, so that reading the segments succeeds and only closing the reader fails.
+                if (name.endsWith("." + LuceneFilesExtensions.CFS.getExtension())
+                    || name.endsWith("." + LuceneFilesExtensions.FDT.getExtension())) {
+                    return new FilterIndexInput("failing on close", input) {
+                        @Override
+                        public void close() throws IOException {
+                            super.close();
+                            throw new IOException("simulated failure to close [" + name + "]");
+                        }
+                    };
+                }
+                return input;
+            }
+        };
+
+        final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
+        try (Store store = createStore(directory)) {
+            final EngineConfig config = config(defaultSettings, store, createTempDir(), NoMergePolicy.INSTANCE, globalCheckpoint::get);
+            try (InternalEngine internalEngine = createEngine(config)) {
+                final int numDocs = randomIntBetween(1, 10);
+                for (int i = 0; i < numDocs; i++) {
+                    internalEngine.index(indexForDoc(createParsedDoc(Integer.toString(i), null)));
+                }
+                internalEngine.syncTranslog(); // advance persisted local checkpoint
+                globalCheckpoint.set(internalEngine.getPersistedLocalCheckpoint());
+                internalEngine.flush(true, true);
+            }
+            assertThat(store.refCount(), equalTo(1));
+
+            failSegmentReads.set(true);
+            final UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> engineFactory.apply(config));
+            assertThat(e.getCause().getMessage(), containsString(failOnClose ? "simulated failure to close" : "simulated failure to read"));
+            assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
+
+            // the index writer lock must have been released as well
+            failSegmentReads.set(false);
+            try (Engine readOnlyEngine = engineFactory.apply(config)) {
+                assertThat(readOnlyEngine.docStats().getCount(), greaterThanOrEqualTo(1L));
+            }
+            assertThat(store.refCount(), equalTo(1));
+        }
     }
 }

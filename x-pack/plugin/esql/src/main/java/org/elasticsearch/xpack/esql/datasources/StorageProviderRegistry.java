@@ -9,12 +9,17 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
+import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
@@ -22,11 +27,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 
@@ -41,7 +49,9 @@ import java.util.function.BooleanSupplier;
  *
  * <p>All non-file providers are automatically wrapped with per-scheme concurrency limiting and retry logic for
  * transient storage failures (503, 429, connection resets, timeouts). Wrap order:
- * {@code caller → Retryable(with adaptive backoff) → ConcurrencyLimited → raw provider}
+ * {@code caller → Retryable(with adaptive backoff) → ConcurrencyLimited → raw provider}.
+ * Non-empty WITH-config providers are additionally pooled: {@code createProvider} returns a
+ * lease wrapper whose {@code close()} returns the client to {@link StorageProviderCache}.
  *
  * <p>Concurrency limiters are shared per-scheme and adaptive backoff state is shared per-throttle-scope across all
  * providers (including per-query config providers), because cloud API rate limits are per account/IP, not per client
@@ -65,7 +75,8 @@ public class StorageProviderRegistry implements Closeable {
     private final Map<String, ConcurrencyBudgetAllocator> allocators = new ConcurrentHashMap<>();
 
     // Cache for providers created with a non-empty per-query configuration map.
-    // Avoids reconstructing cloud clients (S3, GCS, Azure) for repeated calls with the same config.
+    // Returns a pool lease per call; overlapping queries share one SDK client, idle clients
+    // expire after 5 minutes from the last return, and in-use clients are never true-closed.
     private final StorageProviderCache configuredProviderCache = new StorageProviderCache();
 
     private final Settings settings;
@@ -74,15 +85,30 @@ public class StorageProviderRegistry implements Closeable {
     @Nullable
     private final DataSourceCredentials credentials;
     private final int throttleMaxRetryDurationSeconds;
-    /** Per-node in-flight-read permit count sizing each per-scheme {@link ConcurrencyLimiter}; 0 disables limiting. */
-    private final int maxConcurrentRequests;
+    /**
+     * Per-node blob-store concurrency (permit count and whether the setting can raise it). Shared across
+     * schemes; 0 permits disables limiting.
+     */
+    private final ExternalSourceSettings.BlobStoreConcurrency concurrency;
     /** Schedules async read-retry continuations off a timer; {@code DIRECT} (no ThreadPool) in tests. */
     private final RetryScheduler retryScheduler;
+    @Nullable
+    private final ThreadContext threadContext;
+
+    @Nullable
+    ThreadContext threadContext() {
+        return threadContext;
+    }
+
     /**
      * Gate for {@code file://} local-disk reads. Defaults to {@link LocalFileAccess#UNRESTRICTED} in
-     * test-only constructors; production always goes through the five-argument constructor via {@code DataSourceModule}.
+     * test-only constructors; production always goes through the seven-argument constructor via {@code DataSourceModule}.
      */
     private final LocalFileAccess localFileAccess;
+    private final AdmissionTracker admissionTracker;
+    @Nullable
+    private final DiskSlabByteCache diskCache;
+    private final boolean diskCacheRangeReadsEnabled;
 
     public StorageProviderRegistry(Settings settings) {
         this(settings, null);
@@ -94,7 +120,7 @@ public class StorageProviderRegistry implements Closeable {
      * {@code EsqlPlugin} (where the boolean is forced to {@code false} when {@code DiscoveryNode.isStateless}).
      * Similarly, {@code localFileAccess} defaults to {@link LocalFileAccess#UNRESTRICTED} and does <b>not</b>
      * apply the stateless gate or the allowlist from {@code ExternalSourceSettings#LOCAL_ALLOWED_PATHS}.
-     * Production always goes through the five-argument constructor via {@code DataSourceModule}.
+     * Production always goes through the seven-argument constructor via {@code DataSourceModule}.
      */
     public StorageProviderRegistry(Settings settings, @Nullable DataSourceCredentials credentials) {
         this(
@@ -122,13 +148,58 @@ public class StorageProviderRegistry implements Closeable {
         RetryScheduler retryScheduler,
         LocalFileAccess localFileAccess
     ) {
+        this(settings, credentials, managedIdentityEnabled, retryScheduler, localFileAccess, AdmissionTracker.NOOP);
+    }
+
+    public StorageProviderRegistry(
+        Settings settings,
+        @Nullable DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        RetryScheduler retryScheduler,
+        LocalFileAccess localFileAccess,
+        AdmissionTracker admissionTracker
+    ) {
+        this(settings, credentials, managedIdentityEnabled, retryScheduler, localFileAccess, admissionTracker, null);
+    }
+
+    /**
+     * @param threadContext the node's thread context, which async storage reads use to complete their listeners under the context of
+     *                      the thread that issued them; {@code null} (tests only) completes them on the completing thread's context
+     */
+    public StorageProviderRegistry(
+        Settings settings,
+        @Nullable DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        RetryScheduler retryScheduler,
+        LocalFileAccess localFileAccess,
+        AdmissionTracker admissionTracker,
+        @Nullable ThreadContext threadContext
+    ) {
+        this(settings, credentials, managedIdentityEnabled, retryScheduler, localFileAccess, admissionTracker, threadContext, null, false);
+    }
+
+    StorageProviderRegistry(
+        Settings settings,
+        @Nullable DataSourceCredentials credentials,
+        BooleanSupplier managedIdentityEnabled,
+        RetryScheduler retryScheduler,
+        LocalFileAccess localFileAccess,
+        AdmissionTracker admissionTracker,
+        @Nullable ThreadContext threadContext,
+        @Nullable DiskSlabByteCache diskCache,
+        boolean diskCacheRangeReadsEnabled
+    ) {
+        this.threadContext = threadContext;
         this.settings = settings != null ? settings : Settings.EMPTY;
         this.credentials = credentials;
         this.managedIdentityEnabled = managedIdentityEnabled;
         this.retryScheduler = retryScheduler != null ? retryScheduler : RetryScheduler.DIRECT;
         this.throttleMaxRetryDurationSeconds = ExternalSourceSettings.THROTTLE_MAX_RETRY_DURATION.get(this.settings);
         this.localFileAccess = localFileAccess != null ? localFileAccess : LocalFileAccess.UNRESTRICTED;
-        this.maxConcurrentRequests = ExternalSourceSettings.blobStoreConcurrency(this.settings);
+        this.concurrency = ExternalSourceSettings.blobStoreConcurrencyInfo(this.settings);
+        this.admissionTracker = admissionTracker == null ? AdmissionTracker.NOOP : admissionTracker;
+        this.diskCache = diskCache;
+        this.diskCacheRangeReadsEnabled = diskCache != null && diskCacheRangeReadsEnabled;
     }
 
     public void registerFactory(String scheme, StorageProviderFactory factory) {
@@ -159,6 +230,22 @@ public class StorageProviderRegistry implements Closeable {
         return provider;
     }
 
+    /**
+     * One message for "nothing here reads that scheme", raised wherever the lookup fails. The bare forms this
+     * replaced named neither the schemes that ARE registered nor anything the caller could do, and one spoke of
+     * an "SPI storage factory" -- a noun with no meaning outside this code. Follows the wording of
+     * {@code ExternalSourceResolver}'s {@code UnsupportedSchemeException}, which states the same condition to
+     * the same audience. {@code StorageManager} has a third wording for it, still divergent; collapsing all
+     * three onto one builder remains a follow-up.
+     */
+    private IllegalArgumentException unsupportedScheme(String scheme) {
+        Set<String> known = new TreeSet<>(factories.keySet());
+        known.addAll(providers.keySet());
+        return new IllegalArgumentException(
+            "Unsupported storage scheme [" + scheme + "]. No data source plugin on this node reads it. Supported schemes: " + known + "."
+        );
+    }
+
     public boolean hasProvider(String scheme) {
         if (Strings.isNullOrEmpty(scheme)) {
             return false;
@@ -168,17 +255,81 @@ public class StorageProviderRegistry implements Closeable {
     }
 
     /**
+     * Returns the {@link StorageProviderFactory} registered for {@code scheme}, or {@code null} if none is registered.
+     * Intended for use by {@code DataSourceModule.testConnection}.
+     */
+    @Nullable
+    public StorageProviderFactory getFactory(String scheme) {
+        if (Strings.isNullOrEmpty(scheme)) {
+            return null;
+        }
+        return factories.get(scheme.toLowerCase(Locale.ROOT));
+    }
+
+    /**
      * Framework-level WITH keys that are consumed by {@link FileSourceFactory} / format readers
      * and must not be forwarded to storage provider configurations. References the canonical
      * constants so adding/renaming a framework option in one place updates the filter here too.
+     * <p>
+     * {@link DefinitionVersion#CONFIG_KEY} is here because the provider cache keys on the whole
+     * config map: left in, it would fragment the client pool per dataset, since the version differs
+     * whenever any part of a dataset's definition does while the credentials the provider is built
+     * from may be identical.
      */
     static final Set<String> FRAMEWORK_KEYS = Set.of(
         FormatNameResolver.CONFIG_FORMAT,
         FormatNameResolver.CONFIG_READER,
         ErrorPolicy.CONFIG_MAX_ERRORS,
         ErrorPolicy.CONFIG_MAX_ERROR_RATIO,
-        ErrorPolicy.CONFIG_ERROR_MODE
+        ErrorPolicy.CONFIG_ERROR_MODE,
+        DefinitionVersion.CONFIG_KEY
     );
+
+    /**
+     * Non-storage dataset, planning, and format options stripped before building {@link StorageProviderCache.CacheKey}
+     * so datasets sharing a {@code DataSource} reuse one client pool while security/transport keys remain intact.
+     */
+    private static final Set<String> STATIC_NON_STORAGE_KEYS;
+
+    static {
+        Set<String> keys = new HashSet<>();
+        keys.addAll(FRAMEWORK_KEYS);
+        keys.addAll(FileSourceFactory.COORDINATOR_KEYS);
+        keys.addAll(FileSourceFactory.LEGACY_VOCABULARY_KEYS);
+        keys.add(ExternalSourceResolver.DATASET_CONTEXT_KEY);
+        keys.add("compression");
+        keys.add("schema_max_fields");
+        keys.addAll(
+            Set.of(
+                "delimiter",
+                "mode",
+                "quote",
+                "escape",
+                "comment",
+                "null_value",
+                "encoding",
+                "datetime_format",
+                "max_field_size",
+                "multi_value_syntax",
+                "header_row",
+                "column_prefix",
+                "trim_spaces",
+                "skip_rows",
+                "multiline_fields",
+                "pad_short_rows",
+                "segment_size"
+            )
+        );
+        STATIC_NON_STORAGE_KEYS = Set.copyOf(keys);
+    }
+
+    private final Set<String> pluginNonStorageKeys = ConcurrentHashMap.newKeySet();
+
+    void registerNonStorageKeys(Collection<String> keys) {
+        if (keys != null && keys.isEmpty() == false) {
+            pluginNonStorageKeys.addAll(keys);
+        }
+    }
 
     /**
      * Convenience: returns the StorageProvider only.
@@ -215,7 +366,7 @@ public class StorageProviderRegistry implements Closeable {
 
         StorageProviderFactory factory = factories.get(normalizedScheme);
         if (factory == null) {
-            throw new IllegalArgumentException("No SPI storage factory registered for scheme: " + scheme);
+            throw unsupportedScheme(scheme);
         }
 
         // Gate auth=managed_identity on the cluster setting before constructing the provider. This covers the
@@ -225,15 +376,34 @@ public class StorageProviderRegistry implements Closeable {
             throw new IllegalArgumentException(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
 
-        // Cache providers by (scheme, storageConfig) so queries with the same configuration map
-        // reuse the same cloud client and connection pool instead of constructing a new one.
-        // The cache key uses the stripped config so framework-only keys (e.g. format) don't
-        // produce spurious cache misses.
-        StorageProviderCache.CacheKey cacheKey = new StorageProviderCache.CacheKey(normalizedScheme, storageConfig);
+        // Cache providers by (scheme, effectiveConfig) so queries/datasets sharing a DataSource reuse the
+        // same cloud client and connection pool instead of fragmenting on planning/format options.
+        // When factory.configKeys() is undeclared (null), use the full storageConfig for BOTH CacheKey
+        // and factory construction (zero stripping, zero key/input mismatch) so a colliding FormatSpec
+        // option can never coalesce distinct provider inputs. When declared (including Set.of() for
+        // explicitly config-free factories), strip non-storage/format keys outside providerOwnedKeys and
+        // pass that exact stripped map to BOTH CacheKey and factory construction.
+        Set<String> providerOwnedKeys = factory.configKeys();
+        Map<String, Object> effectiveConfig = providerOwnedKeys == null
+            ? storageConfig
+            : stripNonStorageKeys(storageConfig, providerOwnedKeys);
+        if (effectiveConfig.isEmpty()) {
+            StorageProvider provider = providers.get(normalizedScheme);
+            if (provider == null) {
+                provider = createDefaultProvider(normalizedScheme);
+            }
+            return Configured.empty(provider);
+        }
+        StorageProviderCache.CacheKey cacheKey = new StorageProviderCache.CacheKey(normalizedScheme, effectiveConfig);
         try {
             return configuredProviderCache.getOrCreate(cacheKey, () -> {
-                Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, storageConfig);
-                return new Configured<>(wrapProvider(raw.value(), normalizedScheme), raw.consumedKeys());
+                Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, effectiveConfig);
+                return new Configured<>(
+                    wrapProvider(raw.value(), normalizedScheme),
+                    raw.consumedKeys(),
+                    raw.identity(),
+                    raw.secretIdentity()
+                );
             });
         } catch (RuntimeException e) {
             throw e;
@@ -256,6 +426,33 @@ public class StorageProviderRegistry implements Closeable {
         return filtered;
     }
 
+    private Map<String, Object> stripNonStorageKeys(Map<String, Object> config, Set<String> providerOwnedKeys) {
+        if (config == null || config.isEmpty()) {
+            return config;
+        }
+        boolean hasStrippable = false;
+        for (String key : config.keySet()) {
+            if (isStrippableNonStorageKey(key, providerOwnedKeys)) {
+                hasStrippable = true;
+                break;
+            }
+        }
+        if (hasStrippable == false) {
+            return config;
+        }
+        Map<String, Object> filtered = new HashMap<>(config);
+        filtered.keySet().removeIf(key -> isStrippableNonStorageKey(key, providerOwnedKeys));
+        return filtered;
+    }
+
+    private boolean isStrippableNonStorageKey(String key, Set<String> providerOwnedKeys) {
+        return isNonStorageKey(key) && (providerOwnedKeys == null || providerOwnedKeys.contains(key) == false);
+    }
+
+    private boolean isNonStorageKey(String key) {
+        return STATIC_NON_STORAGE_KEYS.contains(key) || pluginNonStorageKeys.contains(key);
+    }
+
     private synchronized StorageProvider createDefaultProvider(String normalizedScheme) {
         StorageProvider provider = providers.get(normalizedScheme);
         if (provider != null) {
@@ -263,7 +460,7 @@ public class StorageProviderRegistry implements Closeable {
         }
         StorageProviderFactory factory = factories.get(normalizedScheme);
         if (factory == null) {
-            throw new IllegalArgumentException("No storage provider registered for scheme: " + normalizedScheme);
+            throw unsupportedScheme(normalizedScheme);
         }
         provider = wrapProvider(factory.create(settings), normalizedScheme);
         providers.put(normalizedScheme, provider);
@@ -272,7 +469,8 @@ public class StorageProviderRegistry implements Closeable {
     }
 
     private StorageProvider wrapProvider(StorageProvider provider, String scheme) {
-        // Wrap order: caller -> Retryable(per-scope adaptive backoff) -> ConcurrencyLimited(per-scheme permits) -> raw.
+        // Wrap order: caller -> [Caching] -> Retryable(per-scope adaptive backoff) -> ConcurrencyLimited(per-scheme permits) -> raw.
+        // Caching sits outside retries and concurrency limiting so SSD hits bypass permits and retries.
         // The permit semaphore bounds in-flight reads per scheme; file:// is exempt (local reads are not rate-limited
         // and raise plain IOExceptions, never the throttling-typed ExternalUnavailableException the retry layer acts
         // on). The adaptive backoff is selected per throttle scope (per-bucket/account) at read time, so a hot bucket
@@ -280,7 +478,11 @@ public class StorageProviderRegistry implements Closeable {
         StorageProvider bounded = "file".equals(scheme)
             ? provider
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
-        return new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope);
+        StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        if (diskCache != null && diskCacheRangeReadsEnabled && "file".equals(scheme) == false) {
+            return new CachingStorageProvider(retryable, diskCache, threadContext);
+        }
+        return retryable;
     }
 
     /**
@@ -289,16 +491,42 @@ public class StorageProviderRegistry implements Closeable {
      * single query cannot starve others on the same backend.
      */
     public ConcurrencyBudgetAllocator allocatorForScheme(String scheme) {
-        if ("file".equals(scheme) || maxConcurrentRequests <= 0) {
+        if ("file".equals(scheme) || concurrency.permits() <= 0) {
             return null;
         }
-        return allocators.computeIfAbsent(scheme, k -> new ConcurrencyBudgetAllocator(maxConcurrentRequests));
+        return allocators.computeIfAbsent(
+            scheme,
+            k -> new ConcurrencyBudgetAllocator(concurrency.permits(), QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS, admissionTracker, k)
+        );
     }
 
-    private ConcurrencyLimiter limiterForScheme(String scheme) {
+    /**
+     * Live permit use per scheme that has created a limiter. Unlimited schemes are omitted.
+     * Values are {@code [available, max]}.
+     */
+    Map<String, int[]> permitSnapshots() {
+        Map<String, int[]> out = new java.util.TreeMap<>();
+        for (Map.Entry<String, ConcurrencyLimiter> entry : limiters.entrySet()) {
+            ConcurrencyLimiter limiter = entry.getValue();
+            if (limiter.isEnabled() == false) {
+                continue;
+            }
+            out.put(entry.getKey(), new int[] { limiter.availablePermits(), limiter.maxPermits() });
+        }
+        return out;
+    }
+
+    /** Test-only: total number of active pooled provider leases held on this registry. */
+    public int leasedProviderCountForTests() {
+        return configuredProviderCache.leasedCountForTests();
+    }
+
+    ConcurrencyLimiter limiterForScheme(String scheme) {
         return limiters.computeIfAbsent(
             scheme,
-            k -> maxConcurrentRequests <= 0 ? ConcurrencyLimiter.UNLIMITED : new ConcurrencyLimiter(maxConcurrentRequests)
+            k -> concurrency.permits() <= 0
+                ? ConcurrencyLimiter.UNLIMITED
+                : new ConcurrencyLimiter(k, concurrency, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS, admissionTracker)
         );
     }
 
@@ -335,6 +563,15 @@ public class StorageProviderRegistry implements Closeable {
         RetryPolicy policy = RetryPolicy.DEFAULT;
         if (throttleMaxRetryDurationSeconds > 0) {
             policy = policy.withTotalDurationBudget(throttleMaxRetryDurationSeconds * 1000L);
+        } else {
+            // No time budget: cap throttle retries to a small count so a stalled read does not
+            // block for hours. With budget=0 the sanity cap is the only bound; 10 retries matches
+            // pre-cap behaviour and limits worst-case delay to ~5 min.
+            policy = policy.withThrottleConfig(
+                10,
+                RetryPolicy.DEFAULT_THROTTLE_INITIAL_DELAY_MS,
+                RetryPolicy.DEFAULT_THROTTLE_MAX_DELAY_MS
+            );
         }
         return policy;
     }

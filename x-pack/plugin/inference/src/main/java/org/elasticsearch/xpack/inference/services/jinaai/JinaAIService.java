@@ -18,10 +18,12 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.ChunkInferenceInput;
 import org.elasticsearch.inference.ChunkedInference;
 import org.elasticsearch.inference.DataType;
+import org.elasticsearch.inference.EmbeddingInferenceService;
 import org.elasticsearch.inference.EmbeddingRequest;
 import org.elasticsearch.inference.InferenceServiceConfiguration;
 import org.elasticsearch.inference.InferenceServiceExtension;
 import org.elasticsearch.inference.InferenceServiceResults;
+import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.InputType;
 import org.elasticsearch.inference.Model;
@@ -63,13 +65,15 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.DIMENSION
 import static org.elasticsearch.xpack.inference.services.ServiceFields.EMBEDDING_TYPE;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
+import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createInvalidModelException;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.throwUnsupportedUnifiedCompletionOperation;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.updateEmbeddingDetails;
 
-public class JinaAIService extends SenderService<JinaAIModel> implements RerankingInferenceService {
+public class JinaAIService extends SenderService<JinaAIModel> implements EmbeddingInferenceService, RerankingInferenceService {
 
     public static final TransportVersion JINA_AI_EMBEDDING_REFACTOR = TransportVersion.fromName("jina_ai_embedding_refactor");
+    public static final TransportVersion JINA_AI_CUSTOM_URL_SUPPORT_ADDED = TransportVersion.fromName("jina_ai_custom_url_support_added");
 
     public static final String NAME = "jinaai";
 
@@ -94,6 +98,8 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
         InputType.INTERNAL_SEARCH
     );
 
+    private final ClusterService clusterService;
+
     public JinaAIService(
         HttpRequestSender.Factory factory,
         ServiceComponents serviceComponents,
@@ -104,11 +110,46 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
 
     public JinaAIService(HttpRequestSender.Factory factory, ServiceComponents serviceComponents, ClusterService clusterService) {
         super(factory, serviceComponents, clusterService, MODEL_CREATORS);
+        this.clusterService = clusterService;
+    }
+
+    /**
+     * Rejects creating an endpoint with a custom {@code url} until every node in the cluster supports it. Without this, during a rolling
+     * upgrade an older node that loads the persisted endpoint would ignore the unknown {@code url} field and send the inference inputs
+     * and API key to the default JinaAI endpoint instead of the configured one.
+     */
+    @Override
+    public void parseRequestConfig(
+        String inferenceEntityId,
+        TaskType taskType,
+        Map<String, Object> config,
+        ActionListener<Model> parsedModelListener
+    ) {
+        super.parseRequestConfig(inferenceEntityId, taskType, config, parsedModelListener.delegateFailureAndWrap((listener, model) -> {
+            var usesCustomUrl = model.getServiceSettings() instanceof JinaAIServiceSettings settings && settings.url() != null;
+            if (usesCustomUrl && clusterService.state().getMinTransportVersion().supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED) == false) {
+                listener.onFailure(
+                    new ElasticsearchStatusException(
+                        "Not all nodes in the cluster support the [url] service setting for the [{}] service. "
+                            + "Wait for the cluster to finish upgrading and try again.",
+                        RestStatus.BAD_REQUEST,
+                        NAME
+                    )
+                );
+                return;
+            }
+            listener.onResponse(model);
+        }));
     }
 
     @Override
     public String name() {
         return NAME;
+    }
+
+    @Override
+    public boolean usesParserForServiceSettings() {
+        return true;
     }
 
     @Override
@@ -196,12 +237,17 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
             inputs,
             EMBEDDING_MAX_BATCH_SIZE,
             batchChunksAcrossInputs,
+            getRegexReadLimitFactor(),
             jinaaiModel.getConfigurations().getChunkingSettings()
         ).batchRequestsWithListeners(listener);
 
         for (var request : batchedRequests) {
             var action = jinaaiModel.accept(actionCreator, taskSettings);
-            action.execute(new EmbeddingsInput(request.batch().inputs(), inputType), timeout, request.listener());
+            action.execute(
+                new EmbeddingsInput(request.batch().inputs(), request.batch().ramBytesUsed(), inputType),
+                timeout,
+                request.listener()
+            );
         }
     }
 
@@ -231,7 +277,7 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
                     var actionCreator = new JinaAIActionCreator(getSender(), getServiceComponents());
 
                     ExecutableAction action = jinaAIModel.accept(actionCreator, request.taskSettings());
-                    action.execute(new EmbeddingsInput(request::inputs, request.inputType()), timeout, listener);
+                    action.execute(new EmbeddingsInput(request.inputs(), request.inputType()), timeout, listener);
                 }
             }
         } else {
@@ -253,6 +299,11 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
     @Override
     public boolean supportsNonTextEmbeddingContent() {
         return true;
+    }
+
+    @Override
+    public boolean requiresSingleInputEmbeddingRequest(Model model, InferenceString input) {
+        return input.dataType() == DataType.PDF;
     }
 
     @Override
@@ -281,17 +332,17 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
 
     /**
      * Return the default similarity measure for the embedding type.
-     * JinaAI embeddings are normalized to unit vectors therefore Dot
-     * Product similarity can be used and is the default for all JinaAI
-     * models.
+     * Float embeddings default to cosine similarity since we cannot guarantee third-party providers
+     * return unit-length vectors. BIT and BINARY embeddings use l2_norm.
      *
+     * @param embeddingType the Jina AI embedding type
      * @return The default similarity.
      */
     static SimilarityMeasure defaultSimilarity(JinaAIEmbeddingType embeddingType) {
         if (embeddingType == JinaAIEmbeddingType.BINARY || embeddingType == JinaAIEmbeddingType.BIT) {
             return SimilarityMeasure.L2_NORM;
         }
-        return SimilarityMeasure.DOT_PRODUCT;
+        return SimilarityMeasure.COSINE;
     }
 
     @Override
@@ -371,11 +422,26 @@ public class JinaAIService extends SenderService<JinaAIModel> implements Reranki
                     new SettingsConfiguration.Builder(EnumSet.of(TaskType.TEXT_EMBEDDING, TaskType.EMBEDDING)).setDescription(
                         Strings.format(
                             "The similarity measure. One of %s. For float embeddings, the default similarity "
-                                + "is dot_product. For bit and binary embeddings, the default similarity is l2_norm.",
+                                + "is cosine. For bit and binary embeddings, the default similarity is l2_norm.",
                             EnumSet.allOf(SimilarityMeasure.class)
                         )
                     )
                         .setLabel("Similarity")
+                        .setRequired(false)
+                        .setSensitive(false)
+                        .setUpdatable(false)
+                        .setType(SettingsConfigurationFieldType.STRING)
+                        .build()
+                );
+
+                configurationMap.put(
+                    URL,
+                    new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription(
+                        "The full URL of the endpoint for the task, for example https://my-host/v1/embeddings or "
+                            + "https://my-host/v1/rerank. Use this to send requests to a self-hosted server that implements the JinaAI "
+                            + "API instead of the default JinaAI endpoint."
+                    )
+                        .setLabel("URL")
                         .setRequired(false)
                         .setSensitive(false)
                         .setUpdatable(false)

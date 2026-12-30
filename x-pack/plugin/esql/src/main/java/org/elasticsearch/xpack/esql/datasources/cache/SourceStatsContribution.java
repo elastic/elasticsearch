@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
@@ -27,8 +28,22 @@ import java.util.Map;
  */
 sealed interface SourceStatsContribution {
 
-    /** A complete read of the whole file; its row count already covers every row, so duplicates are deduplicated rather than summed. */
-    record WholeFile(SourceStatistics stats, long mtimeMillis, String configFingerprint) implements SourceStatsContribution {}
+    /**
+     * A complete read of the whole file; its row count already covers every row, so duplicates are deduplicated
+     * rather than summed.
+     * <p>
+     * {@code readConfig} and {@code rowCountReadConfigIndependent} ride alongside the config fingerprint because the
+     * identity gate needs both: a whole-file contribution that arrives without its shape compares against
+     * {@code null}, and the gate then passes everything silently — which is the failure mode this record shape invites
+     * already.
+     */
+    record WholeFile(
+        SourceStatistics stats,
+        long mtimeMillis,
+        String configFingerprint,
+        String readConfig,
+        boolean rowCountReadConfigIndependent
+    ) implements SourceStatsContribution {}
 
     /**
      * The records of one canonical stripe that a single chunk observed — the unit of the orthogonal
@@ -58,6 +73,8 @@ sealed interface SourceStatsContribution {
         SourceStatistics stats,
         long mtimeMillis,
         String configFingerprint,
+        String readConfig,
+        boolean rowCountReadConfigIndependent,
         long stripeSize,
         long ordinal,
         long start,
@@ -71,8 +88,50 @@ sealed interface SourceStatsContribution {
         }
     }
 
-    /** A chunk dropped rows mid-scan (SKIP_ROW); the file's whole contribution set must be discarded to avoid an under-count. */
+    /**
+     * A scan of the file did not complete cleanly — the parallel coordinators publish
+     * {@link ExternalStats#CHUNK_HAD_ERRORS_KEY} from their close paths on an error, a truncated read, or an
+     * early close (LIMIT, cancellation) that left chunks unconsumed — so the scan's extent is not deterministic
+     * and the reconciler discards the file's whole contribution set rather than commit stats another scan would
+     * not reproduce. A row dropped by the error policy is NOT poison: a clean-completing scan commits its
+     * survivor statistics, and the readers themselves suppress the publish when the projection decided the drops.
+     */
     record Poison() implements SourceStatsContribution {}
+
+    /**
+     * Which source produced a contribution and which object version it read, as the data node stamped them
+     * ({@link ExternalStats#SOURCE_IDENTITY_KEY}, {@link ExternalStats#OBJECT_VERSION_KEY}). Either is {@code null} when
+     * not known: an older node stamps neither, and a read with no listed version stamps no version. {@code rewritten} is
+     * set by the reconcile when the source read several versions of the path. {@code bound} is the source that the
+     * stamped part of a group mixing stamped and unstamped contributions came from: the group matches as unstamped (the
+     * unstamped part may come from any source) but must never enrich a record of a different one.
+     */
+    record Provenance(@Nullable String source, @Nullable String version, boolean rewritten, @Nullable String bound) {
+        static final Provenance UNKNOWN = new Provenance(null, null, false);
+
+        Provenance(@Nullable String source, @Nullable String version, boolean rewritten) {
+            this(source, version, rewritten, null);
+        }
+
+        static Provenance of(Map<String, Object> raw) {
+            return new Provenance(
+                raw.get(ExternalStats.SOURCE_IDENTITY_KEY) instanceof String s ? s : null,
+                raw.get(ExternalStats.OBJECT_VERSION_KEY) instanceof String v ? v : null,
+                false
+            );
+        }
+
+        /**
+         * Whether a contribution with this provenance may describe the record at {@code key}: a known source must be
+         * the record's, and a version known on both sides must be the same. Unknown on either side matches, as before
+         * provenance was carried, except a record with no version when the source read several: each of them would
+         * match it, and the last one filed would win.
+         */
+        boolean matches(SchemaCacheKey key) {
+            return (source == null || source.equals(key.dataset().producer()))
+                && (version == null || (key.version() == null ? rewritten == false : version.equals(key.version())));
+        }
+    }
 
     /**
      * Classifies a raw wire contribution by its marker keys. A poison marker is its own entry; a
@@ -93,8 +152,10 @@ sealed interface SourceStatsContribution {
         SourceStatistics stats = SourceStatisticsSerializer.extractStatistics(raw).orElse(null);
         long mtime = raw.get(ExternalStats.MTIME_MILLIS_KEY) instanceof Number n ? n.longValue() : -1L;
         String fingerprint = raw.get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : null;
+        String readConfig = raw.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) instanceof String s ? s : null;
+        boolean rowCountReadConfigIndependent = ExternalStats.rowCountCrossesReadConfigs(raw);
         if (Boolean.TRUE.equals(raw.get(ExternalStats.PARTIAL_CHUNK_KEY)) == false) {
-            return new WholeFile(stats, mtime, fingerprint);
+            return new WholeFile(stats, mtime, fingerprint, readConfig, rowCountReadConfigIndependent);
         }
         long stripeSize = raw.get(ExternalStats.STRIPE_SIZE_KEY) instanceof Number n ? n.longValue() : -1L;
         long ordinal = raw.get(ExternalStats.STRIPE_ORDINAL_KEY) instanceof Number n ? n.longValue() : -1L;
@@ -103,6 +164,19 @@ sealed interface SourceStatsContribution {
         boolean atStart = Boolean.TRUE.equals(raw.get(ExternalStats.STRIPE_AT_START_KEY));
         boolean atEnd = Boolean.TRUE.equals(raw.get(ExternalStats.STRIPE_AT_END_KEY));
         boolean eof = Boolean.TRUE.equals(raw.get(ExternalStats.COVERAGE_IS_LAST_KEY));
-        return new StripeFragment(stats, mtime, fingerprint, stripeSize, ordinal, start, end, atStart, atEnd, eof);
+        return new StripeFragment(
+            stats,
+            mtime,
+            fingerprint,
+            readConfig,
+            rowCountReadConfigIndependent,
+            stripeSize,
+            ordinal,
+            start,
+            end,
+            atStart,
+            atEnd,
+            eof
+        );
     }
 }

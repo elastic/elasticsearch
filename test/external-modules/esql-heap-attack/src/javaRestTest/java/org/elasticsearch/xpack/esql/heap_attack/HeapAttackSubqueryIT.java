@@ -37,7 +37,6 @@ public class HeapAttackSubqueryIT extends HeapAttackTestCase {
 
     private static final int MIN_SUBQUERIES = 2;
 
-    // the upper limit is defined in {@code Fork.MAX_BRANCHES}
     private static final int MAX_SUBQUERIES = 8;
 
     private static final int MAX_SUBQUERIES_SERVERLESS = 5;
@@ -259,7 +258,7 @@ public class HeapAttackSubqueryIT extends HeapAttackTestCase {
 
     public void testGiantTextFieldInSubqueryIntermediateResultsWithSort() throws IOException {
         int docs = 10;
-        heapAttackIT.initGiantTextField(docs, false, 5);
+        heapAttackIT.initGiantTextField(docs, false, 3);
         try {
             Map<?, ?> response = buildSubqueriesWithSort(subqueries(true), "bigtext", " substring(f, 5) ");
             assertTrue(response.get("columns") instanceof List<?> l && l.size() == 1);

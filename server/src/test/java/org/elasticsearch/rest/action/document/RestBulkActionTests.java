@@ -27,11 +27,11 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.rest.RestChannel;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
@@ -49,6 +49,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -284,7 +285,6 @@ public class RestBulkActionTests extends ESTestCase {
     }
 
     public void testBulkSliceRequestParamMappedToRouting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         AtomicBoolean bulkCalled = new AtomicBoolean(false);
         try (var threadPool = createThreadPool()) {
             final var verifyingClient = new NoOpNodeClient(threadPool) {
@@ -324,7 +324,6 @@ public class RestBulkActionTests extends ESTestCase {
     }
 
     public void testBulkSliceMetadataMappedToRouting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         AtomicBoolean bulkCalled = new AtomicBoolean(false);
         try (var threadPool = createThreadPool()) {
             final var verifyingClient = new NoOpNodeClient(threadPool) {
@@ -361,7 +360,6 @@ public class RestBulkActionTests extends ESTestCase {
     }
 
     public void testBulkTopLevelSliceRejectsItemRoutingOverride() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         try (var threadPool = createThreadPool()) {
             final var client = new NoOpNodeClient(threadPool);
             FakeRestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("my_index/_bulk")
@@ -392,7 +390,6 @@ public class RestBulkActionTests extends ESTestCase {
     }
 
     public void testBulkSliceAndRoutingParamsAreMutuallyExclusive() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         try (var threadPool = createThreadPool()) {
             final var client = new NoOpNodeClient(threadPool);
             FakeRestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("my_index/_bulk")
@@ -423,7 +420,6 @@ public class RestBulkActionTests extends ESTestCase {
     }
 
     public void testBulkSliceParamRejectedWhenInvalid() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         try (var threadPool = createThreadPool()) {
             final var client = new NoOpNodeClient(threadPool);
             FakeRestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("my_index/_bulk")
@@ -453,6 +449,37 @@ public class RestBulkActionTests extends ESTestCase {
         }
     }
 
+    public void testInvalidParamsDoNotRegisterBulkSessionTask() {
+        var param = randomFrom(
+            Map.entry("wait_for_active_shards", Set.of("all")),
+            Map.entry("refresh", Set.of("false", "true", "wait_for", ""))
+        );
+        // Alphabetic, so it is also never a valid shard count.
+        String value = randomValueOtherThanMany(param.getValue()::contains, () -> randomAlphaOfLengthBetween(1, 10));
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY);
+        NoOpNodeClient client = new NoOpNodeClient(threadPool);
+        RestBulkAction action = new RestBulkAction(
+            Settings.EMPTY,
+            ClusterSettings.createBuiltInClusterSettings(),
+            new IncrementalBulkService(client, new IndexingPressure(Settings.EMPTY), MeterRegistry.NOOP, taskManager, threadPool)
+        );
+        FakeRestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("my_index/_bulk")
+            .withMethod(RestRequest.Method.POST)
+            .withParams(Map.of(param.getKey(), value))
+            .withBody(new FakeHttpBodyStream())
+            .withHeaders(
+                Map.of("Content-Type", List.of(XContentType.JSON.mediaType()), "Content-Length", List.of(String.valueOf(between(1, 1024))))
+            )
+            .build();
+
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> action.handleRequest(request, new FakeRestChannel(request, randomBoolean()), client)
+        );
+        assertThat(e.getMessage(), containsString("[" + value + "]"));
+        assertThat(taskManager.getTasks().values(), empty());
+    }
+
     public void testIncrementalParsing() {
         ArrayList<DocWriteRequest<?>> docs = new ArrayList<>();
         AtomicBoolean isLast = new AtomicBoolean(false);
@@ -478,7 +505,7 @@ public class RestBulkActionTests extends ESTestCase {
                 null,
                 null,
                 null,
-                MeterRegistry.NOOP.getLongHistogram(IncrementalBulkService.CHUNK_WAIT_TIME_HISTOGRAM_NAME),
+                LongHistogram.NOOP,
                 emptySet(),
                 new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY),
                 threadPool

@@ -13,6 +13,7 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.UnavailableShardsException;
 import org.elasticsearch.action.support.RetryableAction;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -185,7 +186,7 @@ public class ReplicationSplitHelper<
                     Map.Entry<ShardId, Request> next = splitRequests.entrySet().iterator().next();
                     Request request = next.getValue();
                     ShardId targetShardId = next.getKey();
-                    delegateToTarget(targetShardId, request, clusterService::state, project, new ActionListener<>() {
+                    delegateToTarget(targetShardId, request, clusterService::state, project.id(), new ActionListener<>() {
 
                         @Override
                         public void onResponse(Response response) {
@@ -241,16 +242,22 @@ public class ReplicationSplitHelper<
                 if (splitRequest.getKey().equals(originalRequest.shardId())) {
                     doPrimaryRequest.execute(primaryShardReference, splitRequest.getValue(), listener);
                 } else {
-                    delegateToTarget(splitRequest.getKey(), splitRequest.getValue(), clusterService::state, project, listener);
+                    delegateToTarget(splitRequest.getKey(), splitRequest.getValue(), clusterService::state, project.id(), listener);
                 }
             }
         }
 
+        /**
+         * Forwards {@code splitRequest} to the primary of {@code targetShardId}, retrying while the failure is retriable.
+         *
+         * <p>Each attempt resolves the target node, allocation id and primary term from the current cluster state, so retries
+         * follow the target primary across failovers.
+         */
         private void delegateToTarget(
             ShardId targetShardId,
             Request splitRequest,
             Supplier<ClusterState> clusterStateSupplier,
-            final ProjectMetadata project,
+            final ProjectId projectId,
             ActionListener<Response> finalListener
         ) {
             new RetryableAction<>(
@@ -265,9 +272,14 @@ public class ReplicationSplitHelper<
                 @Override
                 public void tryAction(ActionListener<Response> listener) {
                     final ClusterState clusterState = clusterStateSupplier.get();
-                    final ProjectId projectId = project.id();
+                    final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(targetShardId.getIndex());
                     final ShardRouting target = clusterState.routingTable(projectId).shardRoutingTable(targetShardId).primaryShard();
-                    final IndexMetadata indexMetadata = project.index(targetShardId.getIndex());
+                    if (target.assignedToNode() == false) {
+                        // The target primary is transiently unassigned (e.g. its node was lost due to a disruption).
+                        // Treat this as a retriable condition: the allocator will assign it to a new node shortly.
+                        listener.onFailure(new UnavailableShardsException(targetShardId, "target primary shard is not assigned to a node"));
+                        return;
+                    }
                     final DiscoveryNode targetNode = clusterState.nodes().get(target.currentNodeId());
                     final String allocationID = target.allocationId().getId();
                     final long expectedPrimaryTerm = indexMetadata.primaryTerm(targetShardId.id());

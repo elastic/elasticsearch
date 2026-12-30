@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: preview
-stack: preview 9.4
-```
-
 The `MMR` command reduces the result set from a set of input rows by applying a diversification strategy to the return rows.
 
 ## Syntax
@@ -48,6 +43,8 @@ Learn more about using [ES|QL for search use cases](docs-content://solutions/sea
 :::{note}
 The ordering of results returned from the input rows is preserved.
 :::
+
+In a [cross-cluster query](/reference/query-languages/esql/esql-cross-clusters.md#ccq-inference-endpoints), the inference endpoint used to generate a query vector must exist on the cluster that receives the query.
 
 :::{important}
 You must limit the number of input rows before the `MMR` command.

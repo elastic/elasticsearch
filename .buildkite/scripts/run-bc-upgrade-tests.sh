@@ -59,6 +59,9 @@ fi
 
 echo "Running BC upgrade tests on $BUILDKITE_BRANCH [$BC_VERSION] using BC (or snapshot) build of commit [$BC_COMMIT_HASH] with build id [$BC_BUILD_ID]."
 
+# One job per bc-upgrade part; the count is `parts` in .ci/test-parts/bc-upgrade.json.
+BC_UPGRADE_PARTS=$(jq -c 'if (.parts | type) == "number" and .parts >= 1 then [range(1; .parts + 1) | tostring] else error("no parts") end' .ci/test-parts/bc-upgrade.json)
+
 cat <<EOF | buildkite-agent pipeline upload
 steps:
   - group: "bc-upgrade $BC_BUILD_ID -> $BUILDKITE_BRANCH"
@@ -66,15 +69,25 @@ steps:
       - label: "bc-upgrade-tests-part{{matrix.PART}}"
         command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints -Dtests.bwc.main.version=${BC_VERSION} -Dtests.bwc.refspec.main=${BC_COMMIT_HASH} bcUpgradeTestPart{{matrix.PART}}
         timeout_in_minutes: 300
+        retry:
+          automatic:
+            - exit_status: -1
+              limit: 2
+              signal_reason: none
+            - exit_status: 47
+              limit: 3
+              signal_reason: none
+            - signal_reason: agent_stop
+              limit: 2
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4-standard-16
-          diskType: hyperdisk-balanced
+          machineType: ${GCP_SPOT_16_MACHINE_TYPE?}
+          diskType: ${GCP_SPOT_16_DISK_TYPE?}
           buildDirectory: /dev/shm/bk
           preemptible: true
-          spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,europe-west2-a,europe-west2-b,europe-west2-c,northamerica-northeast2-b,northamerica-northeast2-c,southamerica-east1-a,southamerica-east1-b,southamerica-east1-c'
+          spotZones: '${GCP_SPOT_16_ZONES?}'
         matrix:
           setup:
-            PART: ["1", "2", "3", "4", "5", "6"]
+            PART: ${BC_UPGRADE_PARTS}
 EOF

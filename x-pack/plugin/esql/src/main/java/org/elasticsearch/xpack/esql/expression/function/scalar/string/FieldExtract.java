@@ -16,6 +16,7 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.flattened.ExtractFlattenedSubfieldConfig;
 import org.elasticsearch.xcontent.XContentParseException;
@@ -24,6 +25,7 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -47,6 +49,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
@@ -68,7 +71,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  *     verifier-time validation is eligible for pushdown.
  * </p>
  */
-public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpression {
+public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpression, AnyNullIsNull {
     private static final BytesRef TRUE_BYTES = new BytesRef("true");
     private static final BytesRef FALSE_BYTES = new BytesRef("false");
 
@@ -87,8 +90,9 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
 
     @FunctionInfo(
         returnType = "keyword",
-        preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.5.0") },
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.5.0"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.6.0") },
         briefSummary = "Extracts a sub-field value from a flattened field as a keyword.",
         description = """
             Extracts the value of a single sub-field from a [`flattened` field](/reference/elasticsearch/mapping-reference/flattened.md) \
@@ -115,6 +119,23 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
             Inside a multi-value sub-field, JSON object elements are likewise absent from the flat storage and are
             skipped; nested JSON arrays are flattened recursively so all scalar leaves end up in the resulting
             multi-value block.""",
+        appendix = """
+            ::::{note}
+            `FIELD_EXTRACT` reads from the `flattened` field's doc values, so a multi-valued sub-field comes back
+            as a **sorted, de-duplicated** `keyword` set: the original document order is not preserved and
+            repeated values are collapsed. This is intrinsic to how the [`flattened` mapping
+            type](/reference/elasticsearch/mapping-reference/flattened.md) [stores leaf
+            arrays](/reference/elasticsearch/mapping-reference/flattened.md#flattened-preserve-leaf-arrays), not to
+            the function; use [`MV_SORT`](/reference/query-languages/esql/functions-operators/mv-functions/mv_sort.md)
+            if you need a defined order downstream. For the other flattened caveats - values are always `keyword`,
+            dotted-key resolution, and objects or missing keys returning `null` - see [ES|QL and flattened
+            fields](/reference/query-languages/esql/esql-flattened-fields.md#esql-flattened-fields-behaviors).
+
+            `MATCH`, `MATCH_PHRASE`, and the `:` operator accept a `FIELD_EXTRACT` expression and match it at
+            runtime. `KQL`, `QSTR`, and `KNN` require a directly mapped field, so they do not accept a
+            `FIELD_EXTRACT` expression as an argument; use `==`, `LIKE`, `RLIKE`, or `WILDCARD` to filter on an
+            extracted value with those.
+            ::::""",
         examples = @Example(file = "field_extract", tag = "field_extract_host_name")
     )
     public FieldExtract(
@@ -224,25 +245,36 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
             XContentParser parser = XContentType.JSON.xContent()
                 .createParser(XContentParserConfiguration.EMPTY, str.bytes, str.offset, str.length)
         ) {
-            if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
+            if (advanceToTopLevelKey(parser, key) == false) {
                 throw new IllegalArgumentException("path [" + key + "] does not exist");
             }
-            XContentParser.Token token;
-            while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
-                if (token == XContentParser.Token.FIELD_NAME) {
-                    String name = parser.currentName();
-                    parser.nextToken(); // advance to the value token
-                    if (name.equals(key)) {
-                        appendValueAtCurrentToken(builder, parser, key);
-                        return;
-                    }
-                    parser.skipChildren();
-                }
-            }
-            throw new IllegalArgumentException("path [" + key + "] does not exist");
+            appendValueAtCurrentToken(builder, parser, key);
         } catch (IOException | XContentParseException e) {
             throw new IllegalArgumentException("invalid JSON input");
         }
+    }
+
+    /**
+     * Moves {@code parser}, which is at the start of the input, to the value of the top-level {@code key}.
+     *
+     * @return {@code false} when the input does not start as a JSON object or does not hold {@code key}
+     */
+    public static boolean advanceToTopLevelKey(XContentParser parser, String key) throws IOException {
+        if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
+            return false;
+        }
+        XContentParser.Token token;
+        while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
+            if (token == XContentParser.Token.FIELD_NAME) {
+                String name = parser.currentName();
+                parser.nextToken(); // advance to the value token
+                if (name.equals(key)) {
+                    return true;
+                }
+                parser.skipChildren();
+            }
+        }
+        return false;
     }
 
     /**
@@ -257,17 +289,52 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * null position.
      */
     private static void appendValueAtCurrentToken(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
+        if (parser.currentToken() == XContentParser.Token.START_ARRAY) {
+            appendArrayAsMultiValue(builder, parser, key);
+            return;
+        }
+        BytesRef value = valueAtCurrentToken(parser, key);
+        if (value == null) {
+            builder.appendNull();
+        } else {
+            builder.appendBytesRef(value);
+        }
+    }
+
+    /**
+     * The JSON value at the parser's current token, which is no array: the keyword of a scalar, and {@code null} for a JSON
+     * {@code null} and for a JSON object, which is skipped. See {@link #appendValueAtCurrentToken} for why an object has no
+     * value.
+     */
+    @Nullable
+    private static BytesRef valueAtCurrentToken(XContentParser parser, String key) throws IOException {
         XContentParser.Token token = parser.currentToken();
-        switch (token) {
-            case VALUE_STRING, VALUE_NUMBER -> builder.appendBytesRef(new BytesRef(parser.text()));
-            case VALUE_BOOLEAN -> builder.appendBytesRef(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-            case VALUE_NULL -> builder.appendNull();
+        return switch (token) {
+            case VALUE_STRING, VALUE_NUMBER -> new BytesRef(parser.text());
+            case VALUE_BOOLEAN -> parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES;
+            case VALUE_NULL -> null;
             case START_OBJECT -> {
                 parser.skipChildren();
-                builder.appendNull();
+                yield null;
             }
-            case START_ARRAY -> appendArrayAsMultiValue(builder, parser, key);
             default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
+        };
+    }
+
+    /**
+     * Gives the values that {@link #appendValueAtCurrentToken} emits for the JSON value at the parser's current token to
+     * {@code values} instead, in the order of the document: one for a scalar, the scalar leaves of an array, and none for a
+     * JSON {@code null} or a JSON object. For a caller that makes one position of the values of several documents, and that
+     * says where the values go: a list, or a block builder with an open position.
+     */
+    public static void collectValueAtCurrentToken(XContentParser parser, Consumer<BytesRef> values, String key) throws IOException {
+        if (parser.currentToken() == XContentParser.Token.START_ARRAY) {
+            collectScalarLeavesFromCurrentArray(parser, values, key);
+            return;
+        }
+        BytesRef value = valueAtCurrentToken(parser, key);
+        if (value != null) {
+            values.accept(value);
         }
     }
 
@@ -294,7 +361,7 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      */
     private static void appendArrayAsMultiValue(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
         List<BytesRef> elements = new ArrayList<>();
-        collectScalarLeavesFromCurrentArray(parser, elements, key);
+        collectScalarLeavesFromCurrentArray(parser, elements::add, key);
         if (elements.isEmpty()) {
             builder.appendNull();
             return;
@@ -319,19 +386,11 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
      * ({@code key.a}, {@code key.a.b}, ...) and are never indexed at {@code key} itself.
      * Drops JSON nulls, as the caller's multi-value position cannot represent them.
      */
-    private static void collectScalarLeavesFromCurrentArray(XContentParser parser, List<BytesRef> elements, String key) throws IOException {
-        XContentParser.Token elem;
-        while ((elem = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-            switch (elem) {
-                case VALUE_STRING, VALUE_NUMBER -> elements.add(new BytesRef(parser.text()));
-                case VALUE_BOOLEAN -> elements.add(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-                case VALUE_NULL -> {
-                    // see method-level Javadoc: drop nulls inside multi-value keyword positions.
-                }
-                case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, elements, key);
-                case START_OBJECT -> parser.skipChildren();
-                default -> throw new IllegalArgumentException("unexpected token [" + elem + "] inside array at path [" + key + "]");
-            }
+    private static void collectScalarLeavesFromCurrentArray(XContentParser parser, Consumer<BytesRef> elements, String key)
+        throws IOException {
+        while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+            // An element is read like the value of the key itself, see the method-level Javadoc for the nulls that are dropped
+            collectValueAtCurrentToken(parser, elements, key);
         }
     }
 
@@ -426,7 +485,7 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         if (EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled() == false) {
             return Optional.empty();
         }
-        return foldedKeyForFlattenedRoot().filter(k -> pushdownPredicates.isIndexedAndHasDocValues(k.root()))
+        return foldedKeyForFlattenedRoot().filter(k -> pushdownPredicates.isQueryable(k.root()))
             .filter(k -> pushdownPredicates.isIndexed(k.root()))
             .filter(
                 k -> pushdownPredicates.supportsLoaderConfig(

@@ -10,8 +10,6 @@
 package org.elasticsearch.gradle.fixtures
 
 import spock.lang.Specification
-import spock.lang.TempDir
-import com.github.tomakehurst.wiremock.WireMockServer
 
 import org.apache.commons.io.FileUtils
 import org.apache.commons.io.IOUtils
@@ -21,21 +19,25 @@ import org.elasticsearch.gradle.internal.test.NormalizeOutputGradleRunner
 import org.elasticsearch.gradle.internal.test.TestResultExtension
 import org.gradle.testkit.runner.BuildResult
 import org.gradle.testkit.runner.GradleRunner
-import org.junit.After
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 
 import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
-import static com.github.tomakehurst.wiremock.client.WireMock.*
 import static org.elasticsearch.gradle.internal.test.TestUtils.normalizeString
 
 abstract class AbstractGradleFuncTest extends Specification {
+
+    private static final List<String> SHARED_DOWNLOAD_DIRS = ["jdks", "wrapper"]
 
     @Rule
     TemporaryFolder testProjectDir = new TemporaryFolder()
@@ -47,7 +49,6 @@ abstract class AbstractGradleFuncTest extends Specification {
     File versionPropertiesFile
 
     protected boolean configurationCacheCompatible = true
-    protected boolean buildApiRestrictionsDisabled = false
 
     /**
      * Opt out of configuration-cache compatibility checking for this test class.
@@ -76,7 +77,7 @@ abstract class AbstractGradleFuncTest extends Specification {
             minimumCompilerJava = 21
         """
         propertiesFile <<
-            "org.gradle.java.installations.fromEnv=JAVA_HOME,RUNTIME_JAVA_HOME,JAVA15_HOME,JAVA14_HOME,JAVA13_HOME,JAVA12_HOME,JAVA11_HOME,JAVA8_HOME\n"
+            "org.gradle.java.installations.fromEnv=JAVA_HOME,RUNTIME_JAVA_HOME\n"
         // Pin the JAXP TransformerFactory to the JDK built-in implementation.
         // The plugin-under-test classpath injected via GradleRunner#withPluginClasspath transitively
         // contains Saxon-HE (pulled in by the nmcp publishing plugin), which registers itself as a
@@ -89,21 +90,6 @@ abstract class AbstractGradleFuncTest extends Specification {
         propertiesFile <<
             "systemProp.javax.xml.transform.TransformerFactory=com.sun.org.apache.xalan.internal.xsltc.trax.TransformerFactoryImpl"
 
-        def nativeLibsProject = subProject(":libs:native:native-libraries")
-        // Stub mirrors the real producer: a dedicated `nativeLibs` consumable variant that
-        // carries the platform-native library directory. ElasticsearchJavaBasePlugin requests
-        // exactly this configuration via project(path:..., configuration: 'nativeLibs').
-        nativeLibsProject << """
-            plugins {
-                id 'base'
-            }
-            configurations {
-                nativeLibs {
-                    canBeConsumed = true
-                    canBeResolved = false
-                }
-            }
-        """
         def mutedTestsFile = testProjectDir.newFile("muted-tests.yml")
         mutedTestsFile << """
             tests: []
@@ -146,15 +132,15 @@ abstract class AbstractGradleFuncTest extends Specification {
                 .withProjectDir(projectDir)
                 .withPluginClasspath()
                 .forwardOutput()
-        File userHome = customGradleUserHome()
+        File userHome = customGradleUserHome() ?: testKitDir()
         if (userHome != null) {
+            disableCacheCleanup(userHome)
             runner = runner.withTestKitDir(userHome)
         }
         return new NormalizeOutputGradleRunner(
             new BuildConfigurationAwareGradleRunner(
                     new InternalAwareGradleRunner(runner),
-                    configurationCacheCompatible,
-                    buildApiRestrictionsDisabled)
+                    configurationCacheCompatible)
         ).withArguments(arguments.collect { it.toString() } + "--full-stacktrace")
     }
 
@@ -162,11 +148,98 @@ abstract class AbstractGradleFuncTest extends Specification {
      * Override to supply a custom Gradle user home directory for the TestKit runner.
      * TestKit will set {@code GRADLE_USER_HOME} to this directory for every forked
      * Gradle process, including any {@code ./gradlew} subprocesses spawned by build
-     * logic.  Returns {@code null} by default, letting TestKit manage its own
-     * temporary directory.
+     * logic.  Returns {@code null} by default, in which case the Gradle user home of the current
+     * worker is used, if present (see {@link #testKitDir()}).
      */
     protected File customGradleUserHome() {
         return null
+    }
+
+    protected static File testKitRootDir() {
+        String testKitDir = System.getProperty("org.gradle.testkit.dir")
+        return testKitDir == null ? null : new File(testKitDir)
+    }
+
+    /**
+     * The Gradle user home of the current worker.
+     */
+    private static File testKitDir() {
+        File testKitRoot = testKitRootDir()
+        if (testKitRoot == null) {
+            return null
+        }
+        String worker = System.getProperty("org.gradle.test.worker")
+        if (worker == null) {
+            return testKitRoot
+        }
+        File workerHome = new File(testKitRoot, "worker-" + worker)
+        SHARED_DOWNLOAD_DIRS.each { linkSharedDownloadDir(testKitRoot, workerHome, it) }
+        return workerHome
+    }
+
+    private static void linkSharedDownloadDir(File testKitRoot, File workerHome, String name) {
+        File link = new File(workerHome, name)
+        if (Files.exists(link.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return
+        }
+        File shared = new File(testKitRoot, name)
+        shared.mkdirs()
+        workerHome.mkdirs()
+        try {
+            Files.createSymbolicLink(link.toPath(), shared.toPath())
+        } catch (IOException | UnsupportedOperationException e) {
+            System.err.println("Could not link ${name} of ${workerHome} to ${shared}, "
+                + "this worker will populate its own copy: ${e}")
+        }
+    }
+
+    /**
+     * Disables Gradle user home cache cleanup for the given TestKit dir.
+     *
+     * Our func test tasks run with {@code maxParallelForks} set to the number of physical cores,
+     * and every worker used to share a single TestKit Gradle user home. Cleanup triggered by one
+     * nested daemon then raced with another worker's daemon reading or creating entries under
+     * {@code caches/<version>/groovy-dsl/**}{@code /instrumented}, which surfaced as a
+     * {@code NoSuchFileException} while the settings script was being compiled
+     * (see https://github.com/gradle/gradle/issues/6354). Every worker now has its own home, which
+     * rules that race out, so cleanup stays disabled only because it has no value here:
+     *
+     * It lives under {@code build/} locally and on an ephemeral CI agent otherwise, so it never
+     * survives long enough to need pruning.
+     *
+     * Cache cleanup can only be configured from an init script in the Gradle user home, not from a
+     * settings script, so the setting is seeded into {@code init.d}. Writing it there (rather than
+     * passing {@code --init-script}) also keeps it out of the asserted build arguments and applies
+     * it to nested {@code ./gradlew} subprocesses, which inherit {@code GRADLE_USER_HOME}.
+     */
+    private static void disableCacheCleanup(File testKitDir) {
+        File initScriptDir = new File(testKitDir, "init.d")
+        File initScript = new File(initScriptDir, "disable-cache-cleanup.init.gradle")
+        if (initScript.exists()) {
+            return
+        }
+        // Creates testKitDir too, which must exist before staging the temp file inside it.
+        initScriptDir.mkdirs()
+        // Staged outside init.d, under a suffix Gradle does not treat as an init script, and only
+        // then moved in atomically. Gradle applies every *.init.gradle(.kts) it finds in init.d, so
+        // staging a *.init.gradle temp file inside that directory would let a concurrent nested
+        // build apply a partially written script, or list one that is renamed out from under it a
+        // moment later - the very failure mode this method exists to prevent.
+        File tmpScript = File.createTempFile("disable-cache-cleanup", ".tmp", testKitDir)
+        tmpScript.text = """
+            beforeSettings { settings ->
+                settings.caches {
+                    cleanup = org.gradle.api.cache.Cleanup.DISABLED
+                }
+            }
+        """.stripIndent()
+        try {
+            Files.move(tmpScript.toPath(), initScript.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (FileAlreadyExistsException e) {
+            // Another process using this home won the race; its script is equivalent so there is
+            // nothing left to do.
+            tmpScript.delete()
+        }
     }
 
     def assertOutputContains(String givenOutput, String expected) {
@@ -297,7 +370,7 @@ abstract class AbstractGradleFuncTest extends Specification {
     void withVersionCatalogue() {
         file('build.versions.toml') << '''\
 [libraries]
-checkstyle = "com.puppycrawl.tools:checkstyle:11.1"
+checkstyle = "com.puppycrawl.tools:checkstyle:13.11"
 '''
         settingsFile << '''
             dependencyResolutionManagement {
@@ -313,6 +386,11 @@ checkstyle = "com.puppycrawl.tools:checkstyle:11.1"
     /**
      * Parses the Gradle Problems API report and returns the diagnostics as a list of maps.
      * Each diagnostic has: problemId (list of {name, displayName}), severity, contextualLabel, solutions, locations.
+     *
+     * <p>Since Gradle 9.9 the HTML report embeds the diagnostics as a JSON array inside a
+     * {@code <script type="application/json" id="diagnostics">} element. Earlier versions wrapped the
+     * JSON object between {@code // begin-report-data} / {@code // end-report-data} comment markers, so
+     * we fall back to that layout for compatibility with older Gradle versions.
      */
     List<Map> problemsReportDiagnostics() {
         def reportFile = new File(projectDir, "build/reports/problems/problems-report.html")
@@ -320,11 +398,16 @@ checkstyle = "com.puppycrawl.tools:checkstyle:11.1"
             return []
         }
         def content = reportFile.text
-        def matcher = content =~ /\/\/ begin-report-data\n(.*)\n\/\/ end-report-data/
-        if (!matcher.find()) {
+        def scriptMatcher = content =~ /(?s)<script type="application\/json" id="diagnostics">\s*(.*?)\s*<\/script>/
+        if (scriptMatcher.find()) {
+            def json = new groovy.json.JsonSlurper().parseText(scriptMatcher.group(1))
+            return (json instanceof List) ? json : (json.diagnostics ?: [])
+        }
+        def legacyMatcher = content =~ /\/\/ begin-report-data\n(.*)\n\/\/ end-report-data/
+        if (!legacyMatcher.find()) {
             return []
         }
-        def json = new groovy.json.JsonSlurper().parseText(matcher.group(1))
+        def json = new groovy.json.JsonSlurper().parseText(legacyMatcher.group(1))
         return json.diagnostics ?: []
     }
 

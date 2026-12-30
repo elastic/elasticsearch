@@ -99,7 +99,7 @@ public class SpatialContains extends SpatialRelatesFunction {
         @Override
         protected void processSourceAndSource(BooleanBlock.Builder builder, int position, BytesRefBlock left, BytesRefBlock right)
             throws IOException {
-            if (right.getValueCount(position) < 1) {
+            if (right.isNull(position)) {
                 builder.appendNull();
             } else {
                 processSourceAndConstant(builder, position, left, asLuceneComponent2Ds(crsType, right, position));
@@ -135,7 +135,7 @@ public class SpatialContains extends SpatialRelatesFunction {
 
         private void processSourceAndConstant(BooleanBlock.Builder builder, int position, BytesRefBlock left, @Fixed Component2D[] right)
             throws IOException {
-            if (left.getValueCount(position) < 1) {
+            if (left.isNull(position)) {
                 builder.appendNull();
             } else {
                 final GeometryDocValueReader reader = asGeometryDocValueReader(coordinateEncoder, shapeIndexer, left, position);
@@ -149,7 +149,7 @@ public class SpatialContains extends SpatialRelatesFunction {
             LongBlock left,
             @Fixed Component2D[] right
         ) throws IOException {
-            if (left.getValueCount(position) < 1) {
+            if (left.isNull(position)) {
                 builder.appendNull();
             } else {
                 final GeometryDocValueReader reader = asGeometryDocValueReader(
@@ -231,10 +231,10 @@ public class SpatialContains extends SpatialRelatesFunction {
 
     /**
      * Contains needs to evaluate each component of the right geometry separately,
-     * so we override the fold method from the parent SpatialRelatesFunction.
+     * so we override the doFold method from the parent SpatialRelatesFunction.
      */
     @Override
-    public Object fold(FoldContext ctx) {
+    public Object doFold(Source source, FoldContext ctx) {
         try {
             GeometryDocValueReader docValueReader = asGeometryDocValueReader(ctx, crsType(), left());
             Geometry rightGeom = makeGeometryFromLiteral(ctx, right());

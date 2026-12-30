@@ -11,6 +11,8 @@ package org.elasticsearch.index.mapper.vectors;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
@@ -29,6 +31,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -92,6 +95,13 @@ public class SyntheticVectorFieldsRecoveryTests extends EngineTestCase {
             builder.field("similarity", "l2_norm");
             builder.endObject();
 
+            // held in binary doc values rather than the vector index, and patched back into _source from there
+            builder.startObject("emb_dv");
+            builder.field("type", "dense_vector");
+            builder.field("dims", 10);
+            builder.field("index", false);
+            builder.endObject();
+
             builder.startObject("nested");
             builder.field("type", "nested");
             builder.startObject("properties");
@@ -99,6 +109,11 @@ public class SyntheticVectorFieldsRecoveryTests extends EngineTestCase {
             builder.field("type", "dense_vector");
             builder.field("dims", 10);
             builder.field("similarity", "l2_norm");
+            builder.endObject();
+            builder.startObject("emb_dv");
+            builder.field("type", "dense_vector");
+            builder.field("dims", 10);
+            builder.field("index", false);
             builder.endObject();
             builder.endObject();
             builder.endObject();
@@ -158,7 +173,7 @@ public class SyntheticVectorFieldsRecoveryTests extends EngineTestCase {
         }
         engine.flush();
 
-        var searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL);
+        var searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT);
         try (
             var snapshot = newRandomSnapshot(
                 engine.config().getMapperService(),
@@ -214,7 +229,9 @@ public class SyntheticVectorFieldsRecoveryTests extends EngineTestCase {
                 toSeqNo,
                 requiredFullRange,
                 singleConsumer,
-                accessStats
+                accessStats,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+                NoopCircuitBreaker.INSTANCE
             );
         }
     }
@@ -230,6 +247,10 @@ public class SyntheticVectorFieldsRecoveryTests extends EngineTestCase {
             builder.field("emb", randomVector());
         }
 
+        if (usually()) {
+            builder.field("emb_dv", randomVector());
+        }
+
         if (randomBoolean()) {
             int numNested = randomIntBetween(0, 6);
             builder.startArray("nested");
@@ -240,6 +261,9 @@ public class SyntheticVectorFieldsRecoveryTests extends EngineTestCase {
                 }
                 if (randomBoolean()) {
                     builder.field("emb", randomVector());
+                }
+                if (randomBoolean()) {
+                    builder.field("emb_dv", randomVector());
                 }
                 builder.endObject();
             }

@@ -43,6 +43,33 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         assertFalse(TextStructureUtils.isMoreLikelyTextThanKeyword(randomAlphaOfLengthBetween(1, 256)));
     }
 
+    public void testValuesContainingRegexWhitespaceShouldMatchPreviousReplaceAllBehaviour() {
+        char[] regexWhitespace = { ' ', '\t', '\n', '\u000B', '\f', '\r' };
+        char[] nearMissWhitespace = { '\u00A0', '\u2003', '\u001C', '\u001D', '\u001E', '\u001F' };
+        char[] regular = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".toCharArray();
+
+        for (int i = 0; i < 1000; i++) {
+            String str = randomStringFromPools(regexWhitespace, nearMissWhitespace, regular);
+            assertEquals(referenceIsMoreLikelyTextThanKeyword(str), TextStructureUtils.isMoreLikelyTextThanKeyword(str));
+        }
+    }
+
+    private static String randomStringFromPools(char[] regexWhitespace, char[] nearMissWhitespace, char[] regular) {
+        int length = randomIntBetween(0, 300);
+        StringBuilder builder = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            int pool = randomInt(2);
+            char[] chosen = pool == 0 ? regexWhitespace : pool == 1 ? nearMissWhitespace : regular;
+            builder.append(chosen[randomInt(chosen.length - 1)]);
+        }
+        return builder.toString();
+    }
+
+    private static boolean referenceIsMoreLikelyTextThanKeyword(String str) {
+        int length = str.length();
+        return length > 256 || length - str.replaceAll("\\s", "").length() > 5;
+    }
+
     public void testGuessTimestampGivenSingleSampleSingleField() {
         Map<String, String> sample = Collections.singletonMap("field1", "2018-05-24T17:28:31,735");
         Tuple<String, TimestampFormatFinder> match = TextStructureUtils.guessTimestampField(
@@ -425,7 +452,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         var input = Map.of("foo", Arrays.asList(Collections.emptyMap(), Collections.singletonMap("name", "value1")));
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 3);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                3
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -452,7 +485,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("message", "Connection established");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 1);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                1
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -481,7 +520,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("message", "Connection established");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -513,7 +558,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("timestamp", "1478261151445");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -544,7 +595,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("timestamp", "1478261151445");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -569,7 +626,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("timestamp", "1478261151445");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -594,7 +657,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            )
         );
         assertEquals("Field [hosts.host] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -616,7 +685,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("key", innerList);
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -641,7 +716,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("key", innerList);
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -667,7 +748,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            )
         );
         assertEquals("Field [key.y.z] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -689,7 +776,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            )
         );
         assertEquals("Field [key.y.z] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -711,7 +804,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            )
         );
         assertEquals("Field [key.y.z] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -732,7 +831,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            )
         );
         assertEquals("Field [key.l1.l2] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -752,7 +857,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("timestamp", "1478261151445");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -776,7 +887,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         input.put("timestamp", "1478261151445");
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -796,7 +913,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         Map<String, Object> finalInput = generateDeeplyNestedRecord(inputDepth);
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(finalInput), NOOP_TIMEOUT_CHECKER, null, inputDepth + 1);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(finalInput),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                inputDepth + 1
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -816,7 +939,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         Map<String, Object> finalInput = generateDeeplyNestedRecord(inputDepth);
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(finalInput), NOOP_TIMEOUT_CHECKER, null, inputDepth - 1);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(finalInput),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                inputDepth - 1
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -836,7 +965,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, 0)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                0
+            )
         );
         assertEquals("Mapping depth limit must be at least 1", e.getMessage());
     }
@@ -862,7 +997,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         int maxDepth = 3;
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, maxDepth);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                maxDepth
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -896,7 +1037,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         int maxDepth = 2;
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, maxDepth);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                maxDepth
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -925,7 +1072,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, maxDepth)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                maxDepth
+            )
         );
         assertEquals("Field [key.l1.l3] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -950,7 +1103,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
 
         Exception e = expectThrows(
             RuntimeException.class,
-            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(explanation, List.of(input), NOOP_TIMEOUT_CHECKER, null, maxDepth)
+            () -> TextStructureUtils.guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(input),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                maxDepth
+            )
         );
         assertEquals("Field [key.l1.l3] has both object and non-object values - this is not supported by Elasticsearch", e.getMessage());
     }
@@ -968,7 +1127,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         sample2.put("nothing", null);
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, Arrays.asList(sample1, sample2), NOOP_TIMEOUT_CHECKER, null, 1);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                Arrays.asList(sample1, sample2),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                1
+            );
         assertNotNull(mappingsAndFieldStats);
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
@@ -1463,7 +1628,13 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         record3.put("c", 3);
 
         Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> mappingsAndFieldStats = TextStructureUtils
-            .guessMappingsAndCalculateFieldStats(explanation, List.of(record1, record2, record3), NOOP_TIMEOUT_CHECKER, null, 10);
+            .guessMappingsAndCalculateFieldStats(
+                explanation,
+                List.of(record1, record2, record3),
+                TextStructureOverrides.EMPTY_OVERRIDES,
+                NOOP_TIMEOUT_CHECKER,
+                10
+            );
 
         Map<String, Object> mappings = mappingsAndFieldStats.v1();
         assertNotNull(mappings);
@@ -1499,8 +1670,8 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         var mappings = TextStructureUtils.guessMappingsAndCalculateFieldStats(
             explanation,
             recordsMap,
+            TextStructureOverrides.builder().setTimestampFormat(TextStructureUtils.NULL_TIMESTAMP_FORMAT).build(),
             NOOP_TIMEOUT_CHECKER,
-            TextStructureUtils.NULL_TIMESTAMP_FORMAT,
             1
         );
 
@@ -1520,8 +1691,8 @@ public class TextStructureUtilsTests extends TextStructureTestCase {
         var mappings = TextStructureUtils.guessMappingsAndCalculateFieldStats(
             explanation,
             recordsMap,
+            TextStructureOverrides.builder().setTimestampFormat(timestampFormat).build(),
             NOOP_TIMEOUT_CHECKER,
-            timestampFormat,
             1
         );
 

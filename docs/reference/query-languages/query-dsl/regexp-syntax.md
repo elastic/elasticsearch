@@ -17,7 +17,11 @@ A [regular expression](https://en.wikipedia.org/wiki/Regular_expression) is a wa
 
 ## Reserved characters [regexp-reserved-characters]
 
-Lucene’s regular expression engine supports all Unicode characters. However, the following characters are reserved as operators:
+Lucene’s regular expression engine supports all Unicode characters. To match a Unicode character, write the character itself in the pattern. For example, the pattern `caf.` matches `café`, and the pattern `ʰ` matches the literal character `ʰ`.
+
+When you send a query as a JSON request body, the JSON parser decodes `\uXXXX` sequences in strings before the regular expression engine sees them. For example, `"\u02B0"` in a JSON request body reaches Lucene as the character `ʰ`. Note that the Lucene engine does not recognise `\u` as a control class, so JSON queries containing these characters must not be double-escaped.
+
+The following characters are reserved as operators:
 
 ```
 . ? + * | { } [ ] ( ) " \

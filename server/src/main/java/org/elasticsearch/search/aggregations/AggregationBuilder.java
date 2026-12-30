@@ -16,6 +16,7 @@ import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.search.aggregations.pipeline.PipelineAggregator;
 import org.elasticsearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.SamplingContext;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentFragment;
@@ -28,7 +29,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.ToLongFunction;
 
 /**
  * A factory that knows how to create an {@link Aggregator} of a specific type.
@@ -76,6 +76,15 @@ public abstract class AggregationBuilder
      */
     public Optional<Set<String>> getOutputFieldNames() {
         return Optional.empty();
+    }
+
+    /**
+     * Configured maximum number of ranked source documents this aggregation may emit per bucket.
+     * Default is {@code 1}. {@code top_metrics} overrides this with its {@code size} parameter so
+     * consumers such as transforms can persist a {@code top} array.
+     */
+    public int getRankedHitSize() {
+        return 1;
     }
 
     /** Internal: build an {@link AggregatorFactory} based on the configuration of this builder. */
@@ -248,7 +257,7 @@ public abstract class AggregationBuilder
      * Return false if this aggregation or any of the child aggregations does not support parallel collection.
      * As a result, a request including such aggregation is always executed sequentially despite concurrency is enabled for the query phase.
      */
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
         if (isInSortOrderExecutionRequired()) {
             return false;
         }

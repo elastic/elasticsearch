@@ -15,6 +15,8 @@ import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestHolder;
@@ -48,6 +50,8 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -102,6 +106,38 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
                 ),
                 "CoalesceBytesRefEagerEvaluator[values=[Attribute[channel=0], Attribute[channel=1]]]",
                 DataType.VERSION,
+                equalTo(first == null ? second : first)
+            );
+        }));
+        if (DataType.TIME_SERIES_METADATA_DATA_TYPE.supportedVersion().supportedLocally()) {
+            noNullsSuppliers.add(
+                new TestCaseSupplier(List.of(DataType.TIME_SERIES_METADATA_DATA_TYPE, DataType.TIME_SERIES_METADATA_DATA_TYPE), () -> {
+                    var first = randomBoolean()
+                        ? null
+                        : (BytesRef) EsqlTestUtils.randomLiteral(DataType.TIME_SERIES_METADATA_DATA_TYPE).value();
+                    var second = (BytesRef) EsqlTestUtils.randomLiteral(DataType.TIME_SERIES_METADATA_DATA_TYPE).value();
+                    return new TestCaseSupplier.TestCase(
+                        List.of(
+                            new TestCaseSupplier.TypedData(first, DataType.TIME_SERIES_METADATA_DATA_TYPE, "first"),
+                            new TestCaseSupplier.TypedData(second, DataType.TIME_SERIES_METADATA_DATA_TYPE, "second")
+                        ),
+                        "CoalesceBytesRefEagerEvaluator[values=[Attribute[channel=0], Attribute[channel=1]]]",
+                        DataType.TIME_SERIES_METADATA_DATA_TYPE,
+                        equalTo(first == null ? second : first)
+                    );
+                })
+            );
+        }
+        noNullsSuppliers.add(new TestCaseSupplier(List.of(DataType.DOUBLE, DataType.DOUBLE), () -> {
+            Double first = randomBoolean() ? null : randomDouble();
+            Double second = randomDouble();
+            return new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(first, DataType.DOUBLE, "first"),
+                    new TestCaseSupplier.TypedData(second, DataType.DOUBLE, "second")
+                ),
+                "CoalesceDoubleEagerEvaluator[values=[Attribute[channel=0], Attribute[channel=1]]]",
+                DataType.DOUBLE,
                 equalTo(first == null ? second : first)
             );
         }));
@@ -178,6 +214,19 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
                 equalTo(first == null ? second : first)
             );
         }));
+        noNullsSuppliers.add(new TestCaseSupplier(List.of(DataType.DOUBLE_RANGE, DataType.DOUBLE_RANGE), () -> {
+            DoubleRangeBlockBuilder.DoubleRange first = randomBoolean() ? null : TestCaseSupplier.randomDoubleRange();
+            DoubleRangeBlockBuilder.DoubleRange second = TestCaseSupplier.randomDoubleRange();
+            return new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(first, DataType.DOUBLE_RANGE, "first"),
+                    new TestCaseSupplier.TypedData(second, DataType.DOUBLE_RANGE, "second")
+                ),
+                "CoalesceDoubleRangeEagerEvaluator[values=[Attribute[channel=0], Attribute[channel=1]]]",
+                DataType.DOUBLE_RANGE,
+                equalTo(first == null ? second : first)
+            );
+        }));
         noNullsSuppliers.add(new TestCaseSupplier(List.of(DataType.HISTOGRAM, DataType.HISTOGRAM), () -> {
             BytesRef firstHisto = randomBoolean() ? null : EsqlTestUtils.randomHistogram();
             BytesRef secondHisto = EsqlTestUtils.randomHistogram();
@@ -245,7 +294,7 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
                         new TestCaseSupplier.TypedData(null, DataType.NULL, "first"),
                         new TestCaseSupplier.TypedData(null, DataType.NULL, "second")
                     ),
-                    "ConstantNull",
+                    "LiteralsEvaluator[lit=null]",
                     DataType.NULL,
                     nullValue()
                 )
@@ -367,8 +416,121 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
         }
     }
 
-    public void testCoalesceNullabilityIsUnknown() {
-        assertThat(buildFieldExpression(testCase).nullable(), equalTo(Nullability.UNKNOWN));
+    /**
+     * Over many rows, a child that isn't safe to evaluate eagerly must only see the rows every earlier child left null,
+     * while a safe one is run on the whole page.
+     */
+    public void testLaterChildrenOnlySeeStillNullRows() {
+        DataType type = testCase.expectedType();
+        assumeFalse("null has no values to merge", type == DataType.NULL);
+        ElementType elementType = PlannerUtils.toElementType(type);
+        boolean supportsMultiValues = EnumSet.of(
+            ElementType.BOOLEAN,
+            ElementType.INT,
+            ElementType.LONG,
+            ElementType.FLOAT,
+            ElementType.DOUBLE,
+            ElementType.BYTES_REF
+        ).contains(elementType);
+        List<Expression> fields = new ArrayList<>();
+        Layout.Builder builder = new Layout.Builder();
+        for (int i = 0; i < 4; i++) {
+            EsField esField = new EsField("f" + i, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+            fields.add(new FieldAttribute(Source.EMPTY, "f" + i, esField));
+        }
+        Coalesce exp = build(Source.EMPTY, fields);
+        buildLayout(builder, exp);
+        Layout layout = builder.build();
+
+        int positions = between(1, 500);
+        List<Boolean> safe = new ArrayList<>(List.of(false, randomBoolean(), randomBoolean(), randomBoolean()));
+        Collections.shuffle(safe, random());
+        EvaluatorMapper.ToEvaluator toEvaluator = new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                int child = fields.indexOf(expression);
+                ExpressionEvaluator.Factory field = EvalMapper.toEvaluator(FoldContext.small(), expression, layout);
+                return new ExpressionEvaluator.Factory() {
+                    @Override
+                    public ExpressionEvaluator get(DriverContext context) {
+                        ExpressionEvaluator delegate = field.get(context);
+                        return new ExpressionEvaluator() {
+                            @Override
+                            public Block eval(Page page) {
+                                if (safe.get(child)) {
+                                    assertThat(page.getPositionCount(), equalTo(positions));
+                                } else {
+                                    for (int p = 0; p < page.getPositionCount(); p++) {
+                                        for (int earlier = 0; earlier < child; earlier++) {
+                                            assertTrue(page.getBlock(earlier).isNull(p));
+                                        }
+                                    }
+                                }
+                                return delegate.eval(page);
+                            }
+
+                            @Override
+                            public long baseRamBytesUsed() {
+                                return delegate.baseRamBytesUsed();
+                            }
+
+                            @Override
+                            public void close() {
+                                delegate.close();
+                            }
+                        };
+                    }
+
+                    @Override
+                    public boolean eagerEvalSafeInLazy() {
+                        return safe.get(child);
+                    }
+                };
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+        };
+
+        BlockFactory blockFactory = driverContext().blockFactory();
+        Block[] blocks = new Block[fields.size()];
+        List<Object> expected = new ArrayList<>(Collections.nCopies(positions, null));
+        try {
+            for (int f = 0; f < blocks.length; f++) {
+                try (Block.Builder values = elementType.newBlockBuilder(positions, blockFactory)) {
+                    for (int p = 0; p < positions; p++) {
+                        if (randomBoolean()) {
+                            values.appendNull();
+                            continue;
+                        }
+                        Object literal = randomLiteral(type).value();
+                        if (supportsMultiValues && literal instanceof List<?> == false && randomBoolean()) {
+                            literal = List.of(literal, randomLiteral(type).value());
+                        }
+                        try (Block value = BlockUtils.constantBlock(blockFactory, literal, 1)) {
+                            values.copyFrom(value, 0, 1);
+                            if (expected.get(p) == null) {
+                                expected.set(p, toJavaObject(value, 0));
+                            }
+                        }
+                    }
+                    blocks[f] = values.build();
+                }
+            }
+            try (ExpressionEvaluator eval = exp.toEvaluator(toEvaluator).get(driverContext()); Block result = eval.eval(new Page(blocks))) {
+                for (int p = 0; p < positions; p++) {
+                    assertThat("position " + p, toJavaObject(result, p), equalTo(expected.get(p)));
+                }
+            }
+        } finally {
+            Releasables.close(blocks);
+        }
+    }
+
+    public void testCoalesceNullabilityIsTrue() {
+        assertThat(buildFieldExpression(testCase).nullable(), equalTo(Nullability.TRUE));
     }
 
     public void testCoalesceKnownNullable() {
@@ -376,7 +538,7 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
         sub.add(between(0, sub.size()), new Literal(Source.EMPTY, null, sub.get(0).dataType()));
         Coalesce exp = build(Source.EMPTY, testCase.getDataAsFields());
         // Still UNKNOWN - if it were TRUE then an optimizer would replace it with null
-        assertThat(exp.nullable(), equalTo(Nullability.UNKNOWN));
+        assertThat(exp.nullable(), equalTo(Nullability.TRUE));
     }
 
     public void testCoalesceNotNullable() {
@@ -385,7 +547,7 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
         Coalesce exp = build(Source.EMPTY, sub);
         // Known not to be nullable because it contains a non-null literal
         if (testCase.expectedType() == DataType.NULL) {
-            assertThat(exp.nullable(), equalTo(Nullability.UNKNOWN));
+            assertThat(exp.nullable(), equalTo(Nullability.TRUE));
         } else {
             assertThat(exp.nullable(), equalTo(Nullability.FALSE));
         }

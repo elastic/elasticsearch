@@ -45,7 +45,8 @@ public class MetricValidator {
         "size",
         "utilization",
         "histogram",
-        "time"
+        "time",
+        "duration"
     );
 
     /**
@@ -105,7 +106,7 @@ public class MetricValidator {
          *
          * See https://opentelemetry.io/docs/specs/semconv/registry/attributes
          */
-        static final Set<String> OTEL_ATTRIBUTES = Set.of(MetricAttributes.ERROR_TYPE);
+        static final Set<String> OTEL_ATTRIBUTES = Set.of(MetricAttributes.ERROR_TYPE, "http.response.status_code");
 
         /**
          * Routing attribute consumed by apm-server to direct a datapoint to a specific data stream
@@ -132,6 +133,13 @@ public class MetricValidator {
         static final Set<String> REINDEX_ATTRIBUTES = Set.of("reindex_source");
 
         static final Set<String> ESQL_ATTRIBUTES = Set.of("feature_name", "success");
+
+        // Shared with the search metrics, so that one filter covers Query DSL and ES|QL queries.
+        static final Set<String> ESQL_QUERY_ATTRIBUTES = Set.of("time_range_filter_from");
+
+        static final Set<String> QUERY_ATTRIBUTES = Set.of("time_range_filter_from");
+
+        static final Set<String> ESQL_RESOLVED_SETTINGS_ATTRIBUTES = Set.of("feature_name", "setting_value", "success");
 
         static final Set<String> DOWNSAMPLE_ATTRIBUTES = Set.of("status");
 
@@ -203,14 +211,25 @@ public class MetricValidator {
             Map.entry("es.esql.commands.usages.total", ESQL_ATTRIBUTES),
             Map.entry("es.esql.functions.queries.total", ESQL_ATTRIBUTES),
             Map.entry("es.esql.functions.usages.total", ESQL_ATTRIBUTES),
+            Map.entry("es.esql.query.duration.histogram", ESQL_QUERY_ATTRIBUTES),
+            Map.entry("es.esql.query.total", ESQL_QUERY_ATTRIBUTES),
             Map.entry("es.esql.settings.queries.total", ESQL_ATTRIBUTES),
+            Map.entry("es.esql.resolved_settings.queries.total", ESQL_RESOLVED_SETTINGS_ATTRIBUTES),
             Map.entry("es.esql.settings.usages.total", ESQL_ATTRIBUTES),
+            Map.entry("es.esql.view_settings.queries.total", ESQL_ATTRIBUTES),
+            Map.entry("es.esql.view_settings.usages.total", ESQL_ATTRIBUTES),
+            Map.entry("es.esql.view_resolved_settings.queries.total", ESQL_RESOLVED_SETTINGS_ATTRIBUTES),
             Map.entry(INFERENCE_REQUEST_COUNT_TOTAL, INFERENCE_ATTRIBUTES),
             Map.entry(INFERENCE_REQUEST_DURATION, INFERENCE_ATTRIBUTES),
             Map.entry(INFERENCE_DEPLOYMENT_DURATION, INFERENCE_ATTRIBUTES),
             Map.entry("es.ml.trained_models.adaptive_allocations.actual_number_of_allocations.current", ML_ATTRIBUTES),
             Map.entry("es.ml.trained_models.adaptive_allocations.needed_number_of_allocations.current", ML_ATTRIBUTES),
             Map.entry("es.projects.linked.connections.error.total", LINKED_PROJECT_ATTRIBUTES),
+            Map.entry("es.query.cpu.time.total", Set.of()),
+            Map.entry("es.query.duration.histogram", QUERY_ATTRIBUTES),
+            Map.entry("es.query.load.time.total", Set.of()),
+            Map.entry("es.query.total", QUERY_ATTRIBUTES),
+            Map.entry("es.query.wait.time.total", Set.of()),
             Map.entry("es.recovery.translog.files.size", TRANSLOG_ATTRIBUTES),
             Map.entry("es.recovery.translog.files.total", TRANSLOG_ATTRIBUTES),
             Map.entry("es.recovery.translog.operations.total", TRANSLOG_ATTRIBUTES),
@@ -239,6 +258,8 @@ public class MetricValidator {
             Map.entry("es.repositories.snapshots.shards.duration.histogram", REPO_SNAPSHOT_ATTRIBUTES),
             Map.entry("es.repositories.snapshots.shards.queue_time.histogram", REPO_SNAPSHOT_ATTRIBUTES),
             Map.entry("es.repositories.snapshots.shards.started.total", REPO_SNAPSHOT_ATTRIBUTES),
+            Map.entry("es.repositories.snapshots.shards.unsuccessful.histogram", REPO_SNAPSHOT_ATTRIBUTES),
+            Map.entry("es.repositories.snapshots.shards.unsuccessful.total", REPO_SNAPSHOT_ATTRIBUTES),
             Map.entry("es.repositories.snapshots.started.total", REPO_SNAPSHOT_ATTRIBUTES),
             Map.entry("es.repositories.snapshots.upload.bytes.total", REPO_SNAPSHOT_ATTRIBUTES),
             Map.entry("es.repositories.snapshots.upload.read_time.total", REPO_SNAPSHOT_ATTRIBUTES),
@@ -246,17 +267,29 @@ public class MetricValidator {
             Map.entry("es.repositories.throttles.histogram", REPO_ATTRIBUTES),
             Map.entry("es.repositories.throttles.total", REPO_ATTRIBUTES),
             Map.entry("es.search.coord.can_match.request.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.can_match.request.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.can_match.result.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.can_match.result.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.dfs.request.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.dfs.request.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.dfs.result.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.dfs.result.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.dfs_query.request.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.dfs_query.request.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.dfs_query.result.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.dfs_query.result.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.fetch.request.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.fetch.request.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.fetch.result.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.fetch.result.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.query.request.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.query.request.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.query.result.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.query.result.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.rank_feature.request.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.rank_feature.request.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.coord.rank_feature.result.bytes.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search.coord.rank_feature.result.bytes.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search.query.aggregations.total", Set.of("aggregation_name", "values_source")),
             Map.entry("es.search_response.response_count.total", SEARCH_ATTRIBUTES),
             Map.entry("es.search_response.took_durations.can_match.histogram", SEARCH_ATTRIBUTES),
@@ -267,6 +300,7 @@ public class MetricValidator {
             Map.entry("es.search_response.took_durations.open_pit.histogram", SEARCH_ATTRIBUTES),
             Map.entry("es.search_response.took_durations.query.histogram", SEARCH_ATTRIBUTES),
             Map.entry("es.search_response.store_bytes_read.histogram", SEARCH_ATTRIBUTES),
+            Map.entry("es.search_response.cache_miss_wait.histogram", SEARCH_ATTRIBUTES),
             Map.entry("es.search.shards.phases.can_match.duration.histogram", SEARCH_SHARD_ATTRIBUTES),
             Map.entry("es.search.shards.phases.dfs.duration.histogram", SEARCH_SHARD_ATTRIBUTES),
             Map.entry("es.search.shards.phases.fetch.duration.histogram", SEARCH_SHARD_ATTRIBUTES),

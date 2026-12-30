@@ -30,6 +30,23 @@ import static org.elasticsearch.compute.data.ElementType.fromJava;
 
 public final class BlockUtils {
 
+    /**
+     * Counts the null positions of a block by checking each of them. This is the fallback for {@link Block#nullValuesCount()}
+     * implementations that have no cheaper way of doing it.
+     */
+    public static int nullValuesCount(Block block) {
+        if (block.mayHaveNulls() == false) {
+            return 0;
+        }
+        int count = 0;
+        for (int i = 0, positions = block.getPositionCount(); i < positions; i++) {
+            if (block.isNull(i)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     public static final Block[] NO_BLOCKS = new Block[0];
 
     private BlockUtils() {}
@@ -96,7 +113,7 @@ public final class BlockUtils {
                             if (isAscending(listVal) && random.nextBoolean()) {
                                 wrapper.builder.mvOrdering(Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING);
                             } else {
-                                wrapper.builder.mvOrdering(Block.MvOrdering.DEDUPLICATED_UNORDERD);
+                                wrapper.builder.mvOrdering(Block.MvOrdering.DEDUPLICATED_UNORDERED);
                             }
                         } else if (isAscending(listVal) && random.nextBoolean()) {
                             wrapper.builder.mvOrdering(Block.MvOrdering.SORTED_ASCENDING);
@@ -243,6 +260,7 @@ public final class BlockUtils {
             case EXPONENTIAL_HISTOGRAM -> ((ExponentialHistogramBlockBuilder) builder).append((ExponentialHistogram) val);
             case TDIGEST -> ((TDigestBlockBuilder) builder).appendTDigest((TDigestHolder) val);
             case LONG_RANGE -> ((LongRangeBlockBuilder) builder).appendLongRange((LongRangeBlockBuilder.LongRange) val);
+            case DOUBLE_RANGE -> ((DoubleRangeBlockBuilder) builder).appendDoubleRange((DoubleRangeBlockBuilder.DoubleRange) val);
             case DOC, COMPOSITE, NULL, UNKNOWN -> throw new UnsupportedOperationException("unsupported element type [" + type + "]");
         }
     }
@@ -281,6 +299,7 @@ public final class BlockUtils {
             case EXPONENTIAL_HISTOGRAM -> blockFactory.newConstantExponentialHistogramBlock((ExponentialHistogram) val, size);
             case TDIGEST -> blockFactory.newConstantTDigestBlock((TDigestHolder) val, size);
             case LONG_RANGE -> blockFactory.newConstantLongRangeBlockWith((LongRangeBlockBuilder.LongRange) val, size);
+            case DOUBLE_RANGE -> blockFactory.newConstantDoubleRangeBlockWith((DoubleRangeBlockBuilder.DoubleRange) val, size);
             default -> throw new UnsupportedOperationException("unsupported element type [" + type + "]");
         };
     }
@@ -289,6 +308,11 @@ public final class BlockUtils {
      * Returned by {@link #toJavaObject} for "doc" type blocks.
      */
     public record Doc(int shard, int segment, int doc) {}
+
+    /**
+     * Returned by {@link #toJavaObject} for "doc" type blocks whose rows left the node that read them.
+     */
+    public record DetachedDoc(DocOrigin origin, int segment, int doc) {}
 
     /**
      * Read all values from a positions into a java object. This is not fast
@@ -322,7 +346,9 @@ public final class BlockUtils {
             case NULL -> null;
             case DOC -> {
                 DocVector v = ((DocBlock) block).asVector();
-                yield new Doc(v.shards().getInt(offset), v.segments().getInt(offset), v.docs().getInt(offset));
+                yield v.origins() == null
+                    ? new Doc(v.shards().getInt(offset), v.segments().getInt(offset), v.docs().getInt(offset))
+                    : new DetachedDoc(v.origin(offset), v.segments().getInt(offset), v.docs().getInt(offset));
             }
             case COMPOSITE -> throw new IllegalArgumentException("can't read values from composite blocks");
             case AGGREGATE_METRIC_DOUBLE -> {
@@ -357,12 +383,11 @@ public final class BlockUtils {
             }
             case LONG_RANGE -> {
                 LongRangeBlock b = (LongRangeBlock) block;
-                LongBlock fromBlock = b.getFromBlock();
-                LongBlock toBlock = b.getToBlock();
-                if (fromBlock.isNull(offset) || toBlock.isNull(offset)) {
-                    yield null;
-                }
-                yield new LongRangeBlockBuilder.LongRange(fromBlock.getLong(offset), toBlock.getLong(offset));
+                yield b.getLongRange(offset, new LongRangeBlockBuilder.LongRange());
+            }
+            case DOUBLE_RANGE -> {
+                DoubleRangeBlock b = (DoubleRangeBlock) block;
+                yield b.getDoubleRange(offset, new DoubleRangeBlockBuilder.DoubleRange());
             }
             case UNKNOWN -> throw new IllegalArgumentException("can't read values from [" + block + "]");
         };

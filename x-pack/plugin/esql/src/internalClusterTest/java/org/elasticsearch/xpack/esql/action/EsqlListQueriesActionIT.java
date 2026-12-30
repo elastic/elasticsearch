@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.test.IntOrLongMatcher;
@@ -18,6 +19,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.core.TimeValue.timeValueSeconds;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.jsonEntityToMap;
@@ -89,6 +91,24 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         );
     }
 
+    public void testRunningStreamingQueries() throws Exception {
+        scriptPermits.drainPermits();
+        scriptPermits.release(between(1, 5));
+
+        EsqlQueryRequest source = syncEsqlQueryRequest(QUERY);
+        DrainingSubscriber subscriber = new DrainingSubscriber();
+        EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(source, subscriber, false);
+        ActionFuture<ActionResponse.Empty> future = client().execute(EsqlStreamQueryAction.INSTANCE, streamRequest);
+        try {
+            scriptWaits.acquire();
+            assertRunningQueries();
+        } finally {
+            scriptPermits.release(numberOfDocs());
+            future.actionGet(timeValueSeconds(60));
+            subscriber.rethrowIfFailed();
+        }
+    }
+
     private EsqlQueryResponse sendAsyncQuery() {
         scriptPermits.drainPermits();
         scriptPermits.release(between(1, 5));
@@ -99,5 +119,41 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         scriptPermits.drainPermits();
         scriptPermits.release(between(1, 5));
         return client().execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(QUERY));
+    }
+
+    private static class DrainingSubscriber implements EsqlStreamListener {
+
+        private volatile EsqlStreamSubscription subscription;
+        private final AtomicReference<Exception> failure = new AtomicReference<>();
+
+        @Override
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+            this.subscription = subscription;
+            subscription.request(1);
+        }
+
+        @Override
+        public void onNext(StreamedQueryStats stats, org.elasticsearch.compute.data.Page page) {
+            try {
+                page.releaseBlocks();
+            } finally {
+                subscription.request(1);
+            }
+        }
+
+        @Override
+        public void onError(StreamFooter footer, Exception e) {
+            failure.set(e);
+        }
+
+        @Override
+        public void onComplete(StreamFooter footer) {}
+
+        void rethrowIfFailed() throws Exception {
+            Exception e = failure.get();
+            if (e != null) {
+                throw e;
+            }
+        }
     }
 }

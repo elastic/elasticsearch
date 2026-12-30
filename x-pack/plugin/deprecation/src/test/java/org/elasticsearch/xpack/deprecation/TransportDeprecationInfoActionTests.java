@@ -24,6 +24,7 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
@@ -39,6 +40,7 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
+import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
@@ -105,6 +107,7 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
         boolean indexTemplateIssueFound = randomBoolean();
         boolean componentTemplateIssueFound = randomBoolean();
         boolean ilmPolicyIssueFound = randomBoolean();
+        boolean repositoryIssueFound = randomBoolean();
         DeprecationIssue foundIssue = createTestDeprecationIssue();
         ClusterDeprecationChecker clusterDeprecationChecker = mock(ClusterDeprecationChecker.class);
         when(clusterDeprecationChecker.check(any())).thenReturn(clusterIssueFound ? List.of(foundIssue) : List.of());
@@ -130,6 +133,11 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
         }), createResourceChecker("ilm_policies", (cs, req) -> {
             if (ilmPolicyIssueFound) {
                 return Map.of("my-policy", List.of(foundIssue));
+            }
+            return Map.of();
+        }), createResourceChecker("repositories", (cs, req) -> {
+            if (repositoryIssueFound) {
+                return Map.of("my-repository", List.of(foundIssue));
             }
             return Map.of();
         }));
@@ -178,6 +186,11 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
         } else {
             assertTrue(response.getIlmPolicyDeprecationIssues().isEmpty());
         }
+        if (repositoryIssueFound) {
+            assertThat(response.getRepositoryDeprecationIssues(), IsEqual.equalTo(Map.of("my-repository", List.of(foundIssue))));
+        } else {
+            assertTrue(response.getRepositoryDeprecationIssues().isEmpty());
+        }
         if (componentTemplateIssueFound == false && indexTemplateIssueFound == false) {
             assertTrue(response.getTemplateDeprecationIssues().isEmpty());
         } else {
@@ -220,6 +233,7 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
                 )
             )
             .componentTemplates(Map.of("my-component-template", componentTemplate))
+            .put(IndexTemplateMetadata.builder("my-legacy-template").patterns(List.of("legacy-*")).settings(inputSettings))
             .build();
 
         IndexNameExpressionResolver resolver = TestIndexNameExpressionResolver.newInstance();
@@ -227,6 +241,7 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
         AtomicReference<Settings> visibleIndexSettings = new AtomicReference<>();
         AtomicReference<Settings> visibleComponentTemplateSettings = new AtomicReference<>();
         AtomicReference<Settings> visibleIndexTemplateSettings = new AtomicReference<>();
+        AtomicReference<Settings> visibleLegacyTemplateSettings = new AtomicReference<>();
         AtomicInteger backingIndicesCount = new AtomicInteger(0);
         List<ResourceDeprecationChecker> resourceCheckers = List.of(createResourceChecker("index_settings", (pr, req) -> {
             for (String indexName : resolver.concreteIndexNames(pr, req)) {
@@ -243,6 +258,7 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
                     visibleIndexTemplateSettings.set(template.template().settings());
                 }
             });
+            pr.templates().values().forEach(template -> visibleLegacyTemplateSettings.set(template.settings()));
             return Map.of();
         }));
         TransportDeprecationInfoAction.PrecomputedData precomputedData = new TransportDeprecationInfoAction.PrecomputedData(null);
@@ -278,6 +294,8 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
         Assert.assertEquals(expectedSettings, visibleComponentTemplateSettings.get());
         Assert.assertNotNull(visibleIndexTemplateSettings.get());
         Assert.assertEquals(expectedSettings, visibleIndexTemplateSettings.get());
+        Assert.assertNotNull(visibleLegacyTemplateSettings.get());
+        Assert.assertEquals(expectedSettings, visibleLegacyTemplateSettings.get());
     }
 
     public void testCtorFailure() {
@@ -529,6 +547,8 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
 
             IndexNameExpressionResolver indexNameExpressionResolver = mock(IndexNameExpressionResolver.class);
             when(indexNameExpressionResolver.concreteIndexNames(any(ProjectMetadata.class), any())).thenReturn(new String[0]);
+            RepositoriesService repositoriesService = mock(RepositoriesService.class);
+            when(repositoriesService.getProjectRepositories(projectResolver.getProjectId())).thenReturn(Map.of());
             TransportDeprecationInfoAction action = new TransportDeprecationInfoAction(
                 settings,
                 mock(TransportService.class),
@@ -539,7 +559,8 @@ public class TransportDeprecationInfoActionTests extends ESTestCase {
                 client,
                 NamedXContentRegistry.EMPTY,
                 clusterInfoService,
-                projectResolver
+                projectResolver,
+                repositoriesService
             );
 
             DiskUsage diskUsage = new DiskUsage(nodeId, "node1", "/data", 100L, 0L);

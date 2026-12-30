@@ -17,8 +17,20 @@ import java.util.Optional;
 
 public interface DataExtractor {
 
-    record Result(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates) {
-        public Result {
+    /** One batch of extracted data. ES|QL extractors return the subtype {@code EsqlResult}, which also carries the row count. */
+    interface Result {
+        SearchInterval searchInterval();
+
+        Optional<InputStream> data();
+
+        List<LinkedClusterState> linkedClusterStates();
+    }
+
+    /** The result of every extractor that does not need to report anything beyond the data itself. */
+    record DataResult(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates)
+        implements
+            Result {
+        public DataResult {
             linkedClusterStates = List.copyOf(Objects.requireNonNull(linkedClusterStates));
         }
     }
@@ -63,4 +75,26 @@ public interface DataExtractor {
      * @return the end time to which this extractor will search
      */
     long getEndTime();
+
+    /**
+     * Returns the per-cluster states from the most recent search attempt, including from
+     * failed attempts where the extractor threw rather than returning a {@link Result}.
+     * Used by {@link org.elasticsearch.xpack.ml.datafeed.DatafeedJob} to update
+     * {@link org.elasticsearch.xpack.ml.datafeed.CrossClusterSearchStats} even when
+     * extraction fails due to skipped remote clusters.
+     *
+     * @return immutable list of cluster states; empty for local-only datafeeds or if no
+     *         search has been attempted yet
+     */
+    default List<LinkedClusterState> getLinkedClusterStates() {
+        return List.of();
+    }
+
+    /**
+     * An interval in which a query was truncated, or empty if none was. It is the smallest interval covering every truncated chunk or
+     * window; complete ones between them may fall inside it.
+     */
+    default Optional<SearchInterval> getIncompleteSearchInterval() {
+        return Optional.empty();
+    }
 }

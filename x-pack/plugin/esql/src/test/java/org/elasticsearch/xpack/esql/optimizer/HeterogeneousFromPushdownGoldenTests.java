@@ -7,18 +7,20 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
-import org.elasticsearch.TransportVersion;
+import com.carrotsearch.randomizedtesting.annotations.Name;
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushAggregateThroughUnionAll;
 
@@ -26,7 +28,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 
 /**
  * Golden (plan) tests for {@link PushAggregateThroughUnionAll}:
@@ -43,6 +46,16 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
  * these tests only snapshot the plan.
  */
 public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
+    private static final String ESQL_SUM_LONG_OVERFLOW_FIX = "esql_sum_long_overflow_fix";
+
+    @ParametersFactory(argumentFormatting = "%1$s")
+    public static Iterable<Object[]> parameters() {
+        return goldenModes();
+    }
+
+    public HeterogeneousFromPushdownGoldenTests(@Name("mode") String mode) {
+        super(mode);
+    }
 
     private static final EnumSet<Stage> STAGES = EnumSet.of(
         Stage.LOGICAL_OPTIMIZATION,
@@ -80,7 +93,7 @@ public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
 
     /** {@code AVG} is surrogate-substituted to {@code SUM}/{@code COUNT}, so it pushes through the algebraic path. */
     public void testAvgPushedViaSumCount() {
-        runHeavyGoldenTest("FROM heavy_a, heavy_b | STATS a = AVG(salary) BY dept");
+        heavyGoldenTest("FROM heavy_a, heavy_b | STATS a = AVG(salary) BY dept").expectationChangesAt(ESQL_SUM_LONG_OVERFLOW_FIX).run();
     }
 
     /** Mixed {@code STATS}: the algebraic {@code COUNT} and the intermediate-state {@code COUNT_DISTINCT} both push. */
@@ -90,7 +103,8 @@ public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
 
     /** Algebraic aggregates push even with a per-aggregate filter ({@code ToPartial} is not involved). */
     public void testFilteredAlgebraicPushed() {
-        runHeavyGoldenTest("FROM heavy_a, heavy_b | STATS s = SUM(salary) WHERE salary > 0");
+        heavyGoldenTest("FROM heavy_a, heavy_b | STATS s = SUM(salary) WHERE salary > 0").expectationChangesAt(ESQL_SUM_LONG_OVERFLOW_FIX)
+            .run();
     }
 
     /**
@@ -140,12 +154,14 @@ public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
     }
 
     private void runHeavyGoldenTest(String query) {
+        heavyGoldenTest(query).run();
+    }
+
+    private TestBuilder heavyGoldenTest(String query) {
         assumeTrue("Requires external data source FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        builder(query).stages(STAGES)
-            .transportVersion(TransportVersion.current())
+        return builder(query).stages(STAGES)
             .datasetMetadata(heavyDatasetMetadata())
-            .externalSourceResolution(heavyExternalSourceResolution())
-            .run();
+            .externalSourceResolution(heavyExternalSourceResolution());
     }
 
     /** Registers {@code heavy_a} and {@code heavy_b} as external datasets so {@code FROM heavy_a, heavy_b} is a UnionAll. */
@@ -161,7 +177,8 @@ public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
 
     /** Identical {@code emp_no}/{@code salary}/{@code dept} schema for both datasets, so the UnionAll stays leaf. */
     private static ExternalSourceResolution heavyExternalSourceResolution() {
-        return new ExternalSourceResolution(
+        return externalResolutionFor(
+            heavyDatasetMetadata(),
             Map.of(
                 RESOURCE_A,
                 new ExternalSourceResolution.ResolvedSource(schemaFor(RESOURCE_A), FileList.UNRESOLVED, Map.of()),
@@ -172,10 +189,10 @@ public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceMetadata schemaFor(String resource) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("salary", DataType.INTEGER),
-            referenceAttribute("dept", DataType.INTEGER)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("salary", DataType.INTEGER, false),
+            datasetColumn("dept", DataType.INTEGER, false)
         );
         return new ExternalSourceMetadata() {
             @Override
@@ -184,7 +201,7 @@ public class HeterogeneousFromPushdownGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

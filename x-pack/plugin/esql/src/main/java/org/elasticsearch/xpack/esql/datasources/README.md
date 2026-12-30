@@ -114,10 +114,16 @@ Abstracts access to storage systems (HTTP, S3, local filesystem, etc.):
 public interface StorageProvider extends Closeable {
     StorageObject newObject(StoragePath path);
     StorageIterator listObjects(StoragePath directory) throws IOException;
+    StorageChildren listChildren(StoragePath prefix, int limit) throws IOException; // null = no directory support
     boolean exists(StoragePath path) throws IOException;
     List<String> supportedSchemes();
 }
 ```
+
+`listChildren` is the directory-aware listing (files plus subdirectories, via a delimiter listing on
+blob stores) powering partition-pruned enumeration of `**` globs: `GlobExpander` walks the Hive tree and
+never lists `key=value` folders a partition filter excludes. Returning `null` (no directory support, or
+more than `limit` children) keeps the flat `listObjects` path.
 
 **Built-in Implementations:**
 - `HttpStorageProvider` - HTTP/HTTPS access with Range request support
@@ -184,7 +190,7 @@ Unified metadata output from any schema discovery mechanism:
 
 ```java
 public interface SourceMetadata {
-    List<Attribute> schema();
+    List<DatasetField> schema();
     String sourceType();
     String location();
     Optional<SourceStatistics> statistics();
@@ -205,13 +211,15 @@ StorageProvider provider = storageProviderRegistry.getProvider(path);
 FormatReader reader = formatReaderRegistry.getByExtension(path.objectName());
 
 // Create operator factory
-ExternalSourceOperatorFactory factory = new ExternalSourceOperatorFactory(
+AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
     provider,
     reader,
     path,
     attributes,
-    1000  // batch size
-);
+    1000,   // batch size
+    maxBufferSize,
+    readExecutor
+).build();
 ```
 
 ### Example 2: Reading a Parquet file from S3
@@ -223,13 +231,15 @@ StoragePath path = StoragePath.of("s3://my-bucket/data/sales.parquet");
 StorageProvider provider = storageProviderRegistry.getProvider(path);  // S3StorageProvider
 FormatReader reader = formatReaderRegistry.getByExtension(".parquet"); // ParquetFormatReader
 
-ExternalSourceOperatorFactory factory = new ExternalSourceOperatorFactory(
+AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
     provider,
     reader,
     path,
     attributes,
-    5000
-);
+    5000,
+    maxBufferSize,
+    readExecutor
+).build();
 ```
 
 ### Example 3: Reading an Iceberg table
@@ -385,19 +395,27 @@ masked as a partial-stats result". Users who want to keep their buffered rows mu
    its next iteration of the drain loop. This is the path for distributed plans and CCS — its Javadoc
    pins the contract: "unlike cancel, this does not discard the results".
 2. **Per-task stop hooks.** `AsyncExternalSourceOperatorFactory` registers a hook on its driver's
-   `DriverContext` that calls `AsyncExternalSourceBuffer.finish(false)`. `TransportEsqlAsyncStopAction`
+   `DriverContext` that calls `AsyncExternalSourceBuffer.stop()`, which is `finish(false)` that also records
+   the cut. `TransportEsqlAsyncStopAction`
    fans those hooks out via `EsqlExecutionInfo#runStopHooks`. The hook flips `noMoreInputs` on the
    buffer — pages already accepted into the queue stay reachable to the driver loop and flow through
    the pipeline normally, while producer threads exit instead of accepting more. This covers
    coordinator-only plans (single-split EXTERNAL reads under the default adaptive distribution) where
    there is no exchange source handler under the task's session id for the cascade above to find.
 
-`TransportEsqlAsyncStopAction` flips `EsqlExecutionInfo#markPartial` only when at least one of the two
-paths reports it actually transitioned a still-running unit of work — `finishSessionEarly` returning
-`true`, or `runStopHooks` returning `true`. Any other "STOP fired while task was registered" signal
-would be a lie about a possibly complete result (for example, when the task is in the async-store
-persistence window between final compute and `onResponse`). Stop hooks that fire on already-finished
-buffers report `false` and never mark a complete response partial.
+The response is marked partial (`EsqlExecutionInfo#markPartial`) only when a path provably cuts live work,
+and the mark goes in before the cut can let the query complete and store its async response:
+`runStopHooks` marks it itself when a hook cut a driver, and `finishSessionEarly` runs its `onInterrupt`
+callback (the mark) before finishing an exchange that still takes input. An exchange that takes no more
+input, or none registered, is not marked: any other "STOP fired while task was registered" signal would
+be a lie about a possibly complete result (for example, when the task is in the async-store persistence
+window between final compute and `onResponse`). Stop hooks that fire on already-finished buffers report
+`false` and never mark a complete response partial. A STOP that finds nothing to cut is marked by
+`ComputeService#completeIfStopped`, or by `SubPlansExecutor` when it skips a branch.
+
+The hook also records the cut on the buffer, in the same transition that lets the query complete. The
+driver's final status carries it into the result, so `is_partial` is set even if the mark above lost the
+race with the query storing its async response.
 
 ### A note on the opt-in "always return partial on first cancel"
 
@@ -414,7 +432,6 @@ The abstraction includes comprehensive tests:
 - `HttpStorageProviderTests` - Tests for HTTP/HTTPS access
 - `CsvFormatReaderTests` - Tests for CSV parsing
 - `DataSourceModuleTests` - Integration tests for plugin discovery
-- `ExternalSourceOperatorFactoryTests` - Integration tests
 
 Run tests:
 

@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
@@ -98,6 +100,18 @@ public class ResolveImplicitTimeSeriesIdentityGrouping extends Rule<LogicalPlan,
                         + "]."
                 );
             }
+            if (MetadataAttribute.TIMESERIES.equals(Expressions.name(grouping))) {
+                // It would shadow the implicit grouping, and the values of all time series would end up in the same group.
+                throw new IllegalArgumentException(
+                    "Cannot name grouping ["
+                        + grouping.sourceText()
+                        + "] ["
+                        + MetadataAttribute.TIMESERIES
+                        + "] when the time series aggregation function ["
+                        + lastTSAggFunction.get().sourceText()
+                        + "] is not wrapped with another aggregation function."
+                );
+            }
             groupings.add(grouping);
         }
 
@@ -108,7 +122,8 @@ public class ResolveImplicitTimeSeriesIdentityGrouping extends Rule<LogicalPlan,
             newAggregateFunctions,
             null,
             aggregate.timestamp(),
-            aggregate.origin()
+            aggregate.origin(),
+            false
         );
     }
 

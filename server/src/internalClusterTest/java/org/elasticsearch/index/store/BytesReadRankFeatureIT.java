@@ -30,7 +30,6 @@ import org.elasticsearch.search.rank.FieldBasedRerankerIT;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.test.ESIntegTestCase;
-import org.junit.Before;
 
 import java.util.Collection;
 import java.util.List;
@@ -47,13 +46,16 @@ import static org.hamcrest.Matchers.greaterThan;
 public class BytesReadRankFeatureIT extends ESIntegTestCase {
 
     @Override
-    protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return CollectionUtils.appendToCopy(super.nodePlugins(), FieldBasedRerankerIT.FieldBasedRerankerPlugin.class);
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true)
+            .build();
     }
 
-    @Before
-    public void ensureDirectoryMetricsEnabled() {
-        assumeTrue("directory metrics must be enabled", Store.DIRECTORY_METRICS_FEATURE_FLAG.isEnabled());
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), FieldBasedRerankerIT.FieldBasedRerankerPlugin.class);
     }
 
     public void testRankFeaturePhaseSetsBytesReadHeader() throws InterruptedException {

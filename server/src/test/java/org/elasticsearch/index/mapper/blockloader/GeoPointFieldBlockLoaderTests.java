@@ -68,8 +68,20 @@ public class GeoPointFieldBlockLoaderTests extends BlockLoaderTestCase {
             return exactValuesFromSource(values, nullValue, false);
         }
 
-        // synthetic source and doc_values are present
+        // Once the mapping has the index.mapping.synthetic_source_keep to "arrays" and the field ancestor is an array
+        // we have to mime what DocumentParser does, which means grab the original value from _ignored_source.
+        // Multi fields are not affected since they are indexed in their own doc values.
+        if (indexKeepsArray(getSettingsForParams().build())
+            && testContext.isMultifield() == false
+            && hasArrayAncestor(runner.mapDoc(), runner.fieldName())) {
+            return exactValuesFromSource(values, nullValue, false);
+        }
+
+        // synthetic source and doc_values are present. Strict columnar keeps the order of the source array.
         if (hasDocValues(fieldMapping, true)) {
+            if (params.indexMode().isStrictColumnar()) {
+                return quantizedValuesInSourceOrder(values, nullValue);
+            }
             return bytesRefWkbValues(values, nullValue, false);
         }
 
@@ -112,6 +124,42 @@ public class GeoPointFieldBlockLoaderTests extends BlockLoaderTestCase {
             .map(p -> toWKB(normalize(p)))
             .toList();
         return maybeFoldList(resultList);
+    }
+
+    /**
+     * Like {@link #bytesRefWkbValues}, but in the order of the source array, as synthetic source returns it in strict columnar modes.
+     */
+    @SuppressWarnings("unchecked")
+    private Object quantizedValuesInSourceOrder(Object values, GeoPoint nullValue) {
+        if (values instanceof List<?> == false) {
+            return toWKB(normalize(convert(values, nullValue, false)));
+        }
+
+        var resultList = ((List<Object>) values).stream()
+            .map(v -> convert(v, nullValue, false))
+            .filter(Objects::nonNull)
+            .map(p -> toWKB(normalize(p)))
+            .toList();
+        return maybeFoldList(resultList);
+    }
+
+    /**
+     * Whether any object on the path to the field (excluding the field itself) is an array in the document.
+     */
+    private static boolean hasArrayAncestor(Map<?, ?> doc, String fieldName) {
+        Object node = doc;
+        String[] path = fieldName.split("\\.");
+        for (int i = 0; i < path.length - 1; i++) {
+            if (node instanceof Map<?, ?> map) {
+                node = map.get(path[i]);
+                if (node instanceof List<?>) {
+                    return true;
+                }
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")

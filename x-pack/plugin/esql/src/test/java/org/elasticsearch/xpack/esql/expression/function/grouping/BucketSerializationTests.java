@@ -12,12 +12,15 @@ import org.elasticsearch.common.Rounding;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -34,8 +37,9 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
         Expression buckets = randomChild();
         Expression from = randomChild();
         Expression to = randomChild();
+        Expression options = randomChild();
         long offset = randomLongBetween(-Duration.ofDays(1).toMillis(), Duration.ofDays(1).toMillis());
-        return new Bucket(source, field, buckets, from, to, configuration, offset, Rounding.RoundingConvention.UP);
+        return new Bucket(source, field, buckets, from, to, options, configuration, offset, Rounding.RoundingConvention.UP);
     }
 
     @Override
@@ -45,8 +49,9 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
         Expression buckets = instance.buckets();
         Expression from = instance.from();
         Expression to = instance.to();
+        Expression options = randomChild();
         long offset = instance.offset();
-        switch (between(0, 4)) {
+        switch (between(0, 5)) {
             case 0 -> field = randomValueOtherThan(field, AbstractExpressionSerializationTests::randomChild);
             case 1 -> buckets = randomValueOtherThan(buckets, AbstractExpressionSerializationTests::randomChild);
             case 2 -> from = randomValueOtherThan(from, AbstractExpressionSerializationTests::randomChild);
@@ -55,8 +60,37 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
                 offset,
                 () -> randomLongBetween(-Duration.ofDays(1).toMillis(), Duration.ofDays(1).toMillis())
             );
+            case 5 -> to = randomValueOtherThan(options, AbstractExpressionSerializationTests::randomChild);
         }
-        return new Bucket(source, field, buckets, from, to, configuration(), offset, Rounding.RoundingConvention.UP);
+        return new Bucket(source, field, buckets, from, to, options, configuration(), offset, Rounding.RoundingConvention.UP);
+    }
+
+    /**
+     * {@code include_empty_buckets} is read only on the coordinator, so it is dropped for a peer that predates it
+     * rather than failing the plan fragment (which silently drops a {@code skip_unavailable} remote).
+     */
+    public void testIncludeEmptyBucketsDroppedForOldPeer() throws IOException {
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(Bucket.ESQL_BUCKET_INCLUDE_EMPTY);
+        Bucket copy = copyInstance(bucketWithOptions(oldVersion, includeEmptyBucketsOptions()), oldVersion);
+        assertNull(copy.options());
+    }
+
+    private Bucket bucketWithOptions(TransportVersion version, Expression options) {
+        return new Bucket(
+            randomSource(),
+            randomChildSupportedOn(version),
+            randomChildSupportedOn(version),
+            randomChildSupportedOn(version),
+            randomChildSupportedOn(version),
+            options,
+            configuration(),
+            0L,
+            Rounding.RoundingConvention.DOWN
+        );
+    }
+
+    private static MapExpression includeEmptyBucketsOptions() {
+        return new MapExpression(Source.EMPTY, List.of(Literal.keyword(Source.EMPTY, Bucket.INCLUDE_EMPTY_BUCKETS), Literal.TRUE));
     }
 
     public void testOffsetBackcompatSerialization() throws IOException {
@@ -67,6 +101,7 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
             randomChildSupportedOn(oldVersion),
             randomChildSupportedOn(oldVersion),
             randomChildSupportedOn(oldVersion),
+            null,
             configuration(),
             0L,
             Rounding.RoundingConvention.DOWN
@@ -83,6 +118,7 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
             randomChildSupportedOn(oldVersion),
             randomChildSupportedOn(oldVersion),
             randomChildSupportedOn(oldVersion),
+            null,
             configuration(),
             randomLongBetween(1, 1000),
             Rounding.RoundingConvention.DOWN

@@ -59,7 +59,9 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
             services.remoteTransportClient(),
             POLL_INTERVAL_SETTING.get(clusterService.getSettings()),
             TIMEOUT_SETTING.get(clusterService.getSettings()),
-            services.nodeEnvironment().nodeId()
+            services.nodeEnvironment().nodeId(),
+            new SigtermShutdownMetrics(services.telemetryProvider().getMeterRegistry()),
+            LingeringNodeWatchdog.create(clusterService.getSettings())
         );
 
         NodeSeenService nodeSeenService = new NodeSeenService(clusterService);
@@ -81,7 +83,7 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(TIMEOUT_SETTING, POLL_INTERVAL_SETTING);
+        return List.of(TIMEOUT_SETTING, POLL_INTERVAL_SETTING, LingeringNodeWatchdog.WARN_THRESHOLD_SETTING);
     }
 
     TerminationHandler getTerminationHandler() {

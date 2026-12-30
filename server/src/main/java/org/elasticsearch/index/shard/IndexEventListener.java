@@ -29,6 +29,7 @@ import org.elasticsearch.indices.cluster.IndexRemovalReason;
  * </p>
  */
 public interface IndexEventListener {
+    IndexEventListener NOOP = new IndexEventListener() {};
 
     /**
      * Called when the shard routing has changed state.
@@ -191,6 +192,18 @@ public interface IndexEventListener {
     default void afterIndexShardRecovery(IndexShard indexShard, ActionListener<Void> listener) {
         listener.onResponse(null);
     }
+
+    /**
+     * Called every time {@link IndexShard#requestRecoveryCancellation()} accepts a request, so that anything waiting on behalf of the
+     * recovery can stop early. It is only a hint, as the recovery still notices the cancellation itself. Implementations must be
+     * idempotent and must not block. When called through {@code CompositeIndexEventListener}, exceptions are logged and ignored.
+     * <p>
+     * Runs on the requesting thread, without the shard mutex, so the shard may have moved on already (the recovery may even have
+     * finished and cleared the cancellation).
+     *
+     * @param indexShard the shard whose recovery cancellation was requested
+     */
+    default void onRecoveryCancellationRequested(IndexShard indexShard) {}
 
     /**
      * Called after the raw files have been restored from the repository but any other recovery processing has happened

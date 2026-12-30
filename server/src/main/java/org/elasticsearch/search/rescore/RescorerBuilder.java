@@ -78,6 +78,16 @@ public abstract class RescorerBuilder<RB extends RescorerBuilder<RB>>
         XContentParser.Token token;
         String rescorerType = null;
 
+        if (parser.currentToken() == null) {
+            parser.nextToken();
+        }
+        if (parser.currentToken() != XContentParser.Token.START_OBJECT) {
+            throw new ParsingException(
+                parser.getTokenLocation(),
+                "[rescore] expected [" + XContentParser.Token.START_OBJECT + "] but found [" + parser.currentToken() + "]"
+            );
+        }
+
         while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
             if (token == XContentParser.Token.FIELD_NAME) {
                 fieldName = parser.currentName();
@@ -150,7 +160,9 @@ public abstract class RescorerBuilder<RB extends RescorerBuilder<RB>>
         }
         int finalWindowSize = windowSize == null ? DEFAULT_WINDOW_SIZE : windowSize;
 
-        return innerBuildContext(finalWindowSize, context);
+        RescoreContext rescoreContext = innerBuildContext(finalWindowSize, context);
+        rescoreContext.setName(getWriteableName());
+        return rescoreContext;
     }
 
     /**

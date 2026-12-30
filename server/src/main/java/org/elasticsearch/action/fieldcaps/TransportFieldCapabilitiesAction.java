@@ -30,8 +30,10 @@ import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -44,6 +46,7 @@ import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -54,9 +57,12 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.plugins.FieldPredicate;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.snapshots.RestoreService;
+import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -115,6 +121,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
     private final ThreadPool threadPool;
     private final TimeValue forceConnectTimeoutSecs;
     private final CrossProjectModeDecider crossProjectModeDecider;
+    private volatile FieldCapsCache cache = new FieldCapsCache();
 
     @Inject
     public TransportFieldCapabilitiesAction(
@@ -145,6 +152,14 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         this.threadPool = threadPool;
         this.forceConnectTimeoutSecs = clusterService.getSettings().getAsTime("search.ccs.force_connect_timeout", null);
         this.crossProjectModeDecider = crossProjectModeDecider;
+        // _id aggregate depends on this setting
+        clusterService.getClusterSettings().initializeAndWatch(IndicesService.INDICES_ID_FIELD_DATA_ENABLED_SETTING, v -> {
+            if (v) {
+                cache = null;
+            } else {
+                cache = new FieldCapsCache();
+            }
+        });
     }
 
     @Override
@@ -196,7 +211,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         if (ccsCheckCompatibility) {
             checkCCSVersionCompatibility(request);
         }
-        final Executor singleThreadedExecutor = buildSingleThreadedExecutor();
+        final Executor singleThreadedExecutor = buildSingleThreadedExecutor(searchCoordinationExecutor, threadPool.getThreadContext());
         assert task instanceof CancellableTask;
         final CancellableTask fieldCapTask = (CancellableTask) task;
         // retrieve the initial timestamp in case the action is a cross-cluster search
@@ -311,7 +326,12 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                         curr.getIndexMappingHash(),
                         curr.get(),
                         true,
-                        curr.getIndexMode()
+                        curr.getIndexMode(),
+                        resp.getNumberOfShards(),
+                        resp.getCreatedVersion(),
+                        resp.getIndexSettingsVersion(),
+                        resp.getMappingVersion(),
+                        resp.getTimeSeriesStats()
                     );
                 }
             }
@@ -324,12 +344,18 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                     }
                     Map<String, IndexFieldCapabilities> mergedCaps = new HashMap<>(a.get());
                     mergedCaps.putAll(b.get());
+                    // Same index, same shard count — keep a's count.
                     return new FieldCapabilitiesIndexResponse(
                         a.getIndexName(),
                         a.getIndexMappingHash(),
                         mergedCaps,
                         true,
-                        a.getIndexMode()
+                        a.getIndexMode(),
+                        a.getNumberOfShards(),
+                        a.getCreatedVersion(),
+                        a.getIndexSettingsVersion(),
+                        a.getMappingVersion(),
+                        a.getTimeSeriesStats()
                     );
                 });
             }
@@ -342,18 +368,16 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 releaseResourcesOnCancel.run();
                 return;
             }
-            indexFailures.collect(index, error);
+            final ShardRestoringException restoring = TransportActions.isShardNotAvailableException(error)
+                ? restoringIndexFailure(index, projectState)
+                : null;
+            // a restoring index is reported with its restore rather than as unavailable
+            indexFailures.collect(index, restoring != null ? restoring : error);
             if (fieldCapTask.isCancelled()) {
                 releaseResourcesOnCancel.run();
             }
         };
         final var finishedOrCancelled = new AtomicBoolean();
-        fieldCapTask.addListener(() -> {
-            if (finishedOrCancelled.compareAndSet(false, true)) {
-                singleThreadedExecutor.execute(releaseResourcesOnCancel);
-                LOGGER.trace("clear index responses on cancellation submitted");
-            }
-        });
         try (RefCountingRunnable refs = new RefCountingRunnable(() -> {
             finishedOrCancelled.set(true);
             if (fieldCapTask.notifyIfCancelled(listener)) {
@@ -385,7 +409,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
             }
         })) {
             // local cluster
-            final RequestDispatcher requestDispatcher = new RequestDispatcher(
+            var requestDispatcher = new RequestDispatcher(
                 clusterService,
                 transportService,
                 projectResolver,
@@ -398,9 +422,16 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 singleThreadedExecutor,
                 handleIndexResponse,
                 handleIndexFailure,
-                refs.acquire()::close
+                refs.acquire()::close,
+                canCache(request, remoteClusterIndices, concreteLocalIndices) ? cache : null
             );
-            requestDispatcher.execute();
+            requestDispatcher.start();
+            fieldCapTask.addListener(() -> {
+                if (finishedOrCancelled.compareAndSet(false, true)) {
+                    singleThreadedExecutor.execute(releaseResourcesOnCancel);
+                    LOGGER.trace("clear index responses on cancellation submitted");
+                }
+            });
 
             // this is the cross cluster part of this API - we force the other cluster to not merge the results but instead
             // send us back all individual index results.
@@ -433,7 +464,12 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                                 resp.getIndexMappingHash(),
                                 resp.get(),
                                 resp.canMatch(),
-                                resp.getIndexMode()
+                                resp.getIndexMode(),
+                                resp.getNumberOfShards(),
+                                resp.getCreatedVersion(),
+                                resp.getIndexSettingsVersion(),
+                                resp.getMappingVersion(),
+                                resp.getTimeSeriesStats()
                             )
                         );
                     }
@@ -496,6 +532,28 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         }
     }
 
+    private boolean canCache(FieldCapabilitiesRequest request, Map<String, OriginalIndices> remoteIndices, String[] concreteLocalIndices) {
+        if (remoteIndices.isEmpty() == false) {
+            // This cache targets low-latency local requests. A request that fans out to remote clusters already pays
+            // a remote round trip, so the saving is negligible; keep the slots for local requests.
+            return false;
+        }
+        if (concreteLocalIndices.length > FieldCapsCache.MAX_INDICES) {
+            return false;
+        }
+        if (request.cacheable() == false) {
+            return false;
+        }
+        final Function<String, FieldPredicate> fieldFilter = indicesService.getFieldFilter();
+        for (String index : concreteLocalIndices) {
+            // disable cache with field-level security
+            if (fieldFilter.apply(index) != FieldPredicate.ACCEPT_ALL) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static ResolvedIndexExpression createResolvedIndexExpression(String original, String[] concreteIndexNames) {
         boolean isWildcard = Regex.isSimpleMatchPattern(original);
         // if it is a wildcard we consider it successful even if it didn't resolve to any concrete index
@@ -510,27 +568,32 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         );
     }
 
-    private Executor buildSingleThreadedExecutor() {
-        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("field_caps", 1, searchCoordinationExecutor);
-        return r -> throttledTaskRunner.enqueueTask(new ActionListener<>() {
-            @Override
-            public void onResponse(Releasable releasable) {
-                try (releasable) {
-                    r.run();
+    static Executor buildSingleThreadedExecutor(Executor executor, ThreadContext threadContext) {
+        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("field_caps", 1, executor);
+        return command -> {
+            // preserve the enqueuing thread's context, otherwise a task waiting for the slot gets the context of the thread freeing it
+            // TODO: drop this preserveContext once ThrottledTaskRunner preserves the submitter's context
+            final Runnable r = threadContext.preserveContext(command);
+            throttledTaskRunner.enqueueTask(new ActionListener<>() {
+                @Override
+                public void onResponse(Releasable releasable) {
+                    try (releasable) {
+                        r.run();
+                    }
                 }
-            }
 
-            @Override
-            public void onFailure(Exception e) {
-                if (r instanceof AbstractRunnable abstractRunnable) {
-                    abstractRunnable.onFailure(e);
-                } else {
-                    // should be impossible, we should always submit an AbstractRunnable
-                    logger.error("unexpected failure running " + r, e);
-                    assert false : new AssertionError("unexpected failure running " + r, e);
+                @Override
+                public void onFailure(Exception e) {
+                    if (r instanceof AbstractRunnable abstractRunnable) {
+                        abstractRunnable.onFailure(e);
+                    } else {
+                        // should be impossible, we should always submit an AbstractRunnable
+                        LOGGER.error(() -> "unexpected failure running " + r, e);
+                        assert false : new AssertionError("unexpected failure running " + r, e);
+                    }
                 }
-            }
-        });
+            });
+        };
     }
 
     public interface LinkedRequestExecutor<R extends ActionResponse> {
@@ -559,6 +622,31 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         for (String index : concreteIndices) {
             blocks.indexBlockedRaiseException(projectState.projectId(), ClusterBlockLevel.READ, index);
         }
+    }
+
+    /**
+     * Returns a {@link ShardRestoringException} if {@code index} is a local index being restored by a restore that reports its shards, or
+     * {@code null} otherwise, such as for an index of a remote cluster.
+     */
+    @Nullable
+    private static ShardRestoringException restoringIndexFailure(String index, ProjectState projectState) {
+        final IndexMetadata indexMetadata = projectState.metadata().index(index);
+        return indexMetadata == null
+            ? null
+            : RestoreService.reportableRestoreException(projectState.projectId(), indexMetadata.getIndex(), projectState.cluster());
+    }
+
+    /**
+     * The exception to fail the request with when no index answered: the {@link ShardRestoringException} when every failed index is being
+     * restored by a restore that reports its shards, and otherwise a failure that is not a restore, because if any index failed for another
+     * reason, waiting for the restores would not let the request succeed. Package-private for tests.
+     */
+    static Exception failureWhenNoIndexAnswered(List<FieldCapabilitiesFailure> failures) {
+        return failures.stream()
+            .map(FieldCapabilitiesFailure::getException)
+            .filter(e -> e instanceof ShardRestoringException == false)
+            .findFirst()
+            .orElse(failures.get(0).getException());
     }
 
     private static void mergeIndexResponses(
@@ -608,8 +696,8 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                         .build()
                 );
             } else {
-                // throw back the first exception
-                listener.onFailure(failures.get(0).getException());
+                // throw back the first exception that is not a restore, or the restore when it is all that stopped the request
+                listener.onFailure(failureWhenNoIndexAnswered(failures));
             }
         } else {
             FieldCapabilitiesResponse.Builder builder = FieldCapabilitiesResponse.builder()
@@ -646,6 +734,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         remoteRequest.nowInMillis(nowInMillis);
         remoteRequest.includeEmptyFields(request.includeEmptyFields());
         remoteRequest.includeResolvedTo(request.includeResolvedTo() || resolveCrossProject);
+        remoteRequest.includeTimeSeriesStats(request.includeTimeSeriesStats());
         return remoteRequest;
     }
 
@@ -665,50 +754,14 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         AtomicReference<TransportVersion> minTransportVersion
     ) {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION); // too expensive to run this on a transport worker
-        task.ensureNotCancelled();
-        final FieldCapabilitiesIndexResponse[] indexResponses = indexResponsesMap.values().toArray(new FieldCapabilitiesIndexResponse[0]);
-        Arrays.sort(indexResponses, Comparator.comparing(FieldCapabilitiesIndexResponse::getIndexName));
-        final String[] indices = Arrays.stream(indexResponses).map(FieldCapabilitiesIndexResponse::getIndexName).toArray(String[]::new);
-        final Map<String, Map<String, FieldCapabilities.Builder>> fieldsBuilder = new HashMap<>();
-        int lastPendingIndex = 0;
-        for (int i = 1; i <= indexResponses.length; i++) {
-            if (i % 64 == 0) {
-                task.ensureNotCancelled();
-            }
-            if (i == indexResponses.length || hasSameMappingHash(indexResponses[lastPendingIndex], indexResponses[i]) == false) {
-                final String[] subIndices;
-                if (lastPendingIndex == 0 && i == indexResponses.length) {
-                    subIndices = indices;
-                } else {
-                    subIndices = ArrayUtil.copyOfSubArray(indices, lastPendingIndex, i);
-                }
-                innerMerge(subIndices, fieldsBuilder, indexResponses[lastPendingIndex], minTransportVersion.get());
-                lastPendingIndex = i;
-            }
-        }
-
-        task.ensureNotCancelled();
-        Map<String, Map<String, FieldCapabilities>> fields = Maps.newMapWithExpectedSize(fieldsBuilder.size());
-        if (request.includeUnmapped()) {
-            collectFieldsIncludingUnmapped(indices, fieldsBuilder, fields, request.includeIndices());
-        } else {
-            collectFields(fieldsBuilder, fields, request.includeIndices());
-        }
-
-        List<String> failedIndices = failures.stream().flatMap(f -> Arrays.stream(f.getIndices())).toList();
-        List<ResolvedIndexExpression> collect = resolvedLocally.expressions().stream().map(expression -> {
-            if (failedIndices.contains(expression.original())) {
-                return new ResolvedIndexExpression(
-                    expression.original(),
-                    new ResolvedIndexExpression.LocalExpressions(
-                        Set.of(),
-                        ResolvedIndexExpression.LocalIndexResolutionResult.CONCRETE_RESOURCE_NOT_VISIBLE
-                    ),
-                    expression.remoteExpressions()
-                );
-            }
-            return expression;
-        }).toList();
+        FieldCapabilitiesResponse merged = mergeToFieldCapsResponse(
+            new ArrayList<>(indexResponsesMap.values()),
+            failures,
+            minTransportVersion.get(),
+            request.includeUnmapped(),
+            request.includeIndices(),
+            task::ensureNotCancelled
+        );
 
         // The merge method is only called on the primary coordinator for cross-cluster field caps, so we
         // log relevant "5xx" errors that occurred in this 2xx response to ensure they are only logged once.
@@ -722,16 +775,87 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
             }
         }
 
-        FieldCapabilitiesResponse.Builder responseBuilder = FieldCapabilitiesResponse.builder()
+        if (request.includeResolvedTo() && minTransportVersion.get().supports(RESOLVED_FIELDS_CAPS)) {
+            List<String> failedIndices = failures.stream().flatMap(f -> Arrays.stream(f.getIndices())).toList();
+            List<ResolvedIndexExpression> collect = resolvedLocally.expressions().stream().map(expression -> {
+                if (failedIndices.contains(expression.original())) {
+                    return new ResolvedIndexExpression(
+                        expression.original(),
+                        new ResolvedIndexExpression.LocalExpressions(
+                            Set.of(),
+                            ResolvedIndexExpression.LocalIndexResolutionResult.CONCRETE_RESOURCE_NOT_VISIBLE
+                        ),
+                        expression.remoteExpressions()
+                    );
+                }
+                return expression;
+            }).toList();
+            // add resolution to response iff includeResolvedTo and all the nodes in the cluster supports it
+            return FieldCapabilitiesResponse.builder()
+                .withIndices(merged.getIndices())
+                .withFields(merged.get())
+                .withFailures(failures)
+                .withMinTransportVersion(minTransportVersion.get())
+                .withResolvedLocally(new ResolvedIndexExpressions(collect, null))
+                .withResolvedRemotely(resolvedRemotely)
+                .build();
+        }
+        return merged;
+    }
+
+    /**
+     * The reusable, pure core of {@link #merge}: sorts the per-index responses by index name, deduplicates by mapping
+     * hash, merges field capabilities via {@link #innerMerge} and collects the merged field map (optionally including
+     * unmapped fields). Coordinator-only concerns — the cross-cluster {@code includeResolvedTo} expression rewrite and
+     * the 5xx failure logging — stay in {@link #merge}. Exposed so ES|QL can merge an already-fetched (unmerged)
+     * field-caps response in-process and hand it to the EQL delegate, avoiding a second {@code _field_caps} round trip.
+     *
+     * @param minTransportVersion may be {@code null}; it is only stored on the merged fields, never dereferenced here.
+     */
+    public static FieldCapabilitiesResponse mergeToFieldCapsResponse(
+        List<FieldCapabilitiesIndexResponse> indexResponseList,
+        List<FieldCapabilitiesFailure> failures,
+        @Nullable TransportVersion minTransportVersion,
+        boolean includeUnmapped,
+        boolean includeIndices,
+        Runnable ensureNotCancelled
+    ) {
+        ensureNotCancelled.run();
+        final FieldCapabilitiesIndexResponse[] indexResponses = indexResponseList.toArray(new FieldCapabilitiesIndexResponse[0]);
+        Arrays.sort(indexResponses, Comparator.comparing(FieldCapabilitiesIndexResponse::getIndexName));
+        final String[] indices = Arrays.stream(indexResponses).map(FieldCapabilitiesIndexResponse::getIndexName).toArray(String[]::new);
+        final Map<String, Map<String, FieldCapabilities.Builder>> fieldsBuilder = new HashMap<>();
+        int lastPendingIndex = 0;
+        for (int i = 1; i <= indexResponses.length; i++) {
+            if (i % 64 == 0) {
+                ensureNotCancelled.run();
+            }
+            if (i == indexResponses.length || hasSameMappingHash(indexResponses[lastPendingIndex], indexResponses[i]) == false) {
+                final String[] subIndices;
+                if (lastPendingIndex == 0 && i == indexResponses.length) {
+                    subIndices = indices;
+                } else {
+                    subIndices = ArrayUtil.copyOfSubArray(indices, lastPendingIndex, i);
+                }
+                innerMerge(subIndices, fieldsBuilder, indexResponses[lastPendingIndex], minTransportVersion);
+                lastPendingIndex = i;
+            }
+        }
+
+        ensureNotCancelled.run();
+        Map<String, Map<String, FieldCapabilities>> fields = Maps.newMapWithExpectedSize(fieldsBuilder.size());
+        if (includeUnmapped) {
+            collectFieldsIncludingUnmapped(indices, fieldsBuilder, fields, includeIndices);
+        } else {
+            collectFields(fieldsBuilder, fields, includeIndices);
+        }
+
+        return FieldCapabilitiesResponse.builder()
             .withIndices(indices)
             .withFields(Collections.unmodifiableMap(fields))
             .withFailures(failures)
-            .withMinTransportVersion(minTransportVersion.get());
-        if (request.includeResolvedTo() && minTransportVersion.get().supports(RESOLVED_FIELDS_CAPS)) {
-            // add resolution to response iff includeResolvedTo and all the nodes in the cluster supports it
-            responseBuilder.withResolvedLocally(new ResolvedIndexExpressions(collect, null)).withResolvedRemotely(resolvedRemotely);
-        }
-        return responseBuilder.build();
+            .withMinTransportVersion(minTransportVersion)
+            .build();
     }
 
     private static boolean shouldLogException(Exception e) {
@@ -818,7 +942,9 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                     false,
                     false,
                     null,
+                    null,
                     diff,
+                    null,
                     null,
                     null,
                     null,
@@ -861,6 +987,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 fieldCap.isInference(),
                 fieldCap.isDimension(),
                 fieldCap.metricType(),
+                fieldCap.isPassthrough(),
                 fieldCap.meta()
             );
         }
@@ -931,7 +1058,11 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 final Map<String, List<ShardId>> groupedShardIds = request.shardIds()
                     .stream()
                     .collect(Collectors.groupingBy(ShardId::getIndexName));
-                final FieldCapabilitiesFetcher fetcher = new FieldCapabilitiesFetcher(indicesService, request.includeEmptyFields());
+                final FieldCapabilitiesFetcher fetcher = new FieldCapabilitiesFetcher(
+                    indicesService,
+                    request.includeEmptyFields(),
+                    request.includeTimeSeriesStats()
+                );
                 Predicate<String> fieldNameFilter;
                 try {
                     fieldNameFilter = Regex.simpleMatcher(request.fields());

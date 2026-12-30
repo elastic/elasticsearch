@@ -22,6 +22,7 @@ import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.Metric;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramScratch;
 import org.elasticsearch.compute.data.IntBlock;
@@ -61,6 +62,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDateRan
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDoubleRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToExponentialHistogram;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToGeoPoint;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToGeoShape;
@@ -90,6 +92,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.Period;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
@@ -109,6 +112,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_PERIOD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_RANGE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE_RANGE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.EXPONENTIAL_HISTOGRAM;
 import static org.elasticsearch.xpack.esql.core.type.DataType.GEOHASH;
 import static org.elasticsearch.xpack.esql.core.type.DataType.GEOHEX;
@@ -162,6 +166,7 @@ public class EsqlDataTypeConverter {
         // ToDegrees, typeless
         Map.entry(DENSE_VECTOR, ToDenseVector::new),
         Map.entry(DOUBLE, ToDouble::new),
+        Map.entry(DOUBLE_RANGE, ToDoubleRange::new),
         Map.entry(EXPONENTIAL_HISTOGRAM, ToExponentialHistogram::new),
         Map.entry(GEO_POINT, ToGeoPoint::new),
         Map.entry(GEO_SHAPE, ToGeoShape::new),
@@ -269,6 +274,10 @@ public class EsqlDataTypeConverter {
     public static final String INVALID_INTERVAL_ERROR =
         "Invalid interval value in [{}], expected integer followed by one of {} but got [{}]";
 
+    public static boolean isStringImplicitlyCastableTo(DataType type) {
+        return type == DATETIME || type == DATE_NANOS || type == IP || type == VERSION || type == BOOLEAN;
+    }
+
     public static Converter converterFor(DataType from, DataType to, Configuration configuration) {
         // TODO move EXPRESSION_TO_LONG here if there is no regression
         if (isString(from)) {
@@ -309,13 +318,13 @@ public class EsqlDataTypeConverter {
                 return l -> EsqlDataTypeConverter.stringToSpatial(BytesRefs.toString(l));
             }
             if (to == DataType.GEOHASH) {
-                return l -> Geohash.longEncode(BytesRefs.toString(l));
+                return l -> EsqlDataTypeConverter.stringToGeohash(BytesRefs.toString(l));
             }
             if (to == DataType.GEOTILE) {
-                return l -> GeoTileUtils.longEncode(BytesRefs.toString(l));
+                return l -> EsqlDataTypeConverter.stringToGeotile(BytesRefs.toString(l));
             }
             if (to == DataType.GEOHEX) {
-                return l -> H3.stringToH3(BytesRefs.toString(l));
+                return l -> EsqlDataTypeConverter.stringToGeohex(BytesRefs.toString(l));
             }
             if (to == DataType.TIME_DURATION) {
                 return l -> EsqlDataTypeConverter.parseTemporalAmount(l, DataType.TIME_DURATION);
@@ -566,7 +575,67 @@ public class EsqlDataTypeConverter {
     }
 
     public static long chronoToLong(long dateTime, ChronoField chronoField, ZoneId zone) {
+        if (zone instanceof ZoneOffset offset) {
+            final long fast = fixedOffsetField(
+                Math.floorDiv(dateTime, MILLIS_PER_SECOND) + offset.getTotalSeconds(),
+                Math.floorMod(dateTime, MILLIS_PER_SECOND) * NANOS_PER_MILLI,
+                chronoField
+            );
+            if (fast != NOT_COMPUTED) {
+                return fast;
+            }
+        }
         return Instant.ofEpochMilli(dateTime).atZone(zone).getLong(chronoField);
+    }
+
+    private static final long MILLIS_PER_SECOND = 1_000L;
+    private static final long NANOS_PER_MILLI = 1_000_000L;
+    private static final long NANOS_PER_SECOND = 1_000_000_000L;
+    private static final long SECONDS_PER_DAY = 86_400L;
+
+    /** Returned by {@link #fixedOffsetField} for a field it does not compute. Every field it does compute is non-negative. */
+    private static final long NOT_COMPUTED = -1L;
+
+    /**
+     * Extracts the time-of-day fields, and the day of the week, with arithmetic from a local time, so a fixed offset zone does not
+     * allocate a {@code LocalDate} and a {@code LocalTime} per value as {@code Instant.atZone(zone).getLong(field)} does once the JIT
+     * has seen more than one kind of field in the process.
+     * Anything else, including every date based field, returns {@link #NOT_COMPUTED} so the caller uses {@code java.time}.
+     *
+     * @param localSecond the seconds since the epoch of the local date time, that is the instant plus the zone offset
+     * @param nanoOfSecond the nanoseconds within that second, from 0 to 999,999,999
+     */
+    private static long fixedOffsetField(long localSecond, long nanoOfSecond, ChronoField field) {
+        final long secondOfDay = Math.floorMod(localSecond, SECONDS_PER_DAY);
+        if (field == ChronoField.MINUTE_OF_HOUR) {
+            return (secondOfDay / 60) % 60;
+        }
+        if (field == ChronoField.HOUR_OF_DAY) {
+            return secondOfDay / 3600;
+        }
+        if (field == ChronoField.SECOND_OF_MINUTE) {
+            return secondOfDay % 60;
+        }
+        if (field == ChronoField.MILLI_OF_SECOND) {
+            return nanoOfSecond / NANOS_PER_MILLI;
+        }
+        if (field == ChronoField.MICRO_OF_SECOND) {
+            return nanoOfSecond / 1_000L;
+        }
+        if (field == ChronoField.NANO_OF_SECOND) {
+            return nanoOfSecond;
+        }
+        if (field == ChronoField.SECOND_OF_DAY) {
+            return secondOfDay;
+        }
+        if (field == ChronoField.MINUTE_OF_DAY) {
+            return secondOfDay / 60;
+        }
+        if (field == ChronoField.DAY_OF_WEEK) {
+            // The epoch day 0 is a Thursday, which is 4 with Monday as 1.
+            return Math.floorMod(Math.floorDiv(localSecond, SECONDS_PER_DAY) + 3, 7L) + 1;
+        }
+        return NOT_COMPUTED;
     }
 
     /**
@@ -589,6 +658,17 @@ public class EsqlDataTypeConverter {
      * @return - long representing the given ChronoField value
      */
     public static long chronoToLongNanos(long dateNanos, ChronoField chronoField, ZoneId zone) {
+        // A negative value is left to DateUtils.toInstant, which rejects it.
+        if (dateNanos >= 0 && zone instanceof ZoneOffset offset) {
+            final long fast = fixedOffsetField(
+                dateNanos / NANOS_PER_SECOND + offset.getTotalSeconds(),
+                dateNanos % NANOS_PER_SECOND,
+                chronoField
+            );
+            if (fast != NOT_COMPUTED) {
+                return fast;
+            }
+        }
         return DateUtils.toInstant(dateNanos).atZone(zone).getLong(chronoField);
     }
 
@@ -634,6 +714,91 @@ public class EsqlDataTypeConverter {
             case GEOHEX -> H3.h3ToString(field);
             default -> throw new IllegalArgumentException("Unsupported data type for geo grid: " + dataType);
         };
+    }
+
+    /*
+     * Validation of geo-grid values. Without these checks an invalid value would only fail (or produce garbage)
+     * much later, when rendered in the results. Error messages always show the input as the user provided it,
+     * so long inputs are reported as longs, and string inputs as strings.
+     */
+
+    public static long stringToGeohash(String field) {
+        if (field.isEmpty() || field.length() > Geohash.PRECISION) {
+            throw new IllegalArgumentException(
+                "Invalid geohash [" + field + "]: length must be between 1 and " + Geohash.PRECISION + " characters"
+            );
+        }
+        long geohash = Geohash.longEncode(field);
+        // Geohash.longEncode does not reject characters outside the geohash alphabet, but they do not survive a round trip
+        if (Geohash.stringEncode(geohash).equals(field) == false) {
+            throw new IllegalArgumentException("Invalid geohash [" + field + "]: contains characters outside the geohash alphabet");
+        }
+        return geohash;
+    }
+
+    /**
+     * A valid geohash long has the level (1 to 12) in the four least significant bits, and five bits per level above that,
+     * with all higher bits unset. At level 12 all 64 bits are used, so some valid geohash longs are negative.
+     */
+    public static long longToGeohash(long field) {
+        int level = (int) (field & 15);
+        if (level < 1 || level > Geohash.PRECISION) {
+            throw new IllegalArgumentException(
+                "Invalid geohash long [" + field + "]: level [" + level + "] must be between 1 and " + Geohash.PRECISION
+            );
+        }
+        if (((field >>> 4) >>> (5 * level)) != 0) {
+            throw new IllegalArgumentException("Invalid geohash long [" + field + "]: has bits set above level [" + level + "]");
+        }
+        return field;
+    }
+
+    /**
+     * A valid geotile has a zoom between 0 and 29, and x and y tiles between 0 and 2^zoom - 1.
+     */
+    public static long stringToGeotile(String field) {
+        // parseHash and checkPrecisionRange throw IllegalArgumentException with messages containing the original string
+        int[] zxy = GeoTileUtils.parseHash(field);
+        int tiles = 1 << GeoTileUtils.checkPrecisionRange(zxy[0]);
+        if (zxy[1] < 0 || zxy[2] < 0 || zxy[1] >= tiles || zxy[2] >= tiles) {
+            throw new IllegalArgumentException(
+                "Invalid geotile [" + field + "]: x and y must be between 0 and " + (tiles - 1) + " for zoom " + zxy[0]
+            );
+        }
+        return GeoTileUtils.longEncodeTiles(zxy[0], zxy[1], zxy[2]);
+    }
+
+    /**
+     * A valid geotile long has the zoom (0 to 29) in the high bits, followed by the x and y tiles,
+     * each between 0 and 2^zoom - 1. Since the highest bit is never used, all negative longs are invalid geotiles.
+     */
+    public static long longToGeotile(long field) {
+        try {
+            // stringEncode validates the zoom, x and y values, and throws an IllegalArgumentException if any are invalid
+            GeoTileUtils.stringEncode(field);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid geotile long [" + field + "]: " + e.getMessage(), e);
+        }
+        return field;
+    }
+
+    public static long stringToGeohex(String field) {
+        // stringToH3 throws a NumberFormatException (an IllegalArgumentException) containing the string if it is not hexadecimal
+        long geohex = H3.stringToH3(field);
+        if (H3.h3IsValid(geohex) == false) {
+            throw new IllegalArgumentException("Invalid geohex [" + field + "]: not a valid H3 cell address");
+        }
+        return geohex;
+    }
+
+    /**
+     * A valid geohex long is a valid H3 cell index. Since the highest bit is never used, all negative longs are invalid geohexes.
+     */
+    public static long longToGeohex(long field) {
+        if (H3.h3IsValid(field) == false) {
+            throw new IllegalArgumentException("Invalid geohex long [" + field + "]: not a valid H3 cell index");
+        }
+        return field;
     }
 
     public static BytesRef geoGridToShape(long field, DataType dataType) {
@@ -751,8 +916,78 @@ public class EsqlDataTypeConverter {
         return dateTimeToString(from, formatter) + ".." + dateTimeToString(to, formatter);
     }
 
+    /**
+     * Parses the string representation used for double range response values.
+     */
+    public static DoubleRangeBlockBuilder.DoubleRange parseDoubleRange(String value) {
+        String[] bounds = value.split("\\.\\.", -1);
+        if (bounds.length != 2) {
+            throw new IllegalArgumentException("expected double range in the form 'from..to', got [" + value + "]");
+        }
+        double from = Double.parseDouble(bounds[0]);
+        double to = Double.parseDouble(bounds[1]);
+        if (Double.isNaN(from) || Double.isNaN(to) || from >= to) {
+            throw new IllegalArgumentException("double range 'from' [" + bounds[0] + "] must be less than 'to' [" + bounds[1] + "]");
+        }
+        return new DoubleRangeBlockBuilder.DoubleRange(from, to);
+    }
+
+    /**
+     * Formats a half-open double range for response serialization.
+     */
+    public static String doubleRangeToString(DoubleRangeBlockBuilder.DoubleRange range) {
+        return doubleRangeToString(range.from(), range.to());
+    }
+
+    /**
+     * Formats half-open double range bounds for response serialization.
+     */
+    public static String doubleRangeToString(double from, double to) {
+        return Double.toString(from) + ".." + Double.toString(to);
+    }
+
     public static BytesRef numericBooleanToString(Object field) {
         return new BytesRef(String.valueOf(field));
+    }
+
+    private static final BytesRef BYTES_TRUE = new BytesRef("true");
+    private static final BytesRef BYTES_FALSE = new BytesRef("false");
+
+    public static BytesRef booleanToString(boolean b) {
+        return b ? BYTES_TRUE : BYTES_FALSE;
+    }
+
+    public static BytesRef intToString(int integer) {
+        byte[] buf = new byte[11]; // "-2147483648" is 11 bytes
+        int pos = 11;
+        boolean negative = integer < 0;
+        int q = negative ? integer : -integer;
+        while (q <= -10) {
+            buf[--pos] = (byte) ('0' - (q % 10));
+            q /= 10;
+        }
+        buf[--pos] = (byte) ('0' - q);
+        if (negative) {
+            buf[--pos] = (byte) '-';
+        }
+        return new BytesRef(buf, pos, 11 - pos);
+    }
+
+    public static BytesRef longToString(long lng) {
+        // Work in negated space throughout to handle Long.MIN_VALUE without overflow.
+        byte[] buf = new byte[20]; // "-9223372036854775808" needs 20 bytes
+        int pos = 20;
+        boolean negative = lng < 0;
+        long q = negative ? lng : -lng;
+        while (q <= -10) {
+            buf[--pos] = (byte) ('0' - (int) (q % 10));
+            q /= 10;
+        }
+        buf[--pos] = (byte) ('0' - (int) q);
+        if (negative) {
+            buf[--pos] = (byte) '-';
+        }
+        return new BytesRef(buf, pos, 20 - pos);
     }
 
     public static boolean stringToBoolean(String field) {
@@ -788,6 +1023,10 @@ public class EsqlDataTypeConverter {
     }
 
     public static BytesRef unsignedLongToString(long number) {
+        if (number < 0) {
+            // stored biased value < 0 means unsigned value <= Long.MAX_VALUE: recover it and write directly
+            return longToString(number ^ Long.MIN_VALUE);
+        }
         return new BytesRef(unsignedLongAsNumber(number).toString());
     }
 
@@ -1004,6 +1243,25 @@ public class EsqlDataTypeConverter {
             }
         }
         return new AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral(min, max, sum, count);
+    }
+
+    /**
+     * The cast that reads {@code keyword}, a value without a declared type, as {@code type}. Returns {@code null} when no such cast
+     * exists (e.g., {@code text}, {@code aggregate_metric_double}); a keyword target needs no cast, so the returned function is a
+     * no-op there.
+     */
+    public static @Nullable AbstractConvertFunction castFromKeyword(DataType type, Expression keyword, Configuration configuration) {
+        // ToDenseVector reads hexadecimal strings, but an unmapped dense_vector arrives from _source as an array of numbers
+        // (#152184), so the implicit cast would yield garbage. Same carve-out as ResolveTwoLeggedPunksInEsRelation.
+        if (type == DENSE_VECTOR) {
+            return null;
+        }
+        var convertFactory = converterFunctionFactory(type);
+        if (convertFactory == null) {
+            return null;
+        }
+        AbstractConvertFunction convert = convertFactory.apply(keyword.source(), keyword, configuration);
+        return convert.supportedTypes().contains(KEYWORD) ? convert : null;
     }
 
     public static TriFunction<Source, Expression, Configuration, AbstractConvertFunction> converterFunctionFactory(DataType toType) {

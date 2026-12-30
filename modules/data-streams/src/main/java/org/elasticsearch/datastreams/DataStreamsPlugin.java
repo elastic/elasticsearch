@@ -27,6 +27,7 @@ import org.elasticsearch.action.datastreams.lifecycle.ExplainDataStreamLifecycle
 import org.elasticsearch.action.datastreams.lifecycle.GetDataStreamLifecycleAction;
 import org.elasticsearch.action.datastreams.lifecycle.PutDataStreamLifecycleAction;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -46,6 +47,7 @@ import org.elasticsearch.datastreams.action.TransportPromoteDataStreamAction;
 import org.elasticsearch.datastreams.action.TransportUpdateDataStreamMappingsAction;
 import org.elasticsearch.datastreams.action.TransportUpdateDataStreamSettingsAction;
 import org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService;
+import org.elasticsearch.datastreams.lifecycle.FrozenTransitionInfoProvider;
 import org.elasticsearch.datastreams.lifecycle.action.DeleteDataStreamLifecycleAction;
 import org.elasticsearch.datastreams.lifecycle.action.GetDataStreamLifecycleStatsAction;
 import org.elasticsearch.datastreams.lifecycle.action.TransportDeleteDataStreamLifecycleAction;
@@ -85,6 +87,7 @@ import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.health.HealthIndicatorService;
 import org.elasticsearch.index.ES95CodecClusterSettingProvider;
 import org.elasticsearch.index.IndexSettingProvider;
+import org.elasticsearch.node.PluginComponentBinding;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.HealthPlugin;
@@ -93,6 +96,7 @@ import org.elasticsearch.rest.RestHandler;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -104,7 +108,7 @@ import static org.elasticsearch.cluster.metadata.DataStreamLifecycle.DATA_STREAM
 
 public class DataStreamsPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin, HealthPlugin {
 
-    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 3;
+    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 1;
     public static final Setting<TimeValue> TIME_SERIES_POLL_INTERVAL = Setting.timeSetting(
         "time_series.poll_interval",
         TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT),
@@ -115,7 +119,7 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
     );
 
     private static final TimeValue MAX_LOOK_AHEAD_TIME = TimeValue.timeValueHours(2);
-    public static final int LOOK_AHEAD_TIME_DEFAULT = 9;
+    public static final int LOOK_AHEAD_TIME_DEFAULT = 4;
     public static final Setting<TimeValue> LOOK_AHEAD_TIME = Setting.timeSetting(
         "index.look_ahead_time",
         TimeValue.timeValueMinutes(LOOK_AHEAD_TIME_DEFAULT),
@@ -137,6 +141,15 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
         return lookAheadTime;
     }
 
+    /**
+     * Calculates the end time of a time series backing index that is created or refreshed at {@code from}. The poll interval is
+     * included so that the effective look ahead time does not drop below the configured one before
+     * {@link UpdateTimeSeriesRangeService} runs again.
+     */
+    public static Instant calculateTimeSeriesEndTime(Instant from, TimeValue lookAheadTime, TimeValue pollInterval) {
+        return DataStream.getCanonicalTimestampBound(from.plusMillis(lookAheadTime.getMillis() + pollInterval.getMillis()));
+    }
+
     public static final String LIFECYCLE_CUSTOM_INDEX_METADATA_KEY = "data_stream_lifecycle";
     public static final Setting<TimeValue> LOOK_BACK_TIME = Setting.timeSetting(
         "index.look_back_time",
@@ -153,6 +166,7 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
     private final SetOnce<DataStreamLifecycleHealthIndicatorService> dataStreamLifecycleHealthIndicatorService = new SetOnce<>();
     private final Settings settings;
     private DownsamplingOperations downsamplingOperations = DownsamplingOperations.noop();
+    private FrozenTransitionInfoProvider frozenTransitionInfoProvider = FrozenTransitionInfoProvider.noop();
 
     public DataStreamsPlugin(Settings settings) {
         this.settings = settings;
@@ -160,15 +174,26 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
 
     @Override
     public void loadExtensions(ExtensionLoader loader) {
-        List<DownsamplingOperations> extensions = loader.loadExtensions(DownsamplingOperations.class);
+        downsamplingOperations = loadSingleExtension(loader, DownsamplingOperations.class, downsamplingOperations);
+        frozenTransitionInfoProvider = loadSingleExtension(loader, FrozenTransitionInfoProvider.class, frozenTransitionInfoProvider);
+    }
+
+    /**
+     * Loads at most one implementation of the given extension point, falling back to {@code fallback} if none is
+     * registered. Throws if more than one implementation is found, since these extension points are meant to be
+     * implemented by a single optional plugin.
+     */
+    private static <T> T loadSingleExtension(ExtensionLoader loader, Class<T> type, T fallback) {
+        List<T> extensions = loader.loadExtensions(type);
         if (extensions.size() > 1) {
             throw new IllegalStateException(
-                "Expected at most one DownsamplingOperations implementation, found: " + extensions.stream().map(Object::getClass).toList()
+                "Expected at most one "
+                    + type.getSimpleName()
+                    + " implementation, found: "
+                    + extensions.stream().map(Object::getClass).toList()
             );
         }
-        if (extensions.isEmpty() == false) {
-            downsamplingOperations = extensions.get(0);
-        }
+        return extensions.isEmpty() ? fallback : extensions.get(0);
     }
 
     protected Clock getClock() {
@@ -196,14 +221,16 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
         pluginSettings.add(TIME_SERIES_POLL_INTERVAL);
         pluginSettings.add(LOOK_AHEAD_TIME);
         pluginSettings.add(LOOK_BACK_TIME);
-        pluginSettings.add(DataStreamIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED);
-        pluginSettings.add(DataStreamIndexSettingsProvider.SUPPORT_SYNTHETIC_ID);
+        pluginSettings.add(TimeSeriesIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED);
+        pluginSettings.add(TimeSeriesIndexSettingsProvider.SUPPORT_SYNTHETIC_ID);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_LIFECYCLE_POLL_INTERVAL_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TARGET_FLOOR_SEGMENT_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TARGET_FACTOR_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DLM_CREATED_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_SETTING);
         pluginSettings.add(TransportPastTimeSeriesIndexCreationAction.PAST_TSDB_INDEX_INTERVAL);
+        pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING);
+        pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING);
         return pluginSettings;
     }
 
@@ -237,7 +264,7 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
                 services.dlmErrorStore(),
                 services.allocationService(),
                 dataStreamLifecycleErrorsPublisher.get(),
-                services.dataStreamGlobalRetentionSettings(),
+                services.dataStreamLifecycleSettings(),
                 downsamplingOperations
             )
         );
@@ -246,6 +273,7 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
 
         components.add(dataLifecycleInitialisationService.get());
         components.add(dataStreamLifecycleErrorsPublisher.get());
+        components.add(new PluginComponentBinding<>(FrozenTransitionInfoProvider.class, frozenTransitionInfoProvider));
         return components;
     }
 
@@ -307,10 +335,16 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
 
     @Override
     public Collection<IndexSettingProvider> getAdditionalIndexSettingProviders(IndexSettingProvider.Parameters parameters) {
-        return List.of(
-            new DataStreamIndexSettingsProvider(parameters.mapperServiceFactory(), settings),
-            new ES95CodecClusterSettingProvider(parameters.clusterService().getClusterSettings())
+        final List<IndexSettingProvider> providers = new ArrayList<>();
+        providers.add(
+            TimeSeriesIndexSettingsProvider.create(
+                parameters.mapperServiceFactory(),
+                settings,
+                parameters.clusterService().getClusterSettings()
+            )
         );
+        providers.add(new ES95CodecClusterSettingProvider(parameters.clusterService().getClusterSettings()));
+        return providers;
     }
 
     @Override

@@ -75,13 +75,17 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
                     "openshift_ai",
                     "streaming_completion_test_service",
                     "completion_test_service",
+                    "test_decision_service",
+                    "test_document_extraction_service",
                     "test_reranking_service",
                     "test_service",
                     "alternate_sparse_embedding_test_service",
                     "text_embedding_test_service",
                     "voyageai",
                     "watsonxai",
-                    "amazon_sagemaker"
+                    "ocigenai",
+                    "amazon_sagemaker",
+                    "tencentcloud"
                 ).toArray()
             )
         );
@@ -124,7 +128,9 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
                     "openshift_ai",
                     "text_embedding_test_service",
                     "voyageai",
-                    "watsonxai"
+                    "watsonxai",
+                    "ocigenai",
+                    "tencentcloud"
                 ).toArray()
             )
         );
@@ -151,9 +157,11 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
                     "test_reranking_service",
                     "voyageai",
                     "watsonxai",
+                    "ocigenai",
                     "hugging_face",
                     "amazon_sagemaker",
-                    "elastic"
+                    "elastic",
+                    "tencentcloud"
                 ).toArray()
             )
         );
@@ -185,7 +193,9 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
                     "amazon_sagemaker",
                     "mistral",
                     "watsonxai",
-                    "nvidia"
+                    "ocigenai",
+                    "nvidia",
+                    "tencentcloud"
                 ).toArray()
             )
         );
@@ -213,7 +223,9 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
                     "mistral",
                     "nvidia",
                     "watsonxai",
-                    "amazonbedrock"
+                    "ocigenai",
+                    "amazonbedrock",
+                    "tencentcloud"
                 ).toArray()
             )
         );
@@ -242,6 +254,14 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
             providersFor(TaskType.EMBEDDING),
             containsInAnyOrder(List.of("text_embedding_test_service", "jinaai", "elastic", "openai").toArray())
         );
+    }
+
+    public void testGetServicesWithDecisionTaskType() throws IOException {
+        assertThat(providersFor(TaskType.DECISION), containsInAnyOrder(List.of("test_decision_service").toArray()));
+    }
+
+    public void testGetServicesWithDocumentExtractionTaskType() throws IOException {
+        assertThat(providersFor(TaskType.DOCUMENT_EXTRACTION), containsInAnyOrder(List.of("test_document_extraction_service").toArray()));
     }
 
     private List<Object> getAllServices() throws IOException {

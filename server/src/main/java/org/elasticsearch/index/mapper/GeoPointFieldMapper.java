@@ -14,13 +14,16 @@ import org.apache.lucene.document.LatLonDocValuesField;
 import org.apache.lucene.document.LatLonPoint;
 import org.apache.lucene.document.ShapeField;
 import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.column.LongColumn;
 import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.geo.LatLonGeometry;
 import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.common.Explicit;
@@ -31,18 +34,27 @@ import org.elasticsearch.common.geo.GeometryFormatterFactory;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.geo.SimpleVectorTileFormatter;
 import org.elasticsearch.common.unit.DistanceUnit;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
+import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.escf.LuceneLongColumn;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.SourceValueFetcherMultiGeoPointIndexFieldData;
 import org.elasticsearch.index.fielddata.plain.LatLonPointIndexFieldData;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.docvalues.LongToBytesRefBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.LongsBlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.GeoGridFromDocValuesBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.script.GeoPointFieldScript;
 import org.elasticsearch.script.Script;
@@ -86,27 +98,26 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
 
     public static final String CONTENT_TYPE = "geo_point";
 
-    private static Builder builder(FieldMapper in) {
-        return toType(in).builder;
-    }
+    static final IndexableFieldType GEO_POINT_DOC_VALUES_FIELD_TYPE = LatLonDocValuesField.TYPE;
 
-    private static GeoPointFieldMapper toType(FieldMapper in) {
-        return (GeoPointFieldMapper) in;
-    }
+    private static final String LAT_KEY = "lat";
+
+    private static final String LON_KEY = "lon";
+
+    private static final SubFieldPath LAT_PATH = SubFieldPath.of(LAT_KEY);
+
+    private static final SubFieldPath LON_PATH = SubFieldPath.of(LON_KEY);
 
     public static final class Builder extends FieldMapper.Builder {
 
         final Parameter<Explicit<Boolean>> ignoreMalformed;
-        final Parameter<Explicit<Boolean>> ignoreZValue = ignoreZValueParam(m -> builder(m).ignoreZValue.get());
+        final Parameter<Explicit<Boolean>> ignoreZValue = ignoreZValueParam();
         final Parameter<GeoPoint> nullValue;
         final Parameter<Boolean> indexed;
-        final Parameter<Boolean> hasDocValues = Parameter.docValuesParam(m -> builder(m).hasDocValues.get(), true);
-        final Parameter<Boolean> stored = Parameter.storeParam(m -> builder(m).stored.get(), false);
-        private final Parameter<Script> script = Parameter.scriptParam(m -> builder(m).script.get());
-        private final Parameter<OnScriptError> onScriptErrorParam = Parameter.onScriptErrorParam(
-            m -> builder(m).onScriptErrorParam.get(),
-            script
-        );
+        final Parameter<Boolean> hasDocValues = Parameter.docValuesParam(true);
+        final Parameter<Boolean> stored = Parameter.storeParam(false);
+        private final Parameter<Script> script = Parameter.scriptParam();
+        private final Parameter<OnScriptError> onScriptErrorParam = Parameter.onScriptErrorParam(script);
         final Parameter<Map<String, String>> meta = Parameter.metaParam();
         private final Parameter<TimeSeriesParams.MetricType> metric;  // either null, or POSITION if this is a time series metric
         private final Parameter<Boolean> dimension; // can only support time_series_dimension: false
@@ -117,12 +128,8 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
 
         public Builder(String name, ScriptCompiler scriptCompiler, IndexSettings indexSettings) {
             super(name);
-            this.ignoreMalformed = ignoreMalformedParam(
-                m -> builder(m).ignoreMalformed.get(),
-                IGNORE_MALFORMED_SETTING.get(indexSettings.getSettings())
-            );
+            this.ignoreMalformed = ignoreMalformedParam(IGNORE_MALFORMED_SETTING.get(indexSettings.getSettings()));
             this.nullValue = nullValueParam(
-                m -> builder(m).nullValue.get(),
                 (n, c, o) -> parseNullValue(o, ignoreZValue.get().value(), ignoreMalformed.get().value()),
                 () -> null,
                 XContentBuilder::field
@@ -131,7 +138,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             this.indexSettings = Objects.requireNonNull(indexSettings);
             this.script.precludesParameters(nullValue, ignoreMalformed, ignoreZValue);
             this.indexDisabledByDefault = indexSettings.isIndexDisabledByDefault();
-            this.indexed = Parameter.indexParam(m -> toType(m).indexed, () -> {
+            this.indexed = Parameter.indexParam(() -> {
                 if (indexDisabledByDefault) {
                     return false;
                 }
@@ -140,7 +147,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             });
             addScriptValidation(script, indexed, hasDocValues);
 
-            this.metric = TimeSeriesParams.metricParam(m -> toType(m).metricType, TimeSeriesParams.MetricType.POSITION).addValidator(v -> {
+            this.metric = TimeSeriesParams.metricParam(TimeSeriesParams.MetricType.POSITION).addValidator(v -> {
                 if (v != null && hasDocValues.getValue() == false) {
                     throw new IllegalArgumentException(
                         "Field [" + TimeSeriesParams.TIME_SERIES_METRIC_PARAM + "] requires that [" + hasDocValues.name + "] is true"
@@ -148,7 +155,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
                 }
             });
             // We allow `time_series_dimension` parameter to be parsed, but only allow it to be `false`
-            this.dimension = TimeSeriesParams.dimensionParam(m -> false, () -> true).addValidator(v -> {
+            this.dimension = TimeSeriesParams.dimensionParam(() -> true).addValidator(v -> {
                 if (v) {
                     throw new IllegalArgumentException(
                         "Parameter [" + TimeSeriesParams.TIME_SERIES_DIMENSION_PARAM + "] cannot be set to geo_point"
@@ -235,7 +242,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
                 context.isSourceSynthetic() && ignoreMalformedEnabled
             );
             IndexType indexType = indexSettings.getIndexVersionCreated().isLegacyIndexVersion()
-                ? IndexType.archivedPoints()
+                ? IndexType.archivedPoints(hasDocValues.get())
                 : IndexType.points(indexed.get(), hasDocValues.get());
             GeoPointFieldType ft = new GeoPointFieldType(
                 context.buildFullName(leafName()),
@@ -251,7 +258,23 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             );
             hasScript = script.get() != null;
             onScriptError = onScriptErrorParam.get();
-            return new GeoPointFieldMapper(leafName(), ft, builderParams(this, context), geoParser, this);
+            return new GeoPointFieldMapper(leafName(), ft, builderParams(this, context), geoParser, this, offsetsFieldName(context));
+        }
+
+        @Nullable
+        private String offsetsFieldName(MapperBuilderContext context) {
+            // Script values have no array in the source, so there is no order to keep.
+            if (hasScript || indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)) {
+                return null;
+            }
+            // geo_point has no multi_value parameter, so it always accepts arrays.
+            return FieldArrayContext.getOffsetsFieldName(
+                context,
+                indexSettings.getMode().isStrictColumnar(),
+                hasDocValues.get(),
+                true,
+                this
+            );
         }
 
     }
@@ -261,18 +284,18 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
     );
 
     // TODO would be nicer not to hold onto the Builder here as it's a pretty big object
-    private final Builder builder;
     private final FieldValues<GeoPoint> scriptValues;
-    private final TimeSeriesParams.MetricType metricType;
-    private final boolean indexed;
     private final IndexSettings indexSettings;
+    @Nullable
+    private final String offsetsFieldName;
 
     public GeoPointFieldMapper(
         String simpleName,
         MappedFieldType mappedFieldType,
         BuilderParams builderParams,
         Parser<GeoPoint> parser,
-        Builder builder
+        Builder builder,
+        @Nullable String offsetsFieldName
     ) {
         super(
             simpleName,
@@ -283,16 +306,14 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             builder.nullValue.get(),
             parser
         );
-        this.builder = builder;
         this.scriptValues = builder.scriptValues();
-        this.metricType = builder.metric.get();
-        this.indexed = builder.indexed.get();
         this.indexSettings = builder.indexSettings;
+        this.offsetsFieldName = offsetsFieldName;
     }
 
     @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName(), builder.scriptCompiler, indexSettings).init(this);
+    public String getOffsetFieldName() {
+        return offsetsFieldName;
     }
 
     @Override
@@ -306,6 +327,10 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             context.doc().add(new LatLonDocValuesField(fieldType().name(), geometry.lat(), geometry.lon()));
         } else if (indexed) {
             context.doc().add(new LatLonPoint(fieldType().name(), geometry.lat(), geometry.lon()));
+        }
+        // geo_point parses its own arrays, so each point is recorded here, as the packed long its doc values sort by.
+        if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, true)) {
+            context.getOffSetContext().recordOffset(offsetsFieldName, geometry.getEncoded());
         }
         if (store) {
             context.doc().add(new StoredField(fieldType().name(), geometry.toString()));
@@ -379,6 +404,186 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
     @Override
     protected String contentType() {
         return CONTENT_TYPE;
+    }
+
+    @Override
+    public ColumnGroup resolvesColumnGroup() {
+        return ColumnGroup.SINGLE_OBJECT;
+    }
+
+    /**
+     * Only the {@code {"lat": ..., "lon": ...}} object form is mapped in batches. The row path also accepts {@code z} and the GeoJSON
+     * {@code type} and {@code coordinates} keys, and treats any other key as malformed, so a batch with any of those falls back.
+     */
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return (relativePaths.isEmpty() || relativePaths.equals(Set.of(LAT_PATH, LON_PATH)))
+            && multiFields().iterator().hasNext() == false
+            && fieldType().hasDocValues()
+            && fieldType().indexType.hasPoints() == false
+            && fieldType().isStored() == false
+            && nullValue == null;
+    }
+
+    @Override
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
+
+        int latIdx = -1;
+        int lonIdx = -1;
+        for (int k = 0; k < relativePaths.length; k++) {
+            SubFieldPath path = relativePaths[k];
+            if (LAT_PATH.equals(path)) {
+                if (latIdx != -1) {
+                    throw new UnsupportedOperationException(
+                        "geo_point column group has duplicate [" + LAT_KEY + "] key for [" + fullPath() + "]"
+                    );
+                }
+                latIdx = k;
+            } else if (LON_PATH.equals(path)) {
+                if (lonIdx != -1) {
+                    throw new UnsupportedOperationException(
+                        "geo_point column group has duplicate [" + LON_KEY + "] key for [" + fullPath() + "]"
+                    );
+                }
+                lonIdx = k;
+            } else {
+                throw new UnsupportedOperationException(
+                    "geo_point column group has unexpected relative path " + path + " for [" + fullPath() + "]"
+                );
+            }
+        }
+        if (latIdx == -1 || lonIdx == -1) {
+            throw new UnsupportedOperationException(
+                "geo_point column group is missing [" + (latIdx == -1 ? LAT_KEY : LON_KEY) + "] for [" + fullPath() + "]"
+            );
+        }
+
+        EscfColumn latCol = columns[latIdx];
+        EscfColumn lonCol = columns[lonIdx];
+
+        if (isNumericCoordinateKind(latCol.kind()) == false) {
+            throw new UnsupportedOperationException(
+                "geo_point lat column has unsupported kind [" + EscfColumnKind.name(latCol.kind()) + "] for [" + fullPath() + "]"
+            );
+        }
+        if (isNumericCoordinateKind(lonCol.kind()) == false) {
+            throw new UnsupportedOperationException(
+                "geo_point lon column has unsupported kind [" + EscfColumnKind.name(lonCol.kind()) + "] for [" + fullPath() + "]"
+            );
+        }
+
+        final int docCount = ctx.docCount();
+        final byte[] values = new byte[docCount * 8];
+        FixedBitSet validity = null;
+
+        final EscfColumnCursor latCursor = latCol.cursor();
+        final EscfColumnCursor lonCursor = lonCol.cursor();
+        for (int row = 0; row < docCount; row++) {
+            latCursor.next();
+            lonCursor.next();
+            boolean latPresent = latCursor.isPresent();
+            boolean lonPresent = lonCursor.isPresent();
+            if (latPresent != lonPresent) {
+                // The two coordinate columns disagree on presence — asymmetric document; fall back.
+                throw new UnsupportedOperationException(
+                    "geo_point coordinate columns have mismatched presence at row "
+                        + row
+                        + " for ["
+                        + fullPath()
+                        + "]: lat="
+                        + latPresent
+                        + " lon="
+                        + lonPresent
+                );
+            }
+            if (latPresent == false) {
+                validity = initValidity(validity, docCount, row);
+                continue;
+            }
+            if (latCursor.isNull() || lonCursor.isNull()) {
+                validity = initValidity(validity, docCount, row);
+                continue;
+            }
+            double lat = readCoordinate(latCol.kind(), latCursor);
+            double lon = readCoordinate(lonCol.kind(), lonCursor);
+            if (Double.isFinite(lat) == false || lat < -90.0 || lat > 90.0) {
+                throw new UnsupportedOperationException(
+                    "geo_point latitude [" + lat + "] is out of range or non-finite for [" + fullPath() + "]"
+                );
+            }
+            if (Double.isFinite(lon) == false || lon < -180.0 || lon > 180.0) {
+                throw new UnsupportedOperationException(
+                    "geo_point longitude [" + lon + "] is out of range or non-finite for [" + fullPath() + "]"
+                );
+            }
+            long packed = GeoPoint.encode(lat, lon);
+            ByteUtils.writeLongLE(packed, values, row * 8);
+            if (validity != null) {
+                validity.set(row);
+            }
+        }
+
+        LuceneLongColumn col;
+        if (validity == null) {
+            col = LuceneLongColumn.longColumn(
+                new BytesRef(values),
+                fullPath(),
+                GEO_POINT_DOC_VALUES_FIELD_TYPE,
+                LongColumn.NumericKind.LONG
+            );
+        } else {
+            col = LuceneLongColumn.sparseLongColumn(
+                values,
+                validity,
+                docCount,
+                fullPath(),
+                GEO_POINT_DOC_VALUES_FIELD_TYPE,
+                LongColumn.NumericKind.LONG
+            );
+        }
+        ctx.addColumn(col);
+    }
+
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
+        if (allPresentRowsAreNull(column) == false) {
+            throw new UnsupportedOperationException(
+                "geo_point at own path [" + fullPath() + "] uses an unsupported value form for columnar batch indexing"
+            );
+        }
+    }
+
+    /**
+     * Lazily allocates a {@link FixedBitSet} validity mask and backfills all rows before {@code row}
+     * as present (bit set). Called on the first absent-or-null row in the batch.
+     */
+    private static FixedBitSet initValidity(FixedBitSet validity, int docCount, int row) {
+        if (validity == null) {
+            validity = new FixedBitSet(docCount);
+            for (int r = 0; r < row; r++) {
+                validity.set(r);
+            }
+        }
+        return validity;
+    }
+
+    private static boolean isNumericCoordinateKind(byte kind) {
+        return kind == EscfColumnKind.LONG || kind == EscfColumnKind.DOUBLE;
+    }
+
+    private static double readCoordinate(byte kind, EscfColumnCursor cursor) {
+        return kind == EscfColumnKind.LONG ? cursor.longValue() : cursor.doubleValue();
+    }
+
+    private static boolean allPresentRowsAreNull(EscfColumn column) {
+        final EscfColumnCursor cursor = column.cursor();
+        while (cursor.nextPresent()) {
+            if (cursor.isNull() == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static class GeoPointFieldType extends AbstractPointFieldType<GeoPoint> implements GeoShapeQueryable {
@@ -509,6 +714,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         @Override
         public Query distanceFeatureQuery(Object origin, String pivot, SearchExecutionContext context) {
             failIfNotIndexedNorDocValuesFallback(context);
+            failIfNoDocValuesForDistanceFeature();
             GeoPoint originGeoPoint;
             if (origin instanceof GeoPoint) {
                 originGeoPoint = (GeoPoint) origin;
@@ -548,7 +754,27 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         }
 
         @Override
+        public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
+            // Geo-grid cell ids are computed from the encoded doc value, whatever the extract preference asks for the point itself.
+            return hasDocValues() && config instanceof BlockLoaderFunctionConfig.GeoGrid;
+        }
+
+        @Override
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
+            BlockLoaderFunctionConfig config = blContext.blockLoaderFunctionConfig();
+            if (config != null) {
+                // supportsBlockLoaderConfig gates which configs are accepted, so anything else here is a programming error
+                if (hasDocValues() == false) {
+                    throw new UnsupportedOperationException("function fusing only supported for doc values");
+                }
+                return switch (config.function()) {
+                    case ST_GEOHASH, ST_GEOTILE, ST_GEOHEX -> new GeoGridFromDocValuesBlockLoader(
+                        name(),
+                        (BlockLoaderFunctionConfig.GeoGrid) config
+                    );
+                    default -> throw new UnsupportedOperationException("unknown fusion config [" + config.function() + "]");
+                };
+            }
             // load from doc values
             if (hasDocValues()) {
                 if (blContext.fieldExtractPreference() == DOC_VALUES) {
@@ -663,7 +889,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         throws IOException {
         super.onMalformedValue(context, malformedDataForSyntheticSource, cause);
         if (malformedDataForSyntheticSource != null) {
-            IgnoreMalformedStoredValues.storeMalformedValueForSyntheticSource(context, fullPath(), malformedDataForSyntheticSource);
+            FallbackPostMapper.capture(context, fullPath(), FallbackPostMapper.Reason.MALFORMED, malformedDataForSyntheticSource);
         }
     }
 
@@ -673,12 +899,17 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             return new SyntheticSourceSupport.Native(() -> {
                 final GeoPoint point = new GeoPoint();
                 var layers = new ArrayList<CompositeSyntheticFieldLoader.Layer>(2);
-                layers.add(new SortedNumericDocValuesSyntheticFieldLoaderLayer(fullPath(), (b, value) -> {
-                    point.reset(GeoEncodingUtils.decodeLatitude((int) (value >>> 32)), GeoEncodingUtils.decodeLongitude((int) value));
+                SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer.NumericValueWriter writer = (b, value) -> {
+                    point.resetFromEncoded(value);
                     point.toXContent(b, ToXContent.EMPTY_PARAMS);
-                }));
+                };
+                if (offsetsFieldName != null) {
+                    layers.add(new SortedNumericWithOffsetsDocValuesSyntheticFieldLoaderLayer(fullPath(), offsetsFieldName, writer));
+                } else {
+                    layers.add(new SortedNumericDocValuesSyntheticFieldLoaderLayer(fullPath(), writer));
+                }
                 if (ignoreMalformed()) {
-                    layers.add(CompositeSyntheticFieldLoader.malformedValuesLayer(fullPath(), indexSettings.getIndexVersionCreated()));
+                    layers.add(CompositeSyntheticFieldLoader.malformedFallbackLayer(this, indexSettings));
                 }
                 return new CompositeSyntheticFieldLoader(leafName(), fullPath(), layers);
             });
@@ -717,7 +948,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
             final int longitudeEncoded = GeoEncodingUtils.encodeLongitude(longitude);
             NumericUtils.intToSortableBytes(latitudeEncoded, bytes, 0);
             NumericUtils.intToSortableBytes(longitudeEncoded, bytes, Integer.BYTES);
-            docValue = (((long) latitudeEncoded) << 32) | (longitudeEncoded & 0xFFFFFFFFL);
+            docValue = GeoPoint.encode(latitudeEncoded, longitudeEncoded);
         }
 
         @Override

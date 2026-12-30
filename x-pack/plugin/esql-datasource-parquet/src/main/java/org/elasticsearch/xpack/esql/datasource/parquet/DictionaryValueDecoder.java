@@ -11,6 +11,7 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.Dictionary;
 import org.elasticsearch.compute.data.UninitializedArrays;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.util.Check;
 
 import java.nio.ByteBuffer;
@@ -88,18 +89,30 @@ final class DictionaryValueDecoder {
     }
 
     void readInts(int[] values, int offset, int count, Dictionary dict) {
-        int[] indices = scratchIndices(count);
-        readIndicesBulk(indices, 0, count);
+        readInts(values, offset, count, dict, null);
+    }
+
+    /** As above, also leaving each value's dictionary id in {@code ids}, at the same offset, when given. */
+    void readInts(int[] values, int offset, int count, Dictionary dict, @Nullable int[] ids) {
+        int[] indices = ids != null ? ids : scratchIndices(count);
+        int base = ids != null ? offset : 0;
+        readIndicesBulk(indices, base, count);
         for (int i = 0; i < count; i++) {
-            values[offset + i] = dict.decodeToInt(indices[i]);
+            values[offset + i] = dict.decodeToInt(indices[base + i]);
         }
     }
 
     void readLongs(long[] values, int offset, int count, Dictionary dict) {
-        int[] indices = scratchIndices(count);
-        readIndicesBulk(indices, 0, count);
+        readLongs(values, offset, count, dict, null);
+    }
+
+    /** As above, also leaving each value's dictionary id in {@code ids}, at the same offset, when given. */
+    void readLongs(long[] values, int offset, int count, Dictionary dict, @Nullable int[] ids) {
+        int[] indices = ids != null ? ids : scratchIndices(count);
+        int base = ids != null ? offset : 0;
+        readIndicesBulk(indices, base, count);
         for (int i = 0; i < count; i++) {
-            values[offset + i] = dict.decodeToLong(indices[i]);
+            values[offset + i] = dict.decodeToLong(indices[base + i]);
         }
     }
 

@@ -45,10 +45,12 @@ final class CsvRecordSplitter implements RecordSplitter {
     }
 
     /**
-     * Override the default for the QuotedFieldsOnly path so the streaming segmentator gets a
-     * single-pass answer instead of dispatching the per-record scanner once per record. Bracket MVC
-     * stays on the forward scanner because the bracket-region state machine (depth,
-     * leading-whitespace gating, mark limit) is non-trivial to fold into a single pass.
+     * Override the default for the QuotedFieldsOnly path so the streaming segmentator avoids
+     * scanning whole chunks when a proven record start can be found in the tail, falling back to the
+     * single-pass forward scan when the probed tail is ambiguous, or the chunk is at most the probe
+     * window or longer than {@link #maxRecordBytes()} (where an earlier oversized record must still be
+     * caught). Bracket MVC stays on the forward scanner because the bracket-region state machine
+     * (depth, leading-whitespace gating, mark limit) is non-trivial to fold into a single pass.
      */
     @Override
     public int findLastRecordBoundary(byte[] buf, int offset, int length) throws IOException {
@@ -57,9 +59,29 @@ final class CsvRecordSplitter implements RecordSplitter {
         }
         Objects.checkFromIndexSize(offset, length, buf.length);
         if (options.multiValueSyntax() != CsvFormatOptions.MultiValueSyntax.BRACKETS) {
+            if (length <= maxRecordBytes && length > TAIL_PROBE_WINDOW_BYTES) {
+                int end = offset + length;
+                int provenRecordStart = tailProbe(buf, end);
+                if (provenRecordStart >= 0) {
+                    int tailBoundary = findLastRecordBoundaryQuotedFieldsOnly(buf, provenRecordStart, end - provenRecordStart);
+                    return tailBoundary >= 0 ? tailBoundary : provenRecordStart - 1;
+                }
+            }
             return findLastRecordBoundaryQuotedFieldsOnly(buf, offset, length);
         }
         return findLastRecordBoundaryByForwardScan(buf, offset, length);
+    }
+
+    /**
+     * Probes the last {@link #TAIL_PROBE_WINDOW_BYTES} ending at {@code end} for a proven record start,
+     * returning its buffer index in {@code [end - TAIL_PROBE_WINDOW_BYTES + 1, end]} or
+     * {@code (int)} {@link #AMBIGUOUS}.
+     */
+    int tailProbe(byte[] buf, int end) throws IOException {
+        int probeStart = end - TAIL_PROBE_WINDOW_BYTES;
+        assert probeStart >= 0;
+        long probed = findProvenRecordBoundary(new BlockCursor(buf, probeStart, TAIL_PROBE_WINDOW_BYTES), TAIL_PROBE_WINDOW_BYTES);
+        return probed >= 0 ? probeStart + Math.toIntExact(probed) : (int) AMBIGUOUS;
     }
 
     @Override
@@ -72,9 +94,9 @@ final class CsvRecordSplitter implements RecordSplitter {
      * backslash-escaped raw newline is likewise in-field content, so a probe that starts at an arbitrary
      * offset can land mid-construct and misread an embedded newline as a record terminator. This splitter
      * therefore handles every non-plain combination (quoting on, escaping on, or both) and must be driven
-     * sequentially from a known record start. Only the plain no-quote/no-escape case (which
-     * {@code CsvFormatReader.recordSplitter} routes to {@code NewlineRecordSplitter}) keeps the strided
-     * default.
+     * sequentially from a known record start. Only the plain no-quote/no-escape case, and a quoting or
+     * escaping dataset not declared {@code multiline_fields: true} (both routed by
+     * {@code CsvFormatReader.recordSplitter} to {@code NewlineRecordSplitter}), keep the strided default.
      */
     @Override
     public boolean supportsStridedProbing() {
@@ -118,6 +140,27 @@ final class CsvRecordSplitter implements RecordSplitter {
 
     /** Poll the cancellation supplier this often (in bytes) during the exact walk. */
     private static final long CANCEL_CHECK_INTERVAL_BYTES = 64 * 1024;
+
+    /**
+     * Tail window probed by {@link #tailProbe(byte[], int)} when {@link #findLastRecordBoundary}
+     * handles a chunk in {@code (TAIL_PROBE_WINDOW_BYTES, maxRecordBytes]}. Package-private so tests can
+     * target exact window-size seams without duplicating the constant.
+     */
+    static final int TAIL_PROBE_WINDOW_BYTES = 64 * 1024; // 64 KiB
+
+    /**
+     * Bytes a whole-span scanner pulls per refill. Package-private because the block seam is something tests have
+     * to aim at, and a test mirroring this as its own literal stops straddling a refill the moment it changes
+     * here while still passing.
+     */
+    static final int BLOCK_BYTES = 8 * 1024;
+
+    /**
+     * No byte is waiting to be re-read. Distinct from the end-of-stream {@code -1} so that a held end-of-stream
+     * is taken from the slot rather than read again; both spellings end the walk on the same turn, so this is one
+     * fewer read rather than a correctness condition.
+     */
+    private static final int NO_PENDING = -2;
 
     /**
      * Whether {@code b} (an unsigned byte value {@code 0..255}) is a "clean symbol": non-whitespace plain content
@@ -277,13 +320,15 @@ final class CsvRecordSplitter implements RecordSplitter {
         if (supportsProvenProbing() == false) {
             throw new UnsupportedOperationException("bracket multi-value CSV does not support proven probing");
         }
-        BufferedInputStream bis = stream instanceof BufferedInputStream b ? b : new BufferedInputStream(stream);
+        return findProvenRecordBoundary(new BlockCursor(stream), convergenceWindow());
+    }
+
+    private long findProvenRecordBoundary(BlockCursor cursor, long window) throws IOException {
         boolean quoteAware = options.quoting();
         boolean escapeAware = options.escaping();
         int quoteChar = options.quoteChar();
         int escapeChar = options.escapeChar();
         int delimiter = options.delimiter();
-        long window = convergenceWindow();
         long consumed = 0;
 
         // Phase 1: advance grammar-blind to a clean symbol q. q's interpretation is entry-state-independent, so
@@ -291,7 +336,7 @@ final class CsvRecordSplitter implements RecordSplitter {
         // until a proven convergence.
         boolean foundClean = false;
         while (consumed < window) {
-            int ib = bis.read();
+            int ib = cursor.read();
             if (ib == -1) {
                 return AMBIGUOUS;
             }
@@ -316,7 +361,7 @@ final class CsvRecordSplitter implements RecordSplitter {
 
         // Phase 3: lockstep scan.
         while (consumed < window) {
-            int ib = bis.read();
+            int ib = cursor.read();
             if (ib == -1) {
                 return AMBIGUOUS;
             }
@@ -348,7 +393,7 @@ final class CsvRecordSplitter implements RecordSplitter {
             throw new UnsupportedOperationException("bracket multi-value CSV does not support proven probing");
         }
         assert minSkip > 0 : "minSkip must be positive so the opening record start at offset 0 is never returned, got " + minSkip;
-        BufferedInputStream bis = stream instanceof BufferedInputStream b ? b : new BufferedInputStream(stream);
+        BlockCursor cursor = new BlockCursor(stream);
         boolean quoteAware = options.quoting();
         boolean escapeAware = options.escaping();
         byte quoteAsByte = (byte) options.quoteChar();
@@ -359,9 +404,18 @@ final class CsvRecordSplitter implements RecordSplitter {
         boolean inQuotes = false;
         boolean fieldHasNonWhitespace = false;
         long sinceCancelCheck = 0;
+        // A byte that was read to settle a lookahead and turned out not to belong to it, waiting to be read as
+        // itself. End of stream is held here like any other answer and ends the walk on the next turn.
+        int pending = NO_PENDING;
 
         while (true) {
-            int ib = bis.read();
+            int ib;
+            if (pending != NO_PENDING) {
+                ib = pending;
+                pending = NO_PENDING;
+            } else {
+                ib = cursor.read();
+            }
             if (ib == -1) {
                 return -1;
             }
@@ -369,7 +423,7 @@ final class CsvRecordSplitter implements RecordSplitter {
             if (++sinceCancelCheck >= CANCEL_CHECK_INTERVAL_BYTES) {
                 sinceCancelCheck = 0;
                 if (isCancelled.getAsBoolean()) {
-                    throw new TaskCancelledException("split discovery cancelled");
+                    throw new TaskCancelledException(RECORD_WALK_CANCELLED_MESSAGE);
                 }
             }
             if (consumed - recordStart > maxRecordBytes) {
@@ -377,7 +431,7 @@ final class CsvRecordSplitter implements RecordSplitter {
             }
             byte b = (byte) ib;
             if (escapeAware && b == escAsByte) {
-                int esc = bis.read();
+                int esc = cursor.read();
                 if (esc != -1) {
                     consumed++;
                     if (consumed - recordStart > maxRecordBytes) {
@@ -391,14 +445,16 @@ final class CsvRecordSplitter implements RecordSplitter {
             }
             if (inQuotes) {
                 if (b == quoteAsByte) {
-                    if ((byte) peekByte(bis) == quoteAsByte) {
-                        bis.read();
+                    int next = cursor.read();
+                    if ((byte) next == quoteAsByte) {
                         consumed++;
                         if (consumed - recordStart > maxRecordBytes) {
                             return RECORD_TOO_LARGE;
                         }
                         continue;
                     }
+                    // A lone quote closed the field; the byte that proved it is next to be read as itself.
+                    pending = next;
                     inQuotes = false;
                 }
                 continue;
@@ -412,15 +468,14 @@ final class CsvRecordSplitter implements RecordSplitter {
                 continue;
             }
             if (b == '\r') {
-                bis.mark(1);
-                int next = bis.read();
+                int next = cursor.read();
                 if (next == '\n') {
                     consumed++;
                     if (consumed - recordStart > maxRecordBytes) {
                         return RECORD_TOO_LARGE;
                     }
-                } else if (next != -1) {
-                    bis.reset();
+                } else {
+                    pending = next;
                 }
                 recordStart = consumed;
                 fieldHasNonWhitespace = false;
@@ -759,6 +814,69 @@ final class CsvRecordSplitter implements RecordSplitter {
             } else if (CsvFormatReader.isAsciiCsvFieldLeadingWhitespace(ib & 0xff) == false) {
                 fieldHasNonWhitespace = true;
             }
+        }
+    }
+
+    /**
+     * Byte source for the whole-span scanners:
+     * {@link #findProvenRecordBoundary(InputStream)} (both stream-backed and zero-copy byte-array-backed
+     * via {@link #tailProbe(byte[], int)}) and
+     * {@link #findRecordStartAtOrAfter(InputStream, long, BooleanSupplier)}.
+     * <p>
+     * Stream mode pulls {@link #BLOCK_BYTES} (8 KiB, matching {@link BufferedInputStream}'s default) into a
+     * local buffer instead of calling {@link BufferedInputStream#read()} per byte, which would enter and exit a
+     * monitor on every byte of a span the scanner owns exclusively. The byte-array constructor wraps the
+     * caller's slice directly with {@link InputStream#nullInputStream()} so {@link #fill()} hits EOF with no copy.
+     * <p>
+     * Read-ahead is bounded by one block, and {@code RecordBoundaryProbe.provenBoundaries} aborts both streams
+     * whatever they read, so the position a scan leaves the stream in is not observable.
+     * <p>
+     * {@code read()} is the whole surface on purpose: a caller settling a lookahead reads the next byte and, if it
+     * turns out not to belong to that lookahead, keeps it in a local until it is read as itself. A cursor that
+     * handed out a byte without consuming it would owe every caller a rule about when that byte stays valid
+     * across a refill.
+     */
+    private static final class BlockCursor {
+
+        private final InputStream in;
+        private final byte[] block;
+        private int pos;
+        private int limit;
+
+        BlockCursor(InputStream in) {
+            this.in = in;
+            this.block = new byte[BLOCK_BYTES];
+        }
+
+        BlockCursor(byte[] buf, int offset, int length) {
+            this.in = InputStream.nullInputStream();
+            this.block = buf;
+            this.pos = offset;
+            this.limit = offset + length;
+        }
+
+        /** The next byte as an unsigned {@code 0..255}, consuming it, or {@code -1} at end of stream. */
+        int read() throws IOException {
+            if (pos == limit && fill() == false) {
+                return -1;
+            }
+            return block[pos++] & 0xff;
+        }
+
+        /**
+         * A zero-length read is reported as end of stream, which is what {@link BufferedInputStream} does with
+         * one. Nothing is latched: a stream that answers zero and then yields bytes is still readable by a
+         * later call.
+         */
+        private boolean fill() throws IOException {
+            pos = 0;
+            limit = 0;
+            int n = in.read(block, 0, block.length);
+            if (n <= 0) {
+                return false;
+            }
+            limit = n;
+            return true;
         }
     }
 

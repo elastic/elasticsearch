@@ -40,8 +40,8 @@ public class ParsedDocument {
 
     private final long normalizedSize;
 
-    private final SourceToParse.Source source;
-    private CompressedXContent dynamicMappingsUpdate;
+    private final DocumentSource source;
+    private DynamicMappingUpdate dynamicMappingUpdate;
 
     /**
      * Create a no-op tombstone document
@@ -123,10 +123,14 @@ public class ParsedDocument {
             document.add(field);
 
         } else if (useColumnarId) {
-            document.add(ProvidedIdFieldMapper.columnarIdField(id));
+            // When uid is provided (slice-enabled indices) the tombstone identity is the compound (slice, id) term, so store that
+            document.add(uid != null ? ProvidedIdFieldMapper.columnarIdField(uid) : ProvidedIdFieldMapper.columnarIdField(id));
         } else {
-            // Use standard _id field (indexed and stored, some indices also trim the stored field at some point)
-            document.add(IdFieldMapper.standardIdField(id));
+            if (uid != null) {
+                document.add(IdFieldMapper.standardIdField(uid, Field.Store.YES));
+            } else {
+                document.add(IdFieldMapper.standardIdField(id));
+            }
         }
         return new ParsedDocument(
             versionField,
@@ -147,8 +151,8 @@ public class ParsedDocument {
         String id,
         String routing,
         List<LuceneDocument> documents,
-        SourceToParse.Source source,
-        CompressedXContent dynamicMappingsUpdate,
+        DocumentSource source,
+        DynamicMappingUpdate dynamicMappingUpdate,
         long normalizedSize
     ) {
         this.version = version;
@@ -157,7 +161,7 @@ public class ParsedDocument {
         this.routing = routing;
         this.documents = documents;
         this.source = source;
-        this.dynamicMappingsUpdate = dynamicMappingsUpdate;
+        this.dynamicMappingUpdate = dynamicMappingUpdate;
         this.normalizedSize = normalizedSize;
     }
 
@@ -169,19 +173,10 @@ public class ParsedDocument {
         List<LuceneDocument> documents,
         BytesReference source,
         XContentType xContentType,
-        CompressedXContent dynamicMappingsUpdate,
+        DynamicMappingUpdate dynamicMappingUpdate,
         long normalizedSize
     ) {
-        this(
-            version,
-            seqID,
-            id,
-            routing,
-            documents,
-            SourceToParse.Source.fromBytes(source, xContentType),
-            dynamicMappingsUpdate,
-            normalizedSize
-        );
+        this(version, seqID, id, routing, documents, new BytesSource(source, xContentType, false), dynamicMappingUpdate, normalizedSize);
     }
 
     public String id() {
@@ -212,7 +207,7 @@ public class ParsedDocument {
         return this.documents;
     }
 
-    public SourceToParse.Source source() {
+    public DocumentSource source() {
         return this.source;
     }
 
@@ -225,12 +220,19 @@ public class ParsedDocument {
      * updates to the mappings.
      */
     public CompressedXContent dynamicMappingsUpdate() {
-        return dynamicMappingsUpdate;
+        return dynamicMappingUpdate == null ? null : dynamicMappingUpdate.source();
     }
 
-    public void addDynamicMappingsUpdate(CompressedXContent update) {
-        if (dynamicMappingsUpdate == null) {
-            dynamicMappingsUpdate = update;
+    /**
+     * Return the dynamic update together with the paths that it registers, or {@code null} if there were no updates to the mappings.
+     */
+    public DynamicMappingUpdate dynamicMappingUpdate() {
+        return dynamicMappingUpdate;
+    }
+
+    public void addDynamicMappingsUpdate(DynamicMappingUpdate update) {
+        if (dynamicMappingUpdate == null) {
+            dynamicMappingUpdate = update;
         }
     }
 

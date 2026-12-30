@@ -52,14 +52,18 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.MasterServiceTaskQueue;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.TriConsumer;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.ImmutableOpenMap;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.streams.StreamType;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -77,11 +81,13 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.node.ReportingService;
 import org.elasticsearch.plugins.IngestPlugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.script.Metadata;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.time.Instant;
 import java.time.InstantSource;
@@ -588,19 +594,160 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             return;
         }
 
+        // Capture the limits once, up front, so that the pre-check below and the authoritative check inside the cluster state update
+        // both evaluate this request against the same values even if the settings are updated in between.
+        final IngestSettings.PipelineLimits limits = IngestSettings.PipelineLimits.from(clusterService.getClusterSettings());
+
+        // Parse the source once and share it across the whole pre-check. Measure the pipeline's size immediately, before anything else
+        // touches the map: validating a pipeline consumes its config (ConfigurationUtils.read* removes each property as it reads it), so
+        // measuring afterwards would silently under-count. Everything downstream takes the size as a plain long.
+        final Map<String, Object> config = XContentHelper.convertToMap(request.getSource(), false, request.getXContentType()).v2();
+        final long pipelineSize = PipelineConfiguration.serializedSizeInBytes(request.getId(), config);
+
+        // Check the limits before asking every node in the cluster for its ingest info: this check needs nothing from that response, so
+        // running it first means abusive input is rejected without provoking a cluster-wide fan-out.
+        validatePipelineLimits(projectId, request.getId(), pipelineSize, limits);
+
         nodeInfoListener.accept(listener.delegateFailureAndWrap((l, nodeInfos) -> {
-            validatePipelineRequest(projectId, request, nodeInfos);
+            validatePipelineRequest(projectId, request, nodeInfos, config);
 
             taskQueue.submitTask(
                 "put-pipeline-" + request.getId(),
-                new PutPipelineClusterStateUpdateTask(projectId, l, request),
+                new PutPipelineClusterStateUpdateTask(projectId, l, request, limits),
                 request.masterNodeTimeout()
             );
         }));
     }
 
+    /**
+     * A best-effort pre-check of the pipeline limits, run on the user-facing put path before the request is queued as a cluster state
+     * update. It is evaluated against the last applied cluster state, so concurrent puts can each pass it; the authoritative check that
+     * actually bounds the cluster state is in {@link PutPipelineClusterStateUpdateTask#execute}. The point of doing it here as well is to
+     * reject abusive input early -- before it occupies a slot in the master's task queue -- and to report the failure against the request
+     * the user actually sent.
+     * <p>
+     * It has the useful side effect of populating {@link PipelineConfiguration#serializedSizeInBytes()} for the existing pipelines off the
+     * cluster state update thread, so the authoritative check usually only has to sum memoized values.
+     * <p>
+     * Package-private and taking the limits as parameters (rather than reading them from the cluster settings itself) so it can be unit
+     * tested directly.
+     *
+     * @param pipelineSize the serialized size of the pipeline being put, measured by the caller before the config map was consumed
+     */
+    void validatePipelineLimits(ProjectId projectId, String pipelineId, long pipelineSize, IngestSettings.PipelineLimits limits) {
+        final IngestMetadata ingestMetadata = state.metadata().getProject(projectId).custom(IngestMetadata.TYPE);
+        final Map<String, PipelineConfiguration> existingPipelines = ingestMetadata == null ? Map.of() : ingestMetadata.getPipelines();
+        validatePipelineLimits(pipelineId, pipelineSize, existingPipelines, limits);
+    }
+
+    /**
+     * Rejects a pipeline that would put too much data into the cluster state. Pipelines are held in heap on every node and serialized on
+     * every cluster state update, so oversized or too-numerous pipelines can destabilize the cluster. Three safety limits are enforced:
+     * <ul>
+     *     <li>the serialized size of the new pipeline ({@link IngestSettings#MAX_PIPELINE_SIZE}),</li>
+     *     <li>the total number of pipelines ({@link IngestSettings#MAX_PIPELINES}), enforced only when creating a new pipeline so existing
+     *     pipelines above the limit keep working, and</li>
+     *     <li>the combined serialized size of all pipelines ({@link IngestSettings#MAX_TOTAL_METADATA_SIZE}); per-pipeline and per-count
+     *     limits do not bound the aggregate, so many pipelines each just under the per-pipeline limit could otherwise accumulate. Only
+     *     changes that grow the aggregate are checked, so a cluster that is already over the limit can still shrink its way back under
+     *     it.</li>
+     * </ul>
+     *
+     * @param pipelineId the id of the pipeline being put
+     * @param newSize the serialized size of the pipeline as it would be stored
+     * @param existingPipelines the pipelines it would be stored alongside, <em>including</em> the one it replaces, if any
+     */
+    static void validatePipelineLimits(
+        String pipelineId,
+        long newSize,
+        Map<String, PipelineConfiguration> existingPipelines,
+        IngestSettings.PipelineLimits limits
+    ) {
+        final ByteSizeValue maxPipelineSize = limits.maxPipelineSize();
+        if (newSize > maxPipelineSize.getBytes()) {
+            throw new IllegalArgumentException(
+                "pipeline ["
+                    + pipelineId
+                    + "] of size ["
+                    + ByteSizeValue.ofBytes(newSize)
+                    + "] exceeds the maximum allowed size of ["
+                    + maxPipelineSize
+                    + "]; this limit is controlled by the ["
+                    + IngestSettings.MAX_PIPELINE_SIZE.getKey()
+                    + "] setting"
+            );
+        }
+
+        final int maxPipelines = limits.maxPipelines();
+        final boolean isNewPipeline = existingPipelines.containsKey(pipelineId) == false;
+
+        if (isNewPipeline && existingPipelines.size() >= maxPipelines) {
+            throw new IllegalArgumentException(
+                "could not create pipeline ["
+                    + pipelineId
+                    + "] because the maximum number of pipelines ["
+                    + maxPipelines
+                    + "] would be exceeded; this limit is controlled by the ["
+                    + IngestSettings.MAX_PIPELINES.getKey()
+                    + "] setting"
+            );
+        }
+
+        // An update that does not grow the aggregate cannot push the cluster any further over the limit, so it is always allowed. Without
+        // this, a cluster that is already above the limit -- because the limit was lowered, or because it was upgraded into one -- could
+        // not edit any pipeline at all, not even to shrink one back under the limit.
+        final PipelineConfiguration replacedPipeline = existingPipelines.get(pipelineId);
+        final long replacedSize = replacedPipeline == null ? 0L : replacedPipeline.serializedSizeInBytes();
+        if (newSize <= replacedSize) {
+            return;
+        }
+
+        // The aggregate is the quantity that actually determines how much heap the ingest metadata occupies. Exclude the pipeline being
+        // replaced (if any) from the existing total, since the new definition supersedes it.
+        final ByteSizeValue maxTotalSize = limits.maxTotalSize();
+        long totalSize = newSize;
+        for (Map.Entry<String, PipelineConfiguration> entry : existingPipelines.entrySet()) {
+            if (entry.getKey().equals(pipelineId) == false) {
+                totalSize += entry.getValue().serializedSizeInBytes();
+            }
+        }
+        if (totalSize > maxTotalSize.getBytes()) {
+            throw new IllegalArgumentException(
+                "could not store pipeline ["
+                    + pipelineId
+                    + "] because the total size of all ingest pipelines ["
+                    + ByteSizeValue.ofBytes(totalSize)
+                    + "] would exceed the maximum allowed size of ["
+                    + maxTotalSize
+                    + "]; this limit is controlled by the ["
+                    + IngestSettings.MAX_TOTAL_METADATA_SIZE.getKey()
+                    + "] setting"
+            );
+        }
+    }
+
     public void validatePipelineRequest(ProjectId projectId, PutPipelineRequest request, NodesInfoResponse nodeInfos) throws Exception {
-        final Map<String, Object> config = XContentHelper.convertToMap(request.getSource(), false, request.getXContentType()).v2();
+        validatePipelineRequest(
+            projectId,
+            request,
+            nodeInfos,
+            XContentHelper.convertToMap(request.getSource(), false, request.getXContentType()).v2()
+        );
+    }
+
+    /**
+     * As {@link #validatePipelineRequest(ProjectId, PutPipelineRequest, NodesInfoResponse)}, but reusing a config map the caller has
+     * already parsed from the request source.
+     * <p>
+     * Note that validation <em>consumes</em> {@code config}: {@link ConfigurationUtils} removes each property as it reads it, so the map
+     * is largely empty by the time this returns. Callers must not read anything from it afterwards.
+     */
+    public void validatePipelineRequest(
+        ProjectId projectId,
+        PutPipelineRequest request,
+        NodesInfoResponse nodeInfos,
+        Map<String, Object> config
+    ) throws Exception {
         Map<DiscoveryNode, IngestInfo> ingestInfos = new HashMap<>();
         for (NodeInfo nodeInfo : nodeInfos.getNodes()) {
             ingestInfos.put(nodeInfo.getNode(), nodeInfo.getInfo(IngestInfo.class));
@@ -736,6 +883,9 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
      */
     public static class PutPipelineClusterStateUpdateTask extends PipelineClusterStateUpdateTask {
         private final PutPipelineRequest request;
+        // The limits to enforce when this task runs, or null to exempt it from them entirely (see the ReservedPipelineAction constructor).
+        @Nullable
+        private final IngestSettings.PipelineLimits limits;
         private final InstantSource instantSource;
 
         // constructor allowing for injection of InstantSource/time for testing
@@ -743,26 +893,31 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             final ProjectId projectId,
             final ActionListener<AcknowledgedResponse> listener,
             final PutPipelineRequest request,
+            @Nullable final IngestSettings.PipelineLimits limits,
             final InstantSource instantSource
         ) {
             super(projectId, listener);
             this.request = request;
+            this.limits = limits;
             this.instantSource = instantSource;
         }
 
         PutPipelineClusterStateUpdateTask(
             final ProjectId projectId,
             final ActionListener<AcknowledgedResponse> listener,
-            final PutPipelineRequest request
+            final PutPipelineRequest request,
+            @Nullable final IngestSettings.PipelineLimits limits
         ) {
-            this(projectId, listener, request, Instant::now);
+            this(projectId, listener, request, limits, Instant::now);
         }
 
         /**
-         * Used by {@link org.elasticsearch.action.ingest.ReservedPipelineAction}
+         * Used by {@link org.elasticsearch.action.ingest.ReservedPipelineAction}. Pipelines applied from file-based state are
+         * operator-managed and therefore trusted: they are exempt from the pipeline limits, which must not be able to wedge cluster
+         * bootstrap.
          */
         public PutPipelineClusterStateUpdateTask(ProjectId projectId, PutPipelineRequest request) {
-            this(projectId, null, request);
+            this(projectId, null, request, null);
         }
 
         @Override
@@ -830,7 +985,17 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             }
             newPipelineConfig.put(Pipeline.MODIFIED_DATE_MILLIS, nowMillis);
 
-            pipelines.put(request.getId(), new PipelineConfiguration(request.getId(), newPipelineConfig));
+            final PipelineConfiguration newPipeline = new PipelineConfiguration(request.getId(), newPipelineConfig);
+            if (limits != null) {
+                // This is the authoritative enforcement point for the pipeline limits. Unlike the pre-check on the put path, it runs on
+                // the cluster state update thread against the pipelines as they will actually be stored: within a batch each task sees the
+                // result of the preceding one (see PIPELINE_TASK_EXECUTOR), so concurrent puts cannot collectively exceed a limit that each
+                // of them individually respected. Throwing here fails just this task -- the batch's other tasks are unaffected, and no
+                // state has been mutated yet.
+                validatePipelineLimits(request.getId(), newPipeline.serializedSizeInBytes(), pipelines, limits);
+            }
+
+            pipelines.put(request.getId(), newPipeline);
             return new IngestMetadata(pipelines);
         }
     }
@@ -887,35 +1052,44 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         ExceptionsHelper.rethrowAndSuppress(exceptions);
     }
 
+    /**
+     * @param writtenSourceLength the size that the source writer returned for a document that succeeded and is kept, otherwise zero
+     */
     private record IngestPipelinesExecutionResult(
         boolean success,
         boolean shouldKeep,
         Exception exception,
         String failedIndex,
-        IndexDocFailureStoreStatus failureStoreStatus
+        IndexDocFailureStoreStatus failureStoreStatus,
+        long writtenSourceLength
     ) {
 
-        private static final IngestPipelinesExecutionResult SUCCESSFUL_RESULT = new IngestPipelinesExecutionResult(
-            true,
-            true,
-            null,
-            null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
-        );
         private static final IngestPipelinesExecutionResult DISCARD_RESULT = new IngestPipelinesExecutionResult(
             true,
             false,
             null,
             null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
+            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+            0
         );
 
+        private static IngestPipelinesExecutionResult successful(long writtenSourceLength) {
+            return new IngestPipelinesExecutionResult(
+                true,
+                true,
+                null,
+                null,
+                IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+                writtenSourceLength
+            );
+        }
+
         private static IngestPipelinesExecutionResult failAndStoreFor(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED, 0);
         }
 
         private static IngestPipelinesExecutionResult failWithoutStoringIn(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED, 0);
         }
     }
 
@@ -935,6 +1109,8 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
      * @param onFailure A callback executed when a document fails ingestion and does not need to be
      *                  persisted. Accepts the slot in the collection of requests that the document
      *                  occupies, and the exception that the document encountered.
+     * @param memoryAccountant Charged, once a document's pipelines finished, with the bytes by which they grew its source. If it rejects,
+     *                         the document is restored to its original source and fails with the rejection.
      * @param listener A callback executed once all documents have been processed.
      */
     public void executeBulkRequest(
@@ -945,6 +1121,39 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final Function<String, Boolean> resolveFailureStore,
         final TriConsumer<Integer, String, Exception> onStoreFailure,
         final TriConsumer<Integer, Exception, IndexDocFailureStoreStatus> onFailure,
+        final IngestMemoryAccountant memoryAccountant,
+        final ActionListener<Void> listener
+    ) {
+        executeBulkRequest(
+            projectId,
+            numberOfActionRequests,
+            actionRequests,
+            onDropped,
+            resolveFailureStore,
+            onStoreFailure,
+            onFailure,
+            memoryAccountant,
+            IngestedSourceWriter.SERIALIZE,
+            listener
+        );
+    }
+
+    /**
+     * As {@link #executeBulkRequest(ProjectId, int, Iterable, IntConsumer, Function, TriConsumer, TriConsumer, IngestMemoryAccountant,
+     * ActionListener)}, with a say in the form that the source of a document takes once its pipelines have finished.
+     *
+     * @param sourceWriter Takes the source that the pipelines left of a document, by default to put it back on its request.
+     */
+    public void executeBulkRequest(
+        final ProjectId projectId,
+        final int numberOfActionRequests,
+        final Iterable<DocWriteRequest<?>> actionRequests,
+        final IntConsumer onDropped,
+        final Function<String, Boolean> resolveFailureStore,
+        final TriConsumer<Integer, String, Exception> onStoreFailure,
+        final TriConsumer<Integer, Exception, IndexDocFailureStoreStatus> onFailure,
+        final IngestMemoryAccountant memoryAccountant,
+        final IngestedSourceWriter sourceWriter,
         final ActionListener<Void> listener
     ) {
         assert numberOfActionRequests > 0 : "numberOfActionRequests must be greater than 0 but was [" + numberOfActionRequests + "]";
@@ -1012,7 +1221,11 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                                             onDropped.accept(slot);
                                         } else {
                                             assert firstPipeline != null;
-                                            firstPipeline.getMetrics().postIngestBytes(indexRequest.ramBytesUsed());
+                                            // The size that the source writer returned rather than the size of the source of
+                                            // the request, which a writer that keeps the source in a form of its own leaves as
+                                            // it was before the pipelines ran.
+                                            final long requestBytes = indexRequest.ramBytesUsed() - indexRequest.indexSource().byteLength();
+                                            firstPipeline.getMetrics().postIngestBytes(requestBytes + result.writtenSourceLength);
                                         }
                                     } else {
                                         totalMetrics.ingestFailed();
@@ -1046,7 +1259,15 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                             }
                         );
 
-                        executePipelines(pipelines, indexRequest, ingestDocument, adaptedResolveFailureStore, documentListener);
+                        executePipelines(
+                            pipelines,
+                            indexRequest,
+                            ingestDocument,
+                            adaptedResolveFailureStore,
+                            memoryAccountant,
+                            sourceWriter,
+                            documentListener
+                        );
                         assert actionRequest.index() != null;
 
                         i++;
@@ -1165,6 +1386,8 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final IndexRequest indexRequest,
         final IngestDocument ingestDocument,
         final Function<String, Boolean> resolveFailureStore,
+        final IngestMemoryAccountant memoryAccountant,
+        final IngestedSourceWriter sourceWriter,
         final ActionListener<IngestPipelinesExecutionResult> listener
     ) {
         assert pipelines.hasNext();
@@ -1181,19 +1404,27 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             // If `failureStoreResolution` is true, we store the failure. If it's false, the target is a data stream,
             // but it doesn't have the failure store enabled. If it's null, the target wasn't a data stream.
             Boolean failureStoreResolution = resolveFailureStore.apply(originalIndex);
-            if (failureStoreResolution != null && failureStoreResolution) {
+            // Failures for lack of capacity (429) are never redirected to the failure store, these should be retried by clients.
+            boolean capacityFailure = ExceptionsHelper.status(ExceptionsHelper.unwrapCause(e)) == RestStatus.TOO_MANY_REQUESTS;
+            if (failureStoreResolution == null) {
+                listener.onFailure(e);
+            } else if (failureStoreResolution && capacityFailure == false) {
                 failureStoreMetrics.incrementFailureStore(originalIndex, errorType, FailureStoreMetrics.ErrorLocation.PIPELINE);
                 listener.onResponse(IngestPipelinesExecutionResult.failAndStoreFor(originalIndex, e));
-            } else if (failureStoreResolution != null) {
-                // If this document targeted a data stream that didn't have the failure store enabled, we increment
-                // the rejected counter.
+            } else {
+                // If this document targeted a data stream that either didn't have the failure store enabled, or failed for lack of
+                // capacity, we increment the rejected counter.
                 // We also increment the total counter because this request will not reach the code that increments
                 // the total counter for non-rejected documents.
                 failureStoreMetrics.incrementTotal(originalIndex);
                 failureStoreMetrics.incrementRejected(originalIndex, errorType, FailureStoreMetrics.ErrorLocation.PIPELINE, false);
-                listener.onResponse(IngestPipelinesExecutionResult.failWithoutStoringIn(originalIndex, e));
-            } else {
-                listener.onFailure(e);
+                if (failureStoreResolution && capacityFailure) {
+                    // failure store is enabled, but bypassed for a capacity failure to return 429
+                    listener.onFailure(e);
+                } else {
+                    // stamped with NOT_ENABLED
+                    listener.onResponse(IngestPipelinesExecutionResult.failWithoutStoringIn(originalIndex, e));
+                }
             }
         };
         final var project = state.metadata().projects().get(pipelines.projectId());
@@ -1348,15 +1579,55 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                 }
 
                 if (newPipelines.hasNext()) {
-                    executePipelines(newPipelines, indexRequest, ingestDocument, resolveFailureStore, listener);
+                    executePipelines(
+                        newPipelines,
+                        indexRequest,
+                        ingestDocument,
+                        resolveFailureStore,
+                        memoryAccountant,
+                        sourceWriter,
+                        listener
+                    );
                 } else {
                     /*
                      * At this point, all pipelines have been executed, and we are about to overwrite ingestDocument with the results.
                      * This is our chance to sample with both the original document and all changes.
                      */
-                    updateIndexRequestSource(indexRequest, ingestDocument);
+                    final BytesReference originalSource = indexRequest.indexSource().bytes();
+                    final XContentType originalContentType = indexRequest.getContentType();
+                    final long originalSourceLength = indexRequest.indexSource().byteLength();
+                    final long writtenSourceLength;
+                    try {
+                        writtenSourceLength = updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
+                    } catch (Exception ex) {
+                        // e.g. the document holds a value that cannot be serialized. Fail the document here rather than throw: an async
+                        // processor that called back on this thread (like a pipeline processor) would treat the exception as its own
+                        // failure, finishing its metrics a second time and invoking this handler again.
+                        // The writer may have set the source before it failed, so give the request the source that it had.
+                        indexRequest.source(originalSource, originalContentType);
+                        exceptionHandler.accept(ex);
+                        return; // document failed!
+                    }
+                    /*
+                     * Charge how much the pipelines grew the source.
+                     * The original source is already accounted for in the admitted size and retained until the bulk completes. Not
+                     * charging for the original size twice (the full expanded copy) is a compromise to not risk rejecting too aggressively.
+                     */
+                    assert writtenSourceLength >= 0 : "a source writer returned the size [" + writtenSourceLength + "]";
+                    final long growth = writtenSourceLength - originalSourceLength;
+                    if (growth > 0) {
+                        try {
+                            memoryAccountant.add(growth);
+                        } catch (EsRejectedExecutionException rejection) {
+                            // revert the updated source to the original one to stop referencing the rejected expanded source, if the
+                            // writer put it on the request
+                            indexRequest.source(originalSource, originalContentType);
+                            exceptionHandler.accept(rejection);
+                            return; // document failed!
+                        }
+                    }
                     cacheRawTimestamp(indexRequest, ingestDocument);
-                    listener.onResponse(IngestPipelinesExecutionResult.SUCCESSFUL_RESULT); // document succeeded!
+                    listener.onResponse(IngestPipelinesExecutionResult.successful(writtenSourceLength)); // document succeeded!
                 }
             });
         } catch (Exception e) {
@@ -1497,14 +1768,25 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
     }
 
     /**
-     * Updates an index request based on the source of an ingest document, guarding against self-references if necessary.
+     * Updates an index request based on the source of an ingest document, in the form that the writer gives it.
+     *
+     * @return the size in bytes of the source as the writer wrote it
      */
-    private static void updateIndexRequestSource(final IndexRequest request, final IngestDocument document) {
+    private static long updateIndexRequestSource(
+        final IndexRequest request,
+        final IngestDocument document,
+        final IngestedSourceWriter sourceWriter
+    ) {
         boolean ensureNoSelfReferences = document.doNoSelfReferencesCheck();
         // we already check for self references elsewhere (and clear the bit), so this should always be false,
         // keeping the check and assert as a guard against extraordinarily surprising circumstances
         assert ensureNoSelfReferences == false;
-        request.source(document.getSource(), request.getContentType(), ensureNoSelfReferences);
+        if (ensureNoSelfReferences) {
+            // the writer is promised a source without self references, so check here rather than rely on how a particular
+            // writer serializes
+            CollectionUtils.ensureNoSelfReferences(document.getSource(), "source document");
+        }
+        return sourceWriter.write(request, document.getSource());
     }
 
     /**

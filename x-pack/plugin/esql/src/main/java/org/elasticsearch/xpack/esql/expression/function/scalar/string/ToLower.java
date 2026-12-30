@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -25,9 +26,14 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 
-public class ToLower extends ChangeCase {
+public class ToLower extends ChangeCase implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "ToLower", ToLower::new);
-    public static final FunctionDefinition DEFINITION = FunctionDefinition.def(ToLower.class).unaryConfig(ToLower::new).name("to_lower");
+    public static final FunctionDefinition DEFINITION = FunctionDefinition.def(ToLower.class)
+        .unaryConfig(ToLower::new)
+        // Fix an NPE when compared to a foldable expression that evaluates to null.
+        // Leave comparisons against a multi-valued constant for Equals to reject.
+        .capabilities("fix_null_folded_comparison", "fix_mv_constant_case_comparison")
+        .name("to_lower");
     private static final TransportVersion ESQL_SERIALIZE_SOURCE_FUNCTIONS_WARNINGS = TransportVersion.fromName(
         "esql_serialize_source_functions_warnings"
     );

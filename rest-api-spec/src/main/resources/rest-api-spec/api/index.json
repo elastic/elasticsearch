@@ -1,7 +1,7 @@
 {
   "index": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-create",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-create",
       "description": "Create or update a document in an index"
     },
     "stability": "stable",
@@ -44,6 +44,43 @@
               "description": "The name of the index"
             }
           }
+        },
+        {
+          "path": "/{index}/{_slice}/_doc/{id}",
+          "methods": [
+            "PUT",
+            "POST"
+          ],
+          "parts": {
+            "id": {
+              "type": "string",
+              "description": "Document ID"
+            },
+            "index": {
+              "type": "string",
+              "description": "The name of the index"
+            },
+            "_slice": {
+              "type": "string",
+              "description": "Slice identifier for a slice-enabled index (`index.slice.enabled=true`); scopes the operation to that slice"
+            }
+          }
+        },
+        {
+          "path": "/{index}/{_slice}/_doc",
+          "methods": [
+            "POST"
+          ],
+          "parts": {
+            "index": {
+              "type": "string",
+              "description": "The name of the index"
+            },
+            "_slice": {
+              "type": "string",
+              "description": "Slice identifier for a slice-enabled index (`index.slice.enabled=true`); scopes the operation to that slice"
+            }
+          }
         }
       ]
     },
@@ -74,12 +111,6 @@
       "routing": {
         "type": "list",
         "description": "Specific routing value"
-      },
-      "_slice": {
-        "type": "string",
-        "description": "Slice value for slice-enabled indices. Replaces routing when `index.slice.enabled` is true.",
-        "visibility": "feature_flag",
-        "feature_flag": "es.index_mode_feature_flag_registered"
       },
       "timeout": {
         "type": "time",

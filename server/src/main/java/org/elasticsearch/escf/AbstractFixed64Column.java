@@ -9,10 +9,16 @@
 
 package org.elasticsearch.escf;
 
+import org.apache.lucene.document.column.LongTupleCursor;
+import org.apache.lucene.document.column.LongValuesCursor;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.plugins.internal.MeteringModel;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -25,15 +31,120 @@ abstract class AbstractFixed64Column extends EscfColumn {
 
     protected final BytesReference data;
 
-    AbstractFixed64Column(int docCount, FixedBitSet validity, BytesReference data) {
-        super(docCount, validity);
+    AbstractFixed64Column(int docCount, FixedBitSet validity, BytesReference data, byte constantTypeByte) {
+        super(docCount, validity, constantTypeByte);
         assert assertDataValid(docCount, data);
-        this.data = data;
+        // We do not handle lifecycle here. Unwrap to reduce indirection.
+        this.data = ReleasableBytesReference.unwrap(data);
     }
+
+    @Override
+    final BytesReference payload() {
+        return data;
+    }
+
+    /**
+     * Returns a new dense {@link DenseLongValuesCursor} positioned before the first row of this
+     * column's window. The column must be fully present ({@link #validity} {@code == null}); call
+     * this only on dense columns (e.g. array children).
+     */
+    DenseLongValuesCursor longValuesCursor() {
+        assert validity == null : "values cursor is only valid for dense (fully-present) columns";
+        return new DenseLongValuesCursor(docCount, this);
+    }
+
+    /** The value stored in {@code raw}, the raw 8-byte slot of a row, narrowed to a float. */
+    abstract float toFloat(long raw);
 
     /** The raw little-endian 8-byte slot for document {@code d}. */
     final long rawLong(int row) {
         return data.getLongLE(row * 8);
+    }
+
+    @Override
+    public final int sizeInBytes(int row) {
+        return isAbsent(row) ? 0 : Long.BYTES;
+    }
+
+    /** The cursor of a fixed-64 column, which decodes the raw 8-byte slot of the row it is on. */
+    abstract static class Fixed64Cursor extends EscfColumnCursor {
+
+        private final BytesReferenceCursor data;
+
+        Fixed64Cursor(AbstractFixed64Column column) {
+            super(column);
+            this.data = column.dataCursor();
+        }
+
+        Fixed64Cursor(Fixed64Cursor other) {
+            super(other);
+            this.data = other.data.copy();
+        }
+
+        @Override
+        public abstract Fixed64Cursor copy();
+
+        /** The raw little-endian 8-byte slot of the current row. */
+        final long rawLong() {
+            return data.getLongLE(current() * 8);
+        }
+
+        /** Reads the values of the {@code dst.length} rows from the current one on, narrowed to floats, staying on the current row. */
+        final void readFloats(float[] dst) {
+            final AbstractFixed64Column column = (AbstractFixed64Column) this.column;
+            final int from = current();
+            for (int i = 0; i < dst.length; i++) {
+                dst[i] = column.toFloat(data.getLongLE((from + i) * Long.BYTES));
+            }
+        }
+
+        @Override
+        final int sizeOfPresent() {
+            return Long.BYTES;
+        }
+    }
+
+    @Override
+    public final void addSizesInBytes(int[] sizes) {
+        if (validity == null) {
+            for (int d = 0; d < docCount; d++) {
+                sizes[d] += Long.BYTES;
+            }
+            return;
+        }
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            sizes[rows.row()] += Long.BYTES;
+        }
+    }
+
+    @Override
+    public final void addMeteredSizes(long[] sizes, MeteringModel model) {
+        final long numberBytes = model.numberBytes();
+        if (validity == null) {
+            for (int d = 0; d < docCount; d++) {
+                sizes[d] += numberBytes;
+            }
+            return;
+        }
+        final EscfColumnCursor rows = cursor();
+        while (rows.nextPresent()) {
+            sizes[rows.row()] += numberBytes;
+        }
+    }
+
+    /**
+     * Returns a new {@link LongTupleCursor} positioned before the first row of this column's window.
+     * Absent rows (tracked by the {@link #validity} bitset) are skipped; present rows are yielded in
+     * ascending order. Dense columns (no absent rows) iterate every row without any bitset overhead.
+     *
+     * <p>The yielded {@code longValue()} is the <em>raw 64-bit stored word</em>: for a
+     * {@link EscfLongColumn} that is the long value; for a {@link EscfDoubleColumn} that is
+     * {@code Double.doubleToRawLongBits(d)}.
+     */
+    @Override
+    public LongTupleCursor longCursor() {
+        return new LongCursor(this);
     }
 
     private static boolean assertDataValid(int docCount, BytesReference data) {
@@ -49,5 +160,110 @@ abstract class AbstractFixed64Column extends EscfColumn {
             throw new UncheckedIOException(e);
         }
         return true;
+    }
+
+    private static final class LongCursor extends LongTupleCursor {
+        private final Fixed64Cursor rows;
+
+        LongCursor(AbstractFixed64Column column) {
+            this.rows = (Fixed64Cursor) column.cursor();
+        }
+
+        @Override
+        public int nextDoc() {
+            return rows.nextPresent() ? rows.row() : DocIdSetIterator.NO_MORE_DOCS;
+        }
+
+        @Override
+        public long longValue() {
+            return rows.rawLong();
+        }
+    }
+
+    /**
+     * A forward-only, dense (no absent-row skipping) cursor over the raw 64-bit words of a
+     * {@link AbstractFixed64Column} without absent rows, for bulk reads and the elements of arrays. This cursor always advances
+     * exactly one word per call; {@link LongCursor} is the one that skips absent rows.
+     */
+    static final class DenseLongValuesCursor extends LongValuesCursor {
+        private final BytesRefIterator iter;
+        private byte[] currentBytes = BytesRef.EMPTY_BYTES;
+        private int currentBytesOffset;
+        private int currentBytesEnd;
+        private int pos;
+
+        DenseLongValuesCursor(int count, AbstractFixed64Column column) {
+            super(count);
+            this.iter = column.data.iterator();
+            if (count > 0) {
+                nextChunk();
+            }
+        }
+
+        private void nextChunk() {
+            try {
+                BytesRef chunk = iter.next();
+                if ((chunk.length & 7) != 0) {
+                    throw new IllegalStateException("long column chunk length " + chunk.length + " is not a multiple of 8");
+                }
+                currentBytes = chunk.bytes;
+                currentBytesOffset = chunk.offset;
+                currentBytesEnd = chunk.offset + chunk.length;
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private long readNextLong() {
+            if (currentBytesOffset >= currentBytesEnd) {
+                nextChunk();
+            }
+            long val = ByteUtils.readLongLE(currentBytes, currentBytesOffset);
+            currentBytesOffset += 8;
+            return val;
+        }
+
+        /** Advances past {@code n} values without reading them. */
+        void skip(int n) {
+            pos += n;
+            while (n > 0) {
+                if (currentBytesOffset >= currentBytesEnd) {
+                    nextChunk();
+                }
+                int longsAvailable = (currentBytesEnd - currentBytesOffset) >> 3;
+                int toSkip = Math.min(n, longsAvailable);
+                currentBytesOffset += toSkip << 3;
+                n -= toSkip;
+            }
+        }
+
+        @Override
+        public long nextLong() {
+            if (pos >= size()) {
+                throw new IllegalStateException("nextLong() called more than size()=" + size() + " times");
+            }
+            pos++;
+            return readNextLong();
+        }
+
+        @Override
+        public void fillDocValues(long[] dst, int offset, int length) {
+            if (pos + length > size()) {
+                throw new IllegalStateException("fill of " + length + " from pos " + pos + " exceeds size()=" + size());
+            }
+            pos += length;
+            int end = offset + length;
+            while (offset < end) {
+                if (currentBytesOffset >= currentBytesEnd) {
+                    nextChunk();
+                }
+                int longsAvailable = (currentBytesEnd - currentBytesOffset) >> 3;
+                int toRead = Math.min(end - offset, longsAvailable);
+                for (int i = 0; i < toRead; i++) {
+                    dst[offset++] = ByteUtils.readLongLE(currentBytes, currentBytesOffset);
+                    currentBytesOffset += 8;
+                }
+            }
+        }
     }
 }

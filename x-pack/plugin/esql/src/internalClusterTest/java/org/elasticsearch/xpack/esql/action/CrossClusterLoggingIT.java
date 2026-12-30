@@ -10,11 +10,14 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.common.logging.AccumulatingMockAppender;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.xpack.esql.querylog.EsqlLogContext;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -32,6 +35,7 @@ import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageSuccess;
 import static org.elasticsearch.test.ActivityLoggingUtils.getMessageData;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.arrayContainingInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -94,7 +98,7 @@ public class CrossClusterLoggingIT extends AbstractCrossClusterTestCase {
         var event = appender.getLastEventAndReset();
         assertNotNull(event);
         Map<String, String> message = getMessageData(event);
-        assertMessageSuccess(message, EsqlLogContext.TYPE, "from logs-*");
+        assertMessageSuccess(message, EsqlCaptureContext.TYPE, "from logs-*");
         assertNull(message.get(QUERY_FIELD_REMOTE_COUNT));
         assertNull(message.get(QUERY_FIELD_REMOTES));
         assertThat(message.get(QUERY_FIELD_INDICES), equalTo("logs-*"));
@@ -109,7 +113,39 @@ public class CrossClusterLoggingIT extends AbstractCrossClusterTestCase {
         var event = appender.getLastEventAndReset();
         assertNotNull(event);
         Map<String, String> message = getMessageData(event);
-        assertMessageSuccess(message, EsqlLogContext.TYPE, "from logs-*");
+        assertMessageSuccess(message, EsqlCaptureContext.TYPE, "from logs-*");
+        assertThat(message.get(QUERY_FIELD_REMOTE_COUNT), equalTo("2"));
+        assertThat(message.get(QUERY_FIELD_REMOTES), containsString(REMOTE_CLUSTER_1));
+        assertThat(message.get(QUERY_FIELD_REMOTES), containsString(REMOTE_CLUSTER_2));
+        assertThat(
+            message.get(QUERY_FIELD_INDICES).split(","),
+            arrayContainingInAnyOrder("logs-*", REMOTE_CLUSTER_1 + ":logs-*", REMOTE_CLUSTER_2 + ":logs-*")
+        );
+    }
+
+    /**
+     * Streaming remote query: the {@code elasticsearch.querylog} event for a streaming
+     * cross-cluster query must carry {@code remote_count}, {@code remotes}, and remote-qualified
+     * {@code indices} — confirming that hardcoding {@code IncludeExecutionMetadata.NEVER} in the
+     * streaming action gates only response rendering, not {@code clusterInfo} tracking.
+     */
+    public void testStreamingRemoteQueryLogging() throws Exception {
+        setupClusters(3);
+        String query = "from logs-*,*:logs-* | stats sum (v)";
+        EsqlQueryRequest source = syncEsqlQueryRequest(query);
+
+        StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
+        ActionFuture<ActionResponse.Empty> future = client(LOCAL_CLUSTER).execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(source, subscriber, false)
+        );
+        future.actionGet(TimeValue.timeValueSeconds(30));
+        subscriber.rethrowIfFailed();
+
+        var event = appender.getLastEventAndReset();
+        assertNotNull("expected a query-log event for the streaming CCS query", event);
+        Map<String, String> message = getMessageData(event);
+        assertMessageSuccess(message, EsqlCaptureContext.TYPE, query);
         assertThat(message.get(QUERY_FIELD_REMOTE_COUNT), equalTo("2"));
         assertThat(message.get(QUERY_FIELD_REMOTES), containsString(REMOTE_CLUSTER_1));
         assertThat(message.get(QUERY_FIELD_REMOTES), containsString(REMOTE_CLUSTER_2));

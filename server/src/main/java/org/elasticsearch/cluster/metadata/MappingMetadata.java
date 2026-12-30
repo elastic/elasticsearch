@@ -9,6 +9,8 @@
 
 package org.elasticsearch.cluster.metadata;
 
+import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.cluster.Diff;
 import org.elasticsearch.cluster.SimpleDiffable;
@@ -18,6 +20,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.RoutingFieldMapper;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -29,7 +32,9 @@ import static org.elasticsearch.common.xcontent.support.XContentMapValues.nodeBo
 /**
  * Mapping configuration for a type.
  */
-public class MappingMetadata implements SimpleDiffable<MappingMetadata> {
+public class MappingMetadata implements SimpleDiffable<MappingMetadata>, Accountable {
+
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(MappingMetadata.class);
 
     public static final MappingMetadata EMPTY_MAPPINGS = new MappingMetadata(
         MapperService.SINGLE_MAPPING_NAME,
@@ -42,10 +47,18 @@ public class MappingMetadata implements SimpleDiffable<MappingMetadata> {
 
     private final boolean routingRequired;
 
+    private volatile long ramBytesUsed = -1;
+
+    /**
+     * {@code routingRequired} is what the mapping source says, not {@link RoutingFieldMapper#required()}: on a slice-enabled index
+     * routing is required by default, which is not written to the source, and this instance is shared across indices by the hash of
+     * its source (see {@link ProjectMetadata#getMappingsByHash()}), so it must not carry anything the source does not say. See
+     * {@link IndexMetadata#isRoutingRequired()} for the effective requirement of an index.
+     */
     public MappingMetadata(DocumentMapper docMapper) {
         this.type = docMapper.type();
         this.source = docMapper.mappingSource();
-        this.routingRequired = docMapper.routingFieldMapper().required();
+        this.routingRequired = docMapper.routingFieldMapper().requiredInSource();
     }
 
     @SuppressWarnings({ "this-escape", "unchecked" })
@@ -115,6 +128,22 @@ public class MappingMetadata implements SimpleDiffable<MappingMetadata> {
     }
 
     /**
+     * Returns an estimated heap footprint for this mapping metadata instance. The result is memoized because
+     * {@link MappingMetadata} is immutable.
+     */
+    @Override
+    public long ramBytesUsed() {
+        if (ramBytesUsed == -1L) {
+            ramBytesUsed = computeRamBytesUsed();
+        }
+        return ramBytesUsed;
+    }
+
+    private long computeRamBytesUsed() {
+        return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(type) + source.ramBytesUsed();
+    }
+
+    /**
      * Converts the serialized compressed form of the mappings into a parsed map.
      */
     @SuppressWarnings("unchecked")
@@ -144,6 +173,10 @@ public class MappingMetadata implements SimpleDiffable<MappingMetadata> {
         return mapping;
     }
 
+    /**
+     * Whether the mapping source requires routing ({@code _routing.required: true}). This does not account for the index settings;
+     * use {@link IndexMetadata#isRoutingRequired()} to know whether operations on an index must carry routing.
+     */
     public boolean routingRequired() {
         return this.routingRequired;
     }

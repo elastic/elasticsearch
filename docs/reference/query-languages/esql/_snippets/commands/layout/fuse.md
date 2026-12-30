@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview 9.2-9.4, ga 9.5+
-```
-
 The `FUSE` [processing command](/reference/query-languages/esql/commands/processing-commands.md) merges rows from multiple result sets and assigns
 new relevance scores.
 
@@ -23,6 +18,8 @@ Learn more about [how search works in ES|QL](docs-content://solutions/search/esq
 
 A `LIMIT` is required before `FUSE`, because `FUSE` can only work with a finite set of rows.
 
+With [`SET unmapped_fields`](/reference/query-languages/esql/esql-unmapped-fields.md), `FUSE` drops `_unmapped_fields` (`LOAD_ALL`). Reference a specific unmapped field before `FUSE` (for example, with `EVAL` or `KEEP`) to pass it through as a `keyword` column.
+
 ::::{applies-switch}
 
 :::{applies-item} { serverless: ga , stack: ga 9.4+ }
@@ -37,6 +34,10 @@ However, as a best practice and to avoid issues when upgrading to newer versions
 :::
 
 ::::
+
+Search functions, such as [`MATCH`](/reference/query-languages/esql/functions-operators/search-functions/match.md) and
+[`KNN`](/reference/query-languages/esql/functions-operators/dense-vector-functions/knn.md), can't be used after `FUSE`.
+Run searches before `FUSE`, for example in the `FORK` branches.
 
 :::{note}
 Previously, `FUSE` collected all values for each passthrough column across fork branches. `FUSE` now picks the first non-null value, or null in the absence of a value.

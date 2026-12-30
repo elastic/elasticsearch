@@ -7,11 +7,12 @@
 
 package org.elasticsearch.xpack.inference.services.openshiftai.action;
 
-import org.apache.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.TestCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -22,12 +23,11 @@ import org.elasticsearch.test.http.MockRequest;
 import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.inference.results.RankedDocsResultsTests;
 import org.elasticsearch.xpack.inference.InputTypeTests;
 import org.elasticsearch.xpack.inference.common.TruncatorTests;
 import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
-import org.elasticsearch.xpack.inference.external.http.sender.ChatCompletionInput;
+import org.elasticsearch.xpack.inference.external.http.sender.CompletionInput;
 import org.elasticsearch.xpack.inference.external.http.sender.EmbeddingsInput;
 import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSenderTests;
 import org.elasticsearch.xpack.inference.external.http.sender.QueryAndDocsInputs;
@@ -43,7 +43,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.core.inference.results.ChatCompletionResultsTests.buildExpectationCompletion;
+import static org.elasticsearch.xpack.core.inference.results.CompletionResultsTests.buildExpectationCompletion;
 import static org.elasticsearch.xpack.core.inference.results.DenseEmbeddingFloatResultsTests.buildExpectationFloat;
 import static org.elasticsearch.xpack.core.inference.results.RankedDocsResultsTests.buildExpectationRerank;
 import static org.elasticsearch.xpack.inference.Utils.inferenceUtilityExecutors;
@@ -66,7 +66,6 @@ import static org.mockito.Mockito.mock;
 public class OpenShiftAiActionCreatorTests extends ESTestCase {
 
     // Field names
-    private static final String N_FIELD_NAME = "n";
     private static final String STREAM_FIELD_NAME = "stream";
     private static final String MESSAGES_FIELD_NAME = "messages";
     private static final String ROLE_FIELD_NAME = "role";
@@ -90,7 +89,6 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
     private static final String INPUT_TO_TRUNCATE = "super long input";
     private static final List<float[]> EMBEDDINGS_VALUE = List.of(new float[] { 0.0123F, -0.0123F });
     private static final List<String> DOCUMENTS_VALUE = List.of("Luke");
-    private static final int N_VALUE = 1;
     private static final boolean RETURN_DOCUMENTS_DEFAULT_VALUE = true;
     private static final boolean RETURN_DOCUMENTS_OVERRIDDEN_VALUE = false;
     private static final int TOP_N_DEFAULT_VALUE = 2;
@@ -119,7 +117,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
     public void init() throws Exception {
         webServer.start();
         threadPool = createThreadPool(inferenceUtilityExecutors());
-        clientManager = HttpClientManager.create(Settings.EMPTY, threadPool, mockClusterServiceEmpty(), mock(ThrottlerManager.class));
+        clientManager = HttpClientManager.create(
+            Settings.EMPTY,
+            threadPool,
+            mockClusterServiceEmpty(),
+            mock(ThrottlerManager.class),
+            new TestCircuitBreaker()
+        );
     }
 
     @After
@@ -164,7 +168,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = actionCreator.create(model);
 
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
-            action.execute(new EmbeddingsInput(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
+            action.execute(EmbeddingsInput.fromStrings(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
 
             var result = listener.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
 
@@ -183,7 +187,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
     }
 
     private static void assertContentTypeAndAuthorization(MockRequest request) {
-        assertThat(request.getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaTypeWithoutParameters()));
+        assertThat(request.getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
         assertThat(request.getHeader(HttpHeaders.AUTHORIZATION), equalTo(Strings.format("Bearer %s", API_KEY_VALUE)));
     }
 
@@ -222,7 +226,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = new OpenShiftAiActionCreator(sender, createWithEmptySettings(threadPool)).create(model);
 
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
-            action.execute(new EmbeddingsInput(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
+            action.execute(EmbeddingsInput.fromStrings(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
 
             var thrownException = expectThrows(
                 ElasticsearchStatusException.class,
@@ -285,7 +289,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = new OpenShiftAiActionCreator(sender, createWithEmptySettings(threadPool)).create(model);
 
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
-            action.execute(new ChatCompletionInput(INPUT_VALUE), null, listener);
+            action.execute(new CompletionInput(INPUT_VALUE), null, listener);
 
             var result = listener.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
 
@@ -301,7 +305,6 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
                 is(List.of(Map.of(ROLE_FIELD_NAME, ROLE_VALUE, CONTENT_FIELD_NAME, INPUT_ENTRY_VALUE)))
             );
             assertThat(requestMap.get(MODEL_FIELD_NAME), is(MODEL_VALUE));
-            assertThat(requestMap.get(N_FIELD_NAME), is(N_VALUE));
             assertThat(requestMap.get(STREAM_FIELD_NAME), is(false));
         }
     }
@@ -347,7 +350,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = new OpenShiftAiActionCreator(sender, createWithEmptySettings(threadPool)).create(model);
 
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
-            action.execute(new ChatCompletionInput(INPUT_VALUE), null, listener);
+            action.execute(new CompletionInput(INPUT_VALUE), null, listener);
 
             var thrownException = expectThrows(
                 ElasticsearchStatusException.class,
@@ -419,7 +422,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = actionCreator.create(model);
 
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
-            action.execute(new EmbeddingsInput(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
+            action.execute(EmbeddingsInput.fromStrings(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
 
             var result = listener.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
 
@@ -497,7 +500,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = new OpenShiftAiActionCreator(sender, createWithEmptySettings(threadPool)).create(model);
 
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
-            action.execute(new EmbeddingsInput(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
+            action.execute(EmbeddingsInput.fromStrings(INPUT_VALUE, InputTypeTests.randomWithNull()), null, listener);
 
             var result = listener.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
 
@@ -559,7 +562,7 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var action = new OpenShiftAiActionCreator(sender, createWithEmptySettings(threadPool)).create(model);
 
             var listener = new PlainActionFuture<InferenceServiceResults>();
-            action.execute(new EmbeddingsInput(List.of(INPUT_TO_TRUNCATE), InputTypeTests.randomWithNull()), null, listener);
+            action.execute(EmbeddingsInput.fromStrings(List.of(INPUT_TO_TRUNCATE), InputTypeTests.randomWithNull()), null, listener);
 
             var result = listener.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
 
@@ -618,7 +621,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             );
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(model, null);
 
@@ -666,7 +675,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             );
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(
                 model,
@@ -728,7 +743,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var model = OpenShiftAiRerankModelTests.createModel(getUrl(webServer), API_KEY_VALUE, MODEL_VALUE, null, null);
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(model, null);
 
@@ -780,7 +801,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var model = OpenShiftAiRerankModelTests.createModel(getUrl(webServer), API_KEY_VALUE, null, null, null);
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(model, null);
 
@@ -832,7 +859,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             var model = OpenShiftAiRerankModelTests.createModel(getUrl(webServer), API_KEY_VALUE, MODEL_VALUE, null, null);
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(model, null);
 
@@ -886,7 +919,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             );
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(model, null);
 
@@ -950,7 +989,13 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
             );
             var actionCreator = new OpenShiftAiActionCreator(
                 sender,
-                new ServiceComponents(threadPool, mockThrottlerManager(), NO_RETRY_SETTINGS, TruncatorTests.createTruncator())
+                new ServiceComponents(
+                    threadPool,
+                    mockThrottlerManager(),
+                    NO_RETRY_SETTINGS,
+                    TruncatorTests.createTruncator(),
+                    new TestCircuitBreaker()
+                )
             );
             var action = actionCreator.create(model, null);
 

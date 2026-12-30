@@ -63,6 +63,7 @@ ISL|Iceland|BBOX(-24.538400, -13.499446, 66.536100, 63.390000)
 
 simpleLoadPointsAsShapes
 required_capability: spatial_shapes
+skip_columnar: columnar rebuilds point coordinates from quantized doc values, so rendered coordinates differ from the _source values in the last decimals
 
 FROM airports
 | WHERE abbrev == "CPH" OR abbrev == "VLC"
@@ -77,15 +78,31 @@ abbrev:keyword | name:text    | location:geo_shape                         | cou
 ;
 
 simpleLoadFromCityBoundaries
+required_capability: st_npoints
 FROM airport_city_boundaries
 | WHERE abbrev == "CPH"
-| EVAL boundary_wkt_length = LENGTH(TO_STRING(city_boundary))
-| KEEP abbrev, region, city_location, airport, boundary_wkt_length
+| EVAL boundary_length = ST_NPOINTS(city_boundary)
+| KEEP abbrev, region, city_location, airport, boundary_length
 | LIMIT 1
 ;
 
-abbrev:keyword  |  region:text         |  city_location:geo_point |  airport:text  |  boundary_wkt_length:integer
-CPH             |  Københavns Kommune  |  POINT(12.5683 55.6761)  |  Copenhagen    |  265
+abbrev:keyword  |  region:text         |  city_location:geo_point |  airport:text  |  boundary_length:integer
+CPH             |  Københavns Kommune  |  POINT(12.5683 55.6761)  |  Copenhagen    |  15
+;
+
+cityBoundaryPointsAndIntersects
+required_capability: st_npoints
+required_capability: st_intersects
+FROM airport_city_boundaries
+| WHERE abbrev == "CPH"
+| EVAL boundary_length = ST_NPOINTS(city_boundary)
+| EVAL hit = ST_INTERSECTS(city_boundary, TO_GEOSHAPE("POLYGON((12 55, 13 55, 13 56, 12 56, 12 55))"))
+| SORT abbrev
+| KEEP abbrev, boundary_length, hit
+;
+
+abbrev:keyword | boundary_length:integer | hit:boolean
+CPH            | 15                      | true
 ;
 
 ###############################################
@@ -93,6 +110,7 @@ CPH             |  Københavns Kommune  |  POINT(12.5683 55.6761)  |  Copenhagen
 
 pointIntersectsLiteralPolygon
 required_capability: st_intersects
+skip_columnar: columnar rebuilds point coordinates from quantized doc values, so rendered coordinates differ from the _source values in the last decimals
 
 FROM airports
 | EVAL location = TO_GEOSHAPE(location)
@@ -119,6 +137,7 @@ SYX            | Sanya Phoenix Int'l  | 天涯区       | Sanya        | POINT(1
 
 pointIntersectsLiteralPolygonReversed
 required_capability: st_intersects
+skip_columnar: columnar rebuilds point coordinates from quantized doc values, so rendered coordinates differ from the _source values in the last decimals
 
 FROM airports
 | EVAL location = TO_GEOSHAPE(location)
@@ -706,6 +725,7 @@ ISL|Iceland|BBOX(-2731602.192501422, -1502751.454502109, 1.0025136653899286E7, 9
 
 simpleLoadCartesianPointsAsShapes
 required_capability: spatial_shapes
+skip_columnar: columnar rebuilds point coordinates from quantized doc values, so rendered coordinates differ from the _source values in the last decimals
 
 FROM airports_web
 | WHERE abbrev == "CPH" OR abbrev == "VLC"
@@ -723,6 +743,7 @@ abbrev:keyword | name:text    | scalerank:integer | type:keyword | location:cart
 
 cartesianPointIntersectsPolygon
 required_capability: st_intersects
+skip_columnar: columnar rebuilds point coordinates from quantized doc values, so rendered coordinates differ from the _source values in the last decimals
 
 FROM airports_web
 | EVAL location = TO_CARTESIANSHAPE(location)

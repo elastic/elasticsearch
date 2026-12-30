@@ -1,7 +1,7 @@
 {
   "security.oidc_prepare_authentication": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-oidc-prepare-authentication",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-oidc-prepare-authentication",
       "description": "Prepare OpenID connect authentication"
     },
     "stability": "stable",

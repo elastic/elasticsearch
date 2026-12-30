@@ -15,9 +15,6 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
-import org.apache.lucene.search.FieldDoc;
-import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.fieldvisitor.LeafStoredFieldLoader;
@@ -56,13 +53,9 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     private int skippedOperations;
     private long lastSeenSeqNo;
 
-    private record SearchRecord(FieldDoc doc, boolean isTombstone, long seqNo, long primaryTerm, long version, long size) {
-        int index() {
-            return doc.shardIndex;
-        }
-
-        int docID() {
-            return doc.doc;
+    private record SearchRecord(int index, int docID, boolean isTombstone, long seqNo, long primaryTerm, long version, long size) {
+        SearchRecord withIndex(int newIndex) {
+            return new SearchRecord(newIndex, docID, isTombstone, seqNo, primaryTerm, version, size);
         }
 
         boolean hasRecoverySourceSize() {
@@ -91,7 +84,7 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             : "either an empty index or synthetic/columnar_stored source must be enabled for proper functionality.";
         // ensure we can buffer at least one document
         this.maxMemorySizeInBytes = maxMemorySizeInBytes > 0 ? maxMemorySizeInBytes : 1;
-        this.sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP);
+        this.sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP, null);
         Set<String> storedFields = sourceLoader.requiredStoredFields();
         String defaultCodec = EngineConfig.INDEX_CODEC_SETTING.get(mapperService.getIndexSettings().getSettings());
         // zstd best compression stores upto 2048 docs in a block, so it is likely that in this case docs are co-located in same block:
@@ -131,15 +124,14 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         long accumulatedSize = 0;
         while (accumulatedSize < maxMemorySizeInBytes) {
             if (pendingDocs.isEmpty()) {
-                ScoreDoc[] topDocs = nextTopDocs().scoreDocs;
-                if (topDocs.length == 0) {
+                SeqNoBatchCollector.SeqNoBatch batch = nextBatch();
+                if (batch.size() == 0) {
                     break;
                 }
-                pendingDocs.addAll(Arrays.asList(transformScoreDocsToRecords(topDocs)));
+                pendingDocs.addAll(Arrays.asList(transformBatchToRecords(batch)));
             }
             SearchRecord document = pendingDocs.pollFirst();
-            document.doc().shardIndex = documentsToLoad.size();
-            documentsToLoad.add(document);
+            documentsToLoad.add(document.withIndex(documentsToLoad.size()));
             accumulatedSize += document.size();
         }
 
@@ -152,33 +144,33 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         }
     }
 
-    private SearchRecord[] transformScoreDocsToRecords(ScoreDoc[] scoreDocs) throws IOException {
-        ArrayUtil.introSort(scoreDocs, Comparator.comparingInt(doc -> doc.doc));
-        SearchRecord[] documentRecords = new SearchRecord[scoreDocs.length];
+    private SearchRecord[] transformBatchToRecords(SeqNoBatchCollector.SeqNoBatch batch) throws IOException {
+        int[] positionsInDocOrder = batch.positionsInDocOrder();
+        SearchRecord[] documentRecords = new SearchRecord[batch.size()];
         CombinedDocValues combinedDocValues = null;
         int docBase = -1;
         int maxDoc = 0;
         int readerIndex = 0;
         LeafReaderContext leafReaderContext;
 
-        for (int i = 0; i < scoreDocs.length; i++) {
-            ScoreDoc scoreDoc = scoreDocs[i];
-            if (scoreDoc.doc >= docBase + maxDoc) {
+        for (int position : positionsInDocOrder) {
+            int docID = batch.doc(position);
+            if (docID >= docBase + maxDoc) {
                 do {
                     leafReaderContext = leaves().get(readerIndex++);
                     docBase = leafReaderContext.docBase;
                     maxDoc = leafReaderContext.reader().maxDoc();
-                } while (scoreDoc.doc >= docBase + maxDoc);
+                } while (docID >= docBase + maxDoc);
                 combinedDocValues = new CombinedDocValues(leafReaderContext.reader());
             }
-            int segmentDocID = scoreDoc.doc - docBase;
-            int index = scoreDoc.shardIndex;
+            int segmentDocID = docID - docBase;
             var primaryTerm = combinedDocValues.docPrimaryTerm(segmentDocID);
             assert primaryTerm > 0 : "nested child document must be excluded";
-            documentRecords[index] = new SearchRecord(
-                (FieldDoc) scoreDoc,
+            documentRecords[position] = new SearchRecord(
+                position,
+                docID,
                 combinedDocValues.isTombstone(segmentDocID),
-                combinedDocValues.docSeqNo(segmentDocID),
+                batch.seqNo(position),
                 primaryTerm,
                 combinedDocValues.docVersion(segmentDocID),
                 combinedDocValues.recoverySourceSize(segmentDocID)
@@ -233,7 +225,7 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                 // source loader, it is also used as a heuristic for bulk reading doc values (E.g. SingletonDocValuesLoader).
                 int[] nextDocIdArray = nextDocIds.toArray();
                 leafFieldLoader = storedFieldLoader.getLoader(leafReaderContext, nextDocIdArray);
-                leafSourceLoader = sourceLoader.leaf(leafReaderContext.reader(), nextDocIdArray);
+                leafSourceLoader = sourceLoader.leaf(leafReaderContext, nextDocIdArray);
                 if (routingDocValues) {
                     leafRoutingDocValues = leafReaderContext.reader().getSortedDocValues(RoutingFieldMapper.NAME);
                 }

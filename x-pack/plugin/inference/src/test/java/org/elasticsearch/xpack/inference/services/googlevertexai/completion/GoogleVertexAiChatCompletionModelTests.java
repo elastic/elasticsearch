@@ -7,11 +7,11 @@
 
 package org.elasticsearch.xpack.inference.services.googlevertexai.completion;
 
-import org.apache.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.inference.TaskType;
-import org.elasticsearch.inference.UnifiedCompletionRequest;
+import org.elasticsearch.inference.UnifiedCompletionRequestBody;
 import org.elasticsearch.inference.completion.ContentString;
 import org.elasticsearch.inference.completion.Message;
 import org.elasticsearch.test.ESTestCase;
@@ -61,7 +61,7 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
             null
         );
         var requestModelId = "gemini-flash";
-        var request = new UnifiedCompletionRequest(
+        var request = new UnifiedCompletionRequestBody(
             List.of(new Message(new ContentString("hello"), "user", null, null)),
             requestModelId,
             null,
@@ -96,7 +96,7 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
             null,
             TEST_MAX_TOKENS
         );
-        var request = new UnifiedCompletionRequest(
+        var request = new UnifiedCompletionRequestBody(
             List.of(new Message(new ContentString("hello"), "user", null, null)),
             null,
             null,
@@ -256,6 +256,79 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
         testModelCreation(null, streamingUri, streamingUri, streamingUri, GoogleModelGardenProvider.META);
     }
 
+    public void testModelCreationForGoogleBothUrls() throws URISyntaxException {
+        var nonStreamingUri = new URI(TEST_NON_STREAMING_URL);
+        var streamingUri = new URI(TEST_STREAMING_URL);
+        testModelCreation(nonStreamingUri, streamingUri, nonStreamingUri, streamingUri, GoogleModelGardenProvider.GOOGLE);
+    }
+
+    /**
+     * Provided URLs take precedence over the URLs built from project_id, location and model_id, so that Google Vertex AI
+     * endpoints which can't be built (e.g. multi-region endpoints) can be targeted.
+     */
+    public void testModelCreationForGoogle_UrlsTakePrecedenceOverProjectLocationAndModel() throws URISyntaxException {
+        var nonStreamingUri = new URI(
+            "https://aiplatform.eu.rep.googleapis.com/v1/projects/test-project/locations/eu/publishers/google/models/"
+                + "gemini-pro:generateContent"
+        );
+        var streamingUri = new URI(
+            "https://aiplatform.eu.rep.googleapis.com/v1/projects/test-project/locations/eu/publishers/google/models/"
+                + "gemini-pro:streamGenerateContent?alt=sse"
+        );
+        var model = new GoogleVertexAiChatCompletionModel(
+            TEST_INFERENCE_ID,
+            TaskType.CHAT_COMPLETION,
+            TEST_SERVICE_NAME,
+            new GoogleVertexAiChatCompletionServiceSettings(
+                TEST_PROJECT_ID,
+                TEST_LOCATION,
+                TEST_MODEL_ID,
+                nonStreamingUri,
+                streamingUri,
+                GoogleModelGardenProvider.GOOGLE,
+                TEST_RATE_LIMIT
+            ),
+            new GoogleVertexAiChatCompletionTaskSettings(EMPTY_THINKING_CONFIG, TEST_MAX_TOKENS),
+            new GoogleVertexAiSecretSettings(new SecureString(TEST_API_KEY.toCharArray()))
+        );
+
+        assertThat(model.nonStreamingUri(), is(nonStreamingUri));
+        assertThat(model.streamingURI(), is(streamingUri));
+    }
+
+    public void testRateLimitGroupingHash_DiffersByUrl() throws URISyntaxException {
+        var model = createGoogleModelGardenChatCompletionModel(
+            TEST_API_KEY,
+            TEST_RATE_LIMIT,
+            EMPTY_THINKING_CONFIG,
+            GoogleModelGardenProvider.GOOGLE,
+            new URI(TEST_NON_STREAMING_URL),
+            new URI(TEST_STREAMING_URL),
+            TEST_MAX_TOKENS
+        );
+        var sameUrlsModel = createGoogleModelGardenChatCompletionModel(
+            TEST_API_KEY,
+            TEST_RATE_LIMIT,
+            EMPTY_THINKING_CONFIG,
+            GoogleModelGardenProvider.GOOGLE,
+            new URI(TEST_NON_STREAMING_URL),
+            new URI(TEST_STREAMING_URL),
+            TEST_MAX_TOKENS
+        );
+        var otherUrlsModel = createGoogleModelGardenChatCompletionModel(
+            TEST_API_KEY,
+            TEST_RATE_LIMIT,
+            EMPTY_THINKING_CONFIG,
+            GoogleModelGardenProvider.GOOGLE,
+            new URI("http://other.example.com"),
+            new URI("http://other-streaming.example.com"),
+            TEST_MAX_TOKENS
+        );
+
+        assertThat(model.rateLimitGroupingHash(), is(sameUrlsModel.rateLimitGroupingHash()));
+        assertThat(model.rateLimitGroupingHash(), not(otherUrlsModel.rateLimitGroupingHash()));
+    }
+
     private static void testModelCreation(
         URI nonStreamingUri,
         URI streamingUri,
@@ -272,7 +345,7 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
             streamingUri,
             TEST_MAX_TOKENS
         );
-        var request = new UnifiedCompletionRequest(
+        var request = new UnifiedCompletionRequestBody(
             List.of(new Message(new ContentString("hello"), "user", null, null)),
             null,
             null,
@@ -298,6 +371,35 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
         assertThat(overriddenModel.getTaskSettings().maxTokens(), is(TEST_MAX_TOKENS));
         assertThat(overriddenModel.nonStreamingUri(), is(expectedNonStreamingUri));
         assertThat(overriddenModel.streamingURI(), is(expectedStreamingUri));
+    }
+
+    public void testOfUnifiedRequest_PreservesAuthHeaderDecorator() {
+        var model = createCompletionModel(
+            TEST_PROJECT_ID,
+            TEST_LOCATION,
+            TEST_MODEL_ID,
+            TEST_API_KEY,
+            TEST_RATE_LIMIT,
+            EMPTY_THINKING_CONFIG,
+            null,
+            null,
+            null,
+            "Bearer test-token"
+        );
+        var request = new UnifiedCompletionRequestBody(
+            List.of(new Message(new ContentString("hello"), "user", null, null)),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        );
+
+        var overriddenModel = GoogleVertexAiChatCompletionModel.of(model, request);
+
+        assertThat(overriddenModel.authHeaderDecorator(), sameInstance(model.authHeaderDecorator()));
     }
 
     public static GoogleVertexAiChatCompletionModel createCompletionModel(

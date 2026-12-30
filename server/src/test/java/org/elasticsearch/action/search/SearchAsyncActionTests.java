@@ -16,11 +16,13 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -150,8 +152,9 @@ public class SearchAsyncActionTests extends ESTestCase {
             new HashMap<>(Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, numSkipped)),
             new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
             ClusterState.EMPTY_STATE,
-            null,
+            newSearchTask(),
             new ArraySearchPhaseResults<>(filteredShardsIter.size()),
+            NoopCircuitBreaker.INSTANCE,
             request.getMaxConcurrentShardRequests(),
             SearchResponse.Clusters.EMPTY,
             mock(SearchResponseMetrics.class),
@@ -262,8 +265,9 @@ public class SearchAsyncActionTests extends ESTestCase {
                 Collections.emptyMap(),
                 new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
                 ClusterState.EMPTY_STATE,
-                null,
+                newSearchTask(),
                 results,
+                NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
                 SearchResponse.Clusters.EMPTY,
                 mock(SearchResponseMetrics.class),
@@ -383,8 +387,9 @@ public class SearchAsyncActionTests extends ESTestCase {
                 Collections.emptyMap(),
                 new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
                 ClusterState.EMPTY_STATE,
-                null,
+                newSearchTask(),
                 results,
+                NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
                 SearchResponse.Clusters.EMPTY,
                 mock(SearchResponseMetrics.class),
@@ -527,6 +532,7 @@ public class SearchAsyncActionTests extends ESTestCase {
                     Map.of()
                 ),
                 new ArraySearchPhaseResults<>(shardsIter.size()),
+                NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
                 SearchResponse.Clusters.EMPTY,
                 mock(SearchResponseMetrics.class),
@@ -638,8 +644,9 @@ public class SearchAsyncActionTests extends ESTestCase {
                 Collections.emptyMap(),
                 new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
                 ClusterState.EMPTY_STATE,
-                null,
+                newSearchTask(),
                 results,
+                NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
                 SearchResponse.Clusters.EMPTY,
                 mock(SearchResponseMetrics.class),
@@ -728,8 +735,9 @@ public class SearchAsyncActionTests extends ESTestCase {
             Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, numUnavailableSkippedShards),
             new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
             ClusterState.EMPTY_STATE,
-            null,
+            newSearchTask(),
             new ArraySearchPhaseResults<>(0),
+            NoopCircuitBreaker.INSTANCE,
             request.getMaxConcurrentShardRequests(),
             SearchResponse.Clusters.EMPTY,
             mock(SearchResponseMetrics.class),
@@ -797,7 +805,8 @@ public class SearchAsyncActionTests extends ESTestCase {
                 true,
                 RecoverySource.EmptyStoreRecoverySource.INSTANCE,
                 new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "foobar"),
-                ShardRouting.Role.DEFAULT
+                ShardRouting.Role.DEFAULT,
+                RecoveryPriority.UNASSIGNED_NEW_PRIMARY
             );
             if (primaryNode != null) {
                 routing = routing.initialize(primaryNode.getId(), i + "p", 0);
@@ -810,7 +819,8 @@ public class SearchAsyncActionTests extends ESTestCase {
                     false,
                     RecoverySource.PeerRecoverySource.INSTANCE,
                     new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "foobar"),
-                    ShardRouting.Role.DEFAULT
+                    ShardRouting.Role.DEFAULT,
+                    RecoveryPriority.UNASSIGNED_EXPECTED
                 );
                 if (replicaNode != null) {
                     routing = routing.initialize(replicaNode.getId(), i + "r", 0);
@@ -846,7 +856,8 @@ public class SearchAsyncActionTests extends ESTestCase {
                 0,
                 0,
                 0L,
-                ShardSearchFailure.EMPTY_ARRAY,
+                List.of(),
+                List.of(),
                 Clusters.EMPTY,
                 null,
                 null,
@@ -930,5 +941,9 @@ public class SearchAsyncActionTests extends ESTestCase {
         public boolean hasReferences() {
             return true;
         }
+    }
+
+    private static SearchTask newSearchTask() {
+        return new SearchTask(randomLong(), "search", "test", () -> "test", TaskId.EMPTY_TASK_ID, Map.of());
     }
 }

@@ -1,7 +1,7 @@
 {
   "indices.create_data_stream": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create-data-stream",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create-data-stream",
       "description": "Create a data stream"
     },
     "stability": "stable",

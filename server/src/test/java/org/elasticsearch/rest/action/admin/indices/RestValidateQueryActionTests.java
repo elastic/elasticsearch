@@ -76,7 +76,7 @@ public class RestValidateQueryActionTests extends AbstractSearchTestCase {
 
         final TransportAction<? extends ActionRequest, ? extends ActionResponse> transportAction = new TransportAction<>(
             ValidateQueryAction.NAME,
-            new ActionFilters(Collections.emptySet()),
+            ActionFilters.EMPTY,
             taskManager,
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         ) {
@@ -124,8 +124,7 @@ public class RestValidateQueryActionTests extends AbstractSearchTestCase {
     }
 
     public void testParseValidateQueryRequestWithSliceParam() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        final RestRequest request = createRestRequest("{\"query\":{\"match_all\":{}}}", Map.of(SliceIndexing.PARAM_NAME, "s1,s2"));
+        final RestRequest request = createRestRequest("{\"query\":{\"match_all\":{}}}", Map.of(SliceIndexing.FIELD_NAME, "s1,s2"));
 
         action.handleRequest(request, new FakeRestChannel(request, randomBoolean()), client);
 
@@ -136,39 +135,14 @@ public class RestValidateQueryActionTests extends AbstractSearchTestCase {
         assertTrue(validateQueryRequest.isRoutingFromSlice());
     }
 
-    public void testParseValidateQueryRequestWithSliceAllParam() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        final RestRequest request = createRestRequest(
-            "{\"query\":{\"match_all\":{}}}",
-            Map.of(SliceIndexing.PARAM_NAME, SliceIndexing.SLICE_ALL)
-        );
-
-        action.handleRequest(request, new FakeRestChannel(request, randomBoolean()), client);
-
-        ValidateQueryRequest validateQueryRequest = capturedRequest.get();
-        assertNotNull(validateQueryRequest);
-        assertNull(validateQueryRequest.routing());
-        assertEquals(SliceIndexing.SLICE_ALL, validateQueryRequest.searchSlice());
-        assertTrue(validateQueryRequest.isRoutingFromSlice());
-    }
-
     public void testParseValidateQueryRequestRejectsRoutingAndSliceTogether() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         final RestRequest request = createRestRequest(
             "{\"query\":{\"match_all\":{}}}",
-            Map.of("routing", "manual", SliceIndexing.PARAM_NAME, "s1")
+            Map.of("routing", "manual", SliceIndexing.FIELD_NAME, "s1")
         );
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> action.prepareRequest(request, client));
         assertEquals("[routing] is not allowed together with [_slice]", e.getMessage());
-    }
-
-    public void testParseValidateQueryRequestRejectsSliceWhenFeatureDisabled() {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        final RestRequest request = createRestRequest("{\"query\":{\"match_all\":{}}}", Map.of(SliceIndexing.PARAM_NAME, "s1"));
-
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> action.prepareRequest(request, client));
-        assertEquals("request does not support [_slice]", e.getMessage());
     }
 
     public void testRestValidateQueryAction_emptyQuery() throws Exception {

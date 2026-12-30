@@ -20,6 +20,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.function.scalar.BinaryScalarFunction;
@@ -42,7 +43,7 @@ import java.util.Set;
  * Example:
  *   Given set A = {"a","b","c"} and set B = {"b","c","d"}, MV_INTERSECTION(A, B) returns {"b", "c"}
  */
-public class MvIntersection extends MvSetOperationFunction {
+public class MvIntersection extends MvSetOperationFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "MvIntersection",
@@ -75,14 +76,15 @@ public class MvIntersection extends MvSetOperationFunction {
             "version" },
         briefSummary = "Returns values present in both multi-value fields.",
         description = "Returns the values that appear in both input fields. Returns `null` if either field is null or if no values match.",
-        preview = true,
         examples = {
             @Example(file = "mv_intersection", tag = "testMvIntersectionWithIntValues"),
             @Example(file = "mv_intersection", tag = "testMvIntersectionWithLongValues"),
             @Example(file = "mv_intersection", tag = "testMvIntersectionWithBooleanValues"),
             @Example(file = "mv_intersection", tag = "testMvIntersectionWithDoubleValues"),
             @Example(file = "mv_intersection", tag = "testMvIntersectionWithBytesRefValues") },
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3.0") }
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3-9.6"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.7+") }
     )
     public MvIntersection(
         Source source,

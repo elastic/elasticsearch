@@ -11,26 +11,31 @@ package org.elasticsearch.cluster;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.AbstractChunkedSerializingTestCase;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
-import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInfo> {
 
     public void testShardHeapUsageIsDefaultedForMissingShards() {
-        ShardAndIndexHeapUsage defaultHeapUsage = new ShardAndIndexHeapUsage(randomNonNegativeLong(), randomNonNegativeLong());
+        ShardAndIndexHeapUsage defaultHeapUsage = randomShardAndIndexHeapUsage();
         ClusterInfo clusterInfo = ClusterInfo.builder()
             .estimatedShardHeapUsages(Map.of())
             .defaultShardHeapUsageForShardsWithoutMetrics(defaultHeapUsage)
@@ -42,39 +47,93 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         );
     }
 
-    public void testInvalidateNodeMaxShardWriteLoadProportion() {
-        ClusterInfo clusterInfo = ClusterInfo.builder().build();
-        String invalidatedNodeId = randomIdentifier();
-        String otherNodeId = randomValueOtherThan(invalidatedNodeId, ESTestCase::randomIdentifier);
-        double initialInvalidatedValue = randomWriteLoadProportion();
-        double otherValue = randomWriteLoadProportion();
-        double recomputedValue = randomValueOtherThan(initialInvalidatedValue, ClusterInfoTests::randomWriteLoadProportion);
+    public void testIndexHeapUsageUsesLargestReportedEstimate() throws Exception {
+        final Index index = new Index("index", "uuid");
+        final Index otherIndex = new Index("index", "other-uuid");
+        final var clusterInfo = ClusterInfo.builder()
+            .estimatedShardHeapUsages(
+                Map.of(
+                    new ShardId(index, 0),
+                    new ShardAndIndexHeapUsage(10, 100, 0),
+                    new ShardId(index, 1),
+                    new ShardAndIndexHeapUsage(20, 200, 0),
+                    new ShardId(otherIndex, 0),
+                    new ShardAndIndexHeapUsage(30, 300, 0)
+                )
+            )
+            .defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(40, 50, 0))
+            .build();
 
-        // prime cache for two nodes
-        clusterInfo.nodeMaxShardWriteLoadProportion(invalidatedNodeId, () -> initialInvalidatedValue);
-        clusterInfo.nodeMaxShardWriteLoadProportion(otherNodeId, () -> otherValue);
-        assertTrue(clusterInfo.nodeMaxShardWriteLoadProportion.containsKey(invalidatedNodeId));
-        assertTrue(clusterInfo.nodeMaxShardWriteLoadProportion.containsKey(otherNodeId));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(index), equalTo(200L));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(otherIndex), equalTo(300L));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(new Index("unknown", "uuid")), equalTo(50L));
+        // Keep the individual shard estimates intact while using the conservative index overhead for allocation.
+        assertThat(clusterInfo.getEstimatedShardHeapUsage(new ShardId(index, 0)).indexHeapUsageBytes(), equalTo(100L));
 
-        clusterInfo.invalidateNodeMaxShardWriteLoadProportion(invalidatedNodeId);
-
-        assertFalse(clusterInfo.nodeMaxShardWriteLoadProportion.containsKey(invalidatedNodeId));
-        assertTrue(clusterInfo.nodeMaxShardWriteLoadProportion.containsKey(otherNodeId));
-
-        // Re-priming the invalidated entry with a different value succeeds (no assertion fires
-        // because the prior cached value has been removed).
-        assertThat(clusterInfo.nodeMaxShardWriteLoadProportion(invalidatedNodeId, () -> recomputedValue), equalTo(recomputedValue));
+        final var copy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(copy.getEstimatedIndexHeapUsage(index), equalTo(200L));
+        assertThat(copy.getEstimatedIndexHeapUsage(otherIndex), equalTo(300L));
+        assertThat(copy.getEstimatedIndexHeapUsage(new Index("unknown", "uuid")), equalTo(50L));
     }
 
-    public void testInvalidateNodeMaxShardWriteLoadProportionForUnknownNodeIsNoop() {
-        ClusterInfo clusterInfo = ClusterInfo.builder().build();
-        String cachedNodeId = randomIdentifier();
-        String unknownNodeId = randomValueOtherThan(cachedNodeId, ESTestCase::randomIdentifier);
-        clusterInfo.nodeMaxShardWriteLoadProportion(cachedNodeId, ClusterInfoTests::randomWriteLoadProportion);
+    public void testIndexHeapUsageReflectsUpdatedShardEstimates() {
+        final ShardId shardId = new ShardId("index", "uuid", 0);
+        final var clusterInfo = ClusterInfo.builder()
+            .estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 100, 0)))
+            .build();
+        final var unchanged = clusterInfo.toBuilder().build();
+        assertThat(unchanged.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
 
-        clusterInfo.invalidateNodeMaxShardWriteLoadProportion(unknownNodeId);
+        final var updated = unchanged.toBuilder().estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 200, 0))).build();
+        assertThat(updated.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(200L));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
+    }
 
-        assertTrue(clusterInfo.nodeMaxShardWriteLoadProportion.containsKey(cachedNodeId));
+    @SuppressForbidden(reason = "reflectively compares every field, including private ones, to verify toBuilder() copies them all")
+    public void testToBuilderCopiesAllFields() throws IllegalAccessException {
+        final var clusterInfo = randomClusterInfo();
+        final var copy = clusterInfo.toBuilder().build();
+        assertThat(copy, equalTo(clusterInfo));
+        // Compare every field reflectively (including those derived and excluded from equals), so a newly added field that
+        // toBuilder() fails to copy is caught. This relies on randomClusterInfo() populating every field.
+        for (Field field : ClusterInfo.class.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) == false) {
+                field.setAccessible(true);
+                assertThat(field.getName(), field.get(copy), equalTo(field.get(clusterInfo)));
+            }
+        }
+    }
+
+    public void testToBuilderRecomputesNodeIdsWhenDataPathReplaced() {
+        final var shardId = randomShardId();
+        final var original = ClusterInfo.builder().dataPath(Map.of(new ClusterInfo.NodeAndShard("node-1", shardId), "/data")).build();
+
+        final var updated = original.toBuilder().dataPath(Map.of(new ClusterInfo.NodeAndShard("node-2", shardId), "/data")).build();
+
+        assertThat(original.toBuilder().build().getNodeIdsForShard(shardId), equalTo(Set.of("node-1")));
+        assertThat(updated.getNodeIdsForShard(shardId), equalTo(Set.of("node-2")));
+    }
+
+    public void testToBuilderRecomputesIndexHeapUsagesWhenDefaultReplaced() {
+        final var index = new Index("index", "uuid");
+        final var original = ClusterInfo.builder()
+            .defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(0, 50, 0))
+            .build();
+
+        final var updated = original.toBuilder().defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(0, 70, 0)).build();
+
+        assertThat(original.toBuilder().build().getEstimatedIndexHeapUsage(index), equalTo(50L));
+        assertThat(updated.getEstimatedIndexHeapUsage(index), equalTo(70L));
+    }
+
+    public void testShardSizesAreCopiedUnlessLayered() {
+        final var layered = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
+        assertThat(ClusterInfo.builder().shardSizes(layered).build().shardSizes, sameInstance(layered));
+
+        final var plain = new HashMap<>(layered);
+        final var copied = ClusterInfo.builder().shardSizes(plain).build().shardSizes;
+        assertThat(copied, not(sameInstance(plain)));
+        assertThat(copied, equalTo(plain));
     }
 
     public void testCacheUsageFieldsAreTransportVersionGated() throws Exception {
@@ -95,8 +154,85 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(preCacheUsageCopy.getNodeCacheSizeAndCommitments(), equalTo(Map.of()));
     }
 
-    private static double randomWriteLoadProportion() {
-        return randomDoubleBetween(0.0, 1.0, true);
+    public void testHostedShardsFieldsAreTransportVersionGated() throws Exception {
+        final var clusterInfo = ClusterInfo.builder().hostedShardsPartitionSizeByNodeId(randomHostedShardsPartitionSizes()).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getHostedShardsPartitionSizeByNodeId(), equalTo(clusterInfo.getHostedShardsPartitionSizeByNodeId()));
+
+        final var preCacheUsageVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.PARTITION_SIZES_IN_CLUSTER_INFO);
+        final var preCacheUsageCopy = copyInstance(clusterInfo, preCacheUsageVersion);
+        assertThat(preCacheUsageCopy.getHostedShardsPartitionSizeByNodeId(), equalTo(Map.of()));
+    }
+
+    public void testSearchLaneRequirementsAreTransportVersionGated() throws Exception {
+        final var clusterInfo = ClusterInfo.builder().shardSearchLaneRequirements(randomPerShardDoubles()).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getShardSearchLaneRequirements(), equalTo(clusterInfo.getShardSearchLaneRequirements()));
+
+        final var preLaneVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.SEARCH_LANE_REQUIREMENTS_IN_CLUSTER_INFO);
+        final var preLaneCopy = copyInstance(clusterInfo, preLaneVersion);
+        assertThat(preLaneCopy.getShardSearchLaneRequirements(), equalTo(Map.of()));
+    }
+
+    public void testSearchLoadMetricsAreTransportVersionGated() throws Exception {
+        final var nodeAndShard = new ClusterInfo.NodeAndShard(randomIdentifier(), randomShardId());
+        final var searchCopyDemands = Map.of(nodeAndShard, new SearchCopyDemand(randomDouble(), randomDouble()));
+        final var nodeSearchCapacities = Map.of(
+            randomIdentifier(),
+            new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true))
+        );
+        final var clusterInfo = ClusterInfo.builder()
+            .searchCopyDemands(searchCopyDemands)
+            .nodeSearchCapacities(nodeSearchCapacities)
+            .build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getSearchCopyDemands(), equalTo(searchCopyDemands));
+        assertThat(currentVersionCopy.getNodeSearchCapacities(), equalTo(nodeSearchCapacities));
+
+        final var preSearchLoadMetricsVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.SEARCH_LOAD_METRICS_IN_CLUSTER_INFO);
+        final var preSearchLoadMetricsCopy = copyInstance(clusterInfo, preSearchLoadMetricsVersion);
+        assertThat(preSearchLoadMetricsCopy.getSearchCopyDemands(), equalTo(Map.of()));
+        assertThat(preSearchLoadMetricsCopy.getNodeSearchCapacities(), equalTo(Map.of()));
+    }
+
+    public void testCoordinatorDemandsAreTransportVersionGated() throws Exception {
+        final var index = new Index(randomIdentifier(), randomUUID());
+        final var coordinatorDemands = Map.of(index, new SearchCopyDemand(randomDouble(), randomDouble()));
+        final var clusterInfo = ClusterInfo.builder().coordinatorDemands(coordinatorDemands).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getCoordinatorDemands(), equalTo(coordinatorDemands));
+
+        final var preCoordinatorDemandsVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.COORDINATOR_DEMANDS_IN_CLUSTER_INFO);
+        final var preCoordinatorDemandsCopy = copyInstance(clusterInfo, preCoordinatorDemandsVersion);
+        assertThat(preCoordinatorDemandsCopy.getCoordinatorDemands(), equalTo(Map.of()));
+    }
+
+    public void testPerShardDemandsAreTransportVersionGated() throws Exception {
+        final var shardId = randomShardId();
+        final var perShardDemands = Map.of(shardId, new SearchCopyDemand(randomDouble(), randomDouble()));
+        final var clusterInfo = ClusterInfo.builder().perShardDemands(perShardDemands).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getPerShardDemands(), equalTo(perShardDemands));
+
+        final var prePerShardDemandsVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.PER_SHARD_DEMANDS_IN_CLUSTER_INFO);
+        final var prePerShardDemandsCopy = copyInstance(clusterInfo, prePerShardDemandsVersion);
+        assertThat(prePerShardDemandsCopy.getPerShardDemands(), equalTo(Map.of()));
+    }
+
+    public void testSearchLoadsAreTransportVersionGated() throws Exception {
+        final var clusterInfo = ClusterInfo.builder().shardSearchLoads(randomPerShardDoubles()).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getShardSearchLoads(), equalTo(clusterInfo.getShardSearchLoads()));
+
+        final var preSearchLoadVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.SHARD_SEARCH_LOAD_IN_CLUSTER_INFO);
+        final var preSearchLoadCopy = copyInstance(clusterInfo, preSearchLoadVersion);
+        assertThat(preSearchLoadCopy.getShardSearchLoads(), equalTo(Map.of()));
     }
 
     @Override
@@ -111,7 +247,95 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
 
     @Override
     protected ClusterInfo mutateInstance(ClusterInfo instance) {
-        return randomClusterInfo();
+        var leastAvailableSpaceUsage = instance.getNodeLeastAvailableDiskUsages();
+        var mostAvailableSpaceUsage = instance.getNodeMostAvailableDiskUsages();
+        var shardSizes = instance.shardSizes;
+        var shardDataSetSizes = instance.shardDataSetSizes;
+        var dataPath = instance.dataPath;
+        var reservedSpace = instance.reservedSpace;
+        var nodeHeapMetrics = instance.getNodeHeapMetrics();
+        var estimatedShardHeapUsages = instance.getEstimatedShardHeapUsages();
+        var defaultShardHeapUsage = instance.getDefaultShardHeapUsageForShardsWithoutMetrics();
+        var nodeUsageStatsForThreadPools = instance.getNodeUsageStatsForThreadPools();
+        var shardWriteLoads = instance.getShardWriteLoads();
+        var maxHeapSizePerNode = instance.getMaxHeapSizePerNode();
+        var nodeIdsWriteLoadHotspotting = instance.nodeIdsWriteLoadHotspotting;
+        var nodeCacheSizeAndCommitments = instance.getNodeCacheSizeAndCommitments();
+        var shardCacheRequirements = instance.getShardCacheRequirements();
+        var hostedShardsPartitionSizeByNodeId = instance.getHostedShardsPartitionSizeByNodeId();
+        var shardSearchLaneRequirements = instance.getShardSearchLaneRequirements();
+        var shardSearchLoads = instance.getShardSearchLoads();
+        var searchCopyDemands = instance.getSearchCopyDemands();
+        var nodeSearchCapacities = instance.getNodeSearchCapacities();
+        var perShardDemands = instance.getPerShardDemands();
+        var coordinatorDemands = instance.getCoordinatorDemands();
+        switch (between(0, 21)) {
+            case 0 -> leastAvailableSpaceUsage = randomValueOtherThan(leastAvailableSpaceUsage, ClusterInfoTests::randomDiskUsage);
+            case 1 -> mostAvailableSpaceUsage = randomValueOtherThan(mostAvailableSpaceUsage, ClusterInfoTests::randomDiskUsage);
+            case 2 -> shardSizes = randomValueOtherThan(shardSizes, ClusterInfoTests::randomShardSizes);
+            case 3 -> shardDataSetSizes = randomValueOtherThan(shardDataSetSizes, ClusterInfoTests::randomDataSetSizes);
+            case 4 -> dataPath = randomValueOtherThan(dataPath, ClusterInfoTests::randomRoutingToDataPath);
+            case 5 -> reservedSpace = randomValueOtherThan(reservedSpace, ClusterInfoTests::randomReservedSpace);
+            case 6 -> nodeHeapMetrics = randomValueOtherThan(nodeHeapMetrics, ClusterInfoTests::randomNodeHeapUsage);
+            case 7 -> estimatedShardHeapUsages = randomValueOtherThan(estimatedShardHeapUsages, ClusterInfoTests::randomShardHeapUsages);
+            case 8 -> defaultShardHeapUsage = randomValueOtherThan(defaultShardHeapUsage, ClusterInfoTests::randomShardAndIndexHeapUsage);
+            case 9 -> nodeUsageStatsForThreadPools = randomValueOtherThan(
+                nodeUsageStatsForThreadPools,
+                ClusterInfoTests::randomNodeUsageStatsForThreadPools
+            );
+            case 10 -> shardWriteLoads = randomValueOtherThan(shardWriteLoads, ClusterInfoTests::randomPerShardDoubles);
+            case 11 -> maxHeapSizePerNode = randomValueOtherThan(maxHeapSizePerNode, ClusterInfoTests::randomMaxHeapSizes);
+            case 12 -> nodeIdsWriteLoadHotspotting = randomValueOtherThan(
+                nodeIdsWriteLoadHotspotting,
+                ClusterInfoTests::randomNodeIdsWriteLoadHotspottingSet
+            );
+            case 13 -> nodeCacheSizeAndCommitments = randomValueOtherThan(
+                nodeCacheSizeAndCommitments,
+                ClusterInfoTests::randomNodeCacheSizeAndCommitmentsMap
+            );
+            case 14 -> shardCacheRequirements = randomValueOtherThan(
+                shardCacheRequirements,
+                ClusterInfoTests::randomShardCacheRequirements
+            );
+            case 15 -> hostedShardsPartitionSizeByNodeId = randomValueOtherThan(
+                hostedShardsPartitionSizeByNodeId,
+                ClusterInfoTests::randomHostedShardsPartitionSizes
+            );
+            case 16 -> shardSearchLaneRequirements = randomValueOtherThan(
+                shardSearchLaneRequirements,
+                ClusterInfoTests::randomPerShardDoubles
+            );
+            case 17 -> shardSearchLoads = randomValueOtherThan(shardSearchLoads, ClusterInfoTests::randomPerShardDoubles);
+            case 18 -> searchCopyDemands = randomValueOtherThan(searchCopyDemands, ClusterInfoTests::randomSearchCopyDemands);
+            case 19 -> nodeSearchCapacities = randomValueOtherThan(nodeSearchCapacities, ClusterInfoTests::randomNodeSearchCapacities);
+            case 20 -> perShardDemands = randomValueOtherThan(perShardDemands, ClusterInfoTests::randomPerShardDemands);
+            case 21 -> coordinatorDemands = randomValueOtherThan(coordinatorDemands, ClusterInfoTests::randomCoordinatorDemands);
+            default -> throw new IllegalArgumentException();
+        }
+        return new ClusterInfo(
+            leastAvailableSpaceUsage,
+            mostAvailableSpaceUsage,
+            shardSizes,
+            shardDataSetSizes,
+            dataPath,
+            reservedSpace,
+            nodeHeapMetrics,
+            estimatedShardHeapUsages,
+            defaultShardHeapUsage,
+            nodeUsageStatsForThreadPools,
+            shardWriteLoads,
+            maxHeapSizePerNode,
+            nodeIdsWriteLoadHotspotting,
+            nodeCacheSizeAndCommitments,
+            shardCacheRequirements,
+            hostedShardsPartitionSizeByNodeId,
+            shardSearchLaneRequirements,
+            shardSearchLoads,
+            searchCopyDemands,
+            nodeSearchCapacities,
+            perShardDemands,
+            coordinatorDemands
+        );
     }
 
     public static ClusterInfo randomClusterInfo() {
@@ -124,14 +348,72 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             randomReservedSpace(),
             randomNodeHeapUsage(),
             randomShardHeapUsages(),
-            new ShardAndIndexHeapUsage(randomNonNegativeLong(), randomNonNegativeLong()),
+            randomShardAndIndexHeapUsage(),
             randomNodeUsageStatsForThreadPools(),
-            randomShardWriteLoad(),
+            randomPerShardDoubles(),
             randomMaxHeapSizes(),
             randomNodeIdsWriteLoadHotspottingSet(),
             randomNodeCacheSizeAndCommitmentsMap(),
-            randomShardCacheRequirements()
+            randomShardCacheRequirements(),
+            randomHostedShardsPartitionSizes(),
+            randomPerShardDoubles(),
+            randomPerShardDoubles(),
+            randomSearchCopyDemands(),
+            randomNodeSearchCapacities(),
+            randomPerShardDemands(),
+            randomCoordinatorDemands()
         );
+    }
+
+    private static Map<Index, SearchCopyDemand> randomCoordinatorDemands() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<Index, SearchCopyDemand> demands = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            demands.put(new Index(randomIdentifier(), randomUUID()), new SearchCopyDemand(randomDouble(), randomDouble()));
+        }
+        return demands;
+    }
+
+    private static Map<ShardId, SearchCopyDemand> randomPerShardDemands() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<ShardId, SearchCopyDemand> demands = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            demands.put(randomShardId(), new SearchCopyDemand(randomDouble(), randomDouble()));
+        }
+        return demands;
+    }
+
+    private static Map<ClusterInfo.NodeAndShard, SearchCopyDemand> randomSearchCopyDemands() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            demands.put(
+                new ClusterInfo.NodeAndShard(randomIdentifier(), randomShardId()),
+                new SearchCopyDemand(randomDouble(), randomDouble())
+            );
+        }
+        return demands;
+    }
+
+    private static Map<String, NodeSearchCapacity> randomNodeSearchCapacities() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<String, NodeSearchCapacity> capacities = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            capacities.put(
+                randomIdentifier(),
+                new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true))
+            );
+        }
+        return capacities;
+    }
+
+    private static Map<ShardId, Double> randomPerShardDoubles() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<ShardId, Double> builder = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            builder.put(randomShardId(), randomDouble());
+        }
+        return builder;
     }
 
     private static Map<String, NodeCacheSizeAndCommitments> randomNodeCacheSizeAndCommitmentsMap() {
@@ -155,15 +437,6 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         return shardCacheRequirements;
     }
 
-    private static Map<ShardId, Double> randomShardWriteLoad() {
-        final int numEntries = randomIntBetween(0, 128);
-        final Map<ShardId, Double> builder = new HashMap<>(numEntries);
-        for (int i = 0; i < numEntries; i++) {
-            builder.put(randomShardId(), randomDouble());
-        }
-        return builder;
-    }
-
     private static Map<String, ByteSizeValue> randomMaxHeapSizes() {
         int numEntries = randomIntBetween(0, 128);
         Map<String, ByteSizeValue> nodeMaxHeapSizes = new HashMap<>(numEntries);
@@ -177,9 +450,15 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         int numEntries = randomIntBetween(0, 128);
         Map<ShardId, ShardAndIndexHeapUsage> shardHeapUsageBuilder = new HashMap<>(numEntries);
         for (int i = 0; i < numEntries; i++) {
-            shardHeapUsageBuilder.put(randomShardId(), new ShardAndIndexHeapUsage(randomNonNegativeLong(), randomNonNegativeLong()));
+            shardHeapUsageBuilder.put(randomShardId(), randomShardAndIndexHeapUsage());
         }
         return shardHeapUsageBuilder;
+    }
+
+    private static ShardAndIndexHeapUsage randomShardAndIndexHeapUsage() {
+        final long shardHeapUsageBytes = randomNonNegativeLong();
+        final long postingsHeapUsageBytes = randomLongBetween(0, shardHeapUsageBytes);
+        return new ShardAndIndexHeapUsage(shardHeapUsageBytes, randomNonNegativeLong(), postingsHeapUsageBytes);
     }
 
     private static Map<String, NodeHeapMetrics> randomNodeHeapUsage() {
@@ -192,7 +471,7 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             final NodeHeapMetrics nodeHeapMetrics = new NodeHeapMetrics(
                 randomAlphaOfLength(4),
                 maxHeapSize,
-                new NodeHeapEstimates(totalHeapUsage, randomLongBetween(0, totalHeapUsage))
+                new NodeHeapEstimates(totalHeapUsage, randomLongBetween(0, totalHeapUsage), randomNonNegativeLong())
             );
             nodeHeapUsage.put(key, nodeHeapMetrics);
         }
@@ -288,6 +567,15 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             builder.put(new ClusterInfo.NodeAndPath(randomAlphaOfLength(10), randomAlphaOfLength(10)), valueBuilder.build());
         }
         return builder;
+    }
+
+    private static Map<String, Long> randomHostedShardsPartitionSizes() {
+        int numEntries = randomIntBetween(0, 16);
+        Map<String, Long> result = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            result.put(randomAlphaOfLength(10), randomNonNegativeLong());
+        }
+        return result;
     }
 
     public void testChunking() {

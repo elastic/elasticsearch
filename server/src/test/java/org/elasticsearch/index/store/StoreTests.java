@@ -37,6 +37,8 @@ import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.store.MMapDirectory;
+import org.apache.lucene.store.MemorySegmentAccessInput;
 import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.store.BaseDirectoryWrapper;
@@ -86,6 +88,7 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongUnaryOperator;
+import java.util.function.Supplier;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
@@ -105,6 +108,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 
 public class StoreTests extends ESTestCase {
 
@@ -1231,5 +1235,100 @@ public class StoreTests extends ESTestCase {
             var metadata = Store.readMetadataSnapshot(dir, shardId, (id, l, d) -> new DummyShardLock(id), logger);
             assertThat(metadata, equalTo(Store.MetadataSnapshot.EMPTY));
         }
+    }
+
+    public void testStoreMetricsAreOptIn() throws IOException {
+        for (boolean enabled : new boolean[] { false, true }) {
+            Settings nodeSettings = enabled
+                ? Settings.builder().put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true).build()
+                : Settings.EMPTY;
+            ShardId shardId = new ShardId("index", "_na_", 1);
+            try (
+                Store store = new Store(
+                    shardId,
+                    new IndexSettings(INDEX_SETTINGS.getIndexMetadata(), nodeSettings),
+                    new MMapDirectory(createTempDir()),
+                    new DummyShardLock(shardId)
+                )
+            ) {
+                try (IndexOutput out = store.directory().createOutput("file", IOContext.DEFAULT)) {
+                    out.writeBytes(new byte[1024], 1024);
+                }
+                try (IndexInput in = store.directory().openInput("file", IOContext.DEFAULT)) {
+                    for (IndexInput input : List.of(in, in.clone(), in.slice("slice", 128, 512))) {
+                        assertEquals(enabled, input instanceof StoreMetricsIndexInput);
+                        assertEquals(enabled == false, input instanceof MemorySegmentAccessInput);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A shard lock that keeps the latest details supplier it is given, for tests that check how the close of a store updates them.
+    private static class RecordingShardLock extends DummyShardLock {
+        volatile Supplier<String> details;
+
+        RecordingShardLock(ShardId id) {
+            super(id);
+        }
+
+        @Override
+        public void setDetails(Supplier<String> details) {
+            this.details = details;
+        }
+    }
+
+    public void testCloseEventsAreIncludedInTheShardLockDetails() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var lock = new RecordingShardLock(shardId);
+        final Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(random()), lock);
+        store.incRef(); // held by something else, so that closing the store does not release the shard lock
+
+        store.recordCloseEvent("not a close yet");
+        assertNull("events before the close began are ignored", lock.details);
+
+        store.beforeClose();
+        assertThat(lock.details.get(), startsWith("closing shard: events so far [none], 2 store reference(s) held"));
+
+        store.recordCloseEvent("engine close queued");
+        // the shard closer closes the store while the engine close is still queued on another thread
+        store.close();
+
+        final String details = lock.details.get();
+        assertThat(
+            "events are all kept, in order, rather than the latest replacing the others",
+            details,
+            allOf(containsString("events so far [engine close queued ("), containsString("), store closed by the shard closer ("))
+        );
+        assertThat(details, endsWith("], 1 store reference(s) held"));
+
+        store.recordCloseEvent("engine closed");
+        assertThat(lock.details.get(), containsString("store closed by the shard closer ("));
+        assertThat(lock.details.get(), containsString("), engine closed ("));
+
+        store.decRef(); // the last reference, which releases the shard lock and closes the directory
+    }
+
+    public void testShardLockDetailsReflectTheReferencesHeldWhenTheyAreRead() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var lock = new RecordingShardLock(shardId);
+        final Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(random()), lock);
+        store.incRef();
+        store.incRef();
+        store.beforeClose();
+        store.close();
+
+        final Supplier<String> details = lock.details; // set once, as it is read later
+        assertThat(details.get(), containsString("2 store reference(s) held"));
+        store.decRef();
+        assertThat(
+            "the count is read when the details are, not when they were set",
+            details.get(),
+            containsString("1 store reference(s) held")
+        );
+
+        store.decRef(); // the last reference, which releases the shard lock
+        assertThat("the details can still be read after the lock was released", details.get(), containsString("0 store reference(s) held"));
+        store.recordCloseEvent("too late"); // must not throw
     }
 }

@@ -12,6 +12,8 @@ package org.elasticsearch.lucene.queries;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.search.ConstantScoreScorerSupplier;
@@ -24,9 +26,12 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.BytesChargeable;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -38,53 +43,74 @@ final class BinaryDocValuesLengthQuery extends Query {
 
     final String fieldName;
     final int length;
-    // See AbstractBinaryDocValuesQuery#arrayOrderInlineNull: selects the inline-null decoder for the multi-valued fallback path.
-    final boolean arrayOrderInlineNull;
+    // Selects the decoder for the multi-valued fallback path; see BinaryDocValuesFormat.
+    final BinaryDocValuesFormat binaryFormat;
 
-    BinaryDocValuesLengthQuery(String fieldName, int length, boolean arrayOrderInlineNull) {
+    BinaryDocValuesLengthQuery(String fieldName, int length, BinaryDocValuesFormat binaryFormat) {
         this.fieldName = Objects.requireNonNull(fieldName);
         this.length = length;
-        this.arrayOrderInlineNull = arrayOrderInlineNull;
+        this.binaryFormat = AbstractBinaryDocValuesQuery.rejectColumnar(binaryFormat, fieldName);
     }
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         float matchCost = matchCost();
-        // Captured for the binary doc values decode checkpoint below. This query is reached via rewrite() so it gets its own weight and
-        // must establish the breaker itself.
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
-                final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
-                if (values == null) {
+                final FieldInfo fi = context.reader().getFieldInfos().fieldInfo(fieldName);
+                if (fi == null || fi.getDocValuesType() != DocValuesType.BINARY) {
                     return null;
                 }
-
-                // Checkpoint now that a binary doc values reader has been opened for this surviving clause/segment pair.
-                ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
-
-                String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;
-                final NumericDocValues counts = context.reader().getNumericDocValues(countsFieldName);
-                DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(countsFieldName);
-                final DocIdSetIterator iterator;
-                if ((countsSkipper == null || countsSkipper.maxValue() == 1) && values instanceof BlockLoader.OptionalLengthReader direct) {
-                    // tryLengthIterator returns a TwoPhaseIterator-backed iterator (see the contract on
-                    // BlockLoader.OptionalLengthReader), so sub-segment slicing scales with cores.
-                    iterator = direct.tryLengthIterator(length);
-                } else {
-                    Predicate<BytesRef> lengthPredicate = bytes -> bytes.length == length;
-                    if (arrayOrderInlineNull) {
-                        iterator = AbstractBinaryDocValuesQuery.arrayOrderInlineNullIterator(values, counts, lengthPredicate, matchCost);
-                    } else if (countsSkipper != null) {
-                        iterator = AbstractBinaryDocValuesQuery.multiValuedIterator(values, counts, lengthPredicate, matchCost);
-                    } else {
-                        iterator = AbstractBinaryDocValuesQuery.singleValuedIterator(values, lengthPredicate, matchCost);
+                return new ConstantScoreScorerSupplier(score(), scoreMode, context.reader().maxDoc()) {
+                    @Override
+                    public long cost() {
+                        return context.reader().maxDoc();
                     }
-                }
 
-                return ConstantScoreScorerSupplier.fromIterator(iterator, score(), scoreMode, context.reader().maxDoc());
+                    @Override
+                    public DocIdSetIterator iterator(long leadCost) throws IOException {
+                        final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
+                        if (values == null) {
+                            return DocIdSetIterator.empty();
+                        }
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
+
+                        Predicate<BytesRef> lengthPredicate = bytes -> bytes.length == length;
+                        String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;
+                        return switch (binaryFormat) {
+                            // Refused by the constructor, so a query holding this format does not exist.
+                            case COLUMNAR_PAYLOAD, PLAIN -> throw new AssertionError("columnar field [" + fieldName + "]");
+                            case ARRAY_ORDER_INLINE_NULL, SEPARATE_COUNT -> {
+                                final NumericDocValues counts = context.reader().getNumericDocValues(countsFieldName);
+                                DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(countsFieldName);
+                                if ((countsSkipper == null || countsSkipper.maxValue() == 1)
+                                    && values instanceof BlockLoader.OptionalLengthReader direct) {
+                                    // tryLengthIterator returns a TwoPhaseIterator-backed iterator (see the contract on
+                                    // BlockLoader.OptionalLengthReader), so sub-segment slicing scales with cores.
+                                    yield direct.tryLengthIterator(length);
+                                }
+                                if (binaryFormat == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL) {
+                                    yield AbstractBinaryDocValuesQuery.arrayOrderInlineNullIterator(
+                                        values,
+                                        counts,
+                                        lengthPredicate,
+                                        matchCost
+                                    );
+                                }
+                                yield countsSkipper != null
+                                    ? AbstractBinaryDocValuesQuery.multiValuedIterator(values, counts, lengthPredicate, matchCost)
+                                    : AbstractBinaryDocValuesQuery.singleValuedIterator(values, lengthPredicate, matchCost);
+                            }
+                        };
+                    }
+                };
             }
 
             @Override
@@ -118,12 +144,12 @@ final class BinaryDocValuesLengthQuery extends Query {
             return false;
         }
         BinaryDocValuesLengthQuery that = (BinaryDocValuesLengthQuery) o;
-        return Objects.equals(fieldName, that.fieldName) && length == that.length;
+        return Objects.equals(fieldName, that.fieldName) && length == that.length && binaryFormat == that.binaryFormat;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(classHash(), fieldName, length);
+        return Objects.hash(classHash(), fieldName, length, binaryFormat);
     }
 
 }

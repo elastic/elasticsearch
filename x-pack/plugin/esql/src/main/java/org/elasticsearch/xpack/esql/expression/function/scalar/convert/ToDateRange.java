@@ -50,7 +50,11 @@ public class ToDateRange extends AbstractConvertFunction implements Configuratio
         .unaryConfig(ToDateRange::new)
         .name("to_date_range", "to_daterange");
 
-    private Map<DataType, BuildFactory> lazyEvaluators = null;
+    /**
+     * Volatile because a plan's expressions are shared by the drivers of every shard on a node, which may call
+     * {@link #factories()} concurrently.
+     */
+    private volatile Map<DataType, BuildFactory> lazyEvaluators = null;
 
     private final Configuration configuration;
 
@@ -61,7 +65,7 @@ public class ToDateRange extends AbstractConvertFunction implements Configuratio
         briefSummary = "Converts a value to a date_range.",
         description = """
             Converts an input value to a `date_range` value.
-            A string will be parsed as a date range in the format `start..end`, where start and end are dates in ISO format. \
+            Strings are parsed as a date range in the format `start..end`, where `start` and `end` are dates in ISO format. \
             The range is half-open `[start, end)`.""",
         examples = { @Example(file = "date_range", tag = "to_date_range-str") }
     )

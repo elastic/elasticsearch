@@ -13,9 +13,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
 
@@ -127,9 +129,12 @@ public class FunctionDefinition {
          * functions. If the capability applies across ES|QL generally, or touches many functions
          * at once, add it to {@link org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap}
          * instead.
+         *
+         * <p>Calling it more than once adds to the capabilities of the earlier calls, so each change can keep its own
+         * call and comment.
          */
         public Builder<T> capabilities(String... capabilities) {
-            this.capabilities = List.of(capabilities);
+            this.capabilities = Stream.concat(this.capabilities.stream(), Arrays.stream(capabilities)).toList();
             return this;
         }
 
@@ -138,9 +143,11 @@ public class FunctionDefinition {
          * the function itself is released. Use it for function features that are still under development: gate the
          * new behavior on {@link org.elasticsearch.Build#isSnapshot()} and gate its tests on the capability. When
          * the feature is released, move the name to {@link #capabilities} and remove the behavior gate.
+         *
+         * <p>Like {@link #capabilities}, calling it more than once adds to the capabilities of the earlier calls.
          */
         public Builder<T> snapshotCapabilities(String... capabilities) {
-            this.snapshotCapabilities = List.of(capabilities);
+            this.snapshotCapabilities = Stream.concat(this.snapshotCapabilities.stream(), Arrays.stream(capabilities)).toList();
             return this;
         }
 
@@ -304,13 +311,29 @@ public class FunctionDefinition {
         /**
          * Build a {@linkplain FunctionDefinition} for a quinary function.
          */
-        public Builder<T> quinary(FunctionDefinition.QuinaryBuilder<T> ctorRef, int numOptionalParams) {
+        public Builder<T> quinary(FunctionDefinition.QuinaryBuilder<T> ctorRef) {
             if (TimestampAware.class.isAssignableFrom(function)) {
-                validate = FunctionArgumentValidation.quinaryTs(function, numOptionalParams);
+                validate = FunctionArgumentValidation.quaternary(function);
                 builder = FunctionCtors.quinaryTs(ctorRef);
             } else {
-                validate = FunctionArgumentValidation.quinary(function, numOptionalParams);
+                validate = FunctionArgumentValidation.quinary(function);
                 builder = FunctionCtors.quinary(ctorRef);
+            }
+            return this;
+        }
+
+        /**
+         * Build a {@linkplain FunctionDefinition} for a quinary function that needs {@link Configuration},
+         * and accepts four (potentially optional) positional arguments plus an optional trailing options map
+         * (a {@link org.elasticsearch.xpack.esql.core.expression.MapExpression}).
+         */
+        public Builder<T> quinaryConfigWithOptions(FunctionDefinition.QuinaryConfigurationAwareBuilder<T> ctorRef) {
+            if (TimestampAware.class.isAssignableFrom(function)) {
+                validate = FunctionArgumentValidation.quaternary(function);
+                builder = FunctionCtors.quinaryTsConfigWithOptions(ctorRef);
+            } else {
+                validate = FunctionArgumentValidation.quinary(function);
+                builder = FunctionCtors.quinaryConfigWithOptions(ctorRef);
             }
             return this;
         }
@@ -371,6 +394,10 @@ public class FunctionDefinition {
 
     public interface QuinaryBuilder<T> {
         T build(Source source, Expression one, Expression two, Expression three, Expression four, Expression five);
+    }
+
+    public interface QuinaryConfigurationAwareBuilder<T> {
+        T build(Source source, Expression e1, Expression e2, Expression e3, Expression e4, Expression e5, Configuration configuration);
     }
 
     public interface NaryBuilder<T> {

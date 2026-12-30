@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.ndjson;
 
 import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.StreamReadFeature;
 
@@ -19,6 +20,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Unit tests for {@link NdJsonUtils#JSON_FACTORY}.
@@ -71,9 +75,46 @@ public class NdJsonUtilsTests extends ESTestCase {
         );
     }
 
+    public void testFactoryEnablesStrictDuplicateDetection() {
+        assertTrue(
+            "STRICT_DUPLICATE_DETECTION must be on so a record naming one field twice is rejected rather than merged",
+            NdJsonUtils.JSON_FACTORY.isEnabled(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+        );
+    }
+
+    /**
+     * Behavioural check for {@code STRICT_DUPLICATE_DETECTION = true}, and the pin for the message text that
+     * {@code NdJsonPageDecoder}'s failure-kind label matches on. Jackson gives duplicate keys and syntax errors
+     * the same exception type, so an upgrade that rewords this would silently relabel the failure "Malformed".
+     */
+    public void testParserRejectsRepeatedFieldNameInOneObject() throws IOException {
+        try (JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser("{\"a.b\":1,\"a.b\":2}")) {
+            JsonParseException e = expectThrows(JsonParseException.class, () -> {
+                while (parser.nextToken() != null) {
+                    // drain: the rejection lands on the repeated name, not at the end of the object
+                }
+            });
+            assertThat(e.getOriginalMessage(), startsWith("Duplicate field"));
+            assertThat(e.getOriginalMessage(), containsString("a.b"));
+        }
+    }
+
+    /**
+     * The scope of the rejection above: a repeat is per object instance, so the same name in two elements of an
+     * array is not one. {@code NdJsonPageDecoder} merges those into a multivalue, so a false positive here would
+     * drop ordinary records.
+     */
+    public void testParserAcceptsSameFieldNameInDifferentObjects() throws IOException {
+        try (JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser("{\"a\":[{\"b\":1},{\"b\":2}]}")) {
+            while (parser.nextToken() != null) {
+                // drain: no rejection expected
+            }
+        }
+    }
+
     /**
      * Behavioural check for {@code AUTO_CLOSE_SOURCE = false}: closing the parser must not
-     * close the underlying stream. Schema inference and parse-error recovery rely on this.
+     * close the underlying stream.
      */
     public void testParserCloseDoesNotCloseUnderlyingStream() throws IOException {
         AtomicBoolean closed = new AtomicBoolean(false);

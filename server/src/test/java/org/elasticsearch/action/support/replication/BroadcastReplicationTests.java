@@ -62,7 +62,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
-import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -119,7 +118,7 @@ public class BroadcastReplicationTests extends ESTestCase {
         broadcastReplicationAction = new TestBroadcastReplicationAction(
             clusterService,
             transportService,
-            new ActionFilters(new HashSet<>()),
+            ActionFilters.EMPTY,
             TestIndexNameExpressionResolver.newInstance(threadPool.getThreadContext()),
             TestProjectResolvers.singleProject(projectId)
         );
@@ -352,7 +351,7 @@ public class BroadcastReplicationTests extends ESTestCase {
         assertThat(response.getFailedShards(), equalTo(failed));
         assertThat(response.getUnavailableShards(), equalTo(unavailable));
         for (int i = 0; i < failed; i++) {
-            assertThat(response.getShardFailures()[0].getCause().getCause(), instanceOf(exceptionClass));
+            assertThat(response.getShardFailures().getFirst().getCause().getCause(), instanceOf(exceptionClass));
         }
     }
 

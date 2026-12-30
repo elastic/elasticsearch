@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -38,8 +39,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
+import org.elasticsearch.compute.operator.CapturingExternalSourceStatus;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.DriverSleeps;
+import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.compute.operator.PlanProfile;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -59,8 +63,10 @@ import org.elasticsearch.h3.H3;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.rest.action.RestActions;
 import org.elasticsearch.search.aggregations.bucket.geogrid.GeoTileUtils;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.test.AbstractChunkedSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.InstantiatingObjectParser;
 import org.elasticsearch.xcontent.ObjectParser;
@@ -110,12 +116,15 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateNanosT
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeToLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.longToUnsignedLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.parseDateRange;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.parseDoubleRange;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToGeo;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToIP;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToSpatial;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToVersion;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<EsqlQueryResponse> {
     private BlockFactory blockFactory;
@@ -134,7 +143,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
 
     @Override
     protected NamedWriteableRegistry getNamedWriteableRegistry() {
-        return new NamedWriteableRegistry(List.of(AbstractPageMappingOperator.Status.ENTRY));
+        return new NamedWriteableRegistry(List.of(AbstractPageMappingOperator.Status.ENTRY, ExternalStatus.ENTRY));
     }
 
     @Override
@@ -192,7 +201,6 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 "",
                 "",
                 "logs-1",
-                false,
                 EsqlExecutionInfo.Cluster.Status.SUCCESSFUL,
                 10,
                 10,
@@ -208,7 +216,6 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 "remote1",
                 "remote1",
                 "remote1:logs-1",
-                true,
                 EsqlExecutionInfo.Cluster.Status.SUCCESSFUL,
                 12,
                 12,
@@ -228,6 +235,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 || t == DataType.TIME_DURATION
                 || t == DataType.AGGREGATE_METRIC_DOUBLE
                 || t == DataType.TSID_DATA_TYPE
+                || t == DataType.TIME_SERIES_METADATA_DATA_TYPE
+                || t == DataType.NESTED
                 || t == DataType.DATE_RANGE
                 || t == DataType.PARTIAL_AGG,
             () -> randomFrom(DataType.types())
@@ -348,6 +357,16 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         randomDoubles(valueCount).toArray()
                     );
                     expBuilder.append(histo);
+                }
+                case DOUBLE_RANGE -> {
+                    double first = randomDouble();
+                    double second;
+                    do {
+                        second = randomDouble();
+                    } while (first == second);
+                    BlockLoader.DoubleRangeBuilder rangeBuilder = (BlockLoader.DoubleRangeBuilder) builder;
+                    rangeBuilder.from().appendDouble(Math.min(first, second));
+                    rangeBuilder.to().appendDouble(Math.max(first, second));
                 }
                 case TDIGEST -> ((TDigestBlockBuilder) builder).appendTDigest(EsqlTestUtils.randomTDigest());
                 case HISTOGRAM -> ((BytesRefBlock.Builder) builder).appendBytesRef(EsqlTestUtils.randomHistogram());
@@ -626,7 +645,6 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 clusterAlias,
                 clusterAlias,
                 indexExpression,
-                true,
                 EsqlExecutionInfo.Cluster.Status.valueOf(status.toUpperCase(Locale.ROOT)),
                 totalShardsFinal,
                 successfulShardsFinal,
@@ -768,7 +786,111 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
     }
 
     /**
-     * Positive coverage of the four query-wide rollup fields at the response root. The existing
+     * {@code driver_nanos}, the search load and the peak memory round-trip on current nodes. Nodes that predate them read 0,
+     * while {@code cpu_nanos} still round-trips.
+     */
+    public void testDriverNanosSerialization() throws IOException {
+        try (
+            EsqlQueryResponse response = new EsqlQueryResponse(
+                List.of(new ColumnInfoImpl("foo", "integer", null)),
+                List.of(new Page(blockFactory.newIntArrayVector(new int[] { 40, 80 }, 2).asBlock())),
+                3,
+                100,
+                2222,
+                4444,
+                6666,
+                7777,
+                8888,
+                9999,
+                new SearchLoadMetrics(11, 12, 13),
+                1414,
+                null,
+                true,
+                null,
+                false,
+                false,
+                ZoneOffset.UTC,
+                0,
+                0,
+                null,
+                null
+            )
+        ) {
+            try (EsqlQueryResponse copy = copyInstance(response, TransportVersion.current())) {
+                assertThat(copy.cpuNanos(), equalTo(8888L));
+                assertThat(copy.driverNanos(), equalTo(9999L));
+                assertThat(copy.searchLoad(), equalTo(new SearchLoadMetrics(11, 12, 13)));
+                assertThat(copy.peakMemoryBytes(), equalTo(1414L));
+            }
+            TransportVersion beforePeakMemory = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_peak_memory"));
+            try (EsqlQueryResponse copy = copyInstance(response, beforePeakMemory)) {
+                assertThat(copy.searchLoad(), equalTo(new SearchLoadMetrics(11, 12, 13)));
+                assertThat(copy.peakMemoryBytes(), equalTo(0L));
+            }
+            TransportVersion beforeSearchLoad = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_load_report"));
+            try (EsqlQueryResponse copy = copyInstance(response, beforeSearchLoad)) {
+                assertThat(copy.driverNanos(), equalTo(9999L));
+                assertThat(copy.searchLoad(), equalTo(SearchLoadMetrics.EMPTY));
+            }
+            TransportVersion beforeDriverNanos = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_driver_nanos"));
+            try (EsqlQueryResponse copy = copyInstance(response, beforeDriverNanos)) {
+                assertThat(copy.cpuNanos(), equalTo(8888L));
+                assertThat(copy.driverNanos(), equalTo(0L));
+            }
+        }
+    }
+
+    public void testBytesScannedRecoveredWhenAsyncResponseUsesOldVersion() throws IOException {
+        DriverProfile driver = new DriverProfile(
+            "test",
+            "cluster",
+            "node",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            List.of(new OperatorStatus("external", new ExternalStatus(30))),
+            DriverSleeps.empty()
+        );
+        EsqlExecutionInfo executionInfo = createExecutionInfo();
+        executionInfo.queryProfile().bytesScanned(60);
+        try (
+            EsqlQueryResponse response = new EsqlQueryResponse(
+                List.of(new ColumnInfoImpl("foo", "integer", null)),
+                List.of(new Page(blockFactory.newIntArrayVector(new int[] { 40 }, 1).asBlock())),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                0,
+                new EsqlQueryResponse.Profile(List.of(driver, driver), List.of(), null),
+                false,
+                "async-id",
+                false,
+                true,
+                ZoneOffset.UTC,
+                0,
+                0,
+                executionInfo,
+                null
+            )
+        ) {
+            TransportVersion before = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+            try (EsqlQueryResponse copy = copyInstance(response, before)) {
+                assertThat(copy.getExecutionInfo().queryProfile().bytesScanned(), equalTo(60L));
+            }
+        }
+    }
+
+    /**
+     * Positive coverage of the query-wide rollup fields at the response root. The existing
      * XContent tests all assert zero — this one asserts the values appear in the JSON exactly
      * as supplied to the constructor, guarding against a regression that silently zeros them out.
      */
@@ -782,7 +904,11 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 2222, // rows_emitted
                 4444, // bytes_read
                 6666, // read_nanos
+                7777, // read_cpu_nanos
                 8888, // cpu_nanos
+                9999, // driver_nanos
+                new SearchLoadMetrics(1212, 1313, 1414), // search_load
+                1515, // search_peak_memory_bytes
                 null,
                 true,
                 null,
@@ -791,6 +917,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 ZoneOffset.UTC,
                 0,
                 0,
+                null,
                 null
             )
         ) {
@@ -801,7 +928,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 2222,
                   "bytes_read" : 4444,
                   "read_nanos" : 6666,
+                  "read_cpu_nanos" : 7777,
                   "cpu_nanos" : 8888,
+                  "driver_nanos" : 9999,
+                  "search_load_nanos" : 1212,
+                  "search_cpu_nanos" : 1313,
+                  "search_waiting_nanos" : 1414,
+                  "search_peak_memory_bytes" : 1515,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -827,7 +960,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -860,7 +999,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                       "rows_emitted" : 0,
                       "bytes_read" : 0,
                       "read_nanos" : 0,
+                      "read_cpu_nanos" : 0,
                       "cpu_nanos" : 0,
+                      "driver_nanos" : 0,
+                      "search_load_nanos" : 0,
+                      "search_cpu_nanos" : 0,
+                      "search_waiting_nanos" : 0,
+                      "search_peak_memory_bytes" : 0,
                       "all_columns" : [
                         {
                           "name" : "foo",
@@ -894,7 +1039,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -908,6 +1059,43 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                     ]
                   ]
                 }"""));
+        }
+    }
+
+    public void testApproximationAppliedXContent() {
+        assertThat(renderApproximationApplied(Boolean.TRUE), containsString("\"approximation_applied\":true"));
+        assertThat(renderApproximationApplied(Boolean.FALSE), containsString("\"approximation_applied\":false"));
+        assertThat(renderApproximationApplied(null), not(containsString("approximation_applied")));
+    }
+
+    private String renderApproximationApplied(Boolean approximationApplied) {
+        try (
+            EsqlQueryResponse response = new EsqlQueryResponse(
+                List.of(new ColumnInfoImpl("foo", "integer", null)),
+                List.of(new Page(blockFactory.newIntArrayVector(new int[] { 40, 80 }, 2).asBlock())),
+                3,
+                100,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                0L,
+                null,
+                true,
+                null,
+                false,
+                false,
+                ZoneOffset.UTC,
+                0,
+                0,
+                null,
+                approximationApplied
+            )
+        ) {
+            return Strings.toString(wrapAsToXContent(response));
         }
     }
 
@@ -943,7 +1131,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -977,7 +1171,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1006,7 +1206,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1057,7 +1263,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1109,7 +1321,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1153,7 +1371,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1173,6 +1397,119 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                     ]
                   ]
                 }"""));
+        }
+    }
+
+    /**
+     * {@code _source} values are copied into a JSON response byte for byte when that is safe, and re-serialised token by token
+     * otherwise. Both paths have to produce the same, valid, document, including the separators between the rows and between
+     * a row's columns, and a {@code _source} stored in another content type has to be converted rather than copied.
+     */
+    public void testSourceXContent() throws IOException {
+        // Compact but otherwise unusual formatting that a token-by-token copy would normalise away, so the two paths are told apart.
+        String firstSource = "{\"title\" : \"first\",\"nested\":{\"a\":[1,2,{\"b\":null}]}}";
+        String secondSource = "{\"title\":\"second\"}";
+        BytesReference cborSource;
+        try (XContentBuilder cbor = XContentBuilder.builder(XContentType.CBOR.xContent())) {
+            cbor.startObject().field("title", "third").endObject();
+            cborSource = BytesReference.bytes(cbor);
+        }
+        try (
+            BytesRefBlock.Builder sources = blockFactory.newBytesRefBlockBuilder(3);
+            IntBlock.Builder ids = blockFactory.newIntBlockBuilder(3)
+        ) {
+            sources.appendBytesRef(new BytesRef(firstSource));
+            sources.appendBytesRef(new BytesRef(secondSource));
+            sources.appendBytesRef(cborSource.toBytesRef());
+            ids.appendInt(1).appendInt(2).appendInt(3);
+            try (
+                EsqlQueryResponse response = new EsqlQueryResponse(
+                    List.of(new ColumnInfoImpl("id", "integer", null), new ColumnInfoImpl("_source", "_source", null)),
+                    List.of(new Page(ids.build(), sources.build())),
+                    0,
+                    0,
+                    null,
+                    false,
+                    null,
+                    false,
+                    false,
+                    randomZone(),
+                    0L,
+                    0L,
+                    null
+                )
+            ) {
+                String compact = Strings.toString(wrapAsToXContent(response), false, false);
+                assertThat(
+                    compact,
+                    equalTo(
+                        "{\"documents_found\":0,\"values_loaded\":0,\"rows_emitted\":0,\"bytes_read\":0,\"read_nanos\":0,"
+                            + "\"read_cpu_nanos\":0,\"cpu_nanos\":0,\"driver_nanos\":0,"
+                            + "\"search_load_nanos\":0,\"search_cpu_nanos\":0,\"search_waiting_nanos\":0,\"search_peak_memory_bytes\":0,"
+                            + "\"columns\":[{\"name\":\"id\",\"type\":\"integer\"},{\"name\":\"_source\",\"type\":\"_source\"}],"
+                            + "\"values\":[[1,"
+                            + firstSource
+                            + "],[2,"
+                            + secondSource
+                            + "],[3,{\"title\":\"third\"}]]}"
+                    )
+                );
+                // Pretty printing can't copy the bytes as they are, so this goes through the token-by-token copy.
+                assertThat(Strings.toString(wrapAsToXContent(response), true, false), equalTo("""
+                    {
+                      "documents_found" : 0,
+                      "values_loaded" : 0,
+                      "rows_emitted" : 0,
+                      "bytes_read" : 0,
+                      "read_nanos" : 0,
+                      "read_cpu_nanos" : 0,
+                      "cpu_nanos" : 0,
+                      "driver_nanos" : 0,
+                      "search_load_nanos" : 0,
+                      "search_cpu_nanos" : 0,
+                      "search_waiting_nanos" : 0,
+                      "search_peak_memory_bytes" : 0,
+                      "columns" : [
+                        {
+                          "name" : "id",
+                          "type" : "integer"
+                        },
+                        {
+                          "name" : "_source",
+                          "type" : "_source"
+                        }
+                      ],
+                      "values" : [
+                        [
+                          1,
+                          {
+                            "title" : "first",
+                            "nested" : {
+                              "a" : [
+                                1,
+                                2,
+                                {
+                                  "b" : null
+                                }
+                              ]
+                            }
+                          }
+                        ],
+                        [
+                          2,
+                          {
+                            "title" : "second"
+                          }
+                        ],
+                        [
+                          3,
+                          {
+                            "title" : "third"
+                          }
+                        ]
+                      ]
+                    }"""));
+            }
         }
     }
 
@@ -1208,7 +1545,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                       "rows_emitted" : 0,
                       "bytes_read" : 0,
                       "read_nanos" : 0,
+                      "read_cpu_nanos" : 0,
                       "cpu_nanos" : 0,
+                      "driver_nanos" : 0,
+                      "search_load_nanos" : 0,
+                      "search_cpu_nanos" : 0,
+                      "search_waiting_nanos" : 0,
+                      "search_peak_memory_bytes" : 0,
                       "all_columns" : [
                         {
                           "name" : "foo",
@@ -1277,7 +1620,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                           "rows_emitted" : 0,
                           "bytes_read" : 0,
                           "read_nanos" : 0,
+                          "read_cpu_nanos" : 0,
                           "cpu_nanos" : 0,
+                          "driver_nanos" : 0,
+                          "search_load_nanos" : 0,
+                          "search_cpu_nanos" : 0,
+                          "search_waiting_nanos" : 0,
+                          "search_peak_memory_bytes" : 0,
                           "all_columns" : [
                             {
                               "name" : "foo",
@@ -1347,6 +1696,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                             1723489819929L,
                             20021,
                             20000,
+                            20010,
                             12,
                             List.of(new OperatorStatus("asdf", new AbstractPageMappingOperator.Status(10021, 10, 111, 222))),
                             DriverSleeps.empty()
@@ -1370,7 +1720,13 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "rows_emitted" : 0,
                   "bytes_read" : 0,
                   "read_nanos" : 0,
+                  "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
+                  "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1391,15 +1747,18 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         "description" : "test",
                         "cluster_name" : "elasticsearch",
                         "node_name" : "node-1",
+                        "kind" : "test",
                         "start_millis" : 1723489812649,
                         "stop_millis" : 1723489819929,
                         "took_nanos" : 20021,
                         "cpu_nanos" : 20000,
+                        "driver_nanos" : 20010,
                         "documents_found" : 0,
                         "values_loaded" : 0,
                         "rows_emitted" : 222,
                         "bytes_read" : 0,
                         "read_nanos" : 0,
+                        "read_cpu_nanos" : 0,
                         "iterations" : 12,
                         "operators" : [
                           {
@@ -1424,12 +1783,46 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         "description" : "test",
                         "cluster_name" : "elasticsearch",
                         "node_name" : "node-1",
+                        "kind" : "test",
                         "plan" : "plan tree"
                       }
                     ],
                     "minimumTransportVersion" : {}
                   }
                 }""", minimumVersion == null ? "null" : minimumVersion.id())));
+        }
+    }
+
+    private record ExternalStatus(long bytesRead) implements Operator.Status, CapturingExternalSourceStatus {
+        private static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
+            Operator.Status.class,
+            "test_external",
+            in -> new ExternalStatus(in.readVLong())
+        );
+
+        @Override
+        public Map<String, List<Map<String, Object>>> capturedSourceMetadata() {
+            return Map.of();
+        }
+
+        @Override
+        public String getWriteableName() {
+            return ENTRY.name;
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return TransportVersion.minimumCompatible();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVLong(bytesRead);
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder.startObject().field("bytes_read", bytesRead).endObject();
         }
     }
 
@@ -1726,6 +2119,12 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         var ll = parseDateRange(value.toString(), ZoneOffset.UTC);
                         b.from().appendLong(ll.from());
                         b.to().appendLong(ll.to());
+                    }
+                    case DOUBLE_RANGE -> {
+                        BlockLoader.DoubleRangeBuilder b = (BlockLoader.DoubleRangeBuilder) builder;
+                        var range = parseDoubleRange(value.toString());
+                        b.from().appendDouble(range.from());
+                        b.to().appendDouble(range.to());
                     }
                     case TDIGEST -> {
                         TDigestBlockBuilder tDigestBlockBuilder = (TDigestBlockBuilder) builder;

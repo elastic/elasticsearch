@@ -12,74 +12,110 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.RatioValue;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.gateway.GatewayService;
 
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public class EstimatedHeapUsageMonitor {
 
+    /**
+     * Configures the resource usage and watermarks observed by an {@link EstimatedHeapUsageMonitor}.
+     *
+     * @param description human-readable resource description used in log messages and reroute reasons
+     * @param thresholdEnabledSetting setting that enables monitoring
+     * @param lowWatermarkSetting low watermark setting
+     * @param highWatermarkEnabledSetting setting that enables the high watermark
+     * @param highWatermarkSetting high watermark setting
+     * @param rerouteIntervalSetting minimum interval between reroutes retried for nodes that remain above the high watermark
+     * @param nodeUsagePercentages extracts the resource usage percentage from cluster information and state, for each node
+     *                             the corresponding allocation decider applies to
+     */
+    public record Configuration(
+        String description,
+        Setting<Boolean> thresholdEnabledSetting,
+        Setting<RatioValue> lowWatermarkSetting,
+        Setting<Boolean> highWatermarkEnabledSetting,
+        Setting<RatioValue> highWatermarkSetting,
+        Setting<TimeValue> rerouteIntervalSetting,
+        BiFunction<ClusterInfo, ClusterState, Map<String, Double>> nodeUsagePercentages
+    ) {}
+
     private static final Logger logger = LogManager.getLogger(EstimatedHeapUsageMonitor.class);
 
     private final Supplier<ClusterState> clusterStateSupplier;
+    private final LongSupplier currentTimeMillisSupplier;
     private final RerouteService rerouteService;
+    private final String description;
+    private final BiFunction<ClusterInfo, ClusterState, Map<String, Double>> nodeUsagePercentages;
     private volatile boolean thresholdEnabled;
     private volatile boolean highWatermarkEnabled;
-    private volatile RatioValue estimatedHeapLowWatermark;
-    private volatile RatioValue estimatedHeapHighWatermark;
+    private volatile RatioValue lowWatermark;
+    private volatile RatioValue highWatermark;
+    private volatile TimeValue minimumRerouteInterval;
+    // Only read and written by onNewInfo, and InternalClusterInfoService serializes refreshes.
+    private long lastRerouteTimeMillis = 0;
     private final AtomicReference<Set<String>> lastKnownNodeIdsExceedingLowWatermark = new AtomicReference<>(Set.of());
     private final AtomicReference<Set<String>> lastKnownNodeIdsExceedingHighWatermark = new AtomicReference<>(Set.of());
 
+    /**
+     * Creates a monitor for the resource described by {@code configuration}.
+     */
     public EstimatedHeapUsageMonitor(
         ClusterSettings clusterSettings,
+        LongSupplier currentTimeMillisSupplier,
         Supplier<ClusterState> clusterStateSupplier,
-        RerouteService rerouteService
+        RerouteService rerouteService,
+        Configuration configuration
     ) {
         this.clusterStateSupplier = clusterStateSupplier;
+        this.currentTimeMillisSupplier = currentTimeMillisSupplier;
         this.rerouteService = rerouteService;
-        clusterSettings.initializeAndWatch(
-            InternalClusterInfoService.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_THRESHOLD_DECIDER_ENABLED,
-            newValue -> this.thresholdEnabled = newValue
-        );
-        clusterSettings.initializeAndWatch(
-            EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK,
-            newValue -> this.estimatedHeapLowWatermark = newValue
-        );
-        clusterSettings.initializeAndWatch(
-            EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED,
-            newValue -> this.highWatermarkEnabled = newValue
-        );
-        clusterSettings.initializeAndWatch(
-            EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK,
-            newValue -> this.estimatedHeapHighWatermark = newValue
-        );
+        this.description = configuration.description();
+        this.nodeUsagePercentages = configuration.nodeUsagePercentages();
+        clusterSettings.initializeAndWatch(configuration.thresholdEnabledSetting(), newValue -> this.thresholdEnabled = newValue);
+        clusterSettings.initializeAndWatch(configuration.lowWatermarkSetting(), newValue -> this.lowWatermark = newValue);
+        clusterSettings.initializeAndWatch(configuration.highWatermarkEnabledSetting(), newValue -> this.highWatermarkEnabled = newValue);
+        clusterSettings.initializeAndWatch(configuration.highWatermarkSetting(), newValue -> this.highWatermark = newValue);
+        clusterSettings.initializeAndWatch(configuration.rerouteIntervalSetting(), newValue -> this.minimumRerouteInterval = newValue);
     }
 
+    /**
+     * Reroutes when a node drops below the low watermark or newly exceeds the high watermark. While a node stays above the high
+     * watermark, retries the reroute at most once per {@link #minimumRerouteInterval}.
+     */
     public void onNewInfo(ClusterInfo clusterInfo) {
-        if (clusterStateSupplier.get().blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
-            logger.debug("skipping monitor as the cluster state is not recovered yet");
+        final ClusterState clusterState = clusterStateSupplier.get();
+        if (clusterState.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
+            logger.trace("skipping monitor as the cluster state is not recovered yet");
             return;
         }
 
         if (thresholdEnabled == false) {
-            logger.debug("skipping monitor as the estimated heap usage threshold is disabled");
+            logger.trace("skipping monitor as the {} usage threshold is disabled", description);
             return;
         }
 
-        final var nodeIdsExceedingLowWatermark = clusterInfo.getNodeHeapMetrics()
-            .entrySet()
+        final Map<String, Double> usagesByNode = nodeUsagePercentages.apply(clusterInfo, clusterState);
+        final long currentTimeMillis = currentTimeMillisSupplier.getAsLong();
+        final long timeSinceLastRerouteMillis = currentTimeMillis - lastRerouteTimeMillis;
+        final boolean intervalElapsed = timeSinceLastRerouteMillis >= minimumRerouteInterval.millis();
+        final var nodeIdsExceedingLowWatermark = usagesByNode.entrySet()
             .stream()
-            .filter(entry -> entry.getValue().estimatedUsageAsPercentage() > estimatedHeapLowWatermark.getAsPercent())
+            .filter(entry -> entry.getValue() > lowWatermark.getAsPercent())
             .map(Map.Entry::getKey)
             .collect(Collectors.toUnmodifiableSet());
 
@@ -88,13 +124,15 @@ public class EstimatedHeapUsageMonitor {
             if (logger.isDebugEnabled()) {
                 logger.debug(
                     Strings.format(
-                        "estimated heap usages dropped below the low watermark [%.2f] for nodes %s, triggering reroute",
-                        estimatedHeapLowWatermark.getAsPercent(),
+                        "%s usages dropped below the low watermark [%.2f] for nodes %s, triggering reroute",
+                        description,
+                        lowWatermark.getAsPercent(),
                         Sets.difference(previousNodeIds, nodeIdsExceedingLowWatermark)
                     )
                 );
             }
-            final String reason = "estimated heap usages drop below low watermark";
+            final String reason = description + " usages drop below low watermark";
+            lastRerouteTimeMillis = currentTimeMillis;
             rerouteService.reroute(
                 reason,
                 Priority.NORMAL,
@@ -106,25 +144,44 @@ public class EstimatedHeapUsageMonitor {
         }
 
         if (highWatermarkEnabled) {
-            final var nodeIdsExceedingHighWatermark = clusterInfo.getNodeHeapMetrics()
-                .entrySet()
+            final var nodeIdsExceedingHighWatermark = usagesByNode.entrySet()
                 .stream()
-                .filter(entry -> entry.getValue().estimatedUsageAsPercentage() > estimatedHeapHighWatermark.getAsPercent())
+                .filter(entry -> entry.getValue() > highWatermark.getAsPercent())
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toUnmodifiableSet());
 
+            // Reroute when a node newly exceeds the high watermark, and retry once the reroute interval has elapsed while a node
+            // stays above it. A node's estimate can dip below the high watermark and come back above it between two refreshes,
+            // which would not count as a new crossing. A reroute can only move shards to a node at or below the low watermark,
+            // so only retry if one exists.
             final var previousHighWatermarkNodeIds = lastKnownNodeIdsExceedingHighWatermark.getAndSet(nodeIdsExceedingHighWatermark);
-            if (previousHighWatermarkNodeIds.containsAll(nodeIdsExceedingHighWatermark) == false) {
+            final var nodeIdsNewlyExceedingHighWatermark = Sets.difference(nodeIdsExceedingHighWatermark, previousHighWatermarkNodeIds);
+            final boolean anyNodeAtOrBelowLowWatermark = nodeIdsExceedingLowWatermark.size() < usagesByNode.size();
+            final boolean anyNodeNewlyExceedingHighWatermark = nodeIdsNewlyExceedingHighWatermark.isEmpty() == false;
+            final boolean retryForNodesAboveHighWatermark = nodeIdsExceedingHighWatermark.isEmpty() == false
+                && anyNodeAtOrBelowLowWatermark;
+            if (anyNodeNewlyExceedingHighWatermark || (retryForNodesAboveHighWatermark && intervalElapsed)) {
                 if (logger.isDebugEnabled()) {
                     logger.debug(
-                        Strings.format(
-                            "estimated heap usages exceeded the high watermark [%.2f] for nodes %s, triggering reroute",
-                            estimatedHeapHighWatermark.getAsPercent(),
-                            Sets.difference(nodeIdsExceedingHighWatermark, previousHighWatermarkNodeIds)
-                        )
+                        anyNodeNewlyExceedingHighWatermark
+                            ? Strings.format(
+                                "%s usages exceeded the high watermark [%.2f] for nodes %s, triggering reroute",
+                                description,
+                                highWatermark.getAsPercent(),
+                                nodeIdsNewlyExceedingHighWatermark
+                            )
+                            : Strings.format(
+                                "%s usages for nodes %s remain above the high watermark [%.2f], retrying reroute",
+                                description,
+                                nodeIdsExceedingHighWatermark,
+                                highWatermark.getAsPercent()
+                            )
                     );
                 }
-                final String reason = "estimated heap usages exceeded high watermark";
+                final String reason = anyNodeNewlyExceedingHighWatermark
+                    ? description + " usages exceeded high watermark"
+                    : description + " usages remain above high watermark";
+                lastRerouteTimeMillis = currentTimeMillis;
                 rerouteService.reroute(
                     reason,
                     Priority.NORMAL,
@@ -132,6 +189,13 @@ public class EstimatedHeapUsageMonitor {
                         ignored -> logger.trace("{} reroute successful", reason),
                         e -> logger.debug(() -> Strings.format("reroute failed, reason: %s", reason), e)
                     )
+                );
+            } else if (retryForNodesAboveHighWatermark) {
+                logger.debug(
+                    "not retrying reroute for nodes {} above the {} high watermark, last reroute was [{}] ago",
+                    nodeIdsExceedingHighWatermark,
+                    description,
+                    TimeValue.timeValueMillis(timeSinceLastRerouteMillis)
                 );
             }
         } else {

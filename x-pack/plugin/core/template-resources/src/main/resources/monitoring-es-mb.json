@@ -686,6 +686,13 @@
                             }
                           }
                         },
+                        "shard_stats": {
+                          "properties": {
+                            "total_count": {
+                              "type": "long"
+                            }
+                          }
+                        },
                         "store": {
                           "properties": {
                             "size": {
@@ -2771,6 +2778,71 @@
                   }
                 }
               }
+            },
+            "security": {
+              "properties": {
+                "stats": {
+                  "properties": {
+                    "dls": {
+                      "properties": {
+                        "cache": {
+                          "properties": {
+                            "entries": {
+                              "properties": {
+                                "count": {
+                                  "type": "long"
+                                }
+                              }
+                            },
+                            "memory": {
+                              "properties": {
+                                "bytes": {
+                                  "type": "long"
+                                }
+                              }
+                            },
+                            "hits": {
+                              "properties": {
+                                "count": {
+                                  "type": "long"
+                                },
+                                "time": {
+                                  "properties": {
+                                    "ms": {
+                                      "type": "long"
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "misses": {
+                              "properties": {
+                                "count": {
+                                  "type": "long"
+                                },
+                                "time": {
+                                  "properties": {
+                                    "ms": {
+                                      "type": "long"
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "evictions": {
+                              "properties": {
+                                "count": {
+                                  "type": "long"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -3913,5 +3985,13 @@
       "index.lifecycle.name": "${xpack.stack.monitoring.policy.name}"
     }
   },
-  "data_stream": {}
+  "data_stream": {},
+  "composed_of": [
+    ".monitoring-mb@custom",
+    ".monitoring-es-mb@custom"
+  ],
+  "ignore_missing_component_templates": [
+    ".monitoring-mb@custom",
+    ".monitoring-es-mb@custom"
+  ]
 }

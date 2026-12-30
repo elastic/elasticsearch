@@ -92,14 +92,9 @@ public abstract class AbstractDelegatingCompoundBlock<T extends Block> extends A
 
     @Override
     public final int getTotalValueCount() {
-        int subBlockCount = subBlockPositionCount();
-        int nullCount = 0;
-        for (int p = 0; p < positionCount; p++) {
-            if (isNull(p)) {
-                nullCount++;
-            }
-        }
-        return subBlockCount - nullCount;
+        // Every value (null or not) occupies exactly one sub-block position, and the first
+        // sub-block is null exactly at the sub-positions where this block is null.
+        return getSubBlocks().getFirst().getTotalValueCount();
     }
 
     @Override
@@ -115,6 +110,12 @@ public abstract class AbstractDelegatingCompoundBlock<T extends Block> extends A
     @Override
     public final boolean areAllValuesNull() {
         return getSubBlocks().getFirst().areAllValuesNull();
+    }
+
+    @Override
+    public int nullValuesCount() {
+        // A null position is a single null entry in the sub-blocks, and the values of non-null positions are never null.
+        return getSubBlocks().getFirst().nullValuesCount();
     }
 
     @Override
@@ -319,7 +320,7 @@ public abstract class AbstractDelegatingCompoundBlock<T extends Block> extends A
     /**
      * Manages firstValueIndexes and positionCount for multi-value support.
      */
-    protected abstract static class AbstractCompositeBlockBuilder<T extends Block> implements Block.Builder {
+    public abstract static class AbstractCompositeBlockBuilder<T extends Block> implements Block.Builder {
         private int positionCount;
         private int[] firstValueIndexes;
         private int openPositionEntryStartValue = -1;
@@ -485,6 +486,10 @@ public abstract class AbstractDelegatingCompoundBlock<T extends Block> extends A
                 }
                 extraClose();
             }
+        }
+
+        public final boolean isReleased() {
+            return closed || built;
         }
 
         /**

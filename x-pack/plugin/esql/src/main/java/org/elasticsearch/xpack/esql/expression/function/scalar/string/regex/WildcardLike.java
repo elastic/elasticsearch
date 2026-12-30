@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesTo;
 import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesToLifecycle;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
+import org.elasticsearch.xpack.esql.expression.function.Signature;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
@@ -37,7 +39,7 @@ import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
 import java.io.IOException;
 import java.util.function.Predicate;
 
-public class WildcardLike extends RegexMatch<WildcardPattern> {
+public class WildcardLike extends RegexMatch<WildcardPattern> implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "WildcardLike",
@@ -48,12 +50,16 @@ public class WildcardLike extends RegexMatch<WildcardPattern> {
     @FunctionInfo(
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA) },
         returnType = "boolean",
+        signatures = {
+            @Signature(params = { "STRING", "keyword" }, returnType = "boolean"),
+            @Signature(params = { "STRING", "keyword", "boolean" }, returnType = "boolean") },
         briefSummary = "Filters data based on string patterns using wildcards.",
         description = """
             Use `LIKE` to filter data based on string patterns using wildcards. `LIKE`
             usually acts on a field placed on the left-hand side of the operator, but it can
             also act on a constant (literal) expression. The right-hand side of the operator
-            represents the pattern.
+            represents the pattern, which can be a string literal, a query parameter, or any
+            constant expression such as a call to `CONCAT` or `TO_LOWER`.
 
             The following wildcard characters are supported:
 
@@ -105,6 +111,13 @@ public class WildcardLike extends RegexMatch<WildcardPattern> {
             ```{applies_to}
             stack: ga 9.3
             ```
+
+            ```{applies_to}
+            stack: ga 9.6
+            ```
+            The pattern can also be any constant expression, such as a call to `CONCAT` or `TO_LOWER`.
+
+            <<load-esql-example, file=where-like tag=likeConstExprConcat>>
             """,
         operator = NAME,
         examples = @Example(file = "docs", tag = "like")
@@ -164,15 +177,17 @@ public class WildcardLike extends RegexMatch<WildcardPattern> {
     }
 
     /**
-     * Fast path for prefix, suffix, and contains wildcard shapes (e.g.
-     * {@code LIKE "foo*"}, {@code LIKE "*foo"}, {@code LIKE "*foo*"}):
-     * dispatch to byte-comparison / byte-substring-search evaluators instead
-     * of building an {@link org.apache.lucene.util.automaton.Automaton} and
-     * running {@code RunAutomaton.step} per row. The general path (other
+     * Fast path for prefix, suffix, contains, and affix wildcard shapes (e.g.
+     * {@code LIKE "foo*"}, {@code LIKE "*foo"}, {@code LIKE "*foo*"},
+     * {@code LIKE "foo*bar"}): dispatch to byte-comparison / byte-substring-search
+     * evaluators instead of building an {@link org.apache.lucene.util.automaton.Automaton}
+     * and running {@code RunAutomaton.step} per row. The general path (other
      * patterns, case-insensitive matching) still goes through
      * {@code AutomataMatch}. Prefix and suffix reuse the
      * {@code STARTS_WITH}/{@code ENDS_WITH} evaluators; contains delegates to
-     * the SIMD-backed {@link #processContains} below.
+     * the SIMD-backed {@link #processContains} below; affix delegates to
+     * {@link #processAffix}, which parses the three segments once at factory
+     * time so the per-row path is allocation-free.
      */
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
@@ -188,6 +203,13 @@ public class WildcardLike extends RegexMatch<WildcardPattern> {
                 source(),
                 toEvaluator.apply(field()),
                 new BytesRef(literal)
+            );
+            case WildcardPattern.Shape.Affix(String prefix, String middle, String suffix) -> new WildcardLikeAffixEvaluator.Factory(
+                source(),
+                toEvaluator.apply(field()),
+                new BytesRef(prefix),
+                new BytesRef(middle),
+                new BytesRef(suffix)
             );
             case WildcardPattern.Shape.General ignored -> super.toEvaluator(toEvaluator);
         };
@@ -209,18 +231,32 @@ public class WildcardLike extends RegexMatch<WildcardPattern> {
         return ByteMatchers.containsLiteral(str, pattern);
     }
 
+    /**
+     * Composite affix predicate emulating {@code LIKE "prefix*middle*suffix"}
+     * (and the two-star degenerates). Prefix/middle/suffix {@link BytesRef}s
+     * are built once at factory time; the per-row path calls
+     * {@link ByteMatchers#affixContains} with those fixed slices and allocates
+     * nothing.
+     */
+    @Evaluator(extraName = "Affix")
+    static boolean processAffix(BytesRef str, @Fixed BytesRef prefix, @Fixed BytesRef middle, @Fixed BytesRef suffix) {
+        return ByteMatchers.affixContains(str, prefix, middle, suffix);
+    }
+
     @Override
     public Translatable translatable(LucenePushdownPredicates pushdownPredicates) {
-        return pushdownPredicates.isPushableAttribute(field()) ? Translatable.YES : Translatable.NO;
+        return pushdownPredicates.isPushableValueAttribute(field()) ? Translatable.YES : Translatable.NO;
     }
 
     @Override
     public Query asQuery(LucenePushdownPredicates pushdownPredicates, TranslatorHandler handler) {
         var field = field();
         LucenePushdownPredicates.checkIsPushableAttribute(field);
+        // A field pushable only over its values is named as it stands, and its value is what the pattern matches.
+        final boolean overValues = LucenePushdownPredicates.pushesOverValuesOnly(pushdownPredicates, field);
         return translateField(
-            handler.nameOf(field instanceof FieldAttribute fa ? fa.exactAttribute() : field),
-            pushdownPredicates.flags().stringLikeOnIndex()
+            handler.nameOf(overValues == false && field instanceof FieldAttribute fa ? fa.exactAttribute() : field),
+            overValues || pushdownPredicates.flags().stringLikeOnIndex()
         );
     }
 

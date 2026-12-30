@@ -23,6 +23,8 @@ import org.elasticsearch.transport.TransportSettings;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.cluster.coordination.FollowersChecker.FOLLOWER_CHECK_INTERVAL_SETTING;
@@ -32,6 +34,7 @@ import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_
 import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_TIMEOUT_SETTING;
 import static org.elasticsearch.discovery.PeerFinder.DISCOVERY_FIND_PEERS_INTERVAL_SETTING;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -198,6 +201,70 @@ public class TransportConsistentClusterStateReadIT extends AbstractStatelessPlug
         var consistentReadResponse = safeGet(consistentReadFuture);
         var consistentReadResponseState = consistentReadResponse.getState();
         assertThat(consistentReadResponseState.metadata().getProject().hasIndex(indexName), is(true));
+    }
+
+    /// The master has committed a state but not applied it yet, because another node's applier is blocked.
+    /// A read must wait for the master to apply it, even though it is already committed and applied on another node.
+    public void testReadWaitsForStateCommittedButNotAppliedOnMaster() {
+        // a long publish timeout so the window cannot close while the test runs
+        var masterNode = startMasterOnlyNode(
+            Settings.builder().put(Coordinator.PUBLISH_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMinutes(5)).build()
+        );
+        var indexNodeA = startIndexNode();
+        var indexNodeB = startIndexNode();
+        ensureStableCluster(3);
+
+        var disruption = new BlockClusterStateProcessing(indexNodeB, random());
+        internalCluster().setDisruptionScheme(disruption);
+        disruption.startDisrupting();
+        try {
+            var indexName = randomIdentifier();
+            // cannot complete while B is blocked, so no get() here
+            var createFuture = client(masterNode).admin()
+                .indices()
+                .prepareCreate(indexName)
+                .setSettings(indexSettings(1, 0))
+                .setWaitForActiveShards(ActiveShardCount.NONE)
+                .execute();
+
+            // A applied the state, B and the master have not
+            awaitClusterState(indexNodeA, state -> state.metadata().getProject().hasIndex(indexName));
+
+            var masterTransport = (MockTransportService) internalCluster().getInstance(TransportService.class, masterNode);
+            var masterAnswered = new CountDownLatch(1);
+            masterTransport.addRequestHandlingBehavior(
+                TransportConsistentClusterStateReadAction.MASTER_NODE_ACTION,
+                (handler, request, channel, task) -> {
+                    handler.messageReceived(request, channel, task);
+                    masterAnswered.countDown();
+                }
+            );
+
+            var readFuture = client(indexNodeB).execute(
+                TransportConsistentClusterStateReadAction.TYPE,
+                new TransportConsistentClusterStateReadAction.Request()
+            );
+            safeAwait(masterAnswered);
+
+            // the master committed the state but has not applied it
+            var masterClusterService = internalCluster().clusterService(masterNode);
+            var masterApplied = masterClusterService.state();
+            assertFalse(masterApplied.metadata().getProject().hasIndex(indexName));
+            var masterCommitted = internalCluster().getInstance(Coordinator.class, masterNode).getLastCommittedAsMaster();
+            assertThat(masterCommitted.term(), equalTo(masterApplied.term()));
+            assertThat(masterCommitted.version(), greaterThan(masterApplied.version()));
+
+            // the read must still be waiting, and the master must still not have applied the state
+            assertFalse(waitUntil(readFuture::isDone, 2, TimeUnit.SECONDS));
+            assertFalse(masterClusterService.state().metadata().getProject().hasIndex(indexName));
+
+            disruption.stopDisrupting();
+            assertTrue(safeGet(readFuture).getState().metadata().getProject().hasIndex(indexName));
+            safeGet(createFuture);
+        } finally {
+            disruption.stopDisrupting();
+            internalCluster().clearDisruptionScheme();
+        }
     }
 
     public void testCancellation() throws Exception {

@@ -15,17 +15,15 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Explicit;
-import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.features.NodeFeature;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
+import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
+import org.elasticsearch.index.mapper.flattened.UnmappedSinkFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
@@ -33,7 +31,6 @@ import org.elasticsearch.plugins.internal.XContentParserDecorator;
 import org.elasticsearch.search.lookup.LeafFieldLookupProvider;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.Source;
-import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentLocation;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
@@ -49,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MAX_DIMS_COUNT;
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
@@ -60,17 +58,23 @@ import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_
 public final class DocumentParser {
 
     public static final IndexVersion DYNAMICALLY_MAP_DENSE_VECTORS_INDEX_VERSION = IndexVersions.FIRST_DETACHED_INDEX_VERSION;
-    static final NodeFeature FIX_PARSING_SUBOBJECTS_FALSE_DYNAMIC_FALSE = new NodeFeature(
-        "mapper.fix_parsing_subobjects_false_dynamic_false"
-    );
     private static final String NOOP_FIELD_MAPPER_NAME = "no-op";
 
     private final XContentParserConfiguration parserConfiguration;
     private final MappingParserContext mappingParserContext;
+    private final Function<Map<String, Object>, MappingBuilder> mappingBuilder;
 
-    DocumentParser(XContentParserConfiguration parserConfiguration, MappingParserContext mappingParserContext) {
+    /**
+     * @param mappingBuilder parses the decoded root object of a mapping that is already stored, for updating its fields
+     */
+    DocumentParser(
+        XContentParserConfiguration parserConfiguration,
+        MappingParserContext mappingParserContext,
+        Function<Map<String, Object>, MappingBuilder> mappingBuilder
+    ) {
         this.mappingParserContext = mappingParserContext;
         this.parserConfiguration = parserConfiguration;
+        this.mappingBuilder = mappingBuilder;
     }
 
     /**
@@ -82,8 +86,8 @@ public final class DocumentParser {
      * @throws DocumentParsingException whenever there's a problem parsing the document
      */
     public ParsedDocument parseDocument(SourceToParse source, MappingLookup mappingLookup) throws DocumentParsingException {
-        SourceToParse.Source sourceObject = source.source();
-        if (sourceObject.isEmpty()) {
+        DocumentSource sourceObject = source.source();
+        if (sourceObject.hasContent() == false) {
             throw new DocumentParsingException(new XContentLocation(0, 0), "failed to parse, document is empty");
         }
         final RootDocumentParserContext context;
@@ -95,7 +99,8 @@ public final class DocumentParser {
                 mappingLookup,
                 mappingParserContext,
                 source,
-                sourceObject.parser(parserConfiguration)
+                sourceObject.parser(parserConfiguration),
+                mappingBuilder
             )
         ) {
             context = ctx;
@@ -111,7 +116,7 @@ public final class DocumentParser {
         }
         assert context.path.pathAsText("").isEmpty() : "found leftover path elements: " + context.path.pathAsText("");
 
-        CompressedXContent dynamicUpdate = createDynamicUpdate(context);
+        DynamicMappingUpdate dynamicUpdate = context.buildDynamicUpdate();
 
         return new ParsedDocument(
             context.version(),
@@ -149,17 +154,12 @@ public final class DocumentParser {
             }
 
             if (context.root().isEnabled() == false) {
-                // entire type is disabled
-                if (context.canAddIgnoredField()) {
-                    context.addIgnoredField(
-                        new IgnoredSourceFieldMapper.NameValue(
-                            MapperService.SINGLE_MAPPING_NAME,
-                            0,
-                            context.encodeFlattenedToken(),
-                            context.doc()
-                        )
-                    );
-                } else {
+                // entire type is disabled — store as SINGLE_MAPPING_NAME at root level
+                if (FallbackPostMapper.capture(
+                    context,
+                    MapperService.SINGLE_MAPPING_NAME,
+                    FallbackPostMapper.Reason.OBJECT_DISABLED
+                ) == false) {
                     skipChildren(context);
                 }
             } else if (emptyDoc == false) {
@@ -252,7 +252,7 @@ public final class DocumentParser {
     }
 
     private static Mapper.SourceKeepMode getSourceKeepMode(DocumentParserContext context, Optional<Mapper.SourceKeepMode> mapperMode) {
-        return mapperMode.isPresent() ? mapperMode.get() : context.sourceKeepModeFromIndexSettings();
+        return FallbackPostMapper.effectiveKeepMode(mapperMode, context.indexSettings());
     }
 
     private static void throwNotAtEnd(XContentParser.Token token) {
@@ -290,19 +290,6 @@ public final class DocumentParser {
         return new DocumentParsingException(context.parser().getTokenLocation(), "failed to parse: " + e.getMessage(), e);
     }
 
-    static CompressedXContent createDynamicUpdate(DocumentParserContext context) {
-        if (context.hasDynamicMappersOrRuntimeFields() == false) {
-            return null;
-        }
-        RootObjectMapper.Builder rootBuilder = context.updateRoot();
-        context.forEachDynamicMapper((fullPath, builder) -> rootBuilder.addDynamic(fullPath, null, builder, context));
-
-        for (RuntimeField runtimeField : context.getDynamicRuntimeFields()) {
-            rootBuilder.addRuntimeField(runtimeField);
-        }
-        return new MappingBuilder(rootBuilder, Map.of(), null).build(MapperService.MergeReason.MAPPING_UPDATE).toCompressedXContent();
-    }
-
     static void parseObjectOrNested(DocumentParserContext context) throws IOException {
         parseObjectOrNested(context, null);
     }
@@ -315,18 +302,10 @@ public final class DocumentParser {
         XContentParser parser = context.parser();
         String currentFieldName = parser.currentName();
         if (context.parent().isEnabled() == false) {
-            // entire type is disabled
-            if (context.canAddIgnoredField()) {
-                context.addIgnoredField(
-                    new IgnoredSourceFieldMapper.NameValue(
-                        context.parent().fullPath(),
-                        context.parent().fullPath().lastIndexOf(context.parent().leafName()),
-                        context.encodeFlattenedToken(),
-                        context.doc()
-                    )
-                );
-            } else {
-                skipChildren(context);
+            // entire object is disabled — store context.parent() itself, not a child field
+            final DocumentParserContext disabledCtx = context;
+            if (FallbackPostMapper.captureParent(disabledCtx, FallbackPostMapper.Reason.OBJECT_DISABLED) == false) {
+                skipChildren(disabledCtx);
             }
             return;
         }
@@ -341,17 +320,9 @@ public final class DocumentParser {
         }
 
         var sourceKeepMode = getSourceKeepMode(context, context.parent().sourceKeepMode());
-        if (context.canAddIgnoredField()
-            && (sourceKeepMode == Mapper.SourceKeepMode.ALL
-                || (sourceKeepMode == Mapper.SourceKeepMode.ARRAYS && context.inArrayScope()))) {
-            context = context.addIgnoredFieldFromContext(
-                new IgnoredSourceFieldMapper.NameValue(
-                    context.parent().fullPath(),
-                    context.parent().fullPath().lastIndexOf(context.parent().leafName()),
-                    null,
-                    context.doc()
-                )
-            );
+        if (FallbackPostMapper.capturesWholeObject(sourceKeepMode)
+            || (sourceKeepMode == Mapper.SourceKeepMode.ARRAYS && context.inArrayScope())) {
+            context = FallbackPostMapper.captureScope(context, context.parent());
             token = context.parser().currentToken();
             parser = context.parser();
         }
@@ -458,7 +429,7 @@ public final class DocumentParser {
         LuceneDocument nestedDoc = context.doc();
         LuceneDocument parentDoc = nestedDoc.getParent();
         IndexVersion indexVersion = context.indexSettings().getIndexVersionCreated();
-        boolean sliceEnabled = context.indexSettings().isSliceEnabled() && SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
+        boolean sliceEnabled = context.indexSettings().isSliceEnabled();
         if (nested.isIncludeInParent()) {
             addFields(indexVersion, nestedDoc, parentDoc, sliceEnabled);
         }
@@ -497,24 +468,7 @@ public final class DocumentParser {
                 parseObjectOrNested(context, currentFieldName);
                 context.path().add(currentFieldName);
             } else {
-                var sourceKeepMode = getSourceKeepMode(context, fieldMapper.sourceKeepMode());
-                // Skip the _ignored_source pre-capture for fields that redirect multi_value=false violations to ._on_failure:
-                // the duplicate value must land in exactly one storage location, and on_failure=ignore already handles that write.
-                boolean redirectsMultiValueViolations = fieldMapper.isSingleValueEnforced()
-                    && fieldMapper.onFailureBehavior() == FieldMapper.DocValuesParameter.Values.OnFailure.IGNORE;
-                if (context.canAddIgnoredField()
-                    && redirectsMultiValueViolations == false
-                    && (fieldMapper.syntheticSourceMode() == FieldMapper.SyntheticSourceMode.FALLBACK
-                        || sourceKeepMode == Mapper.SourceKeepMode.ALL
-                        || (sourceKeepMode == Mapper.SourceKeepMode.ARRAYS && context.inArrayScope() && parsesArrayValue(mapper) == false)
-                        || (context.isWithinCopyTo() == false && context.isCopyToDestinationField(mapper.fullPath())))) {
-                    context = context.addIgnoredFieldFromContext(
-                        IgnoredSourceFieldMapper.NameValue.fromContext(context, fieldMapper.fullPath(), null)
-                    );
-                    fieldMapper.parse(context);
-                } else {
-                    fieldMapper.parse(context);
-                }
+                context = FallbackPostMapper.parseField(context, fieldMapper);
             }
             if (context.isWithinCopyTo() == false) {
                 List<String> copyToFields = fieldMapper.copyTo().copyToFields();
@@ -600,17 +554,14 @@ public final class DocumentParser {
         // For [subobjects:false], intermediate objects get flattened so we can't skip parsing children.
         if (dynamic == ObjectMapper.Dynamic.FALSE && context.parent().subobjects() != ObjectMapper.Subobjects.DISABLED) {
             failIfMatchesRoutingPath(context, currentFieldName);
-            if (context.canAddIgnoredField()) {
-                context.addIgnoredField(
-                    IgnoredSourceFieldMapper.NameValue.fromContext(
-                        context,
-                        context.path().pathAsText(currentFieldName),
-                        context.encodeFlattenedToken()
-                    )
-                );
-            } else {
-                // not dynamic, read everything up to end object
-                skipChildren(context);
+            // not dynamic, read everything up to end object
+            final DocumentParserContext dynamicDisabledCtx = context;
+            if (FallbackPostMapper.capture(
+                dynamicDisabledCtx,
+                dynamicDisabledCtx.path().pathAsText(currentFieldName),
+                FallbackPostMapper.Reason.DYNAMIC_DISABLED
+            ) == false) {
+                skipChildren(dynamicDisabledCtx);
             }
         } else {
             Mapper.Builder dynamicObjectBuilder;
@@ -618,11 +569,7 @@ public final class DocumentParser {
                 // with dynamic:runtime all leaf fields will be runtime fields unless explicitly mapped,
                 // hence we don't dynamically create empty objects under properties, but rather carry around an artificial object mapper
                 dynamicObjectBuilder = null;
-                if (context.canAddIgnoredField()) {
-                    context = context.addIgnoredFieldFromContext(
-                        IgnoredSourceFieldMapper.NameValue.fromContext(context, context.path().pathAsText(currentFieldName), null)
-                    );
-                }
+                context = FallbackPostMapper.captureScope(context, context.path().pathAsText(currentFieldName));
             } else {
                 // When subobjects are disabled, only check for a matching dynamic template for this object field.
                 // If a template matches with a non-object type (e.g. geo_point), that mapper is created normally.
@@ -693,9 +640,14 @@ public final class DocumentParser {
             } else {
                 parseArrayElements(context, mapper, lastFieldName, lastFieldName);
             }
-        } else {
-            parseArrayDynamic(context, lastFieldName);
-        }
+        } else if (context.parent().subobjects() == ObjectMapper.Subobjects.DISABLED
+            && context.parent().hasMappedFieldsWithPrefix(lastFieldName)) {
+                // With subobjects disabled there is no object mapper for the prefix, but the array elements may hold mapped dotted leaves.
+                // Parse each element so parseObject flattens it, instead of treating the array as unmapped.
+                parseArrayElements(context, null, lastFieldName, lastFieldName);
+            } else {
+                parseArrayDynamic(context, lastFieldName);
+            }
         // Reset previous immediate parent
         context.setImmediateXContentParent(prev);
     }
@@ -704,35 +656,26 @@ public final class DocumentParser {
         ObjectMapper.Dynamic dynamic = context.resolveDynamic(currentFieldName);
         ensureNotStrict(dynamic, context, currentFieldName);
         if (dynamic == ObjectMapper.Dynamic.FALSE) {
-            if (context.canAddIgnoredField()) {
-                context.addIgnoredField(
-                    IgnoredSourceFieldMapper.NameValue.fromContext(
-                        context,
-                        context.path().pathAsText(currentFieldName),
-                        context.encodeFlattenedToken()
-                    )
-                );
-            } else {
+            if (FallbackPostMapper.capture(
+                context,
+                context.path().pathAsText(currentFieldName),
+                FallbackPostMapper.Reason.DYNAMIC_DISABLED
+            ) == false) {
                 skipChildren(context);
             }
             return;
         }
         Mapper.Builder builderFromTemplate = DynamicFieldsBuilder.createObjectMapperBuilderFromTemplate(context, currentFieldName);
         if (builderFromTemplate == null) {
-            if (context.indexSettings().isIgnoreDynamicFieldsBeyondLimit()
-                && context.mappingLookup().exceedsLimit(context.indexSettings().getMappingTotalFieldsLimit(), 1)) {
-                if (context.canAddIgnoredField()) {
-                    try {
-                        context.addIgnoredField(
-                            IgnoredSourceFieldMapper.NameValue.fromContext(
-                                context,
-                                context.path().pathAsText(currentFieldName),
-                                context.encodeFlattenedToken()
-                            )
-                        );
-                    } catch (IOException e) {
-                        throw new IllegalArgumentException("failed to parse field [" + currentFieldName + " ]", e);
-                    }
+            if (context.indexSettings().isIgnoreDynamicFieldsBeyondLimit() && context.fieldBudgetExhausted()) {
+                try {
+                    FallbackPostMapper.capture(
+                        context,
+                        context.path().pathAsText(currentFieldName),
+                        FallbackPostMapper.Reason.FIELD_LIMIT_EXCEEDED
+                    );
+                } catch (IOException e) {
+                    throw new IllegalArgumentException("failed to parse field [" + currentFieldName + " ]", e);
                 }
                 context.addIgnoredField(context.path().pathAsText(currentFieldName));
                 return;
@@ -740,18 +683,14 @@ public final class DocumentParser {
 
             if (context.indexSettings().isIgnoreDynamicFieldNamesBeyondLimit()
                 && currentFieldName.length() > context.indexSettings().getMappingFieldNameLengthLimit()) {
-                if (context.canAddIgnoredField()) {
-                    try {
-                        context.addIgnoredField(
-                            IgnoredSourceFieldMapper.NameValue.fromContext(
-                                context,
-                                context.path().pathAsText(currentFieldName),
-                                context.encodeFlattenedToken()
-                            )
-                        );
-                    } catch (IOException e) {
-                        throw new IllegalArgumentException("failed to parse field [" + currentFieldName + "]", e);
-                    }
+                try {
+                    FallbackPostMapper.capture(
+                        context,
+                        context.path().pathAsText(currentFieldName),
+                        FallbackPostMapper.Reason.FIELD_NAME_TOO_LONG
+                    );
+                } catch (IOException e) {
+                    throw new IllegalArgumentException("failed to parse field [" + currentFieldName + "]", e);
                 }
                 context.addIgnoredField(context.path().pathAsText(currentFieldName));
                 return;
@@ -760,6 +699,7 @@ public final class DocumentParser {
             parseArrayElements(context, null, currentFieldName, currentFieldName);
         } else {
             MapperBuilderContext builderContext = context.createDynamicMapperBuilderContext();
+            builderFromTemplate.normalize(builderContext);
             Mapper objectMapperFromTemplate = builderFromTemplate.build(builderContext);
             if (parsesArrayValue(objectMapperFromTemplate)) {
                 Mapper mapper = context.getDynamicMapper(builderFromTemplate, objectMapperFromTemplate, builderContext);
@@ -786,40 +726,20 @@ public final class DocumentParser {
         final String lastFieldName,
         String arrayFieldName
     ) throws IOException {
-        // A field that stores its array natively (via a sidecar offsets field, or in-order in binary doc values) must not be diverted
-        // to _ignored_source: it reconstructs arrays from its own doc values.
-        boolean storesArraysNatively = mapper != null && (mapper.supportStoringArrayOffsets() || mapper.storesArrayValuesInOrder());
         String fullPath = context.path().pathAsText(arrayFieldName);
-
-        if (context.canAddIgnoredField() && storesArraysNatively == false) {
-            Mapper.SourceKeepMode mode = Mapper.SourceKeepMode.NONE;
-            boolean objectWithFallbackSyntheticSource = false;
-            if (mapper instanceof ObjectMapper objectMapper) {
-                mode = getSourceKeepMode(context, objectMapper.sourceKeepMode());
-                objectWithFallbackSyntheticSource = mode == Mapper.SourceKeepMode.ALL
-                    || (mode == Mapper.SourceKeepMode.ARRAYS && objectMapper instanceof NestedObjectMapper == false);
-            }
-            boolean fieldWithFallbackSyntheticSource = false;
-            boolean fieldWithStoredArraySource = false;
-            if (mapper instanceof FieldMapper fieldMapper) {
-                mode = getSourceKeepMode(context, fieldMapper.sourceKeepMode());
-                fieldWithFallbackSyntheticSource = fieldMapper.syntheticSourceMode() == FieldMapper.SyntheticSourceMode.FALLBACK;
-                fieldWithStoredArraySource = mode != Mapper.SourceKeepMode.NONE;
-            }
-            boolean copyToFieldHasValuesInDocument = context.isWithinCopyTo() == false && context.isCopyToDestinationField(fullPath);
-
-            if (objectWithFallbackSyntheticSource
-                || fieldWithFallbackSyntheticSource
-                || fieldWithStoredArraySource
-                || copyToFieldHasValuesInDocument) {
-                context = context.addIgnoredFieldFromContext(IgnoredSourceFieldMapper.NameValue.fromContext(context, fullPath, null));
-            } else if (mapper instanceof ObjectMapper objectMapper && (objectMapper.isEnabled() == false)) {
+        var fc = FallbackPostMapper.FieldContext.forArrayElements(context, mapper, fullPath);
+        var preCapReason = FallbackPostMapper.resolvePrecaptureReason(fc);
+        if (preCapReason != null) {
+            context = FallbackPostMapper.captureScope(context, fullPath);
+        } else if (fc.canAddIgnoredField()
+            && fc.storesArraysNatively() == false
+            && mapper instanceof ObjectMapper objectMapper
+            && objectMapper.isEnabled() == false) {
                 // No need to call #addIgnoredFieldFromContext as both singleton and array instances of this object
                 // get tracked through ignored source.
-                context.addIgnoredField(IgnoredSourceFieldMapper.NameValue.fromContext(context, fullPath, context.encodeFlattenedToken()));
+                FallbackPostMapper.capture(context, fullPath, FallbackPostMapper.Reason.OBJECT_DISABLED);
                 return;
             }
-        }
 
         // In synthetic source, if any array element requires storing its source as-is, it takes precedence over
         // elements from regular source loading that are then skipped from the synthesized array source.
@@ -853,9 +773,6 @@ public final class DocumentParser {
             && context.isImmediateParentAnArray()) {
             if (mapper.supportStoringArrayOffsets()) {
                 context.getOffSetContext().maybeRecordEmptyArray(mapper.getOffsetFieldName());
-            } else if (mapper.storesArrayValuesInOrder()) {
-                // In-order values live in the field's own binary doc-values column, so the field name is just its full path.
-                MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordEmptyArray(context.doc(), mapper.fullPath());
             }
         }
         postProcessDynamicArrayMapping(context, lastFieldName, valueElements);
@@ -866,7 +783,7 @@ public final class DocumentParser {
      */
     private static void postProcessDynamicArrayMapping(DocumentParserContext context, String fieldName, int arraySize) {
         // cheap/free early return checks
-        final int minDims = context.indexSettings().getMode() == IndexMode.VECTORDB_DOCUMENT
+        final int minDims = context.indexSettings().getMode().isVectorDb()
             ? MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING_VECTORDB
             : MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
         if (arraySize < minDims
@@ -945,7 +862,12 @@ public final class DocumentParser {
             // TODO: passing null to an object seems bogus?
             parseObjectOrField(context, mapper);
         } else {
-            ensureNotStrict(context.resolveDynamic(lastFieldName), context, lastFieldName);
+            ObjectMapper.Dynamic dynamic = context.resolveDynamic(lastFieldName);
+            ensureNotStrict(dynamic, context, lastFieldName);
+            if (dynamic == ObjectMapper.Dynamic.FLATTENED) {
+                // Absorb the null slot so columnar array order (e.g. [1, null, 3]) is preserved for the unmapped field.
+                UnmappedSinkFieldMapper.absorb(context, lastFieldName);
+            }
         }
     }
 
@@ -954,25 +876,11 @@ public final class DocumentParser {
         ensureNotStrict(dynamic, context, currentFieldName);
         if (dynamic == ObjectMapper.Dynamic.FALSE) {
             failIfMatchesRoutingPath(context, currentFieldName);
-            if (context.canAddIgnoredField()) {
-                context.addIgnoredField(
-                    IgnoredSourceFieldMapper.NameValue.fromContext(
-                        context,
-                        context.path().pathAsText(currentFieldName),
-                        context.encodeFlattenedToken()
-                    )
-                );
-            }
+            FallbackPostMapper.capture(context, context.path().pathAsText(currentFieldName), FallbackPostMapper.Reason.DYNAMIC_DISABLED);
             return;
         }
-        if (dynamic == ObjectMapper.Dynamic.RUNTIME && context.canAddIgnoredField()) {
-            context.addIgnoredField(
-                IgnoredSourceFieldMapper.NameValue.fromContext(
-                    context,
-                    context.path().pathAsText(currentFieldName),
-                    context.encodeFlattenedToken()
-                )
-            );
+        if (dynamic == ObjectMapper.Dynamic.RUNTIME) {
+            FallbackPostMapper.capture(context, context.path().pathAsText(currentFieldName), FallbackPostMapper.Reason.DYNAMIC_RUNTIME);
         }
         if (dynamic.getDynamicFieldsBuilder().createDynamicFieldFromValue(context, currentFieldName) == false) {
             failIfMatchesRoutingPath(context, currentFieldName);
@@ -1037,6 +945,21 @@ public final class DocumentParser {
         String fieldPath = context.path().pathAsText(fieldName);
         MappedFieldType fieldType = context.mappingLookup().getFieldType(fieldPath);
         if (fieldType != null) {
+            if (context.indexSettings().getMode().isStrictColumnar() && fieldType instanceof AbstractScriptFieldType<?> == false) {
+                // The field type of this path is not a runtime field, but no mapper that is reachable from the current parent exists
+                // for it. This happens when the parent has subobjects disabled and a dotted key addresses a field of a nested object,
+                // including a key of a flattened field (for example n.f.key). Silently dropping the
+                // value is not acceptable in strict columnar index modes, so we reject the document. This is because with other index
+                // modes these dotted field names would still be part of source or ignored source and subobjects option is always disabled.
+                throw new DocumentParsingException(
+                    XContentLocation.UNKNOWN,
+                    "field ["
+                        + fieldPath
+                        + "] can not be indexed as a leaf field of ["
+                        + context.parent().fullPath()
+                        + "]: it is mapped as part of a nested or flattened object. Use object notation instead of a dotted field name."
+                );
+            }
             // we haven't found a mapper with this name above, which means if a field type is found it is for sure a runtime field.
             assert fieldType.hasDocValues() == false && fieldType.isAggregatable() && fieldType.isSearchable();
             return noopFieldMapper(fieldPath);
@@ -1072,11 +995,9 @@ public final class DocumentParser {
                 // #parseValue calls this method once the run-time field is created.
                 var fieldType = context.mappingLookup().getFieldType(path);
                 boolean isRuntimeField = fieldType instanceof AbstractScriptFieldType;
-                if ((context.dynamic() == ObjectMapper.Dynamic.RUNTIME || isRuntimeField) && context.canAddIgnoredField()) {
+                if (context.dynamic() == ObjectMapper.Dynamic.RUNTIME || isRuntimeField) {
                     try {
-                        context.addIgnoredField(
-                            IgnoredSourceFieldMapper.NameValue.fromContext(context, path, context.encodeFlattenedToken())
-                        );
+                        FallbackPostMapper.capture(context, path, FallbackPostMapper.Reason.DYNAMIC_RUNTIME);
                     } catch (IOException e) {
                         throw new IllegalArgumentException(
                             "failed to parse run-time field under [" + context.path().pathAsText("") + " ]",
@@ -1113,21 +1034,6 @@ public final class DocumentParser {
 
             @Override
             protected void doValidate(MappingLookup mappers) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            protected void checkIncomingMergeType(FieldMapper mergeWith) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Builder getMergeBuilder() {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public XContentBuilder toXContent(XContentBuilder builder, Params params) {
                 throw new UnsupportedOperationException();
             }
 
@@ -1190,14 +1096,16 @@ public final class DocumentParser {
             MappingLookup mappingLookup,
             MappingParserContext mappingParserContext,
             SourceToParse source,
-            XContentParser parser
+            XContentParser parser,
+            Function<Map<String, Object>, MappingBuilder> mappingBuilder
         ) throws IOException {
             super(
                 mappingLookup,
                 mappingParserContext,
                 source,
                 mappingLookup.getMapping().getRoot(),
-                ObjectMapper.Dynamic.getRootDynamic(mappingLookup)
+                ObjectMapper.Dynamic.getRootDynamic(mappingLookup),
+                mappingBuilder
             );
             IndexSettings indexSettings = mappingParserContext.getIndexSettings();
             BytesRef tsid = source.tsid();
@@ -1206,8 +1114,9 @@ public final class DocumentParser {
                 && indexSettings.getIndexRouting() instanceof IndexRouting.ExtractFromSource.ForIndexDimensions forIndexDimensions) {
                 // the tsid is normally set on the coordinating node during shard routing and passed to the data node via the index request
                 // but when applying a translog operation, shard routing is not happening, and we have to create the tsid from source
-                SourceToParse.Source sourceObject = source.source();
-                // TODO: this can likely operate on eirf if present opposed to materlizing the originl source bytes if not present.
+                DocumentSource sourceObject = source.source();
+                // TODO: this can likely operate on the batch row if present opposed to materializing the original source bytes if not
+                // present.
                 tsid = forIndexDimensions.buildTsid(sourceObject.xContentType(), sourceObject.originalBytes());
             }
             this.tsid = tsid;
@@ -1232,7 +1141,13 @@ public final class DocumentParser {
 
         @Override
         public final Mapper getMapper(String name) {
-            return mappingLookup().getMapping().findMetadataOrRootMapper(name);
+            Mapper mapper = mappingLookup().getMapping().findMetadataOrRootMapper(name);
+            if (mapper == null && name.startsWith(FlattenedFieldMapper.UNMAPPED_SINK_NAME + ".")) {
+                // The sink reserves its name as a prefix: a root key like _unmapped.a resolves to the sink itself (null when there is
+                // none), so that every form of it is rejected by parseCreateField exactly like the key _unmapped.
+                return getMetadataMapper(FlattenedFieldMapper.UNMAPPED_SINK_NAME);
+            }
+            return mapper;
         }
 
         @Override

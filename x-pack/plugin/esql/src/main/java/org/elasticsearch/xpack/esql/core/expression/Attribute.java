@@ -151,7 +151,9 @@ public abstract class Attribute extends NamedExpression {
     }
 
     public Attribute withQualifier(String qualifier) {
-        return Objects.equals(qualifier, qualifier) ? this : clone(source(), qualifier, name(), dataType(), nullable(), id(), synthetic());
+        return Objects.equals(qualifier(), qualifier)
+            ? this
+            : clone(source(), qualifier, name(), dataType(), nullable(), id(), synthetic());
     }
 
     public Attribute withName(String name) {
@@ -256,6 +258,24 @@ public abstract class Attribute extends NamedExpression {
      * @return true if the attribute represents a TSDB metric type
      */
     public abstract boolean isMetric();
+
+    public boolean isInternal() {
+        return synthetic();
+    }
+
+    /** Whether the column is that of a collection of objects that a nested command can read, rather than a value. */
+    public boolean isCollection() {
+        return false;
+    }
+
+    /**
+     * Whether this column is {@code null} in every row, so it cannot tell rows apart and there is nothing in it to fill or write.
+     * A column of the {@link DataType#NESTED nested} type is, as long as it holds no value: the result shows it as an unsupported
+     * column of nulls.
+     */
+    public boolean isAlwaysNull() {
+        return dataType() == DataType.NESTED;
+    }
 
     protected void checkAndSerializeQualifier(PlanStreamOutput out, TransportVersion version) throws IOException {
         if (version.supports(ESQL_QUALIFIERS_IN_ATTRIBUTES)) {

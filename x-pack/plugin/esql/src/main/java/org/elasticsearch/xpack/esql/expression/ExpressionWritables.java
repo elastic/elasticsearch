@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetim
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDegrees;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDoubleRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToExponentialHistogram;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToGauge;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToGeoPoint;
@@ -94,6 +95,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StSimplif
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StSimplifyPreserveTopology;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StSymDifference;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StUnion;
+import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StUnionUnary;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StX;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StXMax;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StXMin;
@@ -110,10 +112,12 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippet
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Trim;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLikeList;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Re2Like;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLikeList;
 import org.elasticsearch.xpack.esql.expression.function.scalar.util.Delay;
 import org.elasticsearch.xpack.esql.expression.function.vector.VectorWritables;
+import org.elasticsearch.xpack.esql.expression.predicate.TsidPrefixInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -129,6 +133,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -139,6 +145,8 @@ public class ExpressionWritables {
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
 
         entries.addAll(allExpressions());
+        entries.add(UnmappedFieldsPattern.ENTRY);
+        entries.add(TsidPrefixInRange.ENTRY);
         entries.addAll(aggregates());
         entries.addAll(scalars());
         entries.addAll(spatials());
@@ -159,6 +167,7 @@ public class ExpressionWritables {
     public static List<NamedWriteableRegistry.Entry> attributes() {
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
         entries.addAll(ExpressionCoreWritables.attributes());
+        entries.add(UnmappedFieldsAttribute.ENTRY);
         entries.add(UnsupportedAttribute.ENTRY);
         return entries;
     }
@@ -166,6 +175,7 @@ public class ExpressionWritables {
     public static List<NamedWriteableRegistry.Entry> namedExpressions() {
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
         entries.addAll(ExpressionCoreWritables.namedExpressions());
+        entries.add(UnmappedFieldsAttribute.NAMED_EXPRESSION_ENTRY);
         entries.add(UnsupportedAttribute.NAMED_EXPRESSION_ENTRY);
         return entries;
     }
@@ -173,6 +183,7 @@ public class ExpressionWritables {
     public static List<NamedWriteableRegistry.Entry> expressions() {
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
         entries.addAll(ExpressionCoreWritables.expressions());
+        entries.add(UnmappedFieldsAttribute.EXPRESSION_ENTRY);
         entries.add(UnsupportedAttribute.EXPRESSION_ENTRY);
         entries.add(Order.ENTRY);
         return entries;
@@ -221,6 +232,7 @@ public class ExpressionWritables {
         entries.add(Random.ENTRY);
         entries.add(RLike.ENTRY);
         entries.add(RLikeList.ENTRY);
+        entries.add(Re2Like.ENTRY);
         entries.add(RTrim.ENTRY);
         entries.add(Scalb.ENTRY);
         entries.add(Signum.ENTRY);
@@ -250,6 +262,7 @@ public class ExpressionWritables {
         entries.add(ToDateNanos.ENTRY);
         entries.add(ToDateRange.ENTRY);
         entries.add(ToDegrees.ENTRY);
+        entries.add(ToDoubleRange.ENTRY);
         entries.add(ToDenseVector.ENTRY);
         entries.add(ToDouble.ENTRY);
         entries.add(ToExponentialHistogram.ENTRY);
@@ -303,7 +316,8 @@ public class ExpressionWritables {
             StSimplify.ENTRY,
             StSimplifyPreserveTopology.ENTRY,
             StSymDifference.ENTRY,
-            StUnion.ENTRY
+            StUnion.ENTRY,
+            StUnionUnary.ENTRY
         );
     }
 

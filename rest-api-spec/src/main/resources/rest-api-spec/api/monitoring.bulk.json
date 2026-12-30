@@ -1,10 +1,14 @@
 {
   "monitoring.bulk": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch",
+      "url": "https://www.elastic.co/docs/api/elasticsearch",
       "description": "Send monitoring data"
     },
     "stability": "stable",
+    "deprecated": {
+      "version": "9.6.0",
+      "description": "Legacy monitoring is deprecated and will be removed in Elasticsearch 10.0."
+    },
     "visibility": "private",
     "headers": {
       "accept": [

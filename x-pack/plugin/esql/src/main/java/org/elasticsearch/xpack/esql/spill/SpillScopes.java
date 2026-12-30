@@ -36,7 +36,7 @@ public final class SpillScopes {
         @Nullable SpillStore store,
         Executor codecExecutor
     ) {
-        return (queryId, queryFactory, onClosing) -> {
+        return (queryId, queryFactory, memory, onClosing) -> {
             SpillSettings current = settings.get();
             if (current.enabled() == false || store == null) {
                 return null;
@@ -44,6 +44,7 @@ public final class SpillScopes {
             return QueryScope.create(
                 queryId.toString(),
                 queryFactory,
+                memory,
                 current.budgetBytes(queryFactory.breaker()),
                 SpillSettings.MIN_SPILL_BYTES,
                 store,

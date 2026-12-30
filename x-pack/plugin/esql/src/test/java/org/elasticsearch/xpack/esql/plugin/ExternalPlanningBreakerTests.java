@@ -678,7 +678,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             null,
             null,
             null,
-            new QueryScopeRegistry((queryId, queryFactory, onClosing) -> null)
+            new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
         );
         return new ComputeService(
             transport,

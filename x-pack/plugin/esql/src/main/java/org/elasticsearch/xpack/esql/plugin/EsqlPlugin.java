@@ -906,7 +906,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     private QueryScopeRegistry.ScopeFactory spillScopeFactory(PluginServices services) {
         if (SpillSettings.ESQL_SPILL_FEATURE_FLAG.isEnabled() == false) {
-            return (queryId, queryFactory, onClosing) -> null;
+            return (queryId, queryFactory, memory, onClosing) -> null;
         }
         SpillSettings.Holder spillSettings = new SpillSettings.Holder(services.clusterService());
         spillStore = SpillStores.create(

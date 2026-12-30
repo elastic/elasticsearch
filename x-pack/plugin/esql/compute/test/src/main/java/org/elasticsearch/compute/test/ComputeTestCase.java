@@ -104,8 +104,8 @@ public abstract class ComputeTestCase extends ESTestCase {
 
     /**
      * The context of a driver in a query that spills to {@code store} on this node, built the way the planner builds one:
-     * a view of the query breaker, a local breaker over it and a child of the query's block factory, so that the
-     * driver's blocks and arrays consume one reservation. {@code budget} is the query's soft limit and
+     * a credit breaker over the query's breaker, a local breaker over it and a child of the query's block factory, so that
+     * the driver's blocks and arrays consume one reservation. {@code budget} is the query's soft limit and
      * {@code minSpillBytes} the own-state minimum below which an operator never spills; zero makes every operator
      * spill as soon as the budget is crossed. The scope is closed after the test, which is when its spilled data goes.
      */

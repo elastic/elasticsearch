@@ -9,7 +9,6 @@ package org.elasticsearch.compute.spill;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LongArray;
@@ -21,6 +20,8 @@ import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.MockBlockFactory;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.TaskId;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,80 +35,83 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * The reservation fixture of the plan's package A: one reservation on a driver's view of the query breaker is charged to
- * the request breaker once and consumed by the driver's blocks, through its local breaker, and by its hashes and arrays,
- * through a {@link BigArrays} over the same view; the local breaker's refills consume it in over-reserve chunks; a failed
- * reservation leaves everything untouched; releases go to the shared counter and never back into the credit; and a block
- * allocated by one driver can be handed to another and released there after the first driver's local breaker and view
- * are closed, with both the query and the request accounts back at baseline.
+ * The reservation fixture: one reservation on a driver's credit breaker is charged to the query's breaker, and through
+ * it to the request breaker, once, and consumed by the driver's blocks, through its local breaker, and by its hashes
+ * and arrays, through a {@link BigArrays} over the same credit breaker; the local breaker's refills consume it in
+ * over-reserve chunks; a failed reservation leaves everything untouched; releases go to the query's breaker and never
+ * back into the credit; and a block allocated by one driver can be handed to another and released there after the first
+ * driver's local and credit breakers are closed, with both the query and the request accounts back at baseline. The
+ * query's breaker is the real one, a part of a query in a {@link QueryScheduler} over the test's request breaker.
  */
-public class QueryBreakerTests extends ComputeTestCase {
-
-    public void testTheBudgetCanBeReplaced() {
-        QueryBreaker query = new QueryBreaker(new NoopCircuitBreaker("request"), 1000);
-        assertTrue(query.wouldCrossBudget(1001));
-        query.setBudget(5000);
-        assertThat(query.budget(), equalTo(5000L));
-        assertFalse(query.wouldCrossBudget(1001));
-    }
+public class CreditBreakerTests extends ComputeTestCase {
 
     private static final long OVER = 1024;
     private static final long MAX_OVER = 8 * 1024;
 
     /**
-     * One driver of a query: its view, its arrays over the view, its local breaker over the view, its child factory.
+     * One driver of a query: its credit breaker, its arrays and its local breaker over it, its child factory.
      */
-    private record Driver(QueryBreaker.View view, BigArrays arrays, LocalCircuitBreaker local, MockBlockFactory factory) {
+    private record Driver(CreditBreaker view, BigArrays arrays, LocalCircuitBreaker local, MockBlockFactory factory) {
         void close() {
             local.close();
             view.close();
         }
     }
 
-    private record Topology(
-        BlockFactory nodeFactory,
-        BigArrays nodeArrays,
-        CircuitBreaker request,
-        QueryBreaker query,
-        QueryBreaker.View rootView,
-        MockBlockFactory queryFactory,
-        Driver driver
-    ) {
+    /**
+     * A query on a node: its part and the breaker and factory that come with it, as a compute builds them.
+     */
+    private record Query(QueryScheduler scheduler, TaskId id, QueryScheduler.QueryPart part, MockBlockFactory factory) {
+        static Query open(QueryScheduler scheduler, BlockFactory nodeFactory, long id) {
+            TaskId queryId = new TaskId("coordinator", id);
+            QueryScheduler.QueryPart part = scheduler.part(queryId, id);
+            BigArrays arrays = part.bigArrays(nodeFactory.bigArrays());
+            return new Query(scheduler, queryId, part, (MockBlockFactory) nodeFactory.newQueryFactory(part.breaker(), arrays));
+        }
+
+        CircuitBreaker breaker() {
+            return part.breaker();
+        }
+
+        long used() {
+            return scheduler.memoryBytes(id);
+        }
+
         Driver newDriver() {
-            QueryBreaker.View view = query.newView();
-            BigArrays arrays = nodeArrays.withBreakerService(view.service());
+            CreditBreaker view = new CreditBreaker(breaker());
+            BigArrays arrays = factory.bigArrays().withBreakerService(view.service());
             LocalCircuitBreaker local = new LocalCircuitBreaker(view, OVER, MAX_OVER);
-            MockBlockFactory factory = (MockBlockFactory) queryFactory.newChildFactory(local, arrays);
-            return new Driver(view, arrays, local, factory);
+            return new Driver(view, arrays, local, (MockBlockFactory) factory.newChildFactory(local, arrays));
+        }
+    }
+
+    private record Topology(QueryScheduler scheduler, BlockFactory nodeFactory, CircuitBreaker request, Query query, Driver driver) {
+        Driver newDriver() {
+            return query.newDriver();
         }
 
         void assertBaseline(Driver... closedDrivers) {
-            rootView.close();
             driver.factory.ensureAllBlocksAreReleased();
             for (Driver closed : closedDrivers) {
                 closed.factory.ensureAllBlocksAreReleased();
             }
-            queryFactory.ensureAllBlocksAreReleased();
+            // blocks handed on to the query's factory are tracked by the node's, which the test case checks at the end
             assertThat(query.used(), equalTo(0L));
+            query.part.close();
             assertThat(request.getUsed(), equalTo(0L));
         }
     }
 
-    private Topology topology(ByteSizeValue limit, long budget) {
+    private Topology topology(ByteSizeValue limit) {
         BlockFactory nodeFactory = blockFactory(limit);
         CircuitBreaker request = nodeFactory.breaker();
-        BigArrays nodeArrays = nodeFactory.bigArrays();
-        QueryBreaker query = new QueryBreaker(request, budget);
-        QueryBreaker.View rootView = query.newView();
-        MockBlockFactory queryFactory = new MockBlockFactory(
-            BlockFactory.builder(nodeArrays.withBreakerService(rootView.service())).breaker(rootView)
-        );
-        Topology partial = new Topology(nodeFactory, nodeArrays, request, query, rootView, queryFactory, null);
-        return new Topology(nodeFactory, nodeArrays, request, query, rootView, queryFactory, partial.newDriver());
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, request);
+        Query query = Query.open(scheduler, nodeFactory, 1);
+        return new Topology(scheduler, nodeFactory, request, query, query.newDriver());
     }
 
     private Topology topology() {
-        return topology(ByteSizeValue.ofMb(64), ByteSizeValue.ofMb(32).getBytes());
+        return topology(ByteSizeValue.ofMb(64));
     }
 
     private static LongBlock longs(BlockFactory factory, int positions) {
@@ -197,7 +201,7 @@ public class QueryBreakerTests extends ComputeTestCase {
     }
 
     public void testFailedReservationLeavesEverythingUntouched() {
-        Topology t = topology(ByteSizeValue.ofMb(1), ByteSizeValue.ofMb(64).getBytes());
+        Topology t = topology(ByteSizeValue.ofMb(1));
         Driver d = t.driver;
         LongBlock block = longs(d.factory, 100);
         long before = t.request.getUsed();
@@ -212,7 +216,7 @@ public class QueryBreakerTests extends ComputeTestCase {
     }
 
     public void testAChargeBeyondTheCreditThatTripsRestoresTheCredit() {
-        Topology t = topology(ByteSizeValue.ofMb(1), ByteSizeValue.ofMb(64).getBytes());
+        Topology t = topology(ByteSizeValue.ofMb(1));
         Driver d = t.driver;
         long reserve = ByteSizeValue.ofKb(256).getBytes();
         d.view.reserve(reserve, "test");
@@ -228,25 +232,25 @@ public class QueryBreakerTests extends ComputeTestCase {
     }
 
     public void testTwoQueriesCompeteForTheRequestBreaker() {
-        BlockFactory nodeFactory = blockFactory(ByteSizeValue.ofMb(10));
-        CircuitBreaker request = nodeFactory.breaker();
-        QueryBreaker a = new QueryBreaker(request, ByteSizeValue.ofMb(8).getBytes());
-        QueryBreaker b = new QueryBreaker(request, ByteSizeValue.ofMb(8).getBytes());
-        QueryBreaker.View viewA = a.newView();
-        QueryBreaker.View viewB = b.newView();
+        Topology t = topology(ByteSizeValue.ofMb(10));
+        Query other = Query.open(t.scheduler, t.nodeFactory, 2);
+        CreditBreaker viewA = t.driver.view;
+        CreditBreaker viewB = new CreditBreaker(other.breaker());
         viewA.reserve(ByteSizeValue.ofMb(6).getBytes(), "a");
         expectThrows(CircuitBreakingException.class, () -> viewB.reserve(ByteSizeValue.ofMb(6).getBytes(), "b"));
-        assertThat(b.used(), equalTo(0L));
-        assertThat(a.wouldCrossBudget(ByteSizeValue.ofMb(3).getBytes()), equalTo(true));
-        assertThat(a.wouldCrossBudget(ByteSizeValue.ofMb(1).getBytes()), equalTo(false));
+        assertThat("a reservation is the query's memory", t.query.used(), equalTo(ByteSizeValue.ofMb(6).getBytes()));
+        assertThat(other.used(), equalTo(0L));
         viewA.releaseReserve();
         viewB.reserve(ByteSizeValue.ofMb(6).getBytes(), "b");
-        assertThat(request.getUsed(), equalTo(ByteSizeValue.ofMb(6).getBytes()));
+        assertThat(t.request.getUsed(), equalTo(ByteSizeValue.ofMb(6).getBytes()));
+        assertThat(other.used(), equalTo(ByteSizeValue.ofMb(6).getBytes()));
         viewB.close();
-        assertThat(request.getUsed(), equalTo(0L));
+        other.part.close();
+        t.driver.close();
+        t.assertBaseline();
     }
 
-    public void testReleasesGoToTheSharedCounterNotTheCredit() {
+    public void testReleasesGoToTheQueryNotTheCredit() {
         Topology t = topology();
         Driver d = t.driver;
         long reserve = ByteSizeValue.ofMb(2).getBytes();
@@ -256,7 +260,7 @@ public class QueryBreakerTests extends ComputeTestCase {
         assertThat(d.view.credit(), equalTo(reserve - bytes));
         assertThat(t.request.getUsed(), equalTo(reserve));
         array.close();
-        assertThat("the release reduced the shared counts", t.request.getUsed(), equalTo(reserve - bytes));
+        assertThat("the release reduced the query's and the request's counts", t.request.getUsed(), equalTo(reserve - bytes));
         assertThat(t.query.used(), equalTo(reserve - bytes));
         assertThat("and left the credit alone", d.view.credit(), equalTo(reserve - bytes));
         d.view.releaseReserve();
@@ -266,7 +270,7 @@ public class QueryBreakerTests extends ComputeTestCase {
 
     /**
      * A block allocated by one driver is handed to a second driver, which releases it on its own thread after the first
-     * driver has closed its local breaker and view, while allocating and releasing blocks of its own.
+     * driver has closed its local and credit breakers, while allocating and releasing blocks of its own.
      */
     public void testBlockHandedToAnotherDriverAndReleasedThereAfterTheFirstClosed() throws Exception {
         Topology t = topology();
@@ -297,7 +301,7 @@ public class QueryBreakerTests extends ComputeTestCase {
         t.assertBaseline(second);
     }
 
-    public void testReleaseFromACallbackAfterTheViewClosed() {
+    public void testReleaseFromACallbackAfterTheCreditBreakerClosed() {
         Topology t = topology();
         Driver d = t.driver;
         LongArray array = d.arrays.newLongArray(10_000, false);
@@ -317,24 +321,24 @@ public class QueryBreakerTests extends ComputeTestCase {
         assertThat(t.request.getUsed(), equalTo(0L));
         long bytes = between(1, 10_000);
         d.view.addEstimateBytesAndMaybeBreak(bytes, "late");
-        assertThat("a closed view holds no credit, so the charge went on", t.request.getUsed(), equalTo(bytes));
+        assertThat("a closed credit breaker holds no credit, so the charge went on", t.request.getUsed(), equalTo(bytes));
         assertThat(t.query.used(), equalTo(bytes));
         d.view.addWithoutBreaking(-bytes);
-        // a late reservation on a closed view is returned at once rather than stranded
+        // a late reservation on a closed credit breaker is returned at once rather than stranded
         d.view.reserve(bytes, "late");
         assertThat(d.view.credit(), equalTo(0L));
         t.assertBaseline();
     }
 
     public void testConcurrentChargesAndReleasesBalance() throws Exception {
-        Topology t = topology(ByteSizeValue.ofGb(1), ByteSizeValue.ofGb(1).getBytes());
+        Topology t = topology(ByteSizeValue.ofGb(1));
         int threads = between(2, 8);
         int rounds = between(100, 1000);
         CyclicBarrier start = new CyclicBarrier(threads);
         List<Thread> workers = new ArrayList<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         for (int i = 0; i < threads; i++) {
-            QueryBreaker.View view = t.query.newView();
+            CreditBreaker view = new CreditBreaker(t.query.breaker());
             final long[] sizes = new long[rounds];
             final boolean[] reserveFirst = new boolean[rounds];
             for (int r = 0; r < rounds; r++) {
@@ -372,47 +376,48 @@ public class QueryBreakerTests extends ComputeTestCase {
         t.assertBaseline();
     }
 
-    public void testViewServiceAnswersTheViewAndTheLimitIsTheParents() {
+    public void testTheServiceAnswersTheCreditBreakerAndTheLimitIsTheParents() {
         Topology t = topology();
         Driver d = t.driver;
         assertThat(d.view.service().getBreaker(CircuitBreaker.REQUEST), sameInstance(d.view));
+        assertThat(d.view.parentBreaker(), sameInstance(t.query.breaker()));
         assertThat(d.view.getLimit(), equalTo(t.request.getLimit()));
-        expectThrows(UnsupportedOperationException.class, () -> t.query.setLimitAndOverhead(1, 1.0));
+        expectThrows(UnsupportedOperationException.class, () -> d.view.setLimitAndOverhead(1, 1.0));
         assertThat(t.query.used(), equalTo(0L));
         d.close();
         t.assertBaseline();
     }
 
-    public void testChildFactoryRejectsAViewOfAnotherRequestBreaker() {
+    public void testChildFactoryRejectsACreditBreakerOfAnotherRequestBreaker() {
         Topology t = topology();
         BlockFactory other = blockFactory();
-        QueryBreaker foreign = new QueryBreaker(other.breaker(), 1024);
-        LocalCircuitBreaker local = new LocalCircuitBreaker(foreign.newView(), OVER, MAX_OVER);
-        expectThrows(IllegalStateException.class, () -> t.queryFactory.newChildFactory(local, t.driver.arrays));
+        LocalCircuitBreaker local = new LocalCircuitBreaker(new CreditBreaker(other.breaker()), OVER, MAX_OVER);
+        expectThrows(IllegalStateException.class, () -> t.query.factory.newChildFactory(local, t.driver.arrays));
         local.close();
         t.driver.close();
         t.assertBaseline();
     }
 
     /**
-     * Two queries on one node share the request breaker; a view of the other query must still be rejected, or its blocks
-     * would be counted against one query and released against the other.
+     * Two queries on one node share the request breaker; a credit breaker of the other query must still be rejected, or
+     * its blocks would be counted against one query and released against the other.
      */
-    public void testChildFactoryRejectsAViewOfAnotherQueryOnTheSameRequestBreaker() {
+    public void testChildFactoryRejectsACreditBreakerOfAnotherQueryOnTheSameRequestBreaker() {
         Topology t = topology();
-        QueryBreaker other = new QueryBreaker(t.request, 1024);
-        QueryBreaker.View otherView = other.newView();
+        Query other = Query.open(t.scheduler, t.nodeFactory, 2);
+        CreditBreaker otherView = new CreditBreaker(other.breaker());
         LocalCircuitBreaker local = new LocalCircuitBreaker(otherView, OVER, MAX_OVER);
-        expectThrows(IllegalStateException.class, () -> t.queryFactory.newChildFactory(local, t.driver.arrays));
+        expectThrows(IllegalStateException.class, () -> t.query.factory.newChildFactory(local, t.driver.arrays));
         local.close();
         otherView.close();
+        other.part.close();
         t.driver.close();
         t.assertBaseline();
     }
 
     /**
      * A driver factory's breaker is its thread-pinned local breaker; a local breaker straight over the request breaker
-     * shares the root but not the account, and the earlier identity check rejected it, so the new check must too.
+     * shares the root but not the account, and the identity check rejects it, so the relaxed check must too.
      */
     public void testChildFactoryRejectsALocalBreakerThatSkipsTheParentFactorysBreaker() {
         Topology t = topology();

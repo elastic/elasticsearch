@@ -35,7 +35,7 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
-import org.elasticsearch.compute.spill.QueryBreaker;
+import org.elasticsearch.compute.spill.CreditBreaker;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
@@ -1074,7 +1074,7 @@ public class HashAggregationOperator implements Operator {
             // the reservation before the page is the backstop at a safe point: it fails here, with the hash and the
             // states untouched, rather than in the middle of the page; with headroom in hand that failure is the
             // freeze, without it the query fails as it does today
-            QueryBreaker.View view = driverContext.queryView();
+            CreditBreaker view = driverContext.queryView();
             boolean reserved = false;
             if (view != null) {
                 try {

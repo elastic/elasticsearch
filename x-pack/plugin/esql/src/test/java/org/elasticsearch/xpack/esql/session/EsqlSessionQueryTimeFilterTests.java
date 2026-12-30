@@ -579,7 +579,7 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
             CrossProjectModeDecider.NOOP,
             null,
             null,
-            new QueryScopeRegistry((queryId, queryFactory, onClosing) -> null)
+            new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
         );
     }
 }

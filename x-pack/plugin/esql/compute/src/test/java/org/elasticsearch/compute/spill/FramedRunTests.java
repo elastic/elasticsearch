@@ -749,10 +749,10 @@ public class FramedRunTests extends ComputeTestCase {
         writer.append(0, page, appended);
         page.releaseBlocks();
         allocation.close();
-        assertThat("the writer's copy keeps the page accounted to the query", queryScope.breaker().used(), greaterThan(0L));
+        assertThat("the writer's copy keeps the page accounted to the query", queryScope.usedBytes(), greaterThan(0L));
         awaitFuture(appended);
         await(writer::finish);
-        assertThat(queryScope.breaker().used(), equalTo(0L));
+        assertThat(queryScope.usedBytes(), equalTo(0L));
         assertThat(breaker.getUsed(), equalTo(0L));
         await(scope::close);
         lease.close();

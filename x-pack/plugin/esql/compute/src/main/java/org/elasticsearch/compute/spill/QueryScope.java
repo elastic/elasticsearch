@@ -9,6 +9,7 @@ package org.elasticsearch.compute.spill;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -26,10 +27,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * One query on one node: its spill budget and, when spilling is on, its spilled data. The scope owns the
- * {@link QueryBreaker}, which counts what the query's computes hold below the query's own breaker on this node, a root
- * view of it for the operations that outlive any driver, a block factory and a {@link BigArrays} over that root view,
- * and the lazily created {@link SpillScope}.
+ * One query on one node: its spill budget and, when spilling is on, its spilled data. The scope counts nothing itself:
+ * its breaker, block factory and {@link BigArrays} are the query's own on this node, and what the query holds is read
+ * from where that breaker is counted, through {@link Memory}. It owns the lazily created {@link SpillScope}.
  * <p>
  * The scope lives as long as any lease on it does: each compute of the query on this node holds one for as long as it
  * runs, and computes that overlap share the scope. When the last lease goes, the scope closes asynchronously: its
@@ -42,11 +42,22 @@ public final class QueryScope {
 
     private static final Logger logger = LogManager.getLogger(QueryScope.class);
 
+    /**
+     * What the query holds on this node, as its breaker is counted there. The breaker itself cannot say: its
+     * {@link CircuitBreaker#getUsed} is the request breaker's.
+     */
+    @FunctionalInterface
+    public interface Memory {
+        /**
+         * The bytes the query holds on this node now.
+         */
+        long usedBytes();
+    }
+
     private final String queryId;
-    private final QueryBreaker breaker;
-    private final QueryBreaker.View rootView;
-    private final BigArrays bigArrays;
     private final BlockFactory blockFactory;
+    private final Memory memory;
+    private volatile long budgetBytes;
     @Nullable
     private final SpillStore store;
     private final Executor codecExecutor;
@@ -61,6 +72,7 @@ public final class QueryScope {
     private QueryScope(
         String queryId,
         BlockFactory queryFactory,
+        Memory memory,
         long budgetBytes,
         long minSpillBytes,
         @Nullable SpillStore store,
@@ -68,11 +80,9 @@ public final class QueryScope {
         Consumer<QueryScope> onClosing
     ) {
         this.queryId = queryId;
-        this.breaker = new QueryBreaker(queryFactory.breaker(), budgetBytes);
-        this.rootView = breaker.newView();
-        this.bigArrays = queryFactory.bigArrays().withBreakerService(rootView.service());
-        // a root of its own over the root view, with the tuning and the Arrow allocator of the factory it comes from
-        this.blockFactory = queryFactory.newQueryFactory(rootView, bigArrays);
+        this.blockFactory = queryFactory;
+        this.memory = memory;
+        this.budgetBytes = budgetBytes;
         this.store = store;
         this.codecExecutor = codecExecutor;
         this.minSpillBytes = minSpillBytes;
@@ -83,14 +93,32 @@ public final class QueryScope {
      * A scope with no lease yet; the caller takes the first one.
      *
      * @param queryFactory the query's block factory on this node, whose breaker is the query's own, a child of the
-     *                     request breaker; the scope's factory sits one level below it, so that everything the scope
-     *                     allocates is the query's memory and a block passed to another driver releases against it
-     * @param budgetBytes the soft limit of {@link QueryBreaker}
+     *                     request breaker; it is the scope's factory and the parent of every driver factory, so that
+     *                     everything is the query's memory and a block passed to another driver releases against it
+     * @param memory reads what the query holds on this node
+     * @param budgetBytes the soft limit: what the query may hold on this node before its operators are asked to spill
      * @param minSpillBytes the own-state minimum below which an operator never spills, see {@link #shouldSpill}
-     * @param store the backend, or null when spilling is off, in which case the scope only accounts
+     * @param store the backend, or null when spilling is off
      * @param codecExecutor where the query's run writers serialize, a pool a codec task may wait on an append in
      * @param onClosing called once, when the last lease is released and before the asynchronous close starts; the
      *                  registry uses it to drop the entry, so that a new scope may be created while this one closes
+     */
+    public static QueryScope create(
+        String queryId,
+        BlockFactory queryFactory,
+        Memory memory,
+        long budgetBytes,
+        long minSpillBytes,
+        @Nullable SpillStore store,
+        Executor codecExecutor,
+        Consumer<QueryScope> onClosing
+    ) {
+        return new QueryScope(queryId, queryFactory, memory, budgetBytes, minSpillBytes, store, codecExecutor, onClosing);
+    }
+
+    /**
+     * A scope over a factory whose breaker counts this query alone, as a test's or a benchmark's does: what the query
+     * holds is then that breaker's own count.
      */
     public static QueryScope create(
         String queryId,
@@ -101,12 +129,13 @@ public final class QueryScope {
         Executor codecExecutor,
         Consumer<QueryScope> onClosing
     ) {
-        return new QueryScope(queryId, queryFactory, budgetBytes, minSpillBytes, store, codecExecutor, onClosing);
+        CircuitBreaker breaker = queryFactory.breaker();
+        return create(queryId, queryFactory, breaker::getUsed, budgetBytes, minSpillBytes, store, codecExecutor, onClosing);
     }
 
     /**
-     * A scope whose codec tasks run on the calling thread: for a scope without a store, or a test whose store completes
-     * inline.
+     * As the one above, with codec tasks that run on the calling thread: for a scope without a store, or a test whose
+     * store completes inline.
      */
     public static QueryScope create(
         String queryId,
@@ -123,27 +152,31 @@ public final class QueryScope {
         return queryId;
     }
 
-    public QueryBreaker breaker() {
-        return breaker;
-    }
-
     /**
-     * The view the query's own operations charge: codec tasks, restores, writers and indexes, anything that may complete
-     * on another thread or after a driver has closed.
+     * The query's breaker on this node: thread-safe, and with no lifetime of its own, so a release may arrive from any
+     * thread and after the scope has closed.
      */
-    public QueryBreaker.View rootView() {
-        return rootView;
+    public CircuitBreaker breaker() {
+        return blockFactory.breaker();
     }
 
     /**
-     * The query's block factory over the root view; the parent of every driver factory of the query.
+     * What the query's own operations charge: codec tasks, restores, writers and indexes, anything that may complete on
+     * another thread or after a driver has closed. It is {@link #breaker()}, under the name of the role.
+     */
+    public CircuitBreaker rootView() {
+        return blockFactory.breaker();
+    }
+
+    /**
+     * The query's block factory on this node; the parent of every driver factory of the query.
      */
     public BlockFactory blockFactory() {
         return blockFactory;
     }
 
     public BigArrays bigArrays() {
-        return bigArrays;
+        return blockFactory.bigArrays();
     }
 
     public boolean spillEnabled() {
@@ -158,7 +191,38 @@ public final class QueryScope {
     }
 
     public long budgetBytes() {
-        return breaker.budget();
+        return budgetBytes;
+    }
+
+    /**
+     * Replaces the budget for the rest of the query: the test pragma's value, applied by every compute of the query on
+     * the node before any of its drivers runs.
+     */
+    public void setBudgetBytes(long budgetBytes) {
+        this.budgetBytes = budgetBytes;
+    }
+
+    /**
+     * The bytes the query holds on this node now, reservations included. Not free: for a decision use
+     * {@link #wouldCrossBudget} or {@link #halfWayToBudget}.
+     */
+    public long usedBytes() {
+        return memory.usedBytes();
+    }
+
+    /**
+     * The soft signal: true when charging {@code estimateBytes} more would take the query past its budget. Reading it
+     * never changes any count; the caller decides what to do about it.
+     */
+    public boolean wouldCrossBudget(long estimateBytes) {
+        return memory.usedBytes() + estimateBytes > budgetBytes;
+    }
+
+    /**
+     * True once the query holds half its budget: the point at which an operator that is still small prepares to spill.
+     */
+    public boolean halfWayToBudget() {
+        return memory.usedBytes() * 2 >= budgetBytes;
     }
 
     /**
@@ -181,41 +245,41 @@ public final class QueryScope {
      * operator of the query at once; a smaller operator that trips the breaker fails as it does today.
      */
     public boolean shouldSpill(long ownStateBytes, long estimateBytes) {
-        return store != null && ownStateBytes >= minSpillBytes && breaker.wouldCrossBudget(estimateBytes);
+        return store != null && ownStateBytes >= minSpillBytes && wouldCrossBudget(estimateBytes);
     }
 
     /**
-     * The backend scope, created on the first call. The backend charges its own buffers to the root view.
+     * The backend scope, created on the first call. The backend charges its own buffers to the query's breaker.
      */
     public synchronized SpillScope spillScope() {
         if (store == null) {
             throw new IllegalStateException("spilling is disabled for query [" + queryId + "]");
         }
         if (spillScope == null) {
-            spillScope = store.newScope(queryId, rootView);
+            spillScope = store.newScope(queryId, blockFactory.breaker());
         }
         return spillScope;
     }
 
     /**
-     * What a driver allocates through: its own view of the query breaker, a local breaker over it, a {@link BigArrays}
-     * over it and a child of the query's block factory over both, so that blocks and arrays consume one reservation.
-     * Closed when the driver closes; its blocks may still be released afterwards, against the view.
+     * What a driver that reserves allocates through: a credit breaker over the query's, a local breaker over it, a
+     * {@link BigArrays} over it and a child of the query's block factory over both, so that blocks and arrays consume
+     * one reservation. Closed when the driver closes; its blocks may still be released afterwards, against the query.
      */
     public DriverAllocation newDriverAllocation(LocalCircuitBreaker.SizeSettings settings) {
-        QueryBreaker.View view = breaker.newView();
-        LocalCircuitBreaker local = new LocalCircuitBreaker(view, settings.overReservedBytes(), settings.maxOverReservedBytes());
-        BigArrays arrays = bigArrays.withBreakerService(view.service());
-        return new DriverAllocation(view, local, arrays, blockFactory.newChildFactory(local, arrays));
+        CreditBreaker credit = new CreditBreaker(blockFactory.breaker());
+        LocalCircuitBreaker local = new LocalCircuitBreaker(credit, settings.overReservedBytes(), settings.maxOverReservedBytes());
+        BigArrays arrays = blockFactory.bigArrays().withBreakerService(credit.service());
+        return new DriverAllocation(credit, local, arrays, blockFactory.newChildFactory(local, arrays));
     }
 
-    public record DriverAllocation(QueryBreaker.View view, LocalCircuitBreaker localBreaker, BigArrays bigArrays, BlockFactory blockFactory)
+    public record DriverAllocation(CreditBreaker credit, LocalCircuitBreaker localBreaker, BigArrays bigArrays, BlockFactory blockFactory)
         implements
             Releasable {
         @Override
         public void close() {
             localBreaker.close();
-            view.close();
+            credit.close();
         }
     }
 
@@ -263,11 +327,8 @@ public final class QueryScope {
         if (closeStarted.compareAndSet(false, true) == false) {
             return;
         }
-        ActionListener<Void> done = ActionListener.running(() -> {
-            // bytes may still be held, pages in an exchange for one: a closed view passes their release through
-            rootView.close();
-            closed.onResponse(null);
-        });
+        // bytes may still be held, pages in an exchange for one: their release needs the query's breaker, not the scope
+        ActionListener<Void> done = ActionListener.running(() -> closed.onResponse(null));
         try {
             onClosing.accept(this);
             SpillScope scope;
@@ -293,7 +354,7 @@ public final class QueryScope {
 
     @Override
     public String toString() {
-        return "QueryScope[" + queryId + ", leases=" + leases.get() + ", " + breaker + "]";
+        return "QueryScope[" + queryId + ", leases=" + leases.get() + ", budget=" + budgetBytes + "]";
     }
 
     /**

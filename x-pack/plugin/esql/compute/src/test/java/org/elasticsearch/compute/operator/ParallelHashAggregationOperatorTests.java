@@ -795,7 +795,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             driverContext.finish();
         }
         closeSpillingScopes();
-        assertThat("the query holds nothing once closed", driverContext.queryScope().breaker().used(), equalTo(0L));
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
     }
 
     private HashAggregationOperator.ParallelConfig spillingConfig() {

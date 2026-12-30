@@ -36,7 +36,7 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
      * A registry whose scopes sit on the factory each acquirer hands in, the way a compute hands in its query factory.
      */
     private QueryScopeRegistry registry(List<QueryScope> created) {
-        return new QueryScopeRegistry((queryId, queryFactory, onClosing) -> {
+        return new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> {
             QueryScope scope = QueryScope.create(queryId.toString(), queryFactory, ByteSizeValue.ofMb(1).getBytes(), 1024, null, onClosing);
             synchronized (created) {
                 created.add(scope);
@@ -49,8 +49,8 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
         List<QueryScope> created = new ArrayList<>();
         QueryScopeRegistry registry = registry(created);
         BlockFactory queryFactory = blockFactory();
-        QueryScope.Lease first = registry.acquire(Q, queryFactory);
-        QueryScope.Lease second = registry.acquire(Q, queryFactory);
+        QueryScope.Lease first = registry.acquire(Q, queryFactory, () -> 0);
+        QueryScope.Lease second = registry.acquire(Q, queryFactory, () -> 0);
         assertThat(second.scope(), sameInstance(first.scope()));
         assertThat(registry.size(), equalTo(1));
         QueryScope.Lease resolved = registry.resolve(Q);
@@ -65,7 +65,7 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
         assertThat(registry.size(), equalTo(0));
         assertThat(registry.resolve(Q), nullValue());
         // a later compute of the same query, after a gap, gets a fresh scope, never the closed one
-        QueryScope.Lease third = registry.acquire(Q, queryFactory);
+        QueryScope.Lease third = registry.acquire(Q, queryFactory, () -> 0);
         assertThat(third.scope(), not(sameInstance(first.scope())));
         assertTrue(first.scope().isClosing());
         third.close();
@@ -74,8 +74,8 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
     }
 
     public void testDisabledQueriesGetNoScope() {
-        QueryScopeRegistry registry = new QueryScopeRegistry((queryId, queryFactory, onClosing) -> null);
-        assertThat(registry.acquire(Q, blockFactory()), nullValue());
+        QueryScopeRegistry registry = new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null);
+        assertThat(registry.acquire(Q, blockFactory(), () -> 0), nullValue());
         assertThat(registry.resolve(Q), nullValue());
         assertThat(registry.size(), equalTo(0));
     }
@@ -95,7 +95,7 @@ public class QueryScopeRegistryTests extends ComputeTestCase {
                 try {
                     start.await();
                     for (int r = 0; r < rounds; r++) {
-                        QueryScope.Lease lease = registry.acquire(Q, queryFactory);
+                        QueryScope.Lease lease = registry.acquire(Q, queryFactory, () -> 0);
                         if (lease.scope().isClosing()) {
                             closingSeen.incrementAndGet();
                         }

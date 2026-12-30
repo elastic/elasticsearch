@@ -212,8 +212,8 @@ public class BlockFactory {
     /**
      * A child factory whose blocks charge {@code childBreaker} and whose {@link BigArrays} is {@code childBigArrays}: the
      * way a driver gets arrays that consume the same reservation as its blocks, by handing in a {@code BigArrays} over the
-     * same per-driver breaker view. The child breaker must charge this factory's breaker, or a view of the same query
-     * breaker as this factory's; a child factory inherits this factory's {@code BigArrays} otherwise.
+     * same per-driver credit breaker. The child breaker must charge this factory's breaker, directly or through a
+     * breaker that keeps no count of its own; a child factory inherits this factory's {@code BigArrays} otherwise.
      */
     public BlockFactory newChildFactory(LocalCircuitBreaker childBreaker, BigArrays childBigArrays) {
         checkChildBreaker(childBreaker);

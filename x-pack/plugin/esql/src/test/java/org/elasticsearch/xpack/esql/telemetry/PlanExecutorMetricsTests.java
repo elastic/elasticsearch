@@ -155,7 +155,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             cpsDecider,
             null,
             null,
-            new QueryScopeRegistry((queryId, queryFactory, onClosing) -> null)
+            new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null)
         );
     }
 

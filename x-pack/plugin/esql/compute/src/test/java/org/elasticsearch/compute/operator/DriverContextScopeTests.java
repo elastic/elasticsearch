@@ -21,8 +21,8 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * A worker's factory from a driver context sits where the driver's does: on the driver's view of the query breaker and
- * the driver's arrays when the query has a scope, on the node's breaker and arrays otherwise.
+ * A worker's factory from a driver context sits where the driver's does: on the driver's credit breaker and the
+ * driver's arrays when it has one, on the parent factory's breaker and arrays otherwise.
  */
 public class DriverContextScopeTests extends ComputeTestCase {
 
@@ -38,7 +38,7 @@ public class DriverContextScopeTests extends ComputeTestCase {
         BlockFactory worker = context.createChildBlockFactory();
         assertThat(worker.breaker(), instanceOf(LocalCircuitBreaker.class));
         DelegatingCircuitBreaker workerParent = (DelegatingCircuitBreaker) ((LocalCircuitBreaker) worker.breaker()).parentBreaker();
-        assertThat("the worker's local breaker charges the driver's view", workerParent, sameInstance(allocation.view()));
+        assertThat("the worker's local breaker charges the driver's credit breaker", workerParent, sameInstance(allocation.credit()));
         assertThat(worker.bigArrays(), sameInstance(allocation.bigArrays()));
         assertThat(worker.parent(), sameInstance(scope.blockFactory()));
 
@@ -50,14 +50,14 @@ public class DriverContextScopeTests extends ComputeTestCase {
             block = builder.build();
         }
         LongArray array = worker.bigArrays().newLongArray(1000, false);
-        assertThat(scope.breaker().used(), equalTo(node.breaker().getUsed()));
+        assertThat(scope.usedBytes(), equalTo(node.breaker().getUsed()));
         block.allowPassingToDifferentDriver();
         context.releaseChildBlockFactory(worker);
         allocation.close();
         block.close();
         array.close();
         assertThat(node.breaker().getUsed(), equalTo(0L));
-        assertThat(scope.breaker().used(), equalTo(0L));
+        assertThat(scope.usedBytes(), equalTo(0L));
         lease.close();
     }
 

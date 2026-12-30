@@ -112,9 +112,14 @@ public class QueryScopeTests extends ComputeTestCase {
         assertFalse("below the own-state minimum", scope.shouldSpill(MIN - 1, budget * 2));
         assertFalse("not crossing", scope.shouldSpill(MIN, budget / 2));
         assertTrue("crossing, above the minimum", scope.shouldSpill(MIN, budget + 1));
-        scope.rootView().reserve(budget / 2, "test");
+        assertFalse(scope.halfWayToBudget());
+        scope.breaker().addEstimateBytesAndMaybeBreak(budget / 2, "test");
+        assertThat(scope.usedBytes(), equalTo(budget / 2));
         assertTrue("the query's current use counts", scope.shouldSpill(MIN, budget / 2 + 1));
-        scope.rootView().releaseReserve();
+        assertTrue(scope.wouldCrossBudget(budget / 2 + 1));
+        assertFalse(scope.wouldCrossBudget(budget / 2));
+        assertTrue(scope.halfWayToBudget());
+        scope.breaker().addWithoutBreaking(-budget / 2);
         lease.close();
     }
 
@@ -136,7 +141,9 @@ public class QueryScopeTests extends ComputeTestCase {
         LongArray array = allocation.bigArrays().newLongArray(5000, false);
         long live = block.ramBytesUsed() + array.ramBytesUsed();
         assertThat(request.getUsed(), greaterThan(live - 1));
-        assertThat(scope.breaker().used(), equalTo(request.getUsed()));
+        assertThat(scope.usedBytes(), equalTo(request.getUsed()));
+        assertThat("the scope's breaker and factory are the query's", scope.breaker(), sameInstance(request));
+        assertThat(scope.rootView(), sameInstance(scope.breaker()));
 
         // the block is handed on: it now releases against the query's factory, from any thread, after the driver closed
         block.allowPassingToDifferentDriver();
@@ -146,7 +153,7 @@ public class QueryScopeTests extends ComputeTestCase {
         block.close();
         array.close();
         assertThat(request.getUsed(), equalTo(0L));
-        assertThat(scope.breaker().used(), equalTo(0L));
+        assertThat(scope.usedBytes(), equalTo(0L));
         lease.close();
         assertTrue(closed(scope));
     }

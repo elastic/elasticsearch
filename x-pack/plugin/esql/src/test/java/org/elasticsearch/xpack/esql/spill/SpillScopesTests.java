@@ -44,9 +44,9 @@ public class SpillScopesTests extends ComputeTestCase {
         SpillSettings.Holder holder = new SpillSettings.Holder(clusterSettings);
         BlockFactory node = blockFactory();
         Executor codec = EsExecutors.DIRECT_EXECUTOR_SERVICE;
-        assertNull("off", SpillScopes.factory(holder, store(), codec).create(Q, node, ignored -> {}));
+        assertNull("off", SpillScopes.factory(holder, store(), codec).create(Q, node, () -> 0, ignored -> {}));
         clusterSettings.applySettings(Settings.builder().put(SpillSettings.ENABLED.getKey(), true).build());
-        assertNull("no store", SpillScopes.factory(holder, null, codec).create(Q, node, ignored -> {}));
+        assertNull("no store", SpillScopes.factory(holder, null, codec).create(Q, node, () -> 0, ignored -> {}));
     }
 
     public void testAScopeTakesTheSettingsOfItsStart() {
@@ -58,7 +58,7 @@ public class SpillScopesTests extends ComputeTestCase {
         BlockFactory node = blockFactory();
         Executor codec = command -> { throw new AssertionError("nothing serializes here"); };
         QueryScopeRegistry.ScopeFactory factory = SpillScopes.factory(holder, store(), codec);
-        QueryScope scope = factory.create(Q, node, ignored -> {});
+        QueryScope scope = factory.create(Q, node, () -> 0, ignored -> {});
         assertNotNull(scope);
         assertTrue(scope.spillEnabled());
         long base = node.breaker().getLimit() > 0 ? node.breaker().getLimit() : JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
@@ -67,7 +67,7 @@ public class SpillScopesTests extends ComputeTestCase {
 
         clusterSettings.applySettings(Settings.EMPTY);
         assertTrue("a running query keeps the settings of its start", scope.spillEnabled());
-        assertNull("a query starting now gets none", factory.create(new TaskId("coordinator", 2), node, ignored -> {}));
+        assertNull("a query starting now gets none", factory.create(new TaskId("coordinator", 2), node, () -> 0, ignored -> {}));
 
         QueryScope.Lease lease = scope.tryAcquire();
         assertNotNull(lease);

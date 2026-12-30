@@ -207,7 +207,7 @@ final class SpillReplay implements Releasable {
         if (headroom != null || spillCapable == false) {
             return;
         }
-        if (host.ownBytes() < scope.minSpillBytes() && scope.breaker().used() * 2 < scope.budgetBytes()) {
+        if (host.ownBytes() < scope.minSpillBytes() && scope.halfWayToBudget() == false) {
             return;
         }
         String name = runName();

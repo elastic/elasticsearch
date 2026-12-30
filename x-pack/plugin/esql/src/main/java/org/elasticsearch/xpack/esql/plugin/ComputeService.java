@@ -3319,7 +3319,13 @@ public class ComputeService {
             // One lease per compute, on a scope over the query's factory, so that what the scope allocates is charged to
             // the query like the rest of the compute; the computes of a query that overlap on this node share the scope.
             // Every path from here on completes the wrapped listener, which releases the lease.
-            final QueryScope.Lease computeLease = queryScopes.acquire(context.queryId(), queryBlockFactory);
+            final QueryScheduler queryScheduler = searchService.queryScheduler();
+            final TaskId queryId = context.queryId();
+            final QueryScope.Lease computeLease = queryScopes.acquire(
+                queryId,
+                queryBlockFactory,
+                () -> queryScheduler.memoryBytes(queryId)
+            );
             if (computeLease != null) {
                 listener = ActionListener.runAfter(listener, computeLease::close);
             }
@@ -3331,7 +3337,7 @@ public class ComputeService {
                 QueryPragmas pragmas = context.configuration().pragmas();
                 ByteSizeValue pragmaBudget = pragmas.spillBudget();
                 if (pragmaBudget.getBytes() >= 0) {
-                    queryScope.breaker().setBudget(pragmaBudget.getBytes());
+                    queryScope.setBudgetBytes(pragmaBudget.getBytes());
                 }
                 ByteSizeValue pragmaMinimum = pragmas.spillMinBytes();
                 if (pragmaMinimum.getBytes() >= 0) {

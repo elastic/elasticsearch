@@ -39,7 +39,7 @@ public class SpillStatsTests extends ESTestCase {
             new Random(randomLong())
         );
         QueryScopeRegistry registry = new QueryScopeRegistry(
-            (queryId, queryFactory, onClosing) -> QueryScope.create(
+            (queryId, queryFactory, memory, onClosing) -> QueryScope.create(
                 queryId.toString(),
                 queryFactory,
                 1024,
@@ -57,7 +57,7 @@ public class SpillStatsTests extends ESTestCase {
         assertThat(before.get(SpillStats.BYTES_IN_USE), equalTo(0L));
         assertThat(before.get(SpillStats.CLEANUP_DEBT_BYTES), equalTo(0L));
 
-        QueryScope.Lease lease = registry.acquire(new TaskId("coordinator", 1), TestBlockFactory.getNonBreakingInstance());
+        QueryScope.Lease lease = registry.acquire(new TaskId("coordinator", 1), TestBlockFactory.getNonBreakingInstance(), () -> 0);
         Counters open = new Counters();
         stats.populate(open);
         assertThat(open.get(SpillStats.SCOPES), equalTo(1L));
@@ -78,7 +78,7 @@ public class SpillStatsTests extends ESTestCase {
      * Without a store there is nothing to report, so the stats carry no spill entry at all.
      */
     public void testWithoutAStoreNothingIsReported() {
-        SpillStats stats = new SpillStats(null, new QueryScopeRegistry((queryId, queryFactory, onClosing) -> null));
+        SpillStats stats = new SpillStats(null, new QueryScopeRegistry((queryId, queryFactory, memory, onClosing) -> null));
         Counters counters = new Counters();
         stats.populate(counters);
         assertThat(counters.toNestedMap(), not(hasKey("spill")));

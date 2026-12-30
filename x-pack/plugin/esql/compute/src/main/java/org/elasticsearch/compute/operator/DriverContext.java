@@ -14,7 +14,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
-import org.elasticsearch.compute.spill.QueryBreaker;
+import org.elasticsearch.compute.spill.CreditBreaker;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.CheckedSupplier;
@@ -199,13 +199,13 @@ public class DriverContext {
     }
 
     /**
-     * A factory for a worker of this driver. Its local breaker sits where the driver's does, on the driver's view of the
-     * query breaker when the query has one, and it takes the driver's {@link BigArrays}, so that a worker's blocks and
-     * arrays consume the driver's reservation; without one this is the parent factory's breaker and arrays, as before.
+     * A factory for a worker of this driver. Its local breaker sits where the driver's does, on the driver's credit
+     * breaker when it has one, and it takes the driver's {@link BigArrays}, so that a worker's blocks and arrays consume
+     * the driver's reservation; without one this is the parent factory's breaker and arrays, as before.
      */
     public BlockFactory createChildBlockFactory() {
         BlockFactory parent = blockFactory.parent();
-        QueryBreaker.View view = queryView();
+        CreditBreaker view = queryView();
         final var childBreaker = new LocalCircuitBreaker(
             view == null ? parent.breaker() : view,
             localBreakerSettings.overReservedBytes(),
@@ -224,13 +224,13 @@ public class DriverContext {
     }
 
     /**
-     * The driver's view of the query breaker, which carries its reservation credit, so that an operator can reserve
-     * before a page and have the page's allocations consume the reservation; null without a query scope.
+     * The driver's credit breaker over the query's breaker, so that an operator can reserve before a page and have the
+     * page's allocations consume the reservation; null without a query scope.
      */
     @Nullable
-    public QueryBreaker.View queryView() {
-        return blockFactory.breaker() instanceof LocalCircuitBreaker local && local.parentBreaker() instanceof QueryBreaker.View view
-            ? view
+    public CreditBreaker queryView() {
+        return blockFactory.breaker() instanceof LocalCircuitBreaker local && local.parentBreaker() instanceof CreditBreaker credit
+            ? credit
             : null;
     }
 

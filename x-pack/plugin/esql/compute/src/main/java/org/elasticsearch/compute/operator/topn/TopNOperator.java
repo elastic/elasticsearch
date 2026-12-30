@@ -794,7 +794,7 @@ public class TopNOperator implements Operator, Accountable {
         }
         QueryScope scope = driverContext.queryScope();
         if (lane.capable() == false) {
-            if (heapBytes < scope.minSpillBytes() && scope.breaker().used() * 2 < scope.budgetBytes()) {
+            if (heapBytes < scope.minSpillBytes() && scope.halfWayToBudget() == false) {
                 return;
             }
             lane.acquire();

@@ -141,7 +141,7 @@ public class TopNSpillBenchmark {
             // the driver's allocation holds a reservation until it closes, the local breaker's over-reservation and the
             // view's credit, so the account is checked once it is closed
             allocation.close();
-            long used = scope.breaker().used();
+            long used = scope.usedBytes();
             if (used != 0) {
                 throw new IllegalStateException("the query's account holds [" + used + "] bytes after the invocations: a leak");
             }

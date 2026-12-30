@@ -30,7 +30,7 @@ public final class QueryScopeRegistry {
     @FunctionalInterface
     public interface ScopeFactory {
         @Nullable
-        QueryScope create(TaskId queryId, BlockFactory queryFactory, Consumer<QueryScope> onClosing);
+        QueryScope create(TaskId queryId, BlockFactory queryFactory, QueryScope.Memory memory, Consumer<QueryScope> onClosing);
     }
 
     private final Map<TaskId, QueryScope> scopes = ConcurrentCollections.newConcurrentMap();
@@ -48,9 +48,10 @@ public final class QueryScopeRegistry {
      * @param queryFactory the acquirer's block factory for the query, which a scope created here allocates through. The
      *                     computes of a query that overlap on a node charge one query breaker, so whichever creates the
      *                     scope, the scope's memory is the query's
+     * @param memory reads what the query holds on this node, for a scope created here
      */
     @Nullable
-    public QueryScope.Lease acquire(TaskId queryId, BlockFactory queryFactory) {
+    public QueryScope.Lease acquire(TaskId queryId, BlockFactory queryFactory, QueryScope.Memory memory) {
         while (true) {
             QueryScope existing = scopes.get(queryId);
             if (existing != null) {
@@ -62,7 +63,7 @@ public final class QueryScopeRegistry {
                 scopes.remove(queryId, existing);
                 continue;
             }
-            QueryScope created = factory.create(queryId, queryFactory, scope -> scopes.remove(queryId, scope));
+            QueryScope created = factory.create(queryId, queryFactory, memory, scope -> scopes.remove(queryId, scope));
             if (created == null) {
                 return null;
             }

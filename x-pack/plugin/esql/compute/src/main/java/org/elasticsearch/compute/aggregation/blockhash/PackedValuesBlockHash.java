@@ -112,7 +112,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
     /*
      * This constructor is also used by {@code PackedValuesBlockHashCircuitBreakerTests} to provide different circuit breakers
-     *  to bytesRefHash and bytes. Production code should use the primary constructor above and provide same breaker for both.
+     * to bytesRefHash and bytes on the BytesRef fallback path; the FixedLongsSwissHash path uses {@code blockFactory.breaker()}.
+     * Production code should use the primary constructor above and provide the same breaker for both.
      */
     private PackedValuesBlockHash(
         List<GroupSpec> specs,
@@ -130,13 +131,13 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         final int[] columnOffsets = new int[specs.size()];
         int keyLength = nullTrackingBytes;
         boolean allFixedWidth = true;
-        boolean allNonNullTypes = specs.isEmpty() == false && specs.size() <= Long.SIZE;
+        boolean fixedLongsEligible = specs.isEmpty() == false && specs.size() <= Long.SIZE;
         boolean variableWidthSupported = true;
         for (int g = 0; g < specs.size(); g++) {
             ElementType type = specs.get(g).elementType();
             int size = elementSize(type);
             if (size <= 0) {
-                allNonNullTypes = false;
+                fixedLongsEligible = false;
             }
             if (size < 0) {
                 allFixedWidth = false;
@@ -153,11 +154,11 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 variableWidthSupported = false;
             }
         }
-        final int[] wordIdx = allFixedWidth && allNonNullTypes ? new int[specs.size()] : null;
-        final int[] bitShift = allFixedWidth && allNonNullTypes ? new int[specs.size()] : null;
-        final int wordCount = allFixedWidth && allNonNullTypes ? computeFixedWordLayout(specs, wordIdx, bitShift) : -1;
+        final int[] wordIdx = allFixedWidth && fixedLongsEligible ? new int[specs.size()] : null;
+        final int[] bitShift = allFixedWidth && fixedLongsEligible ? new int[specs.size()] : null;
+        final int wordCount = allFixedWidth && fixedLongsEligible ? computeFixedWordLayout(specs, wordIdx, bitShift) : -1;
         final boolean useFixedLongs = allFixedWidth
-            && allNonNullTypes
+            && fixedLongsEligible
             && wholeMultivalues == false
             && wordCount >= 1
             && wordCount <= FixedLongsSwissHash.MAX_WORDS
@@ -1841,6 +1842,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         return true;
     }
 
+    /**
+     * Reusable breaker-charged batch scratch buffers for inserting single-valued pages into {@link FixedLongsSwissHash}.
+     */
     private static final class FixedLongsBatchWork implements Releasable {
         private static final int BATCH_SIZE = 128;
 
@@ -2157,6 +2161,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Per-page insert cursor for pages with multivalued positions (or {@code skipMultivalues}) on the {@link FixedLongsSwissHash} path.
+     */
     private final class FixedLongsAddWork extends AddPage {
         private final Group[] groups;
         private final Block[] skippedMultivaluedKeys;
@@ -2261,6 +2268,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Per-page lookup iterator on the {@link FixedLongsSwissHash} path, including multivalued keys and optional miss handling.
+     */
     private final class FixedLongsLookupWork implements ReleasableIterator<IntBlock> {
         private final Group[] groups;
         private final BlockFactory resultFactory;

@@ -35,7 +35,7 @@ import java.util.Arrays;
  * without touching key pages. Partitioning stores only keys (and null masks when present) and recomputes hashes on
  * {@code splitPartition}/{@code combinePartition} to avoid carrying extra per-key hash/control arrays.
  */
-public class FixedLongsSwissHash extends SwissHash implements Accountable, PartitionedHashTable, Releasable {
+public final class FixedLongsSwissHash extends SwissHash implements Accountable, PartitionedHashTable, Releasable {
 
     static final VectorSpecies<Byte> BS = ByteVector.SPECIES_128;
     private static final int BYTE_VECTOR_LANES = BS.vectorByteSize();
@@ -52,9 +52,9 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
     static final int MAX_SIZE = (int) (MAX_CAPACITY * BigCore.FILL_FACTOR);
 
     /**
-     * Table capacity above which batch prefetching pays off (exceeds L2). Package-visible for tests.
+     * Table capacity above which batch prefetching pays off (exceeds L2).
      */
-    static int PREFETCH_THRESHOLD = (int) ((1 << 17) * BigCore.FILL_FACTOR);
+    static final int PREFETCH_THRESHOLD = (int) ((1 << 17) * BigCore.FILL_FACTOR);
 
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(FixedLongsSwissHash.class);
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
@@ -123,7 +123,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
 
         boolean success = false;
         try {
-            final long outerBytes = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + RamUsageEstimator.NUM_BYTES_OBJECT_REF;
             breaker.addEstimateBytesAndMaybeBreak(outerBytes, "FixedLongsSwissHash#keyPages");
             keyPagesUsedBytes += outerBytes;
             keyPages = new long[1][];
@@ -139,6 +139,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         }
     }
 
+    /** Returns the number of {@code long} words packed per key ({@code 1..MAX_WORDS}). */
     public int wordCount() {
         return wordCount;
     }
@@ -147,6 +148,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         return useLongNullMask;
     }
 
+    /** Returns {@code true} once any key with a non-zero null mask has been inserted since creation or {@link #clear()}. */
     public boolean seenNull() {
         return seenNull;
     }
@@ -187,14 +189,19 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         return (int) hash;
     }
 
-    static int partitionFromHash32(int hash32) {
-        return BitMixer.mix(hash32) & PARTITION_MASK;
+    /**
+     * Returns the partition index using bits that do not overlap with the lower 32 hash-slot bits or the top 7 control bits.
+     */
+    static int partition(long hash64) {
+        return (int) (hash64 >>> Integer.SIZE) & PARTITION_MASK;
     }
 
+    /** Returns {@code true} when this table is large enough that batch prefetching pays off. */
     public boolean shouldPrefetch() {
         return bigCore != null && nextGrowSize > prefetchThreshold;
     }
 
+    /** Hints the CPU to prefetch the control and id slot for {@code hash}; only valid when {@link #shouldPrefetch()} is {@code true}. */
     public int prefetch(long hash) {
         assert bigCore != null;
         return bigCore.prefetch(hash);
@@ -378,11 +385,13 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         return useLongNullMask ? nullLongPages[pageIdx][inPage] : Byte.toUnsignedLong(nullBytePages[pageIdx][inPage]);
     }
 
+    /** Estimates the key and null-mask bytes that {@link #splitPartition} will allocate for the current entries. */
     public long estimatedBytesForPartitioning() {
         final long perKey = (long) wordCount * Long.BYTES + (seenNull ? (useLongNullMask ? Long.BYTES : Byte.BYTES) : 0L);
         return (long) size * perKey;
     }
 
+    /** Pre-sizes key, null-mask (when enabled), and table storage to hold at least {@code minSize} distinct entries without growing. */
     public void ensureCapacity(int minSize) {
         if (minSize <= 0) {
             return;
@@ -403,6 +412,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         }
     }
 
+    /** Drops all entries and releases null-mask pages while keeping allocated key pages for reuse. */
     public void clear() {
         size = 0;
         if (nullPagesUsedBytes != 0) {
@@ -480,7 +490,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                 final int n = Math.min(remaining, ENTRIES_PER_PAGE);
                 for (int i = 0, off = 0; i < n; i++, off += 2) {
                     final long h64 = hash64(page[off], page[off + 1], 0L);
-                    counts[partitionFromHash32(storedHash(h64))]++;
+                    counts[partition(h64)]++;
                 }
                 remaining -= n;
             }
@@ -494,7 +504,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                 for (int i = 0, off = 0; i < n; i++, off += wordCount) {
                     final long nm = nb != null ? Byte.toUnsignedLong(nb[i]) : (nl != null ? nl[i] : 0L);
                     final long h64 = hash64(page, off, wordCount, nm);
-                    counts[partitionFromHash32(storedHash(h64))]++;
+                    counts[partition(h64)]++;
                 }
                 remaining -= n;
             }
@@ -512,7 +522,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                     final long[] page = keyPages[id >>> ENTRIES_PER_PAGE_SHIFT];
                     final int off = (id & ENTRIES_PER_PAGE_MASK) << 1;
                     final long h64 = hash64(page[off], page[off + 1], 0L);
-                    final int p = partitionFromHash32(storedHash(h64));
+                    final int p = partition(h64);
                     if (batchCounts[p] == PARTITION_WRITE_BATCH) {
                         part.scatterBatch(this, batchStart, shiftedIds, batchCounts, partitionOffsets);
                         partitionSplitter.split(batchStart, shiftedIds, id - batchStart, batchCounts, partitionOffsets);
@@ -534,7 +544,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                         ? (useLongNullMask ? nullLongPages[pIdx][inPage] : Byte.toUnsignedLong(nullBytePages[pIdx][inPage]))
                         : 0L;
                     final long h64 = hash64(keyPages[pIdx], inPage * wordCount, wordCount, nm);
-                    final int p = partitionFromHash32(storedHash(h64));
+                    final int p = partition(h64);
                     if (batchCounts[p] == PARTITION_WRITE_BATCH) {
                         part.scatterBatch(this, batchStart, shiftedIds, batchCounts, partitionOffsets);
                         partitionSplitter.split(batchStart, shiftedIds, id - batchStart, batchCounts, partitionOffsets);
@@ -633,8 +643,8 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         if (pagesNeeded > keyPages.length) {
             final int oldLen = keyPages.length;
             final int newLen = ArrayUtil.oversize(pagesNeeded, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
-            final long newOuterBytes = (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
-            final long oldOuterBytes = (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            final long newOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            final long oldOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
             breaker.addEstimateBytesAndMaybeBreak(newOuterBytes, "FixedLongsSwissHash#keyPages");
             final long[][] newPages;
             try {
@@ -679,7 +689,8 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         final int pagesNeeded = ((minEntries - 1) >>> ENTRIES_PER_PAGE_SHIFT) + 1;
         if (useLongNullMask) {
             if (nullLongPages == null) {
-                final long outerBytes = (long) pagesNeeded * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) pagesNeeded
+                    * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
                 breaker.addEstimateBytesAndMaybeBreak(outerBytes, "FixedLongsSwissHash#nullPages");
                 try {
                     nullLongPages = new long[pagesNeeded][];
@@ -691,8 +702,10 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             } else if (pagesNeeded > nullLongPages.length) {
                 final int oldLen = nullLongPages.length;
                 final int newLen = ArrayUtil.oversize(pagesNeeded, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
-                final long newOuterBytes = (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
-                final long oldOuterBytes = (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long newOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) newLen
+                    * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long oldOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) oldLen
+                    * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
                 breaker.addEstimateBytesAndMaybeBreak(newOuterBytes, "FixedLongsSwissHash#nullPages");
                 final long[][] newPages;
                 try {
@@ -721,7 +734,8 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             }
         } else {
             if (nullBytePages == null) {
-                final long outerBytes = (long) pagesNeeded * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) pagesNeeded
+                    * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
                 breaker.addEstimateBytesAndMaybeBreak(outerBytes, "FixedLongsSwissHash#nullPages");
                 try {
                     nullBytePages = new byte[pagesNeeded][];
@@ -733,8 +747,10 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             } else if (pagesNeeded > nullBytePages.length) {
                 final int oldLen = nullBytePages.length;
                 final int newLen = ArrayUtil.oversize(pagesNeeded, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
-                final long newOuterBytes = (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
-                final long oldOuterBytes = (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long newOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) newLen
+                    * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long oldOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) oldLen
+                    * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
                 breaker.addEstimateBytesAndMaybeBreak(newOuterBytes, "FixedLongsSwissHash#nullPages");
                 final byte[][] newPages;
                 try {
@@ -1032,15 +1048,20 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         private long sinkHandle;
 
         private static final int CHUNK_SIZE = 128;
-        private final long[] batchHashes = new long[CHUNK_SIZE];
-        private final byte[][] batchPageRefs = new byte[CHUNK_SIZE][];
+        private static final long BATCH_SCRATCH_BYTES = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) CHUNK_SIZE * Long.BYTES
+            + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) CHUNK_SIZE * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+        private final long[] batchHashes;
+        private final byte[][] batchPageRefs;
 
         BigCore() {
             final int controlLength = capacity + BYTE_VECTOR_LANES;
-            breaker.addEstimateBytesAndMaybeBreak(controlLength, "FixedLongsSwissHash#controlData");
-            toClose.add(() -> breaker.addWithoutBreaking(-controlLength));
+            final long scratchAndControlBytes = controlLength + BATCH_SCRATCH_BYTES;
+            breaker.addEstimateBytesAndMaybeBreak(scratchAndControlBytes, "FixedLongsSwissHash#controlData");
+            toClose.add(() -> breaker.addWithoutBreaking(-scratchAndControlBytes));
             boolean success = false;
             try {
+                batchHashes = new long[CHUNK_SIZE];
+                batchPageRefs = new byte[CHUNK_SIZE][];
                 controlData = new byte[controlLength];
                 Arrays.fill(controlData, EMPTY);
                 final int idPagesNeeded = pagesNeeded(capacity, ID_AND_HASH);
@@ -1241,6 +1262,10 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             SINK_HANDLE.setOpaque(this, dummy);
         }
 
+        /**
+         * Merges one 2-word non-null partition into this core. When {@code preSize == 0}, deduplication is
+         * skipped because keys emitted by {@link #splitPartition} are distinct by construction.
+         */
         boolean mergeWithKeys2(long[] partKeys, int len, int[] resultIds) {
             final int preSize = size;
             if (preSize == 0) {
@@ -1283,6 +1308,10 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             return size == preSize + len;
         }
 
+        /**
+         * Merges one general partition into this core. When {@code preSize == 0}, deduplication is
+         * skipped because keys emitted by {@link #splitPartition} are distinct by construction.
+         */
         boolean mergeWithKeys(long[] partKeys, byte[] partNullBytes, long[] partNullLongs, int len, int[] resultIds) {
             final int preSize = size;
             if (preSize == 0) {
@@ -1430,7 +1459,8 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             for (byte[] p : idPages) {
                 idBytes += RamUsageEstimator.sizeOf(p);
             }
-            return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(controlData) + idBytes;
+            return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(controlData) + RamUsageEstimator.sizeOf(batchHashes) + RamUsageEstimator
+                .shallowSizeOf(batchPageRefs) + idBytes;
         }
     }
 

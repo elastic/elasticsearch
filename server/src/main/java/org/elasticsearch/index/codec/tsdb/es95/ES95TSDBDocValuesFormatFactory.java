@@ -60,7 +60,7 @@ public final class ES95TSDBDocValuesFormatFactory {
             ES95TSDBDocValuesFormat.DEFAULT_SKIP_INDEX_INTERVAL_SIZE,
             ES95TSDBDocValuesFormat.ORDINAL_RANGE_ENCODING_MIN_DOC_PER_ORDINAL,
             true,
-            BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_1,
+            BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_3,
             true,
             numericBlockShift,
             writePartitions,

@@ -413,11 +413,16 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
             BinaryShapeDocValuesField docValuesField = (BinaryShapeDocValuesField) context.doc().getByKey(name);
             if (docValuesField == null) {
                 docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO);
-                context.doc().addWithKey(name, docValuesField);
+                // added to the document only once a value has triangles, since an empty triangle tree cannot be encoded
+                context.doc().onlyAddKey(name, docValuesField);
             }
+            final boolean hadFields = docValuesField.hasFields();
             // we need to pass the original geometry to compute more precisely the centroid, e.g if lon > 180
             docValuesField.add(fields, geometry);
-        } else if (fieldType().isIndexed()) {
+            if (hadFields == false && docValuesField.hasFields()) {
+                context.doc().add(docValuesField);
+            }
+        } else if (fieldType().isIndexed() && fields.isEmpty() == false) {
             context.addToFieldNames(fieldType().name());
         }
 

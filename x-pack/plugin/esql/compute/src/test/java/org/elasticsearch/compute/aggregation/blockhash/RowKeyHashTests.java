@@ -70,6 +70,50 @@ public class RowKeyHashTests extends BlockHashTestCase {
         assertGroups(blockFactory, randomList(2, 5, () -> randomFrom(TYPES)), between(1, 10));
     }
 
+    public void testLookupOneColumn() {
+        assertLookups(blockFactory, List.of(randomFrom(TYPES)), between(1, 10));
+    }
+
+    public void testLookupSeveralColumns() {
+        assertLookups(blockFactory, randomList(2, 5, () -> randomFrom(TYPES)), between(1, 10));
+    }
+
+    public void testLookupSixtyFourColumns() {
+        List<ElementType> types = new ArrayList<>(Collections.nCopies(63, ElementType.LONG));
+        types.add(ElementType.BYTES_REF);
+        Collections.shuffle(types, random());
+        assertLookups(blockFactory, types, between(1, 5));
+    }
+
+    /**
+     * A single key's hash answers the id it reserves for {@code null} whether or not a {@code null} key was added: the row
+     * has a group only once one was. The same goes for a multivalue before the first one is added.
+     */
+    public void testLookupNullAndMultivalueBeforeAndAfterTheyAreAdded() {
+        ElementType type = randomFrom(ElementType.BOOLEAN, ElementType.INT, ElementType.LONG, ElementType.BYTES_REF);
+        Object value = BlockTestUtils.randomValue(type);
+        List<Object> multivalue = List.of(value, value);
+        try (RowKeyHash hash = new RowKeyHash(new int[] { 0 }, List.of(type), blockFactory)) {
+            int[] first = addOrLookup(hash, type, true, Arrays.asList(value, value));
+            assertThat(addOrLookup(hash, type, false, Arrays.asList(null, value, multivalue)), equalTo(new int[] { -1, first[0], -1 }));
+            int[] second = addOrLookup(hash, type, true, Arrays.asList(null, multivalue));
+            assertThat(
+                addOrLookup(hash, type, false, Arrays.asList(multivalue, value, null)),
+                equalTo(new int[] { second[1], first[0], second[0] })
+            );
+            assertThat(hash.numKeys(), equalTo(3));
+        }
+    }
+
+    private int[] addOrLookup(RowKeyHash hash, ElementType type, boolean add, List<Object> column) {
+        Page page = new Page(BlockTestUtils.asBlock(blockFactory, type, column));
+        try {
+            return add ? hash.add(page) : hash.lookup(page);
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
     /**
      * Sixty four columns fill the null bits of eight bytes, so the multivalue bit goes in a ninth.
      */
@@ -121,6 +165,18 @@ public class RowKeyHashTests extends BlockHashTestCase {
             assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
         }
         // The hash charges its own breaker, which the shared teardown doesn't check.
+        assertThat(crankyService.getBreaker(CircuitBreaker.REQUEST).getUsed(), equalTo(0L));
+    }
+
+    public void testLookupCircuitBreaking() {
+        CrankyCircuitBreakerService crankyService = new CrankyCircuitBreakerService();
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, crankyService);
+        BlockFactory crankyFactory = BlockFactory.builder(bigArrays).build();
+        try {
+            assertLookups(crankyFactory, randomList(1, 3, () -> randomFrom(TYPES)), between(1, 5));
+        } catch (CircuitBreakingException e) {
+            assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
+        }
         assertThat(crankyService.getBreaker(CircuitBreaker.REQUEST).getUsed(), equalTo(0L));
     }
 
@@ -203,27 +259,86 @@ public class RowKeyHashTests extends BlockHashTestCase {
                 Shape shape = randomFrom(Shape.values());
                 int positions = between(1, 200);
                 List<List<List<Object>>> rows = randomRows(types, pools, shape, positions);
-                Page page = page(types, rows);
-                try {
-                    int[] groupIds = hash.add(page);
-                    for (int r = 0; r < positions; r++) {
-                        List<List<Object>> key = rows.get(r);
-                        Integer expected = groupOfKey.putIfAbsent(key, groupIds[r]);
-                        if (expected != null) {
-                            assertThat("same key, same group: " + key, groupIds[r], equalTo(expected));
-                        }
-                        List<List<Object>> previous = keyOfGroup.putIfAbsent(groupIds[r], key);
-                        if (previous != null) {
-                            assertThat("one key per group", key, equalTo(previous));
-                        }
-                    }
-                } finally {
-                    page.releaseBlocks();
-                }
+                assertAdd(hash, types, rows, groupOfKey, keyOfGroup);
             }
             assertThat(hash.numKeys(), equalTo(groupOfKey.size()));
             for (int group = 0; group < hash.numKeys(); group++) {
                 assertTrue("group ids are dense, missing " + group, keyOfGroup.containsKey(group));
+            }
+        }
+    }
+
+    /**
+     * Adds {@code rows} and checks their groups against the model, which it extends with the new keys.
+     */
+    private void assertAdd(
+        RowKeyHash hash,
+        List<ElementType> types,
+        List<List<List<Object>>> rows,
+        Map<List<List<Object>>, Integer> groupOfKey,
+        Map<Integer, List<List<Object>>> keyOfGroup
+    ) {
+        Page page = page(types, rows);
+        try {
+            int[] groupIds = hash.add(page);
+            for (int r = 0; r < rows.size(); r++) {
+                List<List<Object>> key = rows.get(r);
+                Integer expected = groupOfKey.putIfAbsent(key, groupIds[r]);
+                if (expected != null) {
+                    assertThat("same key, same group: " + key, groupIds[r], equalTo(expected));
+                }
+                List<List<Object>> previous = keyOfGroup.putIfAbsent(groupIds[r], key);
+                if (previous != null) {
+                    assertThat("one key per group", key, equalTo(previous));
+                }
+            }
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    /**
+     * Adds pages and looks pages up in turn: a looked up row gets the group {@code add} gave its key, or {@code -1} for a
+     * key never added, and the lookup adds nothing. The pages looked up draw from more values than the pages added, so
+     * some of their keys are new.
+     * @param hashFactory builds the hash, while the pages always come from {@link #blockFactory}
+     */
+    private void assertLookups(BlockFactory hashFactory, List<ElementType> types, int rounds) {
+        int[] channels = IntStream.range(0, types.size()).toArray();
+        List<List<Object>> pools = new ArrayList<>();
+        List<List<Object>> lookupPools = new ArrayList<>();
+        for (ElementType type : types) {
+            List<Object> pool = randomList(1, 4, () -> BlockTestUtils.randomValue(type));
+            pools.add(pool);
+            List<Object> lookupPool = new ArrayList<>(pool);
+            lookupPool.addAll(randomList(1, 2, () -> BlockTestUtils.randomValue(type)));
+            lookupPools.add(lookupPool);
+        }
+        Map<Integer, List<List<Object>>> keyOfGroup = new HashMap<>();
+        Map<List<List<Object>>, Integer> groupOfKey = new HashMap<>();
+        try (RowKeyHash hash = new RowKeyHash(channels, types, hashFactory)) {
+            for (int round = 0; round < rounds; round++) {
+                // Some rounds add nothing, so a lookup can come first, or find no multivalue ever added.
+                for (int p = between(0, 2); p > 0; p--) {
+                    assertAdd(hash, types, randomRows(types, pools, randomFrom(Shape.values()), between(1, 200)), groupOfKey, keyOfGroup);
+                }
+                for (int p = between(1, 3); p > 0; p--) {
+                    List<List<List<Object>>> rows = randomRows(types, lookupPools, randomFrom(Shape.values()), between(1, 200));
+                    Page page = page(types, rows);
+                    try {
+                        long usedBefore = breaker.getUsed();
+                        int[] groupIds = hash.lookup(page);
+                        assertThat("a lookup leaves nothing on the breaker", breaker.getUsed(), equalTo(usedBefore));
+                        assertThat(groupIds.length, equalTo(rows.size()));
+                        for (int r = 0; r < rows.size(); r++) {
+                            List<List<Object>> key = rows.get(r);
+                            assertThat("lookup of " + key, groupIds[r], equalTo(groupOfKey.getOrDefault(key, -1)));
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                    assertThat("a lookup adds no group", hash.numKeys(), equalTo(groupOfKey.size()));
+                }
             }
         }
     }

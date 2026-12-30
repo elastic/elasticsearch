@@ -80,7 +80,8 @@ import java.util.List;
  * <p>
  *     With {@code wholeMultivalues}, each position is one key and a multivalue is kept as a list. Positions without
  *     a multivalue pack as usual and keep the batch paths. A position with one sets a marker bit after the null bits
- *     and packs, for each column, its value count and then its values in block order.
+ *     and packs, for each column, its value count and then its values in block order. {@link #lookup} finds such a
+ *     position as that one key.
  * </p>
  */
 public final class PackedValuesBlockHash extends PartitionedBlockHash {
@@ -523,9 +524,6 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         ByteSizeValue targetBlockSize,
         boolean multivaluesMiss
     ) {
-        if (wholeMultivalues) {
-            throw new UnsupportedOperationException("lookup isn't supported with whole multivalues");
-        }
         if (fixedLongsHash != null) {
             BreakingBytesRefBuilder scratch = new BreakingBytesRefBuilder(
                 resultFactory.breaker(),
@@ -593,7 +591,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             boolean multivaluesMiss
         ) {
             this.multivaluedKeys = multivaluesMiss ? multivaluedKeys(page) : new Block[0];
-            boolean direct = multivaluedKeys.length > 0;
+            // Whole multivalues are read as they are in the block, as AddWork reads them.
+            boolean direct = wholeMultivalues || multivaluedKeys.length > 0;
             this.groups = specs.stream().map(s -> new Group(s, page, batchSize, direct)).toArray(Group[]::new);
             this.resultFactory = resultFactory;
             this.positionCount = page.getPositionCount();
@@ -626,6 +625,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         skipValues(groups);
                     } else if (singleEntry) {
                         lookupSingleEntry(ords);
+                    } else if (wholeMultivalues) {
+                        lookupWholeEntry(ords);
                     } else {
                         lookupMultipleEntries(ords);
                     }
@@ -637,6 +638,35 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
         private void lookupSingleEntry(IntBlock.Builder ords) {
             fillBytesSv(groups, bytes);
+            long found = bytesRefHash.find(bytes.bytesRefView());
+            if (found < 0) {
+                ords.appendNull();
+            } else {
+                ords.appendInt(Math.toIntExact(found));
+            }
+        }
+
+        /**
+         * Looks up a position that holds a multivalue as the one key {@link AddWork} packs for it. The packing must stay
+         * the same as there.
+         */
+        private void lookupWholeEntry(IntBlock.Builder ords) {
+            int marker = groups.length;
+            bytes.bytes()[marker / 8] |= (byte) (1 << (marker % 8));
+            for (int g = 0; g < groups.length; g++) {
+                Group group = groups[g];
+                int start = bytes.length();
+                bytes.grow(start + Integer.BYTES);
+                INT_HANDLE.set(bytes.bytes(), start, group.valueCount);
+                bytes.setLength(start + Integer.BYTES);
+                for (int v = 0; v < group.valueCount; v++) {
+                    if (group.encoder.read(group.valueOffset + v, bytes) == 0) {
+                        assert group.valueCount == 1 : "null value in non-singleton list";
+                        bytes.bytes()[g / 8] |= (byte) (1 << (g % 8));
+                    }
+                }
+                group.valueOffset += group.valueCount;
+            }
             long found = bytesRefHash.find(bytes.bytesRefView());
             if (found < 0) {
                 ords.appendNull();

@@ -296,25 +296,23 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * {@code SORT | LIMIT BY} spills on the data drivers and on the node-level reduce, which emit their rows in any
-     * order. The coordinator's stage emits them sorted and stays in memory, so a key set too large for it still fails
-     * there; its status says it held its rows although the query spills.
+     * {@code SORT | LIMIT BY}, the default query of its kind, spills on every stage: the data drivers and the node-level
+     * reduce, which emit their rows in any order, and the coordinator, which emits them sorted out of a merge of sorted
+     * runs. The rows come in the reference run's order: the sort values are distinct, so there is no tie to order.
      */
-    public void testGroupedTopNSpillsBelowTheCoordinator() throws Exception {
-        String query = "FROM "
-            + INDEX
-            + " | SORT sorted DESC | LIMIT 3 BY group | STATS rows = COUNT(*), groups = COUNT_DISTINCT(group), s = SUM(sorted)";
+    public void testGroupedTopNSpillsOnEveryStage() throws Exception {
+        String query = "FROM " + INDEX + " | SORT sorted DESC | LIMIT 3 BY group | KEEP group, sorted | LIMIT " + 4 * GROUPS;
         try (EsqlQueryResponse spilled = run(query, spilling()); EsqlQueryResponse expected = run(query, reference())) {
-            assertSameRows(spilled, expected, true);
-            assertThat(getValuesList(spilled).get(0).subList(0, 2), equalTo(List.of(3L * GROUPS, (long) GROUPS)));
+            assertThat(getValuesList(spilled), hasSize(3 * GROUPS));
+            assertSameRows(spilled, expected, false);
             String stages = spilledByStage(spilled).toString();
             assertThat("the data drivers spilled " + stages, groupedTopNRowsSpilled(spilled, "data"), greaterThan(0L));
             assertThat("the reduce stage spilled " + stages, groupedTopNRowsSpilled(spilled, "node_reduce"), greaterThan(0L));
-            assertThat("the final stage holds its rows " + stages, groupedTopNRowsSpilled(spilled, "final"), equalTo(0L));
+            assertThat("the final stage spilled " + stages, groupedTopNRowsSpilled(spilled, "final"), greaterThan(0L));
             List<GroupedTopNOperatorStatus> finals = groupedTopNStatuses(spilled, "final");
             assertThat(finals, hasSize(1));
-            assertTrue("the final stage says it stayed in memory", finals.get(0).sortedOutputResident());
-            for (String stage : List.of("data", "node_reduce")) {
+            assertThat("the final stage merged sorted runs " + stages, finals.get(0).spill().spillRuns(), greaterThan(1));
+            for (String stage : List.of("data", "node_reduce", "final")) {
                 for (GroupedTopNOperatorStatus status : groupedTopNStatuses(spilled, stage)) {
                     assertFalse("the " + stage + " stage spills when it must", status.sortedOutputResident());
                 }

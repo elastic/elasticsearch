@@ -213,12 +213,15 @@ public class TestDriverRunner {
                 report.append("\n  driver: status unavailable: ").append(e);
             }
         }
+        // every thread, not the drivers' pool alone: a store, a codec or the operators' own workers complete what the
+        // drivers wait on on threads of their own
         for (ThreadInfo thread : ManagementFactory.getThreadMXBean().dumpAllThreads(false, false)) {
-            if (thread.getThreadName().contains("[esql")) {
-                report.append("\n  thread [").append(thread.getThreadName()).append("] ").append(thread.getThreadState());
-                for (StackTraceElement frame : thread.getStackTrace()) {
-                    report.append("\n    at ").append(frame);
-                }
+            report.append("\n  thread [").append(thread.getThreadName()).append("] ").append(thread.getThreadState());
+            if (thread.getLockName() != null) {
+                report.append(" on [").append(thread.getLockName()).append("] held by [").append(thread.getLockOwnerName()).append("]");
+            }
+            for (StackTraceElement frame : thread.getStackTrace()) {
+                report.append("\n    at ").append(frame);
             }
         }
         return report.toString();

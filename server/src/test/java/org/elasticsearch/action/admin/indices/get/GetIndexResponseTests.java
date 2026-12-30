@@ -14,11 +14,16 @@ import org.elasticsearch.action.admin.indices.alias.get.GetAliasesResponseTests;
 import org.elasticsearch.action.admin.indices.mapping.get.GetMappingsResponseTests;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
 import org.elasticsearch.index.RandomCreateIndexGenerator;
 import org.elasticsearch.test.AbstractChunkedSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -28,6 +33,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 public class GetIndexResponseTests extends ESTestCase {
 
@@ -72,5 +78,39 @@ public class GetIndexResponseTests extends ESTestCase {
 
     public void testChunking() throws IOException {
         AbstractChunkedSerializingTestCase.assertChunkCount(createTestInstance(), response -> response.getIndices().length + 2);
+    }
+
+    /** Only look up and decompress mappings for indices with a requested mapping field. */
+    public void testFilteredMappings() throws IOException {
+        final var mappings = new HashMap<String, MappingMetadata>() {
+            @Override
+            public MappingMetadata get(Object key) {
+                assertEquals("second", key);
+                return super.get(key);
+            }
+        };
+        mappings.put("first", MappingMetadata.EMPTY_MAPPINGS);
+        mappings.put(
+            "second",
+            new MappingMetadata("_doc", Map.of("properties", Map.of("name", Map.of("type", "keyword")), "dynamic", false))
+        );
+        final var response = new GetIndexResponse(
+            new String[] { "first", "second" },
+            mappings,
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of("first", "logs")
+        );
+        try (
+            final var builder = XContentBuilder.builder(XContentType.JSON, Set.of("*.data_stream", "second.mappings.properties"), Set.of())
+        ) {
+            ChunkedToXContentObject.wrapAsToXContentObject(response).toXContent(builder, ToXContent.EMPTY_PARAMS);
+            assertEquals(
+                """
+                    {"first":{"data_stream":"logs"},"second":{"mappings":{"properties":{"name":{"type":"keyword"}}}}}""",
+                Strings.toString(builder)
+            );
+        }
     }
 }

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171936
+summary: Write large ES|QL response values in bounded fragments
+type: enhancement

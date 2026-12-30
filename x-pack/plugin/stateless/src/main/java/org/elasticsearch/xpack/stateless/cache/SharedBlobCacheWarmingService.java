@@ -103,53 +103,6 @@ import static org.elasticsearch.xpack.stateless.commits.BccUploadMetrics.bccSize
 
 public class SharedBlobCacheWarmingService {
 
-    public enum Type {
-        INDEXING_EARLY(true, Priority.HIGH),
-        INDEXING(true, Priority.HIGH),
-        INDEXING_MERGE(false, Priority.LOW),
-        // search shard recovery doesn't guarantee that all of region 0 has been cached, because header reads served from
-        // index shards are served at page rather than region granularity.
-        SEARCH(false, Priority.NORMAL),
-        HOLLOWING(true, Priority.NORMAL),
-        UNHOLLOWING(true, Priority.NORMAL),
-        INDEXING_BCC_HEADER_PREWARM(false, Priority.HIGH);
-
-        final boolean skipsWarmingForRegion0Locations;
-
-        /// Priority of a warming task where a task with higher priority is warmed before a task with lower priority
-        /// (see [AbstractWarmingTask#compareTo] and [PrioritizedThrottledAsyncTaskRunner]).
-        /// All types have NORMAL priority except [Type#INDEXING_BCC_HEADER_PREWARM], [Type#INDEXING_EARLY], and [Type#INDEXING] that
-        /// have HIGH priority, and [Type#INDEXING_MERGE] that has LOW priority.
-        /// [Type#INDEXING_BCC_HEADER_PREWARM] and [Type#INDEXING] are HIGH because both are on the hot path of a relocation: region-0
-        /// warming precedes the BCC header reads, and [Type#INDEXING] warms metadata that may reside outside region 0 but is still
-        /// needed to open the engine. [Type#INDEXING_EARLY] is HIGH as well: it is not on the hot path itself, but it warms the same
-        /// files ahead of the handoff, so if little has changed on the source it can reduce the handoff time.
-        enum Priority {
-            LOW(0),
-            NORMAL(1),
-            HIGH(2);
-
-            private final int value;
-
-            Priority(int value) {
-                this.value = value;
-            }
-
-            /// returns true if task with priority `this` is to be warmed before a task of priority `that`
-            /// e.g., `HIGH.isHigherThan(LOW)` returns true and `NORMAL.isHigherThan(NORMAL)` returns false
-            boolean isHigherThan(Priority that) {
-                return value > that.value;
-            }
-        }
-
-        final Priority priority;
-
-        Type(boolean skipsWarmingForRegion0Locations, Priority priority) {
-            this.skipsWarmingForRegion0Locations = skipsWarmingForRegion0Locations;
-            this.priority = priority;
-        }
-    }
-
     public static final String BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC = "es.blob_cache_warming.page_aligned_bytes.total";
     public static final String BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC =
         "es.blob_cache_warming.id_lookup_prewarm_reqs.total";
@@ -489,7 +442,7 @@ public class SharedBlobCacheWarmingService {
         this.warmingTaskNumber = new AtomicLong(0);
         this.readCommitsForSearchWarmingExecutor = runnable -> warmingTaskRunner.enqueueTask(
             // We know this is always used with SEARCH type.
-            new AbstractWarmingTask(Type.SEARCH, warmingTaskNumber.getAndIncrement()) {
+            new AbstractWarmingTask(WarmingType.SEARCH, warmingTaskNumber.getAndIncrement()) {
                 @Override
                 public void onResponse(Releasable releasable) {
                     try (releasable) {
@@ -676,7 +629,7 @@ public class SharedBlobCacheWarmingService {
         BooleanSupplier mergeCancelled,
         ActionListener<Void> listener
     ) {
-        Type type = Type.INDEXING_MERGE;
+        WarmingType type = WarmingType.INDEXING_MERGE;
         if (store.isClosing() || store.tryIncRef() == false) {
             listener.onFailure(new AlreadyClosedException("Failed to warm cache [" + type + "] for " + shardId + ", store is closing"));
         } else {
@@ -756,7 +709,7 @@ public class SharedBlobCacheWarmingService {
      * accessed first. It then tries to fetch every region to write them in cache. Note that regions are fetched completely, ie not only the
      * parts required for accessing one or more files. If the cache is under contention then one or more regions may be skipped and not
      * warmed up. If a region is pending to be written to cache by another thread, the warmer skips the region and starts warming the next
-     * one; only {@link Type#SEARCH} warming waits for such regions before completing (see {@link AbstractWarmer#awaitPendingFills}).
+     * one; only {@link WarmingType#SEARCH} warming waits for such regions before completing (see {@link AbstractWarmer#awaitPendingFills}).
      * </p>
      *
      * @param type a type of which warming this is (to distinguish between the many that may be performed in log messages)
@@ -764,7 +717,7 @@ public class SharedBlobCacheWarmingService {
      * @param commit the commit to be recovered
      */
     public void warmCacheForShardRecoveryOrUnhollowing(
-        Type type,
+        WarmingType type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
@@ -774,7 +727,7 @@ public class SharedBlobCacheWarmingService {
     }
 
     public void warmCacheForShardRecoveryOrUnhollowing(
-        Type type,
+        WarmingType type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
@@ -968,9 +921,10 @@ public class SharedBlobCacheWarmingService {
         try (var refs = new RefCountingListener(timedFullWarmingListener)) {
             // Enqueue shard-open warming before offline warming so initial header/footer tasks get earlier FIFO positions in
             // warmingTaskRunner. Tasks are not strictly serialized in this order: .cfs tasks scheduled asynchronously after .cfe reads
-            // (and concurrent shard recoveries) share Type.SEARCH (Priority.NORMAL) with offline tasks and can still queue behind them.
+            // (and concurrent shard recoveries) share WarmingType.SEARCH (Priority.NORMAL) with offline tasks and can still queue behind
+            // them.
             warmCacheForShardOpen(
-                Type.SEARCH,
+                WarmingType.SEARCH,
                 indexShard,
                 commit,
                 directory,
@@ -991,7 +945,7 @@ public class SharedBlobCacheWarmingService {
     }
 
     protected void warmCacheForShardOpen(
-        Type type,
+        WarmingType type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
@@ -1011,7 +965,7 @@ public class SharedBlobCacheWarmingService {
             assert directory instanceof SearchDirectory || directory instanceof IndexBlobStoreCacheDirectory
                 : "wrong directory " + directory + ", need directory that cannot fail when store is closed";
             try {
-                final boolean awaitPendingFills = type == Type.SEARCH;
+                final boolean awaitPendingFills = type == WarmingType.SEARCH;
                 // regular shard recovery prewarming, which prefetches lucene files (headers & footers) required for shard recovery
                 final var warmingRun = new WarmingRun(
                     type,
@@ -1030,7 +984,8 @@ public class SharedBlobCacheWarmingService {
                         "headerFooter"
                     )
                 );
-                boolean preWarmForIdLookupRequested = preWarmForIdLookup && (type == Type.INDEXING_EARLY || type == Type.INDEXING);
+                boolean preWarmForIdLookupRequested = preWarmForIdLookup
+                    && (type == WarmingType.INDEXING_EARLY || type == WarmingType.INDEXING);
                 if (preWarmForIdLookupRequested) {
                     idLookupPrewarmReqsTotalMetric.incrementBy(1, Map.of("es_blob_cache_prewarming_type", type.name()));
                 }
@@ -1072,7 +1027,7 @@ public class SharedBlobCacheWarmingService {
         Store store = indexShard.store();
         if (store.isClosing() || store.tryIncRef() == false) {
             listener.onFailure(
-                new AlreadyClosedException("Failed to warm cache [" + Type.SEARCH + "] for " + shardId + ", store is closing")
+                new AlreadyClosedException("Failed to warm cache [" + WarmingType.SEARCH + "] for " + shardId + ", store is closing")
             );
         } else {
             assert directory instanceof SearchDirectory || directory instanceof IndexBlobStoreCacheDirectory
@@ -1187,7 +1142,7 @@ public class SharedBlobCacheWarmingService {
     ) {
         final Store store = indexShard.store();
         final ShardId shardId = indexShard.shardId();
-        final Type warmingType = Type.INDEXING_BCC_HEADER_PREWARM;
+        final WarmingType warmingType = WarmingType.INDEXING_BCC_HEADER_PREWARM;
         final var warmingRun = new WarmingRun(
             warmingType,
             shardId,
@@ -1280,7 +1235,7 @@ public class SharedBlobCacheWarmingService {
     ) {
         final Store store = indexShard.store();
         final ShardId shardId = indexShard.shardId();
-        final Type type = Type.SEARCH;
+        final WarmingType type = WarmingType.SEARCH;
         if (store.isClosing()) {
             listener.onFailure(new AlreadyClosedException("Failed to warm cache [" + type + "] for " + shardId + ", store is closing"));
         } else {
@@ -1315,7 +1270,7 @@ public class SharedBlobCacheWarmingService {
         return ByteBuffer.allocateDirect(MAX_BYTES_PER_WRITE);
     });
 
-    private record WarmingRun(Type type, ShardId shardId, String logIdentifier, Map<String, Object> labels) {
+    private record WarmingRun(WarmingType type, ShardId shardId, String logIdentifier, Map<String, Object> labels) {
         /**
          * Returns the subset of {@link #labels()} whose keys conform to the ES attribute naming convention
          * (i.e. keys prefixed with {@code es_}). Use this for metrics that carry no {@code SKIP_VALIDATION}
@@ -1373,8 +1328,8 @@ public class SharedBlobCacheWarmingService {
         protected boolean isCancelled() {
             return super.isCancelled()
                 || (indexShard.state() != IndexShardState.RECOVERING
-                    && warmingRun.type != Type.UNHOLLOWING
-                    && warmingRun.type != Type.HOLLOWING)
+                    && warmingRun.type != WarmingType.UNHOLLOWING
+                    && warmingRun.type != WarmingType.HOLLOWING)
                 // for search recovery this warming is part of what the recovery waits on, together with the offline warming: it stops
                 // once that wait has ended because the recovery was cancelled
                 || recoveryCancelled.getAsBoolean();
@@ -1819,7 +1774,7 @@ public class SharedBlobCacheWarmingService {
             private final int region;
             private final ActionListener<Void> listener;
 
-            WarmIndexingBlobRegionTask(Type type, Blob blob, int region, ActionListener<Void> listener) {
+            WarmIndexingBlobRegionTask(WarmingType type, Blob blob, int region, ActionListener<Void> listener) {
                 super(type, warmingTaskNumber.getAndIncrement());
                 assert region >= 0 : region;
                 this.blob = Objects.requireNonNull(blob);
@@ -1833,7 +1788,8 @@ public class SharedBlobCacheWarmingService {
             public void onResponse(Releasable releasable) {
                 // Indexing-only warmer. Thus, can pass UNKNOWN cache-region timestamps in maybeFetchRegion later as timestamps are only
                 // used by search shards.
-                assert warmingRun.type == Type.INDEXING_MERGE || warmingRun.type == Type.INDEXING_BCC_HEADER_PREWARM : warmingRun.type;
+                assert warmingRun.type == WarmingType.INDEXING_MERGE || warmingRun.type == WarmingType.INDEXING_BCC_HEADER_PREWARM
+                    : warmingRun.type;
 
                 var releasedListener = ActionListener.releaseAfter(listener, releasable);
                 if (isCancelled()) {
@@ -1888,7 +1844,7 @@ public class SharedBlobCacheWarmingService {
             private final BlobRangesQueue queue;
             private final BlobRegion blobRegion;
 
-            WarmingTask(Type type, BlobRangesQueue queue) {
+            WarmingTask(WarmingType type, BlobRangesQueue queue) {
                 super(type, warmingTaskNumber.getAndIncrement());
                 this.queue = Objects.requireNonNull(queue);
                 this.blobRegion = queue.blobRegion;
@@ -2174,7 +2130,7 @@ public class SharedBlobCacheWarmingService {
         /// @param regionFetch allocates the region in the cache and fetches it, and completes the listener it is given when done
         /// @param listener completed when the region is fetched, or if the fetch of the region could not be run
         WarmSearchBlobRegionTask(
-            Type type,
+            WarmingType type,
             long blobOffset,
             long position,
             Consumer<ActionListener<Boolean>> regionFetch,
@@ -2211,10 +2167,10 @@ public class SharedBlobCacheWarmingService {
 
     /// Base class for warming tasks that establishes priority of warming tasks.
     abstract static class AbstractWarmingTask implements ActionListener<Releasable>, Comparable<AbstractWarmingTask> {
-        protected final Type type;
+        protected final WarmingType type;
         protected final long position;
 
-        AbstractWarmingTask(Type warmingType, long position) {
+        AbstractWarmingTask(WarmingType warmingType, long position) {
             this.type = warmingType;
             this.position = position;
         }

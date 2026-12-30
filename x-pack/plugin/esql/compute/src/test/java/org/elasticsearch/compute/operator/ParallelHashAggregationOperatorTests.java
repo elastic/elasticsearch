@@ -56,6 +56,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -71,6 +72,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -798,6 +800,67 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * A decoder the breaker refuses leaves the generation resident and the query alive: nothing was written that needs
+     * it. The next admission asks again, writes its generation and sends the resident one after it. The supplier that
+     * throws stands for a breaker with no room for the decoder's hash, which a limit cannot place on that allocation.
+     */
+    public void testARefusedDecoderLeavesTheGenerationResident() throws Exception {
+        long budget = ByteSizeValue.ofMb(64).getBytes();
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        AtomicBoolean refuse = new AtomicBoolean(true);
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, () -> {
+            if (refuse.getAndSet(false)) {
+                throw new CircuitBreakingException("no room for the decoder", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return op.spawnWorker();
+        }, 1);
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        try {
+            query.addWithoutBreaking(budget);
+            try {
+                splitBatch(driverContext, registry, op, 0);
+                assertThat("refused its decoder, the generation stays", registry.spillStatus().spillRuns(), equalTo(0));
+                splitBatch(driverContext, registry, op, 1);
+                assertThat("asked again, the next one is written and the first follows", registry.spillStatus().spillRuns(), equalTo(2));
+            } finally {
+                query.addWithoutBreaking(-budget);
+            }
+        } finally {
+            registry.close();
+            op.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * A generation whose writer is not created, refused its buffers by the breaker or failed by the store, is whole: it
+     * stays resident, the query lives, and a later admission sends it out. With the first writers failing the rest
+     * spill; with every writer failing nothing does and the aggregation ends as one that never spilled.
+     */
+    public void testAGenerationWithoutAWriterStaysResident() {
+        for (int failures : new int[] { 3, Integer.MAX_VALUE }) {
+            StoreAndCodec sc = newStoreAndCodec();
+            AtomicInteger left = new AtomicInteger(failures);
+            sc.store()
+                .setFailureInjection(
+                    operation -> operation.equals("createWriter") && left.getAndDecrement() > 0 ? new IOException("no writer") : null
+                );
+            DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, sc.store(), sc.codec());
+            var status = runTest(10_000, true, false, driverContext.blockFactory(), driverContext, null, spillingConfig());
+            var partitioning = partitioningStatus(status);
+            if (failures == 3) {
+                assertSpilled(partitioning);
+            } else {
+                assertThat(partitioning.spill().spillRuns(), equalTo(0));
+            }
+        }
+    }
+
+    /**
      * A worker combining a partition holds it whole, so once generations spilled only as many workers combine at once as
      * half the budget has room for, and one whatever the sizes. A registry that did not spill bounds nothing.
      */
@@ -863,11 +926,19 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * fails the test.
      */
     private static PartitionedHashAggregations spillingRegistry(DriverContext driverContext, HashAggregationOperator op, int workers) {
+        return spillingRegistry(driverContext, op::spawnWorker, workers);
+    }
+
+    private static PartitionedHashAggregations spillingRegistry(
+        DriverContext driverContext,
+        Supplier<HashAggregationOperator> decoder,
+        int workers
+    ) {
         return new PartitionedHashAggregations(
             driverContext.blockFactory().parent().breaker(),
             driverContext.queryScope(),
             driverContext,
-            op::spawnWorker,
+            decoder,
             workers,
             new PartitionedHashAggregations.Events() {
                 @Override
@@ -1053,7 +1124,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      */
     public void testWriteFailureFailsTheAggregation() {
         StoreAndCodec sc = newStoreAndCodec();
-        sc.store().setFailureInjection(operation -> operation.equals("finish") ? new java.io.IOException("the store said no") : null);
+        sc.store().setFailureInjection(operation -> operation.equals("finish") ? new IOException("the store said no") : null);
         DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, sc.store(), sc.codec());
         Exception e = expectThrows(
             Exception.class,

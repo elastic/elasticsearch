@@ -47,6 +47,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -842,6 +843,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                     }
                 }
             }
+            if (window == 0) {
+                // no generation got a writer: all of them are resident after all
+                return;
+            }
             long keyBytes = spilledKeys == 0 ? 0 : Math.ceilDiv(spilledBytes, spilledKeys);
             long largest = 0;
             for (int p = 0; p < bytes.length; p++) {
@@ -873,13 +878,20 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
         /**
          * Builds the codec, once: the decoder is an operator, with a hash and aggregators of its own, which a query
-         * that never arms does without. A trip here fails the query, as any trip of a query not yet armed does. False
-         * once the registry has closed: the decoder is an asynchronous action of a driver that may have finished by
-         * then, and what a worker still splits stays resident until its reference goes.
+         * that never arms does without. False when the breaker refuses it, which leaves the generation resident and
+         * the next admission to ask again: nothing has been written that needs it. False also once the registry has
+         * closed: the decoder is an asynchronous action of a driver that may have finished by then, and what a worker
+         * still splits stays resident until its reference goes.
          */
         private synchronized boolean arm() {
             if (codec == null && closed == false) {
-                HashAggregationOperator op = decoder.get();
+                HashAggregationOperator op;
+                try {
+                    op = decoder.get();
+                } catch (CircuitBreakingException e) {
+                    logger.debug("no room for the decoder of a spilling aggregation; its generation stays resident", e);
+                    return false;
+                }
                 codec = new Codec(
                     op,
                     (PartitionedBlockHash) op.blockHash,
@@ -1018,9 +1030,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         private void start(PendingWrite pending) {
             String name = "aggregation-" + runNames.getAndIncrement();
             var options = new FramedRunWriter.Options(FramedRunLayout.KIND_SLICE, pending.chunkBytes(), 2, FramedRunMaxima.DEFAULT);
+            // set once the run has a writer: until then the generation is whole
+            AtomicBoolean created = new AtomicBoolean();
             SubscribableListener.<FramedRunWriter>newForked(
                 l -> FramedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), options, l)
-            ).<SliceRunWriter.SliceRun>andThen((l, writer) -> appendAll(writer, pending, l))
+            ).<SliceRunWriter.SliceRun>andThen((l, writer) -> {
+                created.set(true);
+                appendAll(writer, pending, l);
+            })
                 .<Spilled>andThen((l, run) -> open(run, pending.chunkBytes(), l))
                 .addListener(ActionListener.runAfter(ActionListener.wrap(spilled -> {
                     spillRuns.incrementAndGet();
@@ -1036,6 +1053,21 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                     }
                     events.generationPublished();
                 }, e -> {
+                    if (created.get() == false) {
+                        // refused its buffers, or failed by the store, before a record left: the generation stays
+                        // resident and the query alive, and a later admission sends it out again
+                        logger.debug("no writer for a generation of a spilling aggregation; it stays resident", e);
+                        synchronized (generations) {
+                            generations.add(pending.generation());
+                            pendingWrites.decrementAndGet();
+                        }
+                        residentLeft = true;
+                        if (pending.received()) {
+                            endReceived();
+                        }
+                        events.generationPublished();
+                        return;
+                    }
                     pendingWrites.decrementAndGet();
                     if (pending.received()) {
                         endReceived();
@@ -1043,8 +1075,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                     events.failed(e);
                 }), () -> {
                     // the partitions went as they were serialized; the generation's base arrays go once every record's
-                    // release has run, which may be after this when the codec thread is still inside the last record
-                    pending.arrive();
+                    // release has run, which may be after this when the codec thread is still inside the last record. A
+                    // generation without a writer went back whole
+                    if (created.get()) {
+                        pending.arrive();
+                    }
                     PendingWrite next;
                     SubscribableListener<Void> done;
                     synchronized (this) {

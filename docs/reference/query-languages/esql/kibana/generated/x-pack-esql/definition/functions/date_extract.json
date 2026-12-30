@@ -79,7 +79,9 @@
   ],
   "examples" : [
     "ROW date = DATE_PARSE(\"yyyy-MM-dd\", \"2022-05-06\")\n| EVAL year = DATE_EXTRACT(\"year\", date)",
-    "FROM sample_data\n| WHERE DATE_EXTRACT(\"hour_of_day\", @timestamp) < 9\n    AND DATE_EXTRACT(\"hour_of_day\", @timestamp) >= 17"
+    "FROM sample_data\n| WHERE DATE_EXTRACT(\"hour_of_day\", @timestamp) < 9\n    OR DATE_EXTRACT(\"hour_of_day\", @timestamp) >= 17",
+    "FROM sample_data\n| STATS events = COUNT(*) BY hour = DATE_EXTRACT(\"hour_of_day\", @timestamp)\n| SORT hour",
+    "FROM employees\n| STATS hires = COUNT(*) BY year = DATE_EXTRACT(\"year\", hire_date)\n| SORT year"
   ],
   "preview" : false,
   "snapshot_only" : false

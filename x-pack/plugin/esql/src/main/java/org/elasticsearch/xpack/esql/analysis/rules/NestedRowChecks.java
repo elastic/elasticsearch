@@ -149,11 +149,11 @@ public final class NestedRowChecks {
 
     /**
      * The aggregate that turned the index's rows into groups, which have no child documents, or {@code null} when the rows
-     * of the plan are still those of the index.
+     * of the plan are still those of the index, or of a merge, whose branches each have rows of their own.
      */
     public static LogicalPlan aggregateBelow(LogicalPlan input) {
         LogicalPlan plan = input;
-        while (plan instanceof EsRelation == false && plan.children().isEmpty() == false) {
+        while (plan instanceof EsRelation == false && plan instanceof MergePlan == false && plan.children().isEmpty() == false) {
             if (plan instanceof Aggregate) {
                 return plan;
             }

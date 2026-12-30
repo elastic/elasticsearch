@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -280,15 +281,15 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
     }
 
     /** The plans between a read and a merge, top first, each of which the read moves past. */
-    private record Chain(List<UnaryPlan> plans, MergePlan merge) {
+    private record Chain(List<LogicalPlan> plans, MergePlan merge) {
         /** The plans below {@code input} that {@code passes} accepts, down to a merge, or {@code null} if a plan before it does not. */
         @Nullable
         static Chain below(LogicalPlan input, Predicate<LogicalPlan> passes) {
-            List<UnaryPlan> plans = new ArrayList<>();
+            List<LogicalPlan> plans = new ArrayList<>();
             LogicalPlan plan = input;
             while (passes.test(plan)) {
-                plans.add((UnaryPlan) plan);
-                plan = ((UnaryPlan) plan).child();
+                plans.add(plan);
+                plan = MergedNestedReads.input(plan);
             }
             return plan instanceof MergePlan merge ? new Chain(plans, merge) : null;
         }
@@ -297,10 +298,14 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
         LogicalPlan over(MergePlan newMerge, List<Attribute> columns) {
             LogicalPlan plan = newMerge;
             for (int i = plans.size() - 1; i >= 0; i--) {
-                UnaryPlan above = plans.get(i);
-                plan = above instanceof Project project
-                    ? new Project(project.source(), plan, combine(project.projections(), columns))
-                    : above.replaceChild(plan);
+                LogicalPlan above = plans.get(i);
+                if (above instanceof Project project) {
+                    plan = new Project(project.source(), plan, combine(project.projections(), columns));
+                } else if (above instanceof Join join) {
+                    plan = join.replaceLeft(plan);
+                } else {
+                    plan = ((UnaryPlan) above).replaceChild(plan);
+                }
             }
             return plan;
         }
@@ -309,7 +314,7 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
         boolean defines(List<Attribute> columns) {
             Set<String> names = new HashSet<>(Expressions.names(columns));
             List<NamedExpression> defined = new ArrayList<>(merge.output());
-            for (UnaryPlan plan : plans) {
+            for (LogicalPlan plan : plans) {
                 if (plan instanceof Project project) {
                     defined.addAll(project.projections());
                 } else if (plan instanceof GeneratingPlan<?> generating) {

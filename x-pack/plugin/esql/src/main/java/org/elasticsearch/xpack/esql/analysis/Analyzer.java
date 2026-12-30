@@ -2129,6 +2129,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && column.dataType() == DataType.NESTED
                 && CollectionColumnBoundary.mapsACollection(expand.child()) ? MergedNestedReads.of(expand.child(), column) : null;
             if (merged != null) {
+                checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
                 return MergedNestedReads.expand(expand.source(), expand.child(), column, name, merged, target, context.configuration());
             }
             LookupJoin lookup = column == null ? null : NestedRowChecks.lookupOfTheCollection(expand.child(), column);

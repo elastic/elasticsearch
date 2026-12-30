@@ -32,9 +32,11 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPred
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
+import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -45,7 +47,8 @@ import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
-import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -113,7 +116,7 @@ public final class MergedNestedReads {
                     return null;
                 }
             }
-            plan = plan instanceof Join join ? join.left() : plan.children().getFirst();
+            plan = plan instanceof InlineStats inlineStats ? inlineStats.preservingInput() : input(plan);
         }
         for (Attribute attribute : plan.output()) {
             if (attribute.id().equals(id)) {
@@ -124,6 +127,11 @@ public final class MergedNestedReads {
             }
         }
         return null;
+    }
+
+    /** The plan whose rows {@code plan} reads: the left side of a join, whose right side has rows of its own, or its only child. */
+    public static LogicalPlan input(LogicalPlan plan) {
+        return plan instanceof Join join ? join.left() : plan.children().getFirst();
     }
 
     @Nullable
@@ -141,9 +149,10 @@ public final class MergedNestedReads {
 
     /**
      * Whether a read of each row's nested documents gives the same rows below {@code plan}: {@code plan} keeps each row it keeps
-     * whole, and is the same for the rows of each branch as for the merged rows, as a command of each row on its own is. A filter or
-     * an expansion moves past such a plan. A filter's condition reads no column {@code plan} makes, as it reads the merge's columns
-     * only, see {@link #of}.
+     * whole, and is the same for the rows of each branch as for the merged rows, as a command of each row on its own is, or an
+     * {@code IN} subquery, which runs on its own and then selects or marks each row by its values. A filter or an expansion moves past
+     * such a plan. Neither moves past {@code INLINE STATS}, which would then aggregate other rows. A filter's condition reads no
+     * column {@code plan} makes, as it reads the merge's columns only, see {@link #of}.
      */
     public static boolean movesPast(LogicalPlan plan) {
         return plan instanceof Project
@@ -151,16 +160,20 @@ public final class MergedNestedReads {
             || plan instanceof Filter
             || plan instanceof OrderBy
             || plan instanceof MvExpand
-            || plan instanceof RegexExtract;
+            || plan instanceof RegexExtract
+            || plan instanceof Enrich
+            || plan instanceof AbstractInSubqueryJoin;
     }
 
     /**
      * Whether a value of each row's nested documents is the same below {@code plan} as above it: {@code plan} keeps each row tied to
-     * the document of a row of its only child, see {@link DocPreserving}, though it may select or repeat rows. A predicate's value is
-     * computed below such a plan.
+     * the document of a row of its {@link #input}, see {@link DocPreserving}, though it may select or repeat rows, and so does the
+     * join an {@code INLINE STATS} becomes. A predicate's value is computed below such a plan.
+     * <p>
+     * TODO: a {@code LOOKUP JOIN} keeps the documents of its left side too.
      */
     public static boolean keepsDocuments(LogicalPlan plan) {
-        return plan instanceof UnaryPlan unary && plan instanceof DocPreserving preserving && preserving.preservingInput() == unary.child();
+        return plan instanceof InlineJoin || (plan instanceof DocPreserving preserving && preserving.preservingInput() == input(plan));
     }
 
     /**
@@ -170,7 +183,7 @@ public final class MergedNestedReads {
     public static String blocker(LogicalPlan input, Predicate<LogicalPlan> passes) {
         LogicalPlan plan = input;
         while (passes.test(plan)) {
-            plan = ((UnaryPlan) plan).child();
+            plan = input(plan);
         }
         return plan instanceof TopN topN ? topN.sourceText() + " | " + topN.limit().sourceText() : plan.sourceText();
     }

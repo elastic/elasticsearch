@@ -5612,6 +5612,12 @@ public class EsqlCapabilities {
         NESTED_READS_PUSHED_INTO_MERGES(NESTED_EXPAND.isEnabled()),
 
         /**
+         * A read of the nested documents of a merge's rows moves into the branches past an {@code IN} subquery and an
+         * {@code ENRICH} too, and the value of {@code NESTED_ANY} past {@code INLINE STATS}. Nodes without this refuse such a read.
+         */
+        NESTED_READS_PUSHED_PAST_IN_ENRICH_AND_INLINE_STATS(NESTED_READS_PUSHED_INTO_MERGES.isEnabled()),
+
+        /**
          * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
          * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
          */

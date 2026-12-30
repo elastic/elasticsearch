@@ -62,12 +62,14 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         "LIMIT 1 BY id | " + VALUE,
         "SAMPLE 0.5 | " + FILTER,
         "SAMPLE 0.5 | " + VALUE,
-        "ENRICH languages ON id | " + FILTER,
-        "ENRICH languages ON id | " + VALUE,
-        "LOOKUP JOIN ne_lookup_note ON id | " + FILTER
+        "LOOKUP JOIN ne_lookup_note ON id | " + FILTER,
+        "INLINE STATS c = COUNT(*) BY id | " + FILTER,
+        "INLINE STATS c = COUNT(*) BY id | " + VALUE,
+        "INLINE STATS c = COUNT(*) | " + FILTER,
+        "INLINE STATS c = COUNT(*) | " + VALUE
     );
 
-    /** Commands of each row on its own, which every read moves past. */
+    /** Commands of each row on its own, and {@code IN} subqueries, which every read moves past. */
     private static final List<String> ROW_COMMANDS = List.of(
         "KEEP id, items",
         "DROP events",
@@ -76,8 +78,12 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         "SORT id",
         "MV_EXPAND id",
         "DISSECT id \"%{a}\"",
-        "DISSECT id \"%{items.sku}-%{a}\"",
         "GROK id \"%{WORD:a}\"",
+        "ENRICH languages ON id",
+        "DISSECT id \"%{items.sku}-%{a}\"",
+        "WHERE id IN (FROM ne_orders | KEEP id)",
+        "WHERE id NOT IN (FROM ne_orders | KEEP id)",
+        "WHERE id == \"1\" OR id IN (FROM ne_orders | KEEP id)",
         "NESTED_EXPAND events"
     );
 
@@ -105,32 +111,18 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
 
     private static List<Gap> notSupportedYet() {
         String follow = "reads each row's nested documents, so it cannot follow [";
-        String in = "WHERE id IN (FROM ne_orders | KEEP id) | ";
         String join = "LOOKUP JOIN ne_lookup_note ON id | ";
         String inlineStats = "INLINE STATS c = COUNT(*) BY id | ";
         List<Gap> gaps = new ArrayList<>();
         for (String merge : List.of(FORK, SUBQUERY)) {
-            for (String command : List.of(
-                "LIMIT 10 | ",
-                "SORT id | LIMIT 10 | ",
-                "LIMIT 1 BY id | ",
-                "SAMPLE 0.5 | ",
-                "ENRICH languages ON id | ",
-                join,
-                in
-            )) {
+            for (String command : List.of("LIMIT 10 | ", "SORT id | LIMIT 10 | ", "LIMIT 1 BY id | ", "SAMPLE 0.5 | ", join)) {
                 gaps.add(new Gap(merge + command + EXPAND, "NESTED_EXPAND " + follow, merge + command + "MV_EXPAND id | KEEP id"));
             }
-            for (String command : List.of(in, inlineStats)) {
-                gaps.add(new Gap(merge + command + FILTER, "NESTED_ANY " + follow, merge + command + "WHERE id > \"1\" | KEEP id"));
-            }
-            for (String command : List.of(join, in, inlineStats)) {
-                gaps.add(new Gap(merge + command + VALUE, "NESTED_ANY " + follow, merge + command + "EVAL h = id > \"1\" | KEEP id, h"));
-            }
+            gaps.add(new Gap(merge + join + VALUE, "NESTED_ANY " + follow, merge + join + "EVAL h = id > \"1\" | KEEP id, h"));
             gaps.add(
                 new Gap(
                     merge + inlineStats + EXPAND,
-                    "NESTED_EXPAND requires a mapped nested field, not [items]",
+                    "NESTED_EXPAND " + follow + "INLINE STATS",
                     merge + inlineStats + "MV_EXPAND id | KEEP id"
                 )
             );

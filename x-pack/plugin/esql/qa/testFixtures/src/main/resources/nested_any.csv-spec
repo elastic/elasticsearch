@@ -1477,3 +1477,116 @@ FROM nested_dates_millis, nested_dates_nanos
 id:keyword
 m1
 ;
+
+anyAfterForkAndInSubquery
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: where_in_subquery_without_view
+required_capability: nested_reads_pushed_past_in_enrich_and_inline_stats
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| WHERE id IN (FROM nested_orders | WHERE id != "3" | KEEP id)
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP _fork, id
+;
+
+_fork:keyword | id:keyword
+fork1         | 1
+;
+
+anyInEvalAfterSubqueryAndNotInSubquery
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: where_in_subquery_without_view
+required_capability: nested_reads_pushed_past_in_enrich_and_inline_stats
+
+FROM nested_orders, (FROM nested_orders | WHERE id == "3")
+| WHERE id NOT IN (FROM nested_orders | WHERE id == "1" | KEEP id)
+| EVAL hit = NESTED_ANY(items.qty > 1)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+2          | false
+3          | true
+3          | true
+;
+
+anyAfterForkAndInSubqueryInADisjunction
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: where_in_subquery_without_view
+required_capability: nested_reads_pushed_past_in_enrich_and_inline_stats
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| WHERE id == "3" OR id IN (FROM nested_orders | WHERE id == "2" | KEEP id)
+| EVAL hit = NESTED_ANY(items.qty > 1)
+| KEEP _fork, id, hit
+| SORT id
+;
+
+_fork:keyword | id:keyword | hit:boolean
+fork2         | 2          | false
+fork2         | 3          | true
+;
+
+anyAfterForkLimitAndInSubquery
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: where_in_subquery_without_view
+required_capability: nested_reads_pushed_past_in_enrich_and_inline_stats
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| SORT id DESC
+| LIMIT 2
+| WHERE id IN (FROM nested_orders | WHERE id != "2" | KEEP id)
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP _fork, id
+;
+
+_fork:keyword | id:keyword
+fork2         | 3
+;
+
+anyAfterForkAndInlineStats
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: inline_stats
+required_capability: nested_reads_pushed_past_in_enrich_and_inline_stats
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| INLINE STATS c = COUNT(*)
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, c
+| SORT id
+;
+
+id:keyword | c:long
+1          | 3
+3          | 3
+;
+
+anyInEvalAfterForkAndInlineStatsBy
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: inline_stats
+required_capability: nested_reads_pushed_past_in_enrich_and_inline_stats
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| INLINE STATS c = COUNT(*) BY _fork
+| EVAL hit = NESTED_ANY(items.qty > 1)
+| KEEP id, c, hit
+| SORT id
+;
+
+id:keyword | c:long | hit:boolean
+1          | 1      | true
+2          | 2      | false
+3          | 2      | true
+;

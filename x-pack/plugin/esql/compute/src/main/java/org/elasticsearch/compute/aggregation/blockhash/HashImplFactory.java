@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.LongHashTable;
 import org.elasticsearch.common.util.LongLongHash;
 import org.elasticsearch.common.util.LongLongHashTable;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.swisshash.FixedLongsSwissHash;
 import org.elasticsearch.swisshash.SwissHashFactory;
 
 /**
@@ -74,5 +75,13 @@ public class HashImplFactory {
         } else {
             return new BytesRefHash(1, bf.bigArrays());
         }
+    }
+
+    /** Creates a new {@link FixedLongsSwissHash}, or {@code null} when the Vector API is unavailable. */
+    public static FixedLongsSwissHash newFixedLongsHash(BlockFactory bf, int wordCount, boolean useLongNullMask) {
+        if (SWISS_HASH_FACTORY != null) {
+            return SWISS_HASH_FACTORY.newFixedLongsSwissHash(bf.bigArrays().recycler(), bf.breaker(), wordCount, useLongNullMask);
+        }
+        return null;
     }
 }

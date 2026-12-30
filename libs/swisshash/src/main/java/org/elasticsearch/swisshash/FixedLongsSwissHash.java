@@ -1,0 +1,1479 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.swisshash;
+
+import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.VectorSpecies;
+
+import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.ArrayUtil;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.common.util.PartitionedHashTable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+
+/**
+ * Single-probe SwissHash table for fixed-width composite keys packed into {@code 1..MAX_WORDS} {@code long} words
+ * plus an optional lazy null bitmask (one {@code byte} for {@code <= 8} columns, one {@code long} for {@code <= 64}).
+ *
+ * <p>Keys live in {@code id}-indexed {@code long[][]} pages owned directly by this instance (never released on grow),
+ * while {@code SmallCore}/{@code BigCore} hold only slot-indexed metadata so rehash copies {@code (id, hash32, control)}
+ * without touching key pages. Partitioning carries {@code (hash32, control)} across {@code splitPartition -> combinePartition}
+ * with zero key rehashing.
+ */
+public class FixedLongsSwissHash extends SwissHash implements Accountable, PartitionedHashTable, Releasable {
+
+    static final VectorSpecies<Byte> BS = ByteVector.SPECIES_128;
+    private static final int BYTE_VECTOR_LANES = BS.vectorByteSize();
+
+    private static final int PAGE_SHIFT = 14;
+    private static final int PAGE_MASK = PageCacheRecycler.PAGE_SIZE_IN_BYTES - 1;
+
+    public static final int MAX_WORDS = 8;
+    static final int ENTRIES_PER_PAGE_SHIFT = 10;
+    static final int ENTRIES_PER_PAGE = 1 << ENTRIES_PER_PAGE_SHIFT; // 1024
+    private static final int ENTRIES_PER_PAGE_MASK = ENTRIES_PER_PAGE - 1;
+
+    static final int INITIAL_CAPACITY = 1024;
+    static final int MAX_SIZE = (int) (MAX_CAPACITY * BigCore.FILL_FACTOR);
+
+    /**
+     * Table capacity above which batch prefetching pays off (exceeds L2). Package-visible for tests.
+     */
+    static int PREFETCH_THRESHOLD = (int) ((1 << 17) * BigCore.FILL_FACTOR);
+
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(FixedLongsSwissHash.class);
+    private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+    private static final VarHandle INT_HANDLE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.nativeOrder());
+
+    private static final long[] WORD_SEEDS = new long[] {
+        0x517CC1B727220A95L,
+        0x9E3779B97F4A7C15L,
+        0xBF58476D1CE4E5B9L,
+        0x94D049BB133111EBL,
+        0xD6E8FEB86659FD93L,
+        0xA24BAED4963EE407L,
+        0x9FB21C651E98DF25L,
+        0xCF1BBCDCB7A56463L };
+
+    static {
+        if (PageCacheRecycler.PAGE_SIZE_IN_BYTES >> PAGE_SHIFT != 1) {
+            throw new AssertionError("bad constants");
+        }
+        if (Integer.highestOneBit(INITIAL_CAPACITY) != INITIAL_CAPACITY) {
+            throw new AssertionError("INITIAL_CAPACITY must be power of two");
+        }
+        if (WORD_SEEDS.length != MAX_WORDS) {
+            throw new AssertionError("WORD_SEEDS length mismatch");
+        }
+    }
+
+    private final int wordCount;
+    private final int pageLongs;
+    private final long pageBytes;
+    private final boolean useLongNullMask;
+    private final long nullPageBytes;
+    private final int prefetchThreshold;
+
+    private long[][] keyPages;
+    private long keyPagesUsedBytes;
+
+    private byte[][] nullBytePages;
+    private long[][] nullLongPages;
+    private long nullPagesUsedBytes;
+    private boolean seenNull;
+
+    private SmallCore smallCore;
+    private BigCore bigCore;
+
+    /**
+     * @param wordCount number of {@code long} words per key ({@code 1..MAX_WORDS})
+     * @param useLongNullMask {@code false} for {@code byte} null masks ({@code <= 8} columns),
+     *     {@code true} for {@code long} ({@code <= 64} columns)
+     */
+    FixedLongsSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker, int wordCount, boolean useLongNullMask) {
+        this(recycler, breaker, wordCount, useLongNullMask, PREFETCH_THRESHOLD);
+    }
+
+    FixedLongsSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker, int wordCount, boolean useLongNullMask, int prefetchThreshold) {
+        super(recycler, breaker, INITIAL_CAPACITY, SmallCore.FILL_FACTOR);
+        if (wordCount < 1 || wordCount > MAX_WORDS) {
+            throw new IllegalArgumentException("wordCount must be in [1, " + MAX_WORDS + "], got " + wordCount);
+        }
+        this.wordCount = wordCount;
+        this.pageLongs = ENTRIES_PER_PAGE * wordCount;
+        this.pageBytes = (long) pageLongs * Long.BYTES;
+        this.useLongNullMask = useLongNullMask;
+        this.nullPageBytes = (long) ENTRIES_PER_PAGE * (useLongNullMask ? Long.BYTES : Byte.BYTES);
+        this.prefetchThreshold = prefetchThreshold;
+
+        boolean success = false;
+        try {
+            final long outerBytes = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            breaker.addEstimateBytesAndMaybeBreak(outerBytes, "FixedLongsSwissHash#keyPages");
+            keyPagesUsedBytes += outerBytes;
+            keyPages = new long[1][];
+            breaker.addEstimateBytesAndMaybeBreak(pageBytes, "FixedLongsSwissHash#keyPage");
+            keyPagesUsedBytes += pageBytes;
+            keyPages[0] = new long[pageLongs];
+            smallCore = new SmallCore();
+            success = true;
+        } finally {
+            if (success == false) {
+                close();
+            }
+        }
+    }
+
+    public int wordCount() {
+        return wordCount;
+    }
+
+    public boolean useLongNullMask() {
+        return useLongNullMask;
+    }
+
+    public boolean seenNull() {
+        return seenNull;
+    }
+
+    /**
+     * Computes a 64-bit hash for a 2-word key ({@code wordCount == 2} fast path).
+     * When {@code nullMask == 0L}, the result matches the non-null hash so enabling null tracking never requires rehashing.
+     */
+    public static long hash64(long w0, long w1, long nullMask) {
+        final long h = BitMixer.mix64(w0 ^ WORD_SEEDS[0]) ^ BitMixer.mix64(w1 ^ WORD_SEEDS[1]);
+        return nullMask == 0L ? h : BitMixer.mix64(h ^ nullMask);
+    }
+
+    /**
+     * Computes a 64-bit hash for a {@code wordCount}-word key.
+     * When {@code nullMask == 0L}, the result matches the non-null hash so enabling null tracking never requires rehashing.
+     */
+    public static long hash64(long[] key, int off, int wordCount, long nullMask) {
+        long h = BitMixer.mix64(key[off] ^ WORD_SEEDS[0]);
+        if (wordCount == 2) {
+            h ^= BitMixer.mix64(key[off + 1] ^ WORD_SEEDS[1]);
+        } else {
+            for (int i = 1; i < wordCount; i++) {
+                h ^= BitMixer.mix64(key[off + i] ^ WORD_SEEDS[i]);
+            }
+        }
+        return nullMask == 0L ? h : BitMixer.mix64(h ^ nullMask);
+    }
+
+    static byte control(long hash) {
+        return (byte) (hash >>> (Long.SIZE - 7));
+    }
+
+    static int storedHash(long hash) {
+        return (int) hash;
+    }
+
+    static int partitionFromHash32(int hash32) {
+        return BitMixer.mix(hash32) & PARTITION_MASK;
+    }
+
+    public boolean shouldPrefetch() {
+        return bigCore != null && nextGrowSize > prefetchThreshold;
+    }
+
+    public int prefetch(long hash) {
+        assert bigCore != null;
+        return bigCore.prefetch(hash);
+    }
+
+    /** Finds an entry id for a {@code wordCount}-word key, or {@code -1} if absent. */
+    public int find(long[] key, int off, long nullMask) {
+        if (nullMask != 0L && seenNull == false) {
+            return -1;
+        }
+        final long hash = hash64(key, off, wordCount, nullMask);
+        if (smallCore != null) {
+            return smallCore.find(key, off, nullMask, hash);
+        }
+        return bigCore.find(key, off, nullMask, hash, control(hash));
+    }
+
+    /** Finds an entry id for a 2-word key ({@code wordCount == 2}), or {@code -1} if absent. */
+    public int find2(long w0, long w1, long nullMask) {
+        assert wordCount == 2 : wordCount;
+        if (nullMask != 0L && seenNull == false) {
+            return -1;
+        }
+        final long hash = hash64(w0, w1, nullMask);
+        if (smallCore != null) {
+            return smallCore.find2(w0, w1, nullMask, hash);
+        }
+        return bigCore.find2(w0, w1, nullMask, hash, control(hash));
+    }
+
+    /** Finds an entry id using a precomputed {@link #hash64(long[], int, int, long)}. */
+    public int findWithHash(long[] key, int off, long nullMask, long hash) {
+        if (nullMask != 0L && seenNull == false) {
+            return -1;
+        }
+        if (smallCore != null) {
+            return smallCore.find(key, off, nullMask, hash);
+        }
+        return bigCore.find(key, off, nullMask, hash, control(hash));
+    }
+
+    /**
+     * Adds a {@code wordCount}-word key. Returns {@code id >= 0} for a new key, or {@code -1 - id} if already present.
+     */
+    public int add(long[] key, int off, long nullMask) {
+        final long hash = hash64(key, off, wordCount, nullMask);
+        return addWithHash(key, off, nullMask, hash);
+    }
+
+    /**
+     * Adds a 2-word key ({@code wordCount == 2}). Returns {@code id >= 0} for a new key, or {@code -1 - id} if already present.
+     */
+    public int add2(long w0, long w1, long nullMask) {
+        assert wordCount == 2 : wordCount;
+        final long hash = hash64(w0, w1, nullMask);
+        return addWithHash2(w0, w1, nullMask, hash);
+    }
+
+    /**
+     * Adds a {@code wordCount}-word key using a precomputed {@link #hash64(long[], int, int, long)}.
+     */
+    public int addWithHash(long[] key, int off, long nullMask, long hash) {
+        if (nullMask != 0L && seenNull == false) {
+            enableNullTracking(size);
+        }
+        if (smallCore != null) {
+            if (size < nextGrowSize) {
+                return smallCore.add(key, off, nullMask, hash);
+            }
+            smallCore.transitionToBigCore(nextGrowSize);
+        }
+        if (size >= nextGrowSize) {
+            assert size == nextGrowSize;
+            bigCore.grow(size);
+        }
+        return bigCore.addImpl(key, off, nullMask, hash);
+    }
+
+    /**
+     * Adds a 2-word key ({@code wordCount == 2}) using a precomputed {@link #hash64(long, long, long)}.
+     */
+    public int addWithHash2(long w0, long w1, long nullMask, long hash) {
+        assert wordCount == 2 : wordCount;
+        if (nullMask != 0L && seenNull == false) {
+            enableNullTracking(size);
+        }
+        if (smallCore != null) {
+            if (size < nextGrowSize) {
+                return smallCore.add2(w0, w1, nullMask, hash);
+            }
+            smallCore.transitionToBigCore(nextGrowSize);
+        }
+        if (size >= nextGrowSize) {
+            assert size == nextGrowSize;
+            bigCore.grow(size);
+        }
+        return bigCore.addImpl2(w0, w1, nullMask, hash);
+    }
+
+    /**
+     * Adds a batch of 2-word non-null keys ({@code wordCount == 2}) with prefetching when {@link #shouldPrefetch()} is true.
+     * Writes group ordinals (non-negative ids) into {@code ids[0..length-1]}.
+     */
+    public void bulkAdd2(long[] w0s, long[] w1s, int[] ids, int length) {
+        assert wordCount == 2 : wordCount;
+        final long needed = (long) size + length;
+        if (needed > MAX_SIZE) {
+            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+        }
+        ensureKeyCapacity(Math.toIntExact(needed));
+        if (smallCore != null) {
+            for (int i = 0; i < length; i++) {
+                final int id = add2(w0s[i], w1s[i], 0L);
+                ids[i] = id >= 0 ? id : -1 - id;
+            }
+            return;
+        }
+        if (nextGrowSize <= needed) {
+            bigCore.grow(Math.toIntExact(needed + 1));
+        }
+        bigCore.batchAdd2(w0s, w1s, ids, length);
+    }
+
+    /**
+     * Adds a batch of {@code wordCount}-word keys (row-interleaved in {@code keys} starting at {@code 0})
+     * with prefetching when {@link #shouldPrefetch()} is true. Writes non-negative group ids into {@code ids[0..length-1]}.
+     */
+    public void bulkAdd(long[] keys, long[] nullMasks, int[] ids, int length) {
+        final long needed = (long) size + length;
+        if (needed > MAX_SIZE) {
+            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+        }
+        ensureKeyCapacity(Math.toIntExact(needed));
+        if (nullMasks != null && seenNull == false) {
+            for (int i = 0; i < length; i++) {
+                if (nullMasks[i] != 0L) {
+                    enableNullTracking(Math.toIntExact(needed));
+                    break;
+                }
+            }
+        } else if (seenNull) {
+            ensureNullCapacity(Math.toIntExact(needed));
+        }
+        if (smallCore != null) {
+            for (int i = 0; i < length; i++) {
+                final long nm = nullMasks == null ? 0L : nullMasks[i];
+                final int id = add(keys, i * wordCount, nm);
+                ids[i] = id >= 0 ? id : -1 - id;
+            }
+            return;
+        }
+        if (nextGrowSize <= needed) {
+            bigCore.grow(Math.toIntExact(needed + 1));
+        }
+        bigCore.batchAdd(keys, nullMasks, ids, length);
+    }
+
+    /** Copies the {@code wordCount} words for {@code id} into {@code dst[dstOff..dstOff+wordCount-1]}. */
+    public void getKey(int id, long[] dst, int dstOff) {
+        assert id >= 0 && id < size : id;
+        final long[] page = keyPages[id >>> ENTRIES_PER_PAGE_SHIFT];
+        final int off = (id & ENTRIES_PER_PAGE_MASK) * wordCount;
+        if (wordCount == 2) {
+            dst[dstOff] = page[off];
+            dst[dstOff + 1] = page[off + 1];
+        } else if (wordCount == 1) {
+            dst[dstOff] = page[off];
+        } else {
+            System.arraycopy(page, off, dst, dstOff, wordCount);
+        }
+    }
+
+    /** Returns the null bitmask for {@code id} ({@code 0L} if null tracking has not been enabled). */
+    public long getNullMask(int id) {
+        assert id >= 0 && id < size : id;
+        if (seenNull == false) {
+            return 0L;
+        }
+        final int pageIdx = id >>> ENTRIES_PER_PAGE_SHIFT;
+        final int inPage = id & ENTRIES_PER_PAGE_MASK;
+        return useLongNullMask ? nullLongPages[pageIdx][inPage] : Byte.toUnsignedLong(nullBytePages[pageIdx][inPage]);
+    }
+
+    public long estimatedBytesForPartitioning() {
+        final long perKey = (long) wordCount * Long.BYTES + (seenNull ? (useLongNullMask ? Long.BYTES : Byte.BYTES) : 0L);
+        return (long) size * perKey;
+    }
+
+    public void ensureCapacity(int minSize) {
+        if (minSize <= 0) {
+            return;
+        }
+        if (minSize > MAX_SIZE) {
+            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+        }
+        ensureKeyCapacity(minSize);
+        if (seenNull) {
+            ensureNullCapacity(minSize);
+        }
+        if (smallCore != null) {
+            if (nextGrowSize < minSize) {
+                smallCore.transitionToBigCore(minSize);
+            }
+        } else if (nextGrowSize < minSize) {
+            bigCore.grow(minSize);
+        }
+    }
+
+    public void clear() {
+        size = 0;
+        if (nullPagesUsedBytes != 0) {
+            breaker.addWithoutBreaking(-nullPagesUsedBytes);
+            nullPagesUsedBytes = 0;
+        }
+        nullBytePages = null;
+        nullLongPages = null;
+        seenNull = false;
+        if (smallCore != null) {
+            smallCore.clear();
+        } else {
+            bigCore.clear();
+        }
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        final long coreBytes = smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed();
+        return BASE_RAM_BYTES_USED + keyPagesUsedBytes + nullPagesUsedBytes + coreBytes;
+    }
+
+    @Override
+    public Status status() {
+        return smallCore != null ? smallCore.status() : bigCore.status();
+    }
+
+    @Override
+    public Itr iterator() {
+        return new Itr() {
+            @Override
+            public boolean next() {
+                return ++keyId < size;
+            }
+
+            @Override
+            public int id() {
+                return keyId;
+            }
+        };
+    }
+
+    @Override
+    public void close() {
+        Releasables.close(smallCore, bigCore);
+        smallCore = null;
+        bigCore = null;
+        if (keyPagesUsedBytes != 0) {
+            breaker.addWithoutBreaking(-keyPagesUsedBytes);
+            keyPagesUsedBytes = 0;
+        }
+        keyPages = null;
+        if (nullPagesUsedBytes != 0) {
+            breaker.addWithoutBreaking(-nullPagesUsedBytes);
+            nullPagesUsedBytes = 0;
+        }
+        nullBytePages = null;
+        nullLongPages = null;
+        seenNull = false;
+    }
+
+    @Override
+    public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
+        final int totalKeys = size;
+        if (totalKeys == 0) {
+            return new FixedLongsPartitionedHashKeys(breaker, wordCount, useLongNullMask, false, new int[NUM_PARTITIONS]);
+        }
+        final long tempBytes = (long) totalKeys * (Integer.BYTES + Byte.BYTES);
+        breaker.addEstimateBytesAndMaybeBreak(tempBytes, "FixedLongsSwissHash#splitTemp");
+        try {
+            final int[] hashes = new int[totalKeys];
+            final byte[] controls = new byte[totalKeys];
+            if (smallCore != null) {
+                smallCore.extractHashesAndControls(hashes, controls);
+            } else {
+                bigCore.extractHashesAndControls(hashes, controls);
+            }
+
+            final int[] counts = new int[NUM_PARTITIONS];
+            for (int id = 0; id < totalKeys; id++) {
+                counts[partitionFromHash32(hashes[id])]++;
+            }
+
+            final FixedLongsPartitionedHashKeys part = new FixedLongsPartitionedHashKeys(
+                breaker,
+                wordCount,
+                useLongNullMask,
+                seenNull,
+                counts
+            );
+            boolean success = false;
+            try {
+                final int[] batchCounts = new int[NUM_PARTITIONS];
+                final int[] partitionOffsets = new int[NUM_PARTITIONS];
+                final short[] shiftedIds = new short[NUM_PARTITIONS * PARTITION_WRITE_BATCH];
+                int batchStart = 0;
+                for (int id = 0; id < totalKeys; id++) {
+                    final int p = partitionFromHash32(hashes[id]);
+                    if (batchCounts[p] == PARTITION_WRITE_BATCH) {
+                        part.scatterBatch(this, hashes, controls, batchStart, shiftedIds, batchCounts, partitionOffsets);
+                        partitionSplitter.split(batchStart, shiftedIds, id - batchStart, batchCounts, partitionOffsets);
+                        for (int i = 0; i < NUM_PARTITIONS; i++) {
+                            partitionOffsets[i] += batchCounts[i];
+                            batchCounts[i] = 0;
+                        }
+                        batchStart = id;
+                    }
+                    final int rel = id - batchStart;
+                    final int c = batchCounts[p]++;
+                    shiftedIds[p * PARTITION_WRITE_BATCH + c] = (short) rel;
+                }
+                if (batchStart < totalKeys) {
+                    part.scatterBatch(this, hashes, controls, batchStart, shiftedIds, batchCounts, partitionOffsets);
+                    partitionSplitter.split(batchStart, shiftedIds, totalKeys - batchStart, batchCounts, partitionOffsets);
+                }
+                success = true;
+                return part;
+            } finally {
+                if (success == false) {
+                    part.releaseAll(breaker);
+                }
+            }
+        } finally {
+            breaker.addWithoutBreaking(-tempBytes);
+        }
+    }
+
+    @Override
+    public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+        final FixedLongsPartitionedHashKeys part = (FixedLongsPartitionedHashKeys) keys;
+        final int count = part.keysInPartition(partitionIndex);
+        if (count == 0) {
+            return true;
+        }
+        final long[] partKeys = part.partitionKeys[partitionIndex];
+        final byte[] partNullBytes = part.partitionNullBytes != null ? part.partitionNullBytes[partitionIndex] : null;
+        final long[] partNullLongs = part.partitionNullLongs != null ? part.partitionNullLongs[partitionIndex] : null;
+        final int[] partHashes = part.partitionHashes[partitionIndex];
+        final byte[] partControls = part.partitionControls[partitionIndex];
+
+        final int preSize = size;
+        final long needed = (long) preSize + count;
+        if (needed > MAX_SIZE) {
+            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+        }
+        ensureKeyCapacity(Math.toIntExact(needed));
+        if (seenNull == false) {
+            if (partNullBytes != null) {
+                for (int i = 0; i < count; i++) {
+                    if (partNullBytes[i] != 0) {
+                        enableNullTracking(Math.toIntExact(needed));
+                        break;
+                    }
+                }
+            } else if (partNullLongs != null) {
+                for (int i = 0; i < count; i++) {
+                    if (partNullLongs[i] != 0L) {
+                        enableNullTracking(Math.toIntExact(needed));
+                        break;
+                    }
+                }
+            }
+        } else {
+            ensureNullCapacity(Math.toIntExact(needed));
+        }
+        if (smallCore != null) {
+            if (nextGrowSize < needed) {
+                smallCore.transitionToBigCore(Math.toIntExact(needed));
+            } else {
+                for (int i = 0; i < count; i++) {
+                    final long nm = partNullBytes != null
+                        ? Byte.toUnsignedLong(partNullBytes[i])
+                        : (partNullLongs != null ? partNullLongs[i] : 0L);
+                    final long h64 = hash64(partKeys, i * wordCount, wordCount, nm);
+                    final int id = smallCore.add(partKeys, i * wordCount, nm, h64);
+                    resultIds[i] = id >= 0 ? id : -1 - id;
+                }
+                return size == preSize + count;
+            }
+        }
+        if (nextGrowSize < needed) {
+            bigCore.grow(Math.toIntExact(needed));
+        }
+        return bigCore.mergeWithHashes(partKeys, partNullBytes, partNullLongs, partHashes, partControls, count, resultIds);
+    }
+
+    private void ensureKeyCapacity(int minEntries) {
+        if (minEntries <= 0) {
+            return;
+        }
+        final int pagesNeeded = ((minEntries - 1) >>> ENTRIES_PER_PAGE_SHIFT) + 1;
+        if (pagesNeeded <= keyPages.length && keyPages[pagesNeeded - 1] != null) {
+            return;
+        }
+        if (pagesNeeded > keyPages.length) {
+            final int oldLen = keyPages.length;
+            final int newLen = ArrayUtil.oversize(pagesNeeded, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
+            final long newOuterBytes = (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            final long oldOuterBytes = (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            breaker.addEstimateBytesAndMaybeBreak(newOuterBytes, "FixedLongsSwissHash#keyPages");
+            final long[][] newPages;
+            try {
+                newPages = Arrays.copyOf(keyPages, newLen);
+            } catch (Throwable t) {
+                breaker.addWithoutBreaking(-newOuterBytes);
+                throw t;
+            }
+            keyPages = newPages;
+            keyPagesUsedBytes += newOuterBytes - oldOuterBytes;
+            breaker.addWithoutBreaking(-oldOuterBytes);
+        }
+        for (int p = 0; p < pagesNeeded; p++) {
+            if (keyPages[p] == null) {
+                breaker.addEstimateBytesAndMaybeBreak(pageBytes, "FixedLongsSwissHash#keyPage");
+                final long[] page;
+                try {
+                    page = new long[pageLongs];
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-pageBytes);
+                    throw t;
+                }
+                keyPages[p] = page;
+                keyPagesUsedBytes += pageBytes;
+            }
+        }
+    }
+
+    private void enableNullTracking(int minEntries) {
+        if (seenNull) {
+            ensureNullCapacity(minEntries);
+            return;
+        }
+        ensureNullCapacity(Math.max(minEntries, 1));
+        seenNull = true;
+    }
+
+    private void ensureNullCapacity(int minEntries) {
+        if (minEntries <= 0) {
+            return;
+        }
+        final int pagesNeeded = ((minEntries - 1) >>> ENTRIES_PER_PAGE_SHIFT) + 1;
+        if (useLongNullMask) {
+            if (nullLongPages == null) {
+                final long outerBytes = (long) pagesNeeded * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                breaker.addEstimateBytesAndMaybeBreak(outerBytes, "FixedLongsSwissHash#nullPages");
+                try {
+                    nullLongPages = new long[pagesNeeded][];
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-outerBytes);
+                    throw t;
+                }
+                nullPagesUsedBytes += outerBytes;
+            } else if (pagesNeeded > nullLongPages.length) {
+                final int oldLen = nullLongPages.length;
+                final int newLen = ArrayUtil.oversize(pagesNeeded, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
+                final long newOuterBytes = (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long oldOuterBytes = (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                breaker.addEstimateBytesAndMaybeBreak(newOuterBytes, "FixedLongsSwissHash#nullPages");
+                final long[][] newPages;
+                try {
+                    newPages = Arrays.copyOf(nullLongPages, newLen);
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-newOuterBytes);
+                    throw t;
+                }
+                nullLongPages = newPages;
+                nullPagesUsedBytes += newOuterBytes - oldOuterBytes;
+                breaker.addWithoutBreaking(-oldOuterBytes);
+            }
+            for (int p = 0; p < pagesNeeded; p++) {
+                if (nullLongPages[p] == null) {
+                    breaker.addEstimateBytesAndMaybeBreak(nullPageBytes, "FixedLongsSwissHash#nullPage");
+                    final long[] page;
+                    try {
+                        page = new long[ENTRIES_PER_PAGE];
+                    } catch (Throwable t) {
+                        breaker.addWithoutBreaking(-nullPageBytes);
+                        throw t;
+                    }
+                    nullLongPages[p] = page;
+                    nullPagesUsedBytes += nullPageBytes;
+                }
+            }
+        } else {
+            if (nullBytePages == null) {
+                final long outerBytes = (long) pagesNeeded * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                breaker.addEstimateBytesAndMaybeBreak(outerBytes, "FixedLongsSwissHash#nullPages");
+                try {
+                    nullBytePages = new byte[pagesNeeded][];
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-outerBytes);
+                    throw t;
+                }
+                nullPagesUsedBytes += outerBytes;
+            } else if (pagesNeeded > nullBytePages.length) {
+                final int oldLen = nullBytePages.length;
+                final int newLen = ArrayUtil.oversize(pagesNeeded, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
+                final long newOuterBytes = (long) newLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                final long oldOuterBytes = (long) oldLen * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+                breaker.addEstimateBytesAndMaybeBreak(newOuterBytes, "FixedLongsSwissHash#nullPages");
+                final byte[][] newPages;
+                try {
+                    newPages = Arrays.copyOf(nullBytePages, newLen);
+                } catch (Throwable t) {
+                    breaker.addWithoutBreaking(-newOuterBytes);
+                    throw t;
+                }
+                nullBytePages = newPages;
+                nullPagesUsedBytes += newOuterBytes - oldOuterBytes;
+                breaker.addWithoutBreaking(-oldOuterBytes);
+            }
+            for (int p = 0; p < pagesNeeded; p++) {
+                if (nullBytePages[p] == null) {
+                    breaker.addEstimateBytesAndMaybeBreak(nullPageBytes, "FixedLongsSwissHash#nullPage");
+                    final byte[] page;
+                    try {
+                        page = new byte[ENTRIES_PER_PAGE];
+                    } catch (Throwable t) {
+                        breaker.addWithoutBreaking(-nullPageBytes);
+                        throw t;
+                    }
+                    nullBytePages[p] = page;
+                    nullPagesUsedBytes += nullPageBytes;
+                }
+            }
+        }
+    }
+
+    private void storeKey(int id, long[] key, int off, long nullMask) {
+        final int pageIdx = id >>> ENTRIES_PER_PAGE_SHIFT;
+        final int inPage = id & ENTRIES_PER_PAGE_MASK;
+        final long[] page = keyPages[pageIdx];
+        final int dstOff = inPage * wordCount;
+        if (wordCount == 2) {
+            page[dstOff] = key[off];
+            page[dstOff + 1] = key[off + 1];
+        } else if (wordCount == 1) {
+            page[dstOff] = key[off];
+        } else {
+            System.arraycopy(key, off, page, dstOff, wordCount);
+        }
+        if (seenNull) {
+            if (useLongNullMask) {
+                nullLongPages[pageIdx][inPage] = nullMask;
+            } else {
+                nullBytePages[pageIdx][inPage] = (byte) nullMask;
+            }
+        }
+    }
+
+    private void storeKey2(int id, long w0, long w1, long nullMask) {
+        final int pageIdx = id >>> ENTRIES_PER_PAGE_SHIFT;
+        final int inPage = id & ENTRIES_PER_PAGE_MASK;
+        final long[] page = keyPages[pageIdx];
+        final int dstOff = inPage << 1;
+        page[dstOff] = w0;
+        page[dstOff + 1] = w1;
+        if (seenNull) {
+            if (useLongNullMask) {
+                nullLongPages[pageIdx][inPage] = nullMask;
+            } else {
+                nullBytePages[pageIdx][inPage] = (byte) nullMask;
+            }
+        }
+    }
+
+    private boolean equalKey(int id, long[] key, int off, long nullMask) {
+        final int pageIdx = id >>> ENTRIES_PER_PAGE_SHIFT;
+        final int inPage = id & ENTRIES_PER_PAGE_MASK;
+        if (seenNull) {
+            final long storedNull = useLongNullMask ? nullLongPages[pageIdx][inPage] : Byte.toUnsignedLong(nullBytePages[pageIdx][inPage]);
+            if (storedNull != nullMask) {
+                return false;
+            }
+        }
+        final long[] page = keyPages[pageIdx];
+        final int kOff = inPage * wordCount;
+        if (wordCount == 2) {
+            return page[kOff] == key[off] && page[kOff + 1] == key[off + 1];
+        }
+        if (wordCount == 1) {
+            return page[kOff] == key[off];
+        }
+        for (int i = 0; i < wordCount; i++) {
+            if (page[kOff + i] != key[off + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean equalKey2(int id, long w0, long w1, long nullMask) {
+        final int pageIdx = id >>> ENTRIES_PER_PAGE_SHIFT;
+        final int inPage = id & ENTRIES_PER_PAGE_MASK;
+        if (seenNull) {
+            final long storedNull = useLongNullMask ? nullLongPages[pageIdx][inPage] : Byte.toUnsignedLong(nullBytePages[pageIdx][inPage]);
+            if (storedNull != nullMask) {
+                return false;
+            }
+        }
+        final long[] page = keyPages[pageIdx];
+        final int kOff = inPage << 1;
+        return page[kOff] == w0 && page[kOff + 1] == w1;
+    }
+
+    private int growTracking() {
+        final int oldCapacity = capacity;
+        capacity = nextCapacity(capacity);
+        growCount++;
+        mask = capacity - 1;
+        nextGrowSize = (int) (capacity * BigCore.FILL_FACTOR);
+        return oldCapacity;
+    }
+
+    final class SmallCore extends Core implements Accountable {
+        static final float FILL_FACTOR = 0.6F;
+        static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(SmallCore.class);
+
+        private final byte[] idPage;
+
+        private SmallCore() {
+            boolean success = false;
+            try {
+                idPage = grabPage();
+                Arrays.fill(idPage, (byte) 0xff);
+                success = true;
+            } finally {
+                if (success == false) {
+                    close();
+                }
+            }
+        }
+
+        int find(long[] key, int off, long nullMask, long hash) {
+            int slot = (int) hash & mask;
+            for (;;) {
+                final int id = (int) INT_HANDLE.get(idPage, slot * Integer.BYTES);
+                if (id < 0) {
+                    return -1;
+                }
+                if (equalKey(id, key, off, nullMask)) {
+                    return id;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        int find2(long w0, long w1, long nullMask, long hash) {
+            int slot = (int) hash & mask;
+            for (;;) {
+                final int id = (int) INT_HANDLE.get(idPage, slot * Integer.BYTES);
+                if (id < 0) {
+                    return -1;
+                }
+                if (equalKey2(id, w0, w1, nullMask)) {
+                    return id;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        int add(long[] key, int off, long nullMask, long hash) {
+            int slot = (int) hash & mask;
+            for (;;) {
+                final int idOff = slot * Integer.BYTES;
+                final int currentId = (int) INT_HANDLE.get(idPage, idOff);
+                if (currentId >= 0) {
+                    if (equalKey(currentId, key, off, nullMask)) {
+                        return -1 - currentId;
+                    }
+                    slot = (slot + 1) & mask;
+                } else {
+                    final int id = size;
+                    ensureKeyCapacity(id + 1);
+                    if (seenNull) {
+                        ensureNullCapacity(id + 1);
+                    }
+                    storeKey(id, key, off, nullMask);
+                    INT_HANDLE.set(idPage, idOff, id);
+                    size = id + 1;
+                    return id;
+                }
+            }
+        }
+
+        int add2(long w0, long w1, long nullMask, long hash) {
+            int slot = (int) hash & mask;
+            for (;;) {
+                final int idOff = slot * Integer.BYTES;
+                final int currentId = (int) INT_HANDLE.get(idPage, idOff);
+                if (currentId >= 0) {
+                    if (equalKey2(currentId, w0, w1, nullMask)) {
+                        return -1 - currentId;
+                    }
+                    slot = (slot + 1) & mask;
+                } else {
+                    final int id = size;
+                    ensureKeyCapacity(id + 1);
+                    if (seenNull) {
+                        ensureNullCapacity(id + 1);
+                    }
+                    storeKey2(id, w0, w1, nullMask);
+                    INT_HANDLE.set(idPage, idOff, id);
+                    size = id + 1;
+                    return id;
+                }
+            }
+        }
+
+        void extractHashesAndControls(int[] hashes, byte[] controls) {
+            final long[] scratch = new long[wordCount];
+            for (int id = 0; id < size; id++) {
+                getKey(id, scratch, 0);
+                final long nm = getNullMask(id);
+                final long h64 = hash64(scratch, 0, wordCount, nm);
+                hashes[id] = storedHash(h64);
+                controls[id] = control(h64);
+            }
+        }
+
+        void transitionToBigCore(int minSize) {
+            final int oldCapacity = capacity;
+            final int oldMask = mask;
+            final int oldGrowCount = growCount;
+            final int oldNextGrowSize = nextGrowSize;
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            boolean committed = false;
+            BigCore newBigCore = null;
+            try {
+                newBigCore = new BigCore();
+                final long[] scratch = new long[wordCount];
+                for (int id = 0; id < size; id++) {
+                    getKey(id, scratch, 0);
+                    final long nm = getNullMask(id);
+                    final long h64 = hash64(scratch, 0, wordCount, nm);
+                    newBigCore.insert(storedHash(h64), control(h64), id);
+                }
+                bigCore = newBigCore;
+                smallCore = null;
+                committed = true;
+            } finally {
+                if (committed) {
+                    close();
+                } else {
+                    if (newBigCore != null) {
+                        newBigCore.close();
+                    }
+                    capacity = oldCapacity;
+                    mask = oldMask;
+                    growCount = oldGrowCount;
+                    nextGrowSize = oldNextGrowSize;
+                }
+            }
+        }
+
+        void clear() {
+            Arrays.fill(idPage, (byte) 0xff);
+        }
+
+        @Override
+        protected Status status() {
+            return new SmallCoreStatus(growCount, capacity, size, nextGrowSize);
+        }
+
+        @Override
+        protected Itr iterator() {
+            return FixedLongsSwissHash.this.iterator();
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(idPage);
+        }
+    }
+
+    final class BigCore extends Core implements Accountable {
+        static final float FILL_FACTOR = 0.875F;
+        static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(BigCore.class);
+
+        private static final byte EMPTY = (byte) 0x80;
+        private static final int ID_AND_HASH = Integer.BYTES + Integer.BYTES;
+        private static final int ID_PAGE_SHIFT = PAGE_SHIFT - 3;
+
+        private static final VarHandle SINK_HANDLE;
+        static {
+            try {
+                SINK_HANDLE = MethodHandles.lookup().findVarHandle(BigCore.class, "sinkHandle", long.class);
+            } catch (Exception e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        private final byte[] controlData;
+        private final byte[][] idPages;
+        private int insertProbes;
+        private long sinkHandle;
+
+        private static final int CHUNK_SIZE = 128;
+        private final long[] batchHashes = new long[CHUNK_SIZE];
+        private final byte[][] batchPageRefs = new byte[CHUNK_SIZE][];
+
+        BigCore() {
+            final int controlLength = capacity + BYTE_VECTOR_LANES;
+            breaker.addEstimateBytesAndMaybeBreak(controlLength, "FixedLongsSwissHash#controlData");
+            toClose.add(() -> breaker.addWithoutBreaking(-controlLength));
+            boolean success = false;
+            try {
+                controlData = new byte[controlLength];
+                Arrays.fill(controlData, EMPTY);
+                final int idPagesNeeded = pagesNeeded(capacity, ID_AND_HASH);
+                idPages = new byte[idPagesNeeded][];
+                for (int i = 0; i < idPagesNeeded; i++) {
+                    idPages[i] = grabPage();
+                }
+                assert idPages[(int) (((long) mask * ID_AND_HASH) >> PAGE_SHIFT)] != null;
+                success = true;
+            } finally {
+                if (success == false) {
+                    close();
+                }
+            }
+        }
+
+        int prefetch(long hash) {
+            final int group = (int) hash & mask;
+            final long idOff = idOffset(group);
+            return controlData[group] ^ idPages[(int) (idOff >> PAGE_SHIFT)][(int) (idOff & PAGE_MASK)];
+        }
+
+        int find(long[] key, int off, long nullMask, long hash, byte ctrl) {
+            final int storedHash = storedHash(hash);
+            int group = (int) hash & mask;
+            for (;;) {
+                final ByteVector vec = ByteVector.fromArray(BS, controlData, group);
+                long matches = vec.eq(ctrl).toLong();
+                while (matches != 0) {
+                    final int checkSlot = (group + Long.numberOfTrailingZeros(matches)) & mask;
+                    final long packed = idAndHash(checkSlot);
+                    if ((int) packed == storedHash) {
+                        final int id = (int) (packed >>> 32);
+                        if (equalKey(id, key, off, nullMask)) {
+                            return id;
+                        }
+                    }
+                    matches &= matches - 1;
+                }
+                if (vec.eq(EMPTY).toLong() != 0) {
+                    return -1;
+                }
+                group = (group + BYTE_VECTOR_LANES) & mask;
+            }
+        }
+
+        int find2(long w0, long w1, long nullMask, long hash, byte ctrl) {
+            final int storedHash = storedHash(hash);
+            int group = (int) hash & mask;
+            for (;;) {
+                final ByteVector vec = ByteVector.fromArray(BS, controlData, group);
+                long matches = vec.eq(ctrl).toLong();
+                while (matches != 0) {
+                    final int checkSlot = (group + Long.numberOfTrailingZeros(matches)) & mask;
+                    final long packed = idAndHash(checkSlot);
+                    if ((int) packed == storedHash) {
+                        final int id = (int) (packed >>> 32);
+                        if (equalKey2(id, w0, w1, nullMask)) {
+                            return id;
+                        }
+                    }
+                    matches &= matches - 1;
+                }
+                if (vec.eq(EMPTY).toLong() != 0) {
+                    return -1;
+                }
+                group = (group + BYTE_VECTOR_LANES) & mask;
+            }
+        }
+
+        int addImpl(long[] key, int off, long nullMask, long hash) {
+            return addImplWithHash32Control(key, off, nullMask, storedHash(hash), control(hash));
+        }
+
+        int addImplWithHash32Control(long[] key, int off, long nullMask, int storedHash, byte ctrl) {
+            int group = storedHash & mask;
+            for (;;) {
+                final ByteVector vec = ByteVector.fromArray(BS, controlData, group);
+                long matches = vec.eq(ctrl).toLong();
+                while (matches != 0) {
+                    final int checkSlot = (group + Long.numberOfTrailingZeros(matches)) & mask;
+                    final long packed = idAndHash(checkSlot);
+                    if ((int) packed == storedHash) {
+                        final int id = (int) (packed >>> 32);
+                        if (equalKey(id, key, off, nullMask)) {
+                            return -1 - id;
+                        }
+                    }
+                    matches &= matches - 1;
+                }
+                final long empty = vec.eq(EMPTY).toLong();
+                if (empty != 0) {
+                    final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
+                    final int id = size;
+                    ensureKeyCapacity(id + 1);
+                    if (seenNull) {
+                        ensureNullCapacity(id + 1);
+                    }
+                    storeKey(id, key, off, nullMask);
+                    final long packed = ((long) id << 32) | Integer.toUnsignedLong(storedHash);
+                    final long idOff = idOffset(insertSlot);
+                    LONG_HANDLE.set(idPages[(int) (idOff >> PAGE_SHIFT)], (int) (idOff & PAGE_MASK), packed);
+                    insertAtSlot(insertSlot, ctrl);
+                    size = id + 1;
+                    return id;
+                }
+                group = (group + BYTE_VECTOR_LANES) & mask;
+            }
+        }
+
+        int addImpl2(long w0, long w1, long nullMask, long hash) {
+            final byte ctrl = control(hash);
+            final int storedHash = storedHash(hash);
+            int group = storedHash & mask;
+            for (;;) {
+                final ByteVector vec = ByteVector.fromArray(BS, controlData, group);
+                long matches = vec.eq(ctrl).toLong();
+                while (matches != 0) {
+                    final int checkSlot = (group + Long.numberOfTrailingZeros(matches)) & mask;
+                    final long packed = idAndHash(checkSlot);
+                    if ((int) packed == storedHash) {
+                        final int id = (int) (packed >>> 32);
+                        if (equalKey2(id, w0, w1, nullMask)) {
+                            return -1 - id;
+                        }
+                    }
+                    matches &= matches - 1;
+                }
+                final long empty = vec.eq(EMPTY).toLong();
+                if (empty != 0) {
+                    final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
+                    final int id = size;
+                    ensureKeyCapacity(id + 1);
+                    if (seenNull) {
+                        ensureNullCapacity(id + 1);
+                    }
+                    storeKey2(id, w0, w1, nullMask);
+                    final long packed = ((long) id << 32) | Integer.toUnsignedLong(storedHash);
+                    final long idOff = idOffset(insertSlot);
+                    LONG_HANDLE.set(idPages[(int) (idOff >> PAGE_SHIFT)], (int) (idOff & PAGE_MASK), packed);
+                    insertAtSlot(insertSlot, ctrl);
+                    size = id + 1;
+                    return id;
+                }
+                group = (group + BYTE_VECTOR_LANES) & mask;
+            }
+        }
+
+        void batchAdd2(long[] w0s, long[] w1s, int[] ids, int length) {
+            int offset = 0;
+            long dummy = 0;
+            while (offset < length) {
+                final int chunkSize = Math.min(length - offset, CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final long h = hash64(w0s[idx], w1s[idx], 0L);
+                    batchHashes[i] = h;
+                    batchPageRefs[i] = idPages[((int) h & mask) >> ID_PAGE_SHIFT];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int group = (int) batchHashes[i] & mask;
+                    dummy ^= controlData[group];
+                    dummy ^= batchPageRefs[i][(int) (idOffset(group) & PAGE_MASK)];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final int id = addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i]);
+                    ids[idx] = id >= 0 ? id : -1 - id;
+                }
+                offset += chunkSize;
+            }
+            SINK_HANDLE.setOpaque(this, dummy);
+        }
+
+        void batchAdd(long[] keys, long[] nullMasks, int[] ids, int length) {
+            int offset = 0;
+            long dummy = 0;
+            while (offset < length) {
+                final int chunkSize = Math.min(length - offset, CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final long nm = nullMasks == null ? 0L : nullMasks[idx];
+                    final long h = hash64(keys, idx * wordCount, wordCount, nm);
+                    batchHashes[i] = h;
+                    batchPageRefs[i] = idPages[((int) h & mask) >> ID_PAGE_SHIFT];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int group = (int) batchHashes[i] & mask;
+                    dummy ^= controlData[group];
+                    dummy ^= batchPageRefs[i][(int) (idOffset(group) & PAGE_MASK)];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final long nm = nullMasks == null ? 0L : nullMasks[idx];
+                    final int id = addImpl(keys, idx * wordCount, nm, batchHashes[i]);
+                    ids[idx] = id >= 0 ? id : -1 - id;
+                }
+                offset += chunkSize;
+            }
+            SINK_HANDLE.setOpaque(this, dummy);
+        }
+
+        boolean mergeWithHashes(
+            long[] partKeys,
+            byte[] partNullBytes,
+            long[] partNullLongs,
+            int[] partHashes,
+            byte[] partControls,
+            int len,
+            int[] resultIds
+        ) {
+            final int preSize = size;
+            if (preSize == 0) {
+                for (int i = 0; i < len; i++) {
+                    final long nm = partNullBytes != null
+                        ? Byte.toUnsignedLong(partNullBytes[i])
+                        : (partNullLongs != null ? partNullLongs[i] : 0L);
+                    storeKey(i, partKeys, i * wordCount, nm);
+                    insert(partHashes[i], partControls[i], i);
+                    resultIds[i] = i;
+                }
+                size = len;
+                return true;
+            }
+            for (int i = 0; i < len; i++) {
+                final long nm = partNullBytes != null
+                    ? Byte.toUnsignedLong(partNullBytes[i])
+                    : (partNullLongs != null ? partNullLongs[i] : 0L);
+                final int id = addImplWithHash32Control(partKeys, i * wordCount, nm, partHashes[i], partControls[i]);
+                resultIds[i] = id >= 0 ? id : -1 - id;
+            }
+            return size == preSize + len;
+        }
+
+        void extractHashesAndControls(int[] hashes, byte[] controls) {
+            final int oldCapacity = controlData.length - BYTE_VECTOR_LANES;
+            for (int slot = 0; slot < oldCapacity; slot++) {
+                final byte ctrl = controlData[slot];
+                if (ctrl == EMPTY) {
+                    continue;
+                }
+                final long packed = idAndHash(slot);
+                final int id = (int) (packed >>> 32);
+                hashes[id] = (int) packed;
+                controls[id] = ctrl;
+            }
+        }
+
+        private void insertAtSlot(int insertSlot, byte ctrl) {
+            controlData[insertSlot] = ctrl;
+            if (insertSlot < BYTE_VECTOR_LANES) {
+                controlData[insertSlot + capacity] = ctrl;
+            }
+        }
+
+        private void insert(int hash32, byte ctrl, int id) {
+            int group = hash32 & mask;
+            for (;;) {
+                for (int j = 0; j < BYTE_VECTOR_LANES; j++) {
+                    if (controlData[group + j] == EMPTY) {
+                        final int insertSlot = (group + j) & mask;
+                        insertAtSlot(insertSlot, ctrl);
+                        final long packed = ((long) id << 32) | Integer.toUnsignedLong(hash32);
+                        final long idOff = idOffset(insertSlot);
+                        LONG_HANDLE.set(idPages[(int) (idOff >> PAGE_SHIFT)], (int) (idOff & PAGE_MASK), packed);
+                        return;
+                    }
+                }
+                group = (group + BYTE_VECTOR_LANES) & mask;
+                insertProbes++;
+            }
+        }
+
+        void grow(int minSize) {
+            final int oldCapacity = capacity;
+            final int oldMask = mask;
+            final int oldGrowCount = growCount;
+            final int oldNextGrowSize = nextGrowSize;
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            boolean committed = false;
+            BigCore newBigCore = null;
+            try {
+                newBigCore = new BigCore();
+                rehash(newBigCore);
+                bigCore = newBigCore;
+                committed = true;
+            } finally {
+                if (committed) {
+                    close();
+                } else {
+                    if (newBigCore != null) {
+                        newBigCore.close();
+                    }
+                    capacity = oldCapacity;
+                    mask = oldMask;
+                    growCount = oldGrowCount;
+                    nextGrowSize = oldNextGrowSize;
+                }
+            }
+        }
+
+        private void rehash(BigCore newBigCore) {
+            if (size == 0) {
+                return;
+            }
+            for (int slot = 0; slot < controlData.length - BYTE_VECTOR_LANES; slot++) {
+                final byte ctrl = controlData[slot];
+                if (ctrl == EMPTY) {
+                    continue;
+                }
+                final long packed = idAndHash(slot);
+                newBigCore.insert((int) packed, ctrl, (int) (packed >>> 32));
+            }
+        }
+
+        void clear() {
+            Arrays.fill(controlData, EMPTY);
+            insertProbes = 0;
+        }
+
+        private long idAndHash(int slot) {
+            final long off = idOffset(slot);
+            return (long) LONG_HANDLE.get(idPages[(int) (off >> PAGE_SHIFT)], (int) (off & PAGE_MASK));
+        }
+
+        private static long idOffset(int slot) {
+            return (long) slot * ID_AND_HASH;
+        }
+
+        @Override
+        protected Status status() {
+            return new BigCoreStatus(growCount, capacity, size, nextGrowSize, insertProbes, keyPages.length, idPages.length);
+        }
+
+        @Override
+        protected Itr iterator() {
+            return FixedLongsSwissHash.this.iterator();
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            long idBytes = 0;
+            for (byte[] p : idPages) {
+                idBytes += RamUsageEstimator.sizeOf(p);
+            }
+            return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(controlData) + idBytes;
+        }
+    }
+
+    static final class FixedLongsPartitionedHashKeys implements PartitionedHashKeys {
+        private final int wordCount;
+        private final boolean useLongNullMask;
+        private final int[] partitionCounts;
+        private final long[][] partitionKeys;
+        private final byte[][] partitionNullBytes;
+        private final long[][] partitionNullLongs;
+        private final int[][] partitionHashes;
+        private final byte[][] partitionControls;
+        private final long[] partitionReservedBytes;
+
+        FixedLongsPartitionedHashKeys(CircuitBreaker breaker, int wordCount, boolean useLongNullMask, boolean hasNulls, int[] counts) {
+            this.wordCount = wordCount;
+            this.useLongNullMask = useLongNullMask;
+            this.partitionCounts = counts;
+            this.partitionKeys = new long[NUM_PARTITIONS][];
+            this.partitionNullBytes = (hasNulls && useLongNullMask == false) ? new byte[NUM_PARTITIONS][] : null;
+            this.partitionNullLongs = (hasNulls && useLongNullMask) ? new long[NUM_PARTITIONS][] : null;
+            this.partitionHashes = new int[NUM_PARTITIONS][];
+            this.partitionControls = new byte[NUM_PARTITIONS][];
+            this.partitionReservedBytes = new long[NUM_PARTITIONS];
+
+            boolean success = false;
+            try {
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    final int c = counts[p];
+                    if (c == 0) {
+                        continue;
+                    }
+                    final long nullBytes = hasNulls ? (long) c * (useLongNullMask ? Long.BYTES : Byte.BYTES) : 0L;
+                    final long bytes = (long) c * ((long) wordCount * Long.BYTES + Integer.BYTES + Byte.BYTES) + nullBytes;
+                    breaker.addEstimateBytesAndMaybeBreak(bytes, "FixedLongsSwissHash#partition");
+                    partitionReservedBytes[p] = bytes;
+                    partitionKeys[p] = new long[Math.multiplyExact(c, wordCount)];
+                    if (partitionNullBytes != null) {
+                        partitionNullBytes[p] = new byte[c];
+                    } else if (partitionNullLongs != null) {
+                        partitionNullLongs[p] = new long[c];
+                    }
+                    partitionHashes[p] = new int[c];
+                    partitionControls[p] = new byte[c];
+                }
+                success = true;
+            } finally {
+                if (success == false) {
+                    releaseAll(breaker);
+                }
+            }
+        }
+
+        void scatterBatch(
+            FixedLongsSwissHash src,
+            int[] hashes,
+            byte[] controls,
+            int idOffset,
+            short[] shiftedIds,
+            int[] batchCounts,
+            int[] partitionOffsets
+        ) {
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int c = batchCounts[p];
+                if (c == 0) {
+                    continue;
+                }
+                final int base = p * PARTITION_WRITE_BATCH;
+                final int dstBase = partitionOffsets[p];
+                final long[] dstKeys = partitionKeys[p];
+                final byte[] dstNullBytes = partitionNullBytes != null ? partitionNullBytes[p] : null;
+                final long[] dstNullLongs = partitionNullLongs != null ? partitionNullLongs[p] : null;
+                final int[] dstHashes = partitionHashes[p];
+                final byte[] dstControls = partitionControls[p];
+                for (int i = 0; i < c; i++) {
+                    final int id = idOffset + (shiftedIds[base + i] & 0xFFFF);
+                    final int dstIdx = dstBase + i;
+                    src.getKey(id, dstKeys, dstIdx * wordCount);
+                    if (dstNullBytes != null) {
+                        dstNullBytes[dstIdx] = (byte) src.getNullMask(id);
+                    } else if (dstNullLongs != null) {
+                        dstNullLongs[dstIdx] = src.getNullMask(id);
+                    }
+                    dstHashes[dstIdx] = hashes[id];
+                    dstControls[dstIdx] = controls[id];
+                }
+            }
+        }
+
+        @Override
+        public int keysInPartition(int partition) {
+            return partitionCounts[partition];
+        }
+
+        @Override
+        public void releasePartition(CircuitBreaker breaker, int partition) {
+            final long bytes = partitionReservedBytes[partition];
+            if (bytes != 0) {
+                partitionReservedBytes[partition] = 0;
+                partitionKeys[partition] = null;
+                if (partitionNullBytes != null) {
+                    partitionNullBytes[partition] = null;
+                }
+                if (partitionNullLongs != null) {
+                    partitionNullLongs[partition] = null;
+                }
+                partitionHashes[partition] = null;
+                partitionControls[partition] = null;
+                breaker.addWithoutBreaking(-bytes);
+            }
+        }
+
+        @Override
+        public void releaseAll(CircuitBreaker breaker) {
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                releasePartition(breaker, p);
+            }
+        }
+    }
+}

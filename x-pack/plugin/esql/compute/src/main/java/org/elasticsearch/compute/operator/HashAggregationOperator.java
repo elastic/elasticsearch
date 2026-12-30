@@ -1067,6 +1067,14 @@ public class HashAggregationOperator implements Operator {
     }
 
     /**
+     * What a page of output takes: a page size of groups at the bytes a group takes so far; zero with no group.
+     */
+    long estimatedOutputPageBytes() {
+        int keys = blockHash.numKeys();
+        return keys == 0 ? 0 : maxPageSize * Math.max(1, estimatedBytesForPartitioning() / keys);
+    }
+
+    /**
      * The groups a batch holds before it splits: a page's rows over its memory threshold, at the bytes a group takes so
      * far; zero before the first page or with no group.
      */

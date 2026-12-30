@@ -150,7 +150,15 @@ public final class ParallelHashAggregationOperator implements Operator {
         this.executor = config.executor();
         this.inputCapacity = numWorkers * pagesPerWorker;
         this.in = new ExchangeBuffer(inputCapacity);
-        this.out = new ExchangeBuffer(numWorkers * pagesPerWorker);
+        this.out = new ExchangeBuffer(
+            maySpill
+                ? PartitionedHashAggregations.outputPages(
+                    scope.budgetBytes(),
+                    operator.estimatedOutputPageBytes(),
+                    numWorkers * pagesPerWorker
+                )
+                : numWorkers * pagesPerWorker
+        );
         // a batch under a bounded budget may be a few pages, far from the keys threshold every hash would be sized for
         this.preallocatedKeys = inFlight.bounded()
             ? (int) Math.min(config.partitionKeysThreshold(), operator.estimatedBatchKeys())
@@ -773,6 +781,9 @@ public final class ParallelHashAggregationOperator implements Operator {
         @Nullable
         Step advance() {
             if (emitter.inProgress() == false) {
+                if (partitions.combines(workerIndex) == false) {
+                    return null;
+                }
                 int p = partitions.claimPartition();
                 if (p == PartitionedHashAggregations.NO_MORE_PARTITION) {
                     return null;

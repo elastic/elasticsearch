@@ -58,9 +58,12 @@ import java.util.function.Supplier;
  * Under a query scope that spills, a generation is admitted by one rule, at the split and on arrival alike: it stays
  * resident until the registry holds the own-state minimum and the query crosses its budget, after which every
  * generation is written to a slice run of its own, one record per partition, and published once the run is finished.
+ * The generations admitted before that follow, one per later admission, for as long as the query stays past its budget.
  * Phase two restores a spilled generation's slices partition by partition, through {@link Combiner}, which reads
- * ahead a bounded number of slices and combines one generation at a time. The metadata a spilled generation keeps,
- * its run handle, 256 key counts and record sizes and the all-values flags, is bounded by {@link #MAX_SPILLED_GENERATIONS}.
+ * ahead a bounded number of slices and combines one generation at a time; as many workers combine at once as half the
+ * budget has room for, and the output waiting for the driver is bounded by a quarter of it. The metadata a spilled
+ * generation keeps, its run handle, 256 key counts and record sizes and the all-values flags, is bounded by
+ * {@link #MAX_SPILLED_GENERATIONS} alone, and is what the budget does not bound, see {@link #spillSplitThreshold}.
  */
 final class PartitionedHashAggregations extends AbstractRefCounted implements Releasable {
 
@@ -169,10 +172,26 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * Up to the budget may be resident before generations spill; what is in flight beyond it must fit the breaker's
      * margin: each worker's batch, held at about twice its key bytes and copied by its split before it can go to disk,
      * and each write's copy. A quarter of the budget shared by those keeps them within about three quarters of it.
+     * <p>
+     * A spilled generation keeps about 7.5kb whatever its size, its metadata and its reader's directory of 256
+     * partitions, so the smaller the share the more an input keeps: {@code 30kb * (workers + 4)} for every budget's
+     * worth of it. The aggregation stays within twice the budget while that is within the budget, which under a
+     * budget of a few megabytes is an input of a few times the budget, and past it the breaker fails the query.
      */
     static long spillSplitThreshold(long budgetBytes, int workers) {
         int w = Math.clamp(workers, 1, ParallelHashAggregationOperator.MAX_WORKERS);
         return Math.min(MAX_SPILL_SPLIT_THRESHOLD, Math.max(1, budgetBytes / (4L * (w + MAX_WRITES_IN_FLIGHT))));
+    }
+
+    /**
+     * How many pages of output wait for the driver under a query that may spill: the configured count unless those
+     * pages take more than a quarter of the budget, which pages of wide keys do under a small one. An output page is
+     * a page size of groups whatever the input's pages were, so the count that bounds the input says nothing about it.
+     *
+     * @param pageBytes what a page of output takes, zero when not known
+     */
+    static int outputPages(long budgetBytes, long pageBytes, int configured) {
+        return pageBytes <= 0 ? configured : Math.clamp(budgetBytes / 4 / pageBytes, 1, configured);
     }
 
     /**
@@ -290,13 +309,15 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         if (op.blockHash.numKeys() == 0) {
             return;
         }
-        if (spill != null && spill.shouldSpill(op.estimatedBytesForPartitioning())) {
+        long estimate = spill == null ? 0 : op.estimatedBytesForPartitioning();
+        if (spill != null && spill.shouldSpill(estimate)) {
             // charged to the root view, so that the codec pool may release the arrays as it serializes them
             PartitionedKeyAndAggs partitioned = splitKeysAndAggs(spill.scope.rootView(), op);
             // handed over before the batch is cleared, as the resident path registers first: the replacement aggregators
             // the clear builds may trip the breaker, and a generation nobody owns by then would keep its charge for good
             spill.write(partitioned, spill.scope.rootView(), false);
             op.clearCurrentBatch();
+            spill.relieve(estimate);
             return;
         }
         if (spill == null) {
@@ -330,11 +351,28 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 all = combined;
                 if (all == null) {
                     all = List.copyOf(generations);
+                    if (spill != null) {
+                        spill.boundCombiners(all);
+                    }
                     combined = all;
                 }
             }
         }
         return all;
+    }
+
+    /**
+     * Whether the worker of this index combines partitions. Every worker does unless generations spilled and a
+     * partition is large for the budget: a combining worker holds its partition whole, so then only as many combine at
+     * once as the budget has room for. Asked once per partition.
+     */
+    boolean combines(int workerIndex) {
+        if (spill == null) {
+            return true;
+        }
+        // the bound is set with the generations, before they are published
+        combined();
+        return workerIndex < spill.combiners;
     }
 
     /**
@@ -418,6 +456,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         if (write) {
             // released through the global breaker, the thread-safe account the block was charged against
             spill.write(generation, globalBreaker, true);
+            spill.relieve(block.ramBytesUsed());
             return;
         }
         addResident(generation, block.ramBytesUsed());
@@ -715,6 +754,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         @Nullable
         private volatile Codec codec;
         private boolean closed;
+        /** False once {@link #relieve} found no resident generation left to send out. */
+        private volatile boolean residentLeft = true;
+        /** How many workers combine at once in phase two, see {@link #boundCombiners}; read after {@link #combined}. */
+        int combiners = Integer.MAX_VALUE;
         final Events events;
         final long splitThreshold;
         final AtomicLong residentBytes = new AtomicLong();
@@ -739,6 +782,46 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             this.decoder = decoder;
             this.events = events;
             this.splitThreshold = spillSplitThreshold(scope.budgetBytes(), workers);
+        }
+
+        /**
+         * Bounds how many workers combine at once, when phase two takes the generations. Phase one keeps what is in
+         * flight within three quarters of the budget, and phase two has the same room: a quarter of the budget for
+         * the output the driver has yet to take, see {@link #outputPages}, and half of it for the workers combining.
+         * Each of those holds its partition in the hash, at about twice its bytes, once more as the pages it is
+         * emitting, and the windows of the slices it reads ahead. A partition is as large as its slices and, at the
+         * bytes a spilled key takes, its keys in what stayed resident. One worker combines whatever the sizes: a
+         * partition larger than a sixth of the budget takes more than its share, and one larger than a quarter may
+         * trip the breaker, which is where one level of partitions ends. Nothing bounds a registry that did not
+         * spill: its generations fit, and combine as they do without a scope.
+         */
+        void boundCombiners(List<Generation> all) {
+            if (spilling == false) {
+                return;
+            }
+            long[] bytes = new long[PartitionedHashTable.NUM_PARTITIONS];
+            long[] residentKeys = new long[PartitionedHashTable.NUM_PARTITIONS];
+            long spilledBytes = 0;
+            long spilledKeys = 0;
+            for (Generation generation : all) {
+                for (int p = 0; p < bytes.length; p++) {
+                    switch (generation) {
+                        case Spilled spilled -> {
+                            bytes[p] += spilled.run.recordBytes()[p];
+                            spilledBytes += spilled.run.recordBytes()[p];
+                            spilledKeys += spilled.run.keyCount()[p];
+                        }
+                        case PartitionedKeyAndAggs resident -> residentKeys[p] += resident.keys.keysInPartition(p);
+                    }
+                }
+            }
+            long keyBytes = spilledKeys == 0 ? 0 : Math.ceilDiv(spilledBytes, spilledKeys);
+            long largest = 0;
+            for (int p = 0; p < bytes.length; p++) {
+                largest = Math.max(largest, bytes[p] + residentKeys[p] * keyBytes);
+            }
+            long each = 3 * largest + READ_AHEAD * 2L * CHUNK_BYTES;
+            combiners = Math.clamp(scope.budgetBytes() / 2 / each, 1, Integer.MAX_VALUE);
         }
 
         /**
@@ -777,6 +860,35 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 );
             }
             return codec != null;
+        }
+
+        /**
+         * Sends a resident generation out when the query is still past its budget although every new generation
+         * goes to disk. Those admitted before the first spill stay, up to the whole budget, while the metadata of the
+         * spilled ones and what the workers hold grow on top of them: they are what is left to give back, so the
+         * budget stays the line the query returns to rather than the one it started spilling at. One per admission,
+         * the oldest first; a query back under its budget keeps the rest for phase two.
+         */
+        void relieve(long estimate) {
+            if (residentLeft == false || scope.wouldCrossBudget(estimate) == false) {
+                return;
+            }
+            PartitionedKeyAndAggs resident = null;
+            synchronized (generations) {
+                assert combined == null : "a generation written out after phase two started";
+                for (int g = 0; g < generations.size() && resident == null; g++) {
+                    if (generations.get(g) instanceof PartitionedKeyAndAggs found) {
+                        resident = found;
+                        generations.remove(g);
+                    }
+                }
+            }
+            if (resident == null) {
+                residentLeft = false;
+                return;
+            }
+            // released through the global breaker: the worker whose breaker charged it may be splitting elsewhere
+            write(resident, globalBreaker, false);
         }
 
         synchronized int pendingReceivedWrites() {

@@ -641,6 +641,13 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * is most of the budget (as 16mb is of a 25.6mb budget): a batch must stay a share of the budget, so that it and the
      * copy its split makes fit while the other workers hold theirs. Split at the configured threshold, the batches and the
      * first split's copy crossed the breaker before anything spilled.
+     * <p>
+     * What the route promises, asserted here: within twice the budget while the spilled generations' metadata, about
+     * 7.5kb for each, is within the budget. Phase one holds what was resident at the first spill, at most the budget
+     * and leaving while the query stays past it, and what is in flight, three quarters of the budget. Phase two holds a
+     * quarter of the budget of output and half of it of partitions being combined, by as many workers as fit. The
+     * metadata comes on top in both: {@code 30kb * (workers + 4)} for every budget's worth of input, here 2.4mb for
+     * ten times the 4mb budget.
      */
     public void testWideKeysSpillWithinTheBreaker() {
         long budget = ByteSizeValue.ofMb(4).getBytes();
@@ -699,6 +706,174 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             configured.within(1024 * mb / 20 / 2, 5 * mb / 2, threshold),
             equalTo(new PartitionedHashAggregations.InFlight(1, 1, true))
         );
+    }
+
+    /**
+     * The output waiting for the driver is the configured count of pages unless those take more than a quarter of the
+     * budget: pages of unknown size, or a large budget, bound nothing; one page waits whatever its size.
+     */
+    public void testOutputBoundedByItsBytesUnderASmallBudget() {
+        long mb = ByteSizeValue.ofMb(1).getBytes();
+        assertThat(PartitionedHashAggregations.outputPages(4 * mb, 0, 12), equalTo(12));
+        assertThat(PartitionedHashAggregations.outputPages(1024 * mb, mb / 2, 12), equalTo(12));
+        assertThat(PartitionedHashAggregations.outputPages(Long.MAX_VALUE, mb / 2, 12), equalTo(12));
+        // the wide keys above: twelve pages of half a megabyte each are more than the whole 4mb budget
+        assertThat(PartitionedHashAggregations.outputPages(4 * mb, mb / 2, 12), equalTo(2));
+        assertThat(PartitionedHashAggregations.outputPages(4 * mb, 2 * mb, 12), equalTo(1));
+    }
+
+    /**
+     * Generations admitted before the first spill stay resident, up to the whole budget, with the workers' batches, the
+     * writes and the spilled generations' metadata on top. While the query is still past its budget each admission
+     * sends one of them out after its own generation; a query back under its budget keeps the rest for phase two.
+     */
+    public void testResidentGenerationsLeaveWhileTheQueryIsPastItsBudget() throws Exception {
+        long budget = ByteSizeValue.ofMb(64).getBytes();
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 1);
+        // what the rest of the query holds: charged, the query is past its budget
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        long pressure = 0;
+        try {
+            int batch = 0;
+            for (; batch < 3; batch++) {
+                splitBatch(driverContext, registry, op, batch);
+            }
+            assertThat("far from the budget every generation stays", registry.spillStatus().spillRuns(), equalTo(0));
+            pressure = budget;
+            query.addWithoutBreaking(pressure);
+            splitBatch(driverContext, registry, op, batch++);
+            assertThat("past the budget a resident generation follows the one written", registry.spillStatus().spillRuns(), equalTo(2));
+            query.addWithoutBreaking(-pressure);
+            pressure = 0;
+            splitBatch(driverContext, registry, op, batch++);
+            assertThat("back under the budget the resident ones stay", registry.spillStatus().spillRuns(), equalTo(3));
+            pressure = budget;
+            query.addWithoutBreaking(pressure);
+            splitBatch(driverContext, registry, op, batch++);
+            splitBatch(driverContext, registry, op, batch++);
+            assertThat("the last two resident generations went", registry.spillStatus().spillRuns(), equalTo(7));
+            splitBatch(driverContext, registry, op, batch++);
+            assertThat("none is left to send", registry.spillStatus().spillRuns(), equalTo(8));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            registry.close();
+            op.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * A worker combining a partition holds it whole, so once generations spilled only as many workers combine at once as
+     * half the budget has room for, and one whatever the sizes. A registry that did not spill bounds nothing.
+     */
+    public void testCombinersBoundedByTheLargestPartition() throws Exception {
+        assertThat("resident generations combine as without a scope", combiners(ByteSizeValue.ofMb(64), false), equalTo(16));
+        assertThat("a budget with room for none", combiners(ByteSizeValue.ofBytes(1), true), equalTo(1));
+        // a partition of a thousand keys is a few hundred bytes: a combiner is the 256kb its two slices read ahead take
+        assertThat("a budget with room for three", combiners(ByteSizeValue.ofMb(2), true), equalTo(3));
+        assertThat("a budget with room for all", combiners(ByteSizeValue.ofMb(64), true), equalTo(16));
+    }
+
+    /**
+     * How many of sixteen workers combine, after one generation of a thousand keys, spilled or not.
+     */
+    private int combiners(ByteSizeValue budget, boolean spilled) throws Exception {
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(budget, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 16);
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        int combiners = 0;
+        try {
+            long pressure = spilled ? budget.getBytes() : 0;
+            query.addWithoutBreaking(pressure);
+            try {
+                splitBatch(driverContext, registry, op, 0);
+            } finally {
+                query.addWithoutBreaking(-pressure);
+            }
+            assertThat(registry.spillStatus().spillRuns(), equalTo(spilled ? 1 : 0));
+            while (combiners < 16 && registry.combines(combiners)) {
+                combiners++;
+            }
+        } finally {
+            registry.close();
+            op.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+        return combiners;
+    }
+
+    private static HashAggregationOperator sumByLongOperator(DriverContext driverContext) {
+        var config = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 1, 1, 1024);
+        return new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(1))),
+            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 128, false),
+            1024,
+            0.5,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
+    }
+
+    /**
+     * A registry that may spill, over {@code op} alone, as a promotion builds it; a write or a restore that fails
+     * fails the test.
+     */
+    private static PartitionedHashAggregations spillingRegistry(DriverContext driverContext, HashAggregationOperator op, int workers) {
+        return new PartitionedHashAggregations(
+            driverContext.blockFactory().parent().breaker(),
+            driverContext.queryScope(),
+            driverContext,
+            op::spawnWorker,
+            workers,
+            new PartitionedHashAggregations.Events() {
+                @Override
+                public void generationPublished() {}
+
+                @Override
+                public void restoreLanded() {}
+
+                @Override
+                public void failed(Exception e) {
+                    throw new AssertionError(e);
+                }
+            }
+        );
+    }
+
+    /**
+     * Adds a thousand keys of their own to {@code op} and splits them into the registry.
+     */
+    private static void splitBatch(
+        DriverContext driverContext,
+        PartitionedHashAggregations registry,
+        HashAggregationOperator op,
+        int batch
+    ) {
+        int rows = 1000;
+        try (
+            var keys = driverContext.blockFactory().newLongBlockBuilder(rows);
+            var values = driverContext.blockFactory().newIntBlockBuilder(rows)
+        ) {
+            for (int i = 0; i < rows; i++) {
+                keys.appendLong((long) batch * rows + i);
+                values.appendInt(i);
+            }
+            op.addInput(new Page(keys.build(), values.build()));
+        }
+        registry.split(driverContext.breaker(), op);
     }
 
     private void assertWideKeysSpillWithinTheBreaker(
@@ -1006,25 +1181,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             config,
             false
         );
-        PartitionedHashAggregations registry = new PartitionedHashAggregations(
-            driverContext.blockFactory().parent().breaker(),
-            driverContext.queryScope(),
-            driverContext,
-            op::spawnWorker,
-            1,
-            new PartitionedHashAggregations.Events() {
-                @Override
-                public void generationPublished() {}
-
-                @Override
-                public void restoreLanded() {}
-
-                @Override
-                public void failed(Exception e) {
-                    throw new AssertionError(e);
-                }
-            }
-        );
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 1);
         try {
             int rows = between(100, 1000);
             try (

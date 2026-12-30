@@ -9,6 +9,7 @@ package org.elasticsearch.compute.aggregation.blockhash;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -25,8 +26,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Checks {@link RowKeyHash} against a model where the key of a row is the list of values of each key column.
@@ -118,6 +122,65 @@ public class RowKeyHashTests extends BlockHashTestCase {
         }
         // The hash charges its own breaker, which the shared teardown doesn't check.
         assertThat(crankyService.getBreaker(CircuitBreaker.REQUEST).getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The hash reports what it holds on the breaker, give or take the shallow size of its objects.
+     */
+    public void testRamBytesUsed() {
+        List<ElementType> types = randomList(1, 3, () -> randomFrom(TYPES));
+        int[] channels = IntStream.range(0, types.size()).toArray();
+        // Many values per column, so the tables grow.
+        List<List<Object>> pools = new ArrayList<>();
+        for (ElementType type : types) {
+            pools.add(randomList(1000, 1000, () -> BlockTestUtils.randomValue(type)));
+        }
+        try (RowKeyHash hash = new RowKeyHash(channels, types, blockFactory)) {
+            int pages = between(1, 20);
+            for (int p = 0; p < pages; p++) {
+                Page page = page(types, randomRows(types, pools, randomFrom(Shape.values()), 1000));
+                try {
+                    hash.add(page);
+                } finally {
+                    page.releaseBlocks();
+                }
+                // The hash is all that's left on the breaker.
+                long held = breaker.getUsed();
+                assertThat(hash.ramBytesUsed(), greaterThanOrEqualTo(held));
+                assertThat(hash.ramBytesUsed(), lessThanOrEqualTo(held + ByteSizeValue.ofKb(1).getBytes()));
+            }
+        }
+    }
+
+    /**
+     * The packed hash reports what it holds over keys of a fixed width too. It keeps those as words, in a table that
+     * {@link RowKeyHash} never builds, since it packs multivalues whole.
+     */
+    public void testPackedHashOfFixedWidthKeysReportsWhatItHolds() {
+        List<ElementType> types = randomList(
+            2,
+            4,
+            () -> randomFrom(ElementType.BOOLEAN, ElementType.INT, ElementType.LONG, ElementType.DOUBLE)
+        );
+        List<BlockHash.GroupSpec> specs = IntStream.range(0, types.size()).mapToObj(c -> new BlockHash.GroupSpec(c, types.get(c))).toList();
+        List<List<Object>> pools = new ArrayList<>();
+        for (ElementType type : types) {
+            pools.add(randomList(1000, 1000, () -> BlockTestUtils.randomValue(type)));
+        }
+        try (PackedValuesBlockHash hash = new PackedValuesBlockHash(specs, blockFactory, 128, false)) {
+            int pages = between(1, 20);
+            for (int p = 0; p < pages; p++) {
+                Page page = page(types, randomRows(types, pools, randomFrom(Shape.VECTORS, Shape.NULLS), 1000));
+                try {
+                    hash.add(page, new PositionGroupIds(new int[page.getPositionCount()], null));
+                } finally {
+                    page.releaseBlocks();
+                }
+                long held = breaker.getUsed();
+                assertThat(hash.ramBytesUsed(), greaterThanOrEqualTo(held));
+                assertThat(hash.ramBytesUsed(), lessThanOrEqualTo(held + ByteSizeValue.ofKb(1).getBytes()));
+            }
+        }
     }
 
     /**

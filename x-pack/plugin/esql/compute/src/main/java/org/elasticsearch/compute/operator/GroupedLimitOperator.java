@@ -189,6 +189,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
     @Override
     public long ramBytesUsed() {
         long size = SHALLOW_SIZE;
+        size += keys.ramBytesUsed();
         size += counts.ramBytesUsed();
         return size;
     }

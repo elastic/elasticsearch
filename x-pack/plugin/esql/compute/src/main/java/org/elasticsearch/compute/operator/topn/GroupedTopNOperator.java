@@ -275,6 +275,9 @@ public class GroupedTopNOperator implements Operator, Accountable {
         size += RamUsageEstimator.alignObjectSize(arrHeader + ref * sortOrders.size());
         size += RamUsageEstimator.sizeOf(channelInKey);
         size += sortOrders.size() * SORT_ORDER_SIZE;
+        if (keys != null) {
+            size += keys.ramBytesUsed();
+        }
         if (inputQueue != null) {
             size += inputQueue.ramBytesUsed();
         }

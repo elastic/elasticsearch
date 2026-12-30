@@ -1390,7 +1390,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     public long ramBytesUsed() {
         long keys = smallCore != null
             ? (long) smallCore.slots.length * Long.BYTES + smallCore.controlData.length
-            : Arrays.stream(bigCore.idAndHashPages).mapToLong(b -> b.length).sum();
+            : bigCore.controlData.length + (long) bigCore.idAndHashPages.length * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
         return BASE_RAM_BYTES_USED + bytesRefs.ramBytesUsed() + keys;
     }
 }

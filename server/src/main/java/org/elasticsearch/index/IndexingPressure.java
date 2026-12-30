@@ -392,6 +392,7 @@ public class IndexingPressure implements IndexingPressureMonitor {
                 long totalBytesWithoutOperation = totalBytes - bytes;
                 currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(-bytes);
                 coordinatingRejections.getAndIncrement();
+                IndexingPressureRejectionEvent.emit("coordinating", totalBytesWithoutOperation, bytes, coordinatingLimit);
                 throw new EsRejectedExecutionException(
                     "rejected execution of coordinating operation ["
                         + "coordinating_and_primary_bytes="
@@ -545,6 +546,7 @@ public class IndexingPressure implements IndexingPressureMonitor {
             this.currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(-bytes);
             this.primaryRejections.getAndIncrement();
             this.primaryDocumentRejections.addAndGet(operations);
+            IndexingPressureRejectionEvent.emit("primary", totalBytesWithoutOperation, bytes, primaryLimit);
             throw new EsRejectedExecutionException(
                 "rejected execution of primary operation ["
                     + "coordinating_and_primary_bytes="
@@ -668,6 +670,7 @@ public class IndexingPressure implements IndexingPressureMonitor {
             long replicaBytesWithoutOperation = replicaWriteBytes - bytes;
             this.currentReplicaBytes.getAndAdd(-bytes);
             this.replicaRejections.getAndIncrement();
+            IndexingPressureRejectionEvent.emit("replica", replicaBytesWithoutOperation, bytes, replicaLimit);
             throw new EsRejectedExecutionException(
                 "rejected execution of replica operation ["
                     + "replica_bytes="

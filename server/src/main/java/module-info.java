@@ -16,6 +16,7 @@ module org.elasticsearch.server {
     requires java.security.jgss;
     requires java.sql;
     requires java.management;
+    requires jdk.jfr;
     requires jdk.unsupported;
     requires java.net.http; // required by ingest-geoip's dependency maxmind.geoip2 https://github.com/elastic/elasticsearch/issues/93553
 

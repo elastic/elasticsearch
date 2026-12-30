@@ -141,6 +141,43 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         );
     }
 
+    /**
+     * The value holds no types, so a schema whose types share the written element types decodes it: the caller must pass the exact
+     * schema the value was written with.
+     */
+    public void testASchemaOfOtherTypesWithTheSameElementTypesIsNotDetected() throws IOException {
+        BlockFactory factory = blockFactory();
+        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE));
+        CollectionSchema sameElementTypes = CollectionSchema.of(
+            Child.of("n", randomFrom(DataType.DATETIME, DataType.UNSIGNED_LONG)),
+            randomFrom(Child.of("t", randomFrom(DataType.IP, DataType.VERSION)), Child.nested("t", INNER_SCHEMA))
+        );
+        try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, golden, sameElementTypes)) {
+            assertThat(decoded.schema(), equalTo(sameElementTypes));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testTwoChildrenOfTheSameTypeInSwappedOrderAreNotDetected() throws IOException {
+        BlockFactory factory = blockFactory();
+        CollectionSchema written = CollectionSchema.of(Child.of("a", DataType.KEYWORD), Child.of("b", DataType.KEYWORD));
+        CollectionSchema swapped = CollectionSchema.of(Child.of("b", DataType.KEYWORD), Child.of("a", DataType.KEYWORD));
+        BytesRef bytes;
+        try (BytesRefBlock.Builder a = factory.newBytesRefBlockBuilder(1); BytesRefBlock.Builder b = factory.newBytesRefBlockBuilder(1)) {
+            a.appendBytesRef(new BytesRef("x"));
+            b.appendBytesRef(new BytesRef("y"));
+            try (CollectionContainer collection = new CollectionContainer(written, new Page(a.build(), b.build()))) {
+                bytes = encode(factory, collection);
+            }
+        }
+        try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes, swapped)) {
+            BytesRefBlock first = decoded.page().getBlock(0);
+            assertThat(decoded.schema().children().getFirst().name(), equalTo("b"));
+            assertThat(first.getBytesRef(0, new BytesRef()), equalTo(new BytesRef("x")));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
     public void testACollectionNeedsAChildForEachBlock() {
         assertInvalid(CollectionSchema.of(Child.of("qty", DataType.LONG)), "a collection schema of [1] children for [2] blocks");
         assertInvalid(

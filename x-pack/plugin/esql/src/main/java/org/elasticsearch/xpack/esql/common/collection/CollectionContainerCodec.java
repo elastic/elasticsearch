@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
@@ -24,8 +25,8 @@ import java.nio.ByteBuffer;
 /**
  * Stores a {@link CollectionContainer} as a single bytes value: a format byte, then the page of objects. The page uses the blocks'
  * own wire format, so every type and multivalue a block holds survives. The value holds no schema: the reader passes the
- * {@link CollectionSchema} the value was written with, which the plan knows, and the value is checked against it. Producer and
- * consumer can be nodes of different versions, so both read and write the value at {@link #VERSION}.
+ * {@link CollectionSchema} the value was written with, which the plan knows. Producer and consumer can be nodes of different
+ * versions, so both read and write the value at {@link #VERSION}.
  * <p>
  * A {@link DataType#NESTED} child holds, for each object, its own collection stored the same way, so a value can hold
  * collections inside collections. Decoding a value doesn't decode those: each is read, and checked against the child's schema,
@@ -73,8 +74,15 @@ public final class CollectionContainerCodec {
      * Reads a value written by {@link #append} with {@code schema} back into a {@link CollectionContainer} whose blocks are
      * allocated from {@code blockFactory}. The collections a {@link DataType#NESTED} child holds stay bytes. The caller owns the
      * result and must close it.
+     * <p>
+     * {@code schema} must be the exact schema the value was written with, children in the same order: the value can't be checked
+     * against it beyond the number of blocks and their {@link ElementType}s. Children whose types share an element type, such as
+     * {@link DataType#LONG} and {@link DataType#DATETIME}, {@link DataType#KEYWORD} and {@link DataType#IP}, or
+     * {@link DataType#NESTED} and any type held as bytes, are not told apart, nor are two such children in swapped order.
+     * </p>
      *
-     * @throws IllegalArgumentException if the value has an unknown format or doesn't match {@code schema}
+     * @throws IllegalArgumentException if the value has an unknown format, or a block count or element type that doesn't match
+     *                                  {@code schema}
      * @throws IOException if the value is malformed
      */
     public static CollectionContainer decode(BlockFactory blockFactory, BytesRef bytes, CollectionSchema schema) throws IOException {
@@ -102,5 +110,4 @@ public final class CollectionContainerCodec {
             }
         }
     }
-
 }

@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.common.collection;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -17,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -61,6 +64,29 @@ public record CollectionSchema(List<Child> children) implements ChildTypes {
         return new CollectionSchema(children);
     }
 
+    /**
+     * The schema of the collections of {@code column}, built from its field alone, so an index and a dataset give it the same
+     * way, whatever the column is named. A child is in the order of {@link NestedAttribute#children}, with the type of its
+     * attribute; a path that more than one field has is {@link DataType#UNSUPPORTED}. These are the types that
+     * {@code MapLike#childTypesOf} gives for the column's children. An index's nested field is sent without
+     * its children, see {@link org.elasticsearch.xpack.esql.core.type.NestedEsField}, so the coordinator builds the schema.
+     */
+    public static CollectionSchema from(NestedAttribute<?> column) {
+        List<Child> children = new ArrayList<>();
+        column.children(Source.EMPTY).forEach((path, attribute) -> {
+            if (attribute.dataType() == DataType.NESTED) {
+                NestedAttribute<?> nested = NestedAttribute.of(attribute);
+                if (nested == null) {
+                    throw new IllegalStateException("the nested child [" + path + "] of [" + column.name() + "] has no field");
+                }
+                children.add(Child.nested(path, from(nested)));
+            } else {
+                children.add(Child.of(path, attribute.dataType()));
+            }
+        });
+        return new CollectionSchema(children);
+    }
+
     @Override
     @Nullable
     public DataType childType(String path) {
@@ -82,6 +108,8 @@ public record CollectionSchema(List<Child> children) implements ChildTypes {
          * @throws IllegalArgumentException if a {@link DataType#NESTED} child has no schema, or another child has one
          */
         public Child {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(type, "type");
             if (type == DataType.NESTED && schema == null) {
                 throw new IllegalArgumentException("the nested child [" + name + "] needs the schema of its elements");
             }

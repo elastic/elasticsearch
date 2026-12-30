@@ -8,6 +8,11 @@
 package org.elasticsearch.xpack.spatial.search.runtime;
 
 import org.elasticsearch.geo.GeometryTestUtils;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.MultiPoint;
+import org.elasticsearch.geometry.Point;
+
+import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -34,6 +39,7 @@ public class GeoShapeScriptFieldExistsQueryTests extends AbstractGeoShapeScriptF
     public void testMatches() {
         assertTrue(createTestInstance().matches(GeometryTestUtils.randomGeometry(random().nextBoolean())));
         assertFalse(createTestInstance().matches(null));
+        assertFalse(createTestInstance().matches(new GeometryCollection<>(List.of(Point.EMPTY, MultiPoint.EMPTY))));
     }
 
     @Override

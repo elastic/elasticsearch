@@ -104,7 +104,7 @@ public final class ParallelHashAggregationOperator implements Operator {
      * Completed and replaced whenever a parked worker could move again, a restore landed or a task was rejected, so
      * that the driver, which then helps inline, never sleeps on output a rejected worker will not produce.
      */
-    private SubscribableListener<Void> progress = new SubscribableListener<>();
+    private volatile SubscribableListener<Void> progress = new SubscribableListener<>();
 
     private final PartitionedHashAggregations partitions;
     private final FailureCollector failureCollector = new FailureCollector();
@@ -267,14 +267,17 @@ public final class ParallelHashAggregationOperator implements Operator {
 
     @Override
     public boolean needsInput() {
-        if (partitions.pendingReceivedWrites() > 0) {
-            // a received partition is being written out; the driver waits on it through admitReceived's blocked result
-            return false;
-        }
-        if (partitions.writesBacklogged() && in.size() >= inputCapacity) {
-            // the workers are parked on a backlogged write and the input is full: wait for either to move
-            blocked = anyOf(in.waitForWriting(), partitions.nextWriteDone(), "waiting for a spilled generation's write");
-            return false;
+        // a registry that has not spilled writes nothing: input is taken anytime, as without a query scope
+        if (partitions.spilling()) {
+            if (partitions.pendingReceivedWrites() > 0) {
+                // a received partition is being written out; the driver waits on it through admitReceived's blocked result
+                return false;
+            }
+            if (partitions.writesBacklogged() && in.size() >= inputCapacity) {
+                // the workers are parked on a backlogged write and the input is full: wait for either to move
+                blocked = anyOf(in.waitForWriting(), partitions.nextWriteDone(), "waiting for a spilled generation's write");
+                return false;
+            }
         }
         return true;
     }
@@ -442,7 +445,8 @@ public final class ParallelHashAggregationOperator implements Operator {
      */
     private void tryEmitOnePartitionInline() {
         final long startNanos = System.nanoTime();
-        SubscribableListener<Void> progressBefore = progressSnapshot();
+        // nothing is admitted in phase two, so a registry that has not spilled by now restores nothing: no signal then
+        SubscribableListener<Void> progressBefore = partitions.spilling() ? progressSnapshot() : null;
         boolean emitted = false;
         for (Worker worker : workers) {
             if (worker.tryLock() == false) {
@@ -481,12 +485,7 @@ public final class ParallelHashAggregationOperator implements Operator {
      */
     @Nullable
     private SubscribableListener<Void> progressSnapshot() {
-        if (partitions.maySpill() == false) {
-            return null;
-        }
-        synchronized (this) {
-            return progress;
-        }
+        return partitions.maySpill() ? progress : null;
     }
 
     private void signalProgress() {
@@ -738,10 +737,6 @@ public final class ParallelHashAggregationOperator implements Operator {
                     }
                 }
             }
-            if (partitions.spilling()) {
-                // generations grow with the budget once they go to disk, which bounds their count and metadata
-                op.raiseSplitThresholds(partitions.spillSplitThreshold());
-            }
             op.addInput(page);
             if (op.partitioningThresholdReached()) {
                 split();
@@ -754,6 +749,11 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             long startNanos = System.nanoTime();
             partitions.split(op.driverContext.breaker(), op);
+            if (partitions.spilling()) {
+                // generations grow with the budget once they go to disk, which bounds their count and metadata; a
+                // worker learns of it at its own split rather than by asking before every page
+                op.raiseSplitThresholds(partitions.spillSplitThreshold());
+            }
             splitNanos += (System.nanoTime() - startNanos);
             splitCount++;
             updateStatus();

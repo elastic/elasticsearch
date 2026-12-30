@@ -337,9 +337,13 @@ final class SpillReplay implements Releasable {
     }
 
     /**
-     * Blocked while {@link #MAX_APPENDS_IN_FLIGHT} appends are queued; what the host's {@code needsInput} consults.
+     * Blocked while {@link #MAX_APPENDS_IN_FLIGHT} appends are queued; what the host's {@code needsInput} consults,
+     * on every turn of the driver's loop. Only a frozen host appends, so one still resident takes no lock for the answer.
      */
     IsBlockedResult appendsBlocked() {
+        if (frozen == false) {
+            return NOT_BLOCKED;
+        }
         synchronized (appendLock) {
             if (appendsInFlight < MAX_APPENDS_IN_FLIGHT) {
                 return NOT_BLOCKED;
@@ -405,9 +409,14 @@ final class SpillReplay implements Releasable {
 
     /**
      * What the host is blocked on: the headroom while it holds a page for it, then the appends, then each operation of
-     * the finish and the replay in turn. Not blocked once spilling failed, so that the failure surfaces.
+     * the finish and the replay in turn. Not blocked once spilling failed, so that the failure surfaces. All but the
+     * first follows the freeze: a host still resident appends nothing and replays nothing, so it is told from fields
+     * of the driver's thread, and waits only if it takes no page while its writer lands.
      */
     IsBlockedResult blocked(boolean pageHeld) {
+        if (frozen == false) {
+            return pageHeld && overflow == null && headroom != null ? headroom.blocked() : NOT_BLOCKED;
+        }
         if (spillFailure != null) {
             return NOT_BLOCKED;
         }

@@ -248,10 +248,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * Whether a generation waits for a write slot: the workers take no input until it has one.
+     * Whether a generation waits for a write slot: the workers take no input until it has one. Asked before every
+     * page; a registry that has not spilled writes nothing and answers from the one flag.
      */
     boolean writesBacklogged() {
-        return spill != null && spill.writesBacklogged();
+        return spilling() && spill.writesBacklogged();
     }
 
     /**
@@ -265,7 +266,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * Writes of received generations not yet published; the operator takes no input while there is one.
      */
     int pendingReceivedWrites() {
-        return spill == null ? 0 : spill.pendingReceivedWrites();
+        return spilling() ? spill.pendingReceivedWrites() : 0;
     }
 
     /**

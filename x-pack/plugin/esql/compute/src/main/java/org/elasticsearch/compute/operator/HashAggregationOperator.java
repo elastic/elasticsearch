@@ -1339,6 +1339,10 @@ public class HashAggregationOperator implements Operator {
      */
     @Nullable
     private Page outputSpilling() {
+        if (spill.frozen() == false) {
+            // nothing was appended, is held or is left to replay
+            return null;
+        }
         spill.checkSpillFailure();
         if (held != null) {
             if (spill.writerReady() == false) {
@@ -1354,7 +1358,7 @@ public class HashAggregationOperator implements Operator {
                 return nextOutputPage();
             }
         }
-        if (spill.frozen() == false || finished == false || output != null) {
+        if (finished == false || output != null) {
             return null;
         }
         Page out = spill.advanceReplay();

@@ -47,6 +47,8 @@ public final class GeometryNormalizer {
             return null;
         }
 
+        // Shared by all lines of the geometry, so the total number of dateline crossings is bounded
+        final GeoLineDecomposer.CrossingBudget crossingBudget = new GeoLineDecomposer.CrossingBudget();
         return geometry.visit(new GeometryVisitor<>() {
             @Override
             public Geometry visit(Circle circle) {
@@ -82,7 +84,7 @@ public final class GeometryNormalizer {
             public Geometry visit(Line line) {
                 // decompose linestrings crossing dateline into array of Lines
                 List<Line> lines = new ArrayList<>();
-                GeoLineDecomposer.decomposeLine(line, lines);
+                GeoLineDecomposer.decomposeLine(line, lines, crossingBudget);
                 if (lines.isEmpty()) {
                     return Line.EMPTY;
                 } else if (lines.size() == 1) {
@@ -100,7 +102,7 @@ public final class GeometryNormalizer {
             @Override
             public Geometry visit(MultiLine multiLine) {
                 List<Line> lines = new ArrayList<>();
-                GeoLineDecomposer.decomposeMultiLine(multiLine, lines);
+                GeoLineDecomposer.decomposeMultiLine(multiLine, lines, crossingBudget);
                 if (lines.isEmpty()) {
                     return MultiLine.EMPTY;
                 } else if (lines.size() == 1) {

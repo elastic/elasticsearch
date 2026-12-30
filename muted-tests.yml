@@ -459,11 +459,6 @@ tests:
   - :server:test
   method: testDuel
   issue: https://github.com/elastic/elasticsearch/issues/170981
-- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
-  tasks:
-  - :modules:reindex-management:internalClusterTest
-  method: testListReindexShowsOriginalIdentityAfterRelocation
-  issue: https://github.com/elastic/elasticsearch/issues/171199
 - class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
   tasks:
   - :server:internalClusterTest

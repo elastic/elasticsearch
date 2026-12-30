@@ -51,7 +51,7 @@ import static org.elasticsearch.xpack.core.security.SecurityField.DOCUMENT_LEVEL
 public class RoleDescriptorStore implements RoleReferenceResolver {
 
     private static final Logger logger = LogManager.getLogger(RoleDescriptorStore.class);
-    private final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(RoleDescriptorStore.class);
+    private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(RoleDescriptorStore.class);
 
     private final RoleProviders roleProviders;
     private final ApiKeyService apiKeyService;
@@ -204,7 +204,6 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
 
     private void resolveRoleNames(Set<String> roleNames, ProjectId projectId, ActionListener<RolesRetrievalResult> listener) {
         roleDescriptors(roleNames, projectId, ActionListener.wrap(rolesRetrievalResult -> {
-            logDeprecatedRoles(rolesRetrievalResult.getRoleDescriptors());
             final boolean missingRoles = rolesRetrievalResult.getMissingRoles().isEmpty() == false;
             if (missingRoles) {
                 logger.debug(() -> format("Could not find roles with names %s", rolesRetrievalResult.getMissingRoles()));
@@ -263,7 +262,11 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
         loadRoleDescriptorsAsync(filteredRoleNames, rolesResultListener);
     }
 
-    void logDeprecatedRoles(Set<RoleDescriptor> roleDescriptors) {
+    /**
+     * Logs a deprecation warning for each deprecated role. This is not done while resolving roles, because role lookups are shared between
+     * requests, so callers log the deprecations from their own thread context once they have the resolved roles.
+     */
+    static void logDeprecatedRoles(Collection<RoleDescriptor> roleDescriptors) {
         roleDescriptors.stream()
             .filter(rd -> Boolean.TRUE.equals(rd.getMetadata().get(MetadataUtils.DEPRECATED_METADATA_KEY)))
             .forEach(rd -> {

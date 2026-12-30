@@ -10,8 +10,14 @@
 package org.elasticsearch.search.scheduling;
 
 import org.elasticsearch.action.search.SearchTask;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.index.Index;
+import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
+import org.elasticsearch.index.search.stats.SearchStatsSettings;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -29,6 +35,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -37,6 +44,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class QuerySchedulerTests extends ESTestCase {
@@ -66,6 +74,32 @@ public class QuerySchedulerTests extends ESTestCase {
         pool.runNext();
         assertThat(waits.total(), equalTo(10L));
         assertThat(scheduler.queries(), equalTo(0));
+    }
+
+    /**
+     * The time a query waits for its coordination work goes to each index it reads, in full.
+     */
+    public void testCoordinatorWaitingGoesToTheIndicesOfTheQuery() {
+        var node = new CoordinatorSearchLoad(
+            new SearchStatsSettings(ClusterSettings.createBuiltInClusterSettings(Settings.EMPTY)),
+            clock::get
+        );
+        var load = new CoordinatorQueryLoad(node);
+        var a = new Index("a", "a-uuid");
+        var b = new Index("b", "b-uuid");
+        load.addShard(new ShardId(a, 0));
+        load.addShard(new ShardId(a, 1));
+        load.addShard(new ShardId(b, 0));
+        var executor = scheduler.executor(queryId("q"), pool, load, null);
+        executor.execute(() -> {});
+        clock.set(TimeUnit.SECONDS.toNanos(2));
+        pool.runNext();
+        load.complete(clock.get());
+
+        var stats = node.stats();
+        assertThat(stats.keySet(), equalTo(Set.of(a, b)));
+        assertThat(stats.get(a).getCoordinatorWaitingRate(), greaterThan(0.0));
+        assertThat(stats.get(a).getCoordinatorWaitingRate(), equalTo(stats.get(b).getCoordinatorWaitingRate()));
     }
 
     /**

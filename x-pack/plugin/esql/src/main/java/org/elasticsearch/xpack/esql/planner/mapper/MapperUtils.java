@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -52,7 +51,6 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
@@ -487,6 +485,7 @@ public class MapperUtils {
         List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
         // The lookup operator appends the match position before the column loaders append the build values.
         addedFields.addFirst(marker);
+        // An INNER join drops the probe rows that match nothing as soon as it looks them up.
         PhysicalPlan join = new HashJoinExec(
             hashJoin.source(),
             left,
@@ -494,12 +493,9 @@ public class MapperUtils {
             hashJoin.leftFields(),
             hashJoin.rightFields(),
             addedFields,
+            hashJoin.config().type(),
             hashJoin.repeatedKeys()
         );
-        // `INNER` tells operator to filter out non-matched outputs
-        if (hashJoin.config().type() == JoinTypes.INNER) {
-            join = new FilterExec(hashJoin.source(), join, new IsNotNull(hashJoin.source(), marker));
-        }
         if (hashJoin.unique()) {
             // `UNIQUE` tells operator to throw on duplicate matches
             join = new DistinctByExec(hashJoin.source(), join, marker, true);

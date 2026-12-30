@@ -192,6 +192,7 @@ public class LocalMapper {
                         config.leftFields(),
                         config.rightFields(),
                         join.rightOutputFields(),
+                        config.type(),
                         false
                     );
                 } else {

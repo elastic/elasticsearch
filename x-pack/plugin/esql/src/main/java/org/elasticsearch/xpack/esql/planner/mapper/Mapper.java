@@ -340,6 +340,7 @@ public class Mapper {
                     config.leftFields(),
                     config.rightFields(),
                     addedFields,
+                    config.type(),
                     false
                 );
                 // On data nodes ProjectAwayColumns sets the fragment order.

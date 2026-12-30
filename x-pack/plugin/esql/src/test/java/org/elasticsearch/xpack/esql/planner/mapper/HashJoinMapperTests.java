@@ -17,18 +17,17 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
-import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -49,21 +48,19 @@ import static org.hamcrest.Matchers.startsWith;
 
 public class HashJoinMapperTests extends ESTestCase {
 
-    public void testMapsHashJoinToLeftHashJoinFilterOnLookupOrdinal() {
+    public void testMapsHashJoinToInnerHashJoinWithLookupOrdinal() {
         HashJoin hashJoin = hashJoin(HashJoin.Kind.PROMQL_MANY_TO_ONE);
         PhysicalPlan physical = new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));
 
         ProjectExec project = as(physical, ProjectExec.class);
         assertThat(project.projections(), equalTo(hashJoin.output()));
 
-        FilterExec filter = as(project.child(), FilterExec.class);
-        IsNotNull isNotNull = as(filter.condition(), IsNotNull.class);
-        Attribute ordinal = as(isNotNull.field(), Attribute.class);
+        // The join itself drops the probe rows that match nothing, so no filter follows it.
+        HashJoinExec join = as(project.child(), HashJoinExec.class);
+        assertThat(join.type(), sameInstance(JoinTypes.INNER));
+        Attribute ordinal = join.addedFields().getFirst();
         assertThat(ordinal.name(), startsWith(JOIN_MARKER_PREFIX));
-
-        HashJoinExec join = as(filter.child(), HashJoinExec.class);
-        assertThat(join.addedFields().getFirst(), sameInstance(ordinal));
-        // The ordinal is emitted by the join itself for the downstream filter...
+        // The ordinal is emitted by the join itself...
         assertThat(join.output(), hasItem(sameInstance(ordinal)));
         // ...but is not a build column: the planner binds it to the RowInTableLookup positions channel.
         LocalSourceExec build = as(join.joinData(), LocalSourceExec.class);
@@ -76,25 +73,24 @@ public class HashJoinMapperTests extends ESTestCase {
 
         ProjectExec project = as(physical, ProjectExec.class);
         DistinctByExec distinctBy = as(project.child(), DistinctByExec.class);
-        FilterExec filter = as(distinctBy.child(), FilterExec.class);
-        Attribute ordinal = as(as(filter.condition(), IsNotNull.class).field(), Attribute.class);
+        HashJoinExec join = as(distinctBy.child(), HashJoinExec.class);
+        assertThat(join.type(), sameInstance(JoinTypes.INNER));
+        Attribute ordinal = join.addedFields().getFirst();
         assertThat(ordinal.name(), startsWith(JOIN_MARKER_PREFIX));
 
         // Guard keys on the lookup ordinal alone (unique per build row), not on the join key columns.
         assertThat(distinctBy.key(), sameInstance(ordinal));
         assertThat(distinctBy.failOnDuplicate(), equalTo(true));
-
-        HashJoinExec join = as(filter.child(), HashJoinExec.class);
-        assertThat(join.addedFields(), hasItem(sameInstance(ordinal)));
     }
 
-    public void testLeftJoinSkipsMarkerFilter() {
+    public void testLeftJoinKeepsMisses() {
         HashJoin hashJoin = hashJoin(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN, new long[] { 10, 20 }, new long[] { 100, 200 });
         PhysicalPlan physical = new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));
 
         ProjectExec project = as(physical, ProjectExec.class);
-        // Left-outer: HashJoinExec directly under Project - no IsNotNull(marker) filter.
+        // Left-outer: a LEFT HashJoinExec directly under Project, which keeps the probe rows that match nothing.
         HashJoinExec join = as(project.child(), HashJoinExec.class);
+        assertThat(join.type(), sameInstance(JoinTypes.LEFT));
         assertThat(join.addedFields().stream().anyMatch(a -> a.name().startsWith(JOIN_MARKER_PREFIX)), equalTo(true));
     }
 
@@ -113,25 +109,24 @@ public class HashJoinMapperTests extends ESTestCase {
         assertThat(as(LocalMapper.INSTANCE.map(inline), HashJoinExec.class).output(), equalTo(List.of(key, value)));
     }
 
-    public void testInnerJoinFiltersOnMarker() {
+    /**
+     * An INNER join drops the probe rows that match nothing when it looks them up, rather than null-extending them for a filter
+     * on the marker to drop.
+     */
+    public void testInnerJoinDropsMissesInTheJoin() {
         HashJoin hashJoin = hashJoin(HashJoin.Kind.ESQL_INNER_JOIN, new long[] { 10, 20 }, new long[] { 100, 200 });
         PhysicalPlan physical = new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));
 
         ProjectExec project = as(physical, ProjectExec.class);
-        FilterExec matched = as(project.child(), FilterExec.class);
-        IsNotNull isNotNull = as(matched.condition(), IsNotNull.class);
-        HashJoinExec join = as(matched.child(), HashJoinExec.class);
-        Attribute marker = as(isNotNull.field(), Attribute.class);
-        assertThat(marker.name(), startsWith(JOIN_MARKER_PREFIX));
-        assertThat(join.addedFields(), hasItem(sameInstance(marker)));
+        HashJoinExec join = as(project.child(), HashJoinExec.class);
+        assertThat(join.type(), sameInstance(JoinTypes.INNER));
+        assertThat(join.addedFields().getFirst().name(), startsWith(JOIN_MARKER_PREFIX));
         assertThat(join.repeatedKeys(), equalTo(true));
     }
 
     public void testMapsRepeatedKeysToHashJoinExec() {
         HashJoin template = hashJoin(HashJoin.Kind.PROMQL_MANY_TO_ONE, new long[] { 10, 10 }, new long[] { 100, 200 });
-        // An INNER PromQL join filters out the probe rows that matched nothing.
-        FilterExec matched = as(as(map(template), ProjectExec.class).child(), FilterExec.class);
-        assertThat(as(matched.child(), HashJoinExec.class).repeatedKeys(), equalTo(false));
+        assertThat(as(as(map(template), ProjectExec.class).child(), HashJoinExec.class).repeatedKeys(), equalTo(false));
 
         HashJoin hashJoin = withLeft(template, template.left(), template.leftFields());
         HashJoinExec join = as(as(map(hashJoin), ProjectExec.class).child(), HashJoinExec.class);
@@ -185,8 +180,8 @@ public class HashJoinMapperTests extends ESTestCase {
         HashJoin hashJoin = withLeft(template, relation().withAttributes(List.of(indexKey)), List.of(indexKey), ExecuteLocation.ANY);
 
         // No projection to the join's output, which would make the data node load every column of the index.
-        FilterExec matched = as(LocalMapper.INSTANCE.map(hashJoin), FilterExec.class);
-        HashJoinExec join = as(matched.child(), HashJoinExec.class);
+        HashJoinExec join = as(LocalMapper.INSTANCE.map(hashJoin), HashJoinExec.class);
+        assertThat(join.type(), sameInstance(JoinTypes.INNER));
         assertThat(join.repeatedKeys(), equalTo(true));
         as(join.left(), EsSourceExec.class);
         assertThat(as(join.joinData(), LocalSourceExec.class).output(), equalTo(template.right().output()));

@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
@@ -252,7 +253,16 @@ public class PlannerUtilsTests extends ESTestCase {
         List<Attribute> output = List.of(field("a"));
         MergeExec first = new MergeExec(Source.EMPTY, List.of(localSource(output), localSource(output)), output, MergeExec.Kind.UNION);
         MergeExec second = new MergeExec(Source.EMPTY, List.of(localSource(output), localSource(output)), output, MergeExec.Kind.UNION);
-        HashJoinExec siblingContainer = new HashJoinExec(Source.EMPTY, first, second, List.of(), List.of(), List.of(), false);
+        HashJoinExec siblingContainer = new HashJoinExec(
+            Source.EMPTY,
+            first,
+            second,
+            List.of(),
+            List.of(),
+            List.of(),
+            JoinTypes.LEFT,
+            false
+        );
 
         var exception = expectThrows(EsqlIllegalArgumentException.class, () -> PlannerUtils.buildSubPlan(siblingContainer));
         assertThat(exception.getMessage(), containsString("expected a single topmost MergeExec"));

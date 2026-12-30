@@ -661,6 +661,8 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         GroupedTopNOperator op = factory(1).get(ctx);
         op.addInput(page(blockFactory, new long[] { 1, 2, 3 }, new long[] { 1, 2, 3 }));
         assertThat("the writer is being created", store.releaseAll(), greaterThan(0));
+        // the end of the input writes the records of the rows gathered
+        op.finish();
         assertThat(op.getOutput(), equalTo(null));
         assertBusy(() -> assertThat("the store holds an operation", store.heldOperations(), greaterThan(0)));
         op.close();

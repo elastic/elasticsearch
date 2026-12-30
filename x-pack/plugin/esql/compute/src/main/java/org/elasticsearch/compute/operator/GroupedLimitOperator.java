@@ -44,7 +44,8 @@ import java.util.Objects;
  * then on it freezes its key set when the query would cross its budget, or when the breaker trips while the keys of a
  * page are added or their counts grow. From the freeze on, a row of a key counted before keeps streaming in arrival
  * order, counted as before, and a row of any other key goes to one of {@link SpillReplay#PARTITIONS} runs chosen by a
- * hash of its key, so memory stops growing at that moment. After the input ends the frozen set is released and each
+ * hash of its key, so memory stops growing at that moment, but for the rows gathered into the runs' records, at most
+ * {@link KeyedSpill#GATHERED_BYTES}, and the runs' index, see {@link KeyedSpill}. After the input ends the frozen set is released and each
  * partition is replayed, in arrival order, through a fresh operator with the whole budget, which may freeze and
  * partition again with another seed, up to {@link SpillReplay#MAX_DEPTH}. Nothing of the key set is ever serialized:
  * the keys in the runs are disjoint from the frozen keys by construction, so no emitted row is emitted twice and no

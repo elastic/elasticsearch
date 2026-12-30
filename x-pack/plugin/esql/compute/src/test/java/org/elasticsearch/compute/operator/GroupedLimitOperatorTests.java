@@ -218,9 +218,10 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             // every row spills at the first page: keys 1, 2, 1 on shards 0, 1, 0
             op.addInput(docPage(blockFactory, shards, new int[] { 0, 1, 0 }, new long[] { 1, 2, 1 }));
             assertThat(op.getOutput(), nullValue());
+            // the end of the input makes the records of the rows gathered
+            op.finish();
             assertThat("the page's own references went with it, the operator's pin stays", shards.references(0), equalTo(2));
             assertThat(shards.references(1), equalTo(2));
-            op.finish();
             for (int i = 0; i < 1000 && op.isFinished() == false; i++) {
                 Page page = op.getOutput();
                 if (page != null) {
@@ -413,6 +414,41 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * Pages of new keys spread over every partition after the freeze: the rows of a partition gather over pages into
+     * records of many rows, so the replay emits pages of about the input's size rather than a page per page and
+     * partition, a few dozen rows each.
+     */
+    public void testReplayPagesGatherTheRowsOfManyPages() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        int rowsPerPage = 2000;
+        int pages = between(20, 60);
+        List<Page> output = new ArrayList<>();
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            op.addInput(longPage(blockFactory, LongStream.range(0, rowsPerPage).toArray()));
+            output.add(op.getOutput());
+            pastBudget(ctx, true);
+            for (int p = 1; p < pages; p++) {
+                op.addInput(longPage(blockFactory, LongStream.range((long) p * rowsPerPage, (p + 1L) * rowsPerPage).toArray()));
+                assertThat("every key is new", op.getOutput(), nullValue());
+            }
+            pastBudget(ctx, false);
+            List<Page> replayed = drain(op);
+            output.addAll(replayed);
+            long rows = replayed.stream().mapToLong(Page::getPositionCount).sum();
+            assertThat(rows, equalTo((pages - 1L) * rowsPerPage));
+            double rowsPerReplayedPage = (double) rows / replayed.size();
+            logger.info("replayed [{}] rows in [{}] pages, [{}] rows per page", rows, replayed.size(), rowsPerReplayedPage);
+            assertThat(rowsPerReplayedPage, greaterThan(rowsPerPage / 4.0));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
      * Multivalued, null and large keys, under a budget that makes every operator freeze at once, so the replay freezes
      * again and partitions with another seed, down to the depth where it stops spilling: the output is what the
      * resident operator produces, as a multiset, and it comes in several pages.
@@ -533,6 +569,8 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         op.addInput(longPage(blockFactory, 1, 2, 3));
         assertThat("the writer is being created", store.releaseAll(), greaterThan(0));
         assertThat(op.getOutput(), nullValue());
+        // the end of the input writes the records of the rows gathered
+        op.finish();
         awaitHeld(store);
         op.close();
         ctx.finish();

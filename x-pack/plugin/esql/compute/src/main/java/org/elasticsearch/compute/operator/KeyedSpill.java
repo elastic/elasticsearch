@@ -8,15 +8,20 @@
 package org.elasticsearch.compute.operator;
 
 import org.elasticsearch.common.bytes.PagedBytesBuilder;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -31,8 +36,21 @@ import java.util.List;
  * What stays with the operator: when to freeze, which groups it holds, what it does with a row it holds, and its replay
  * operators. What is here: the headroom, the routing of rows to the runs, a page held while the run writer is being
  * created, and the replay. Every method is called by the driver thread only.
+ * <p>
+ * The rows a page routes to a partition gather with those of the pages before until they make a record of
+ * {@link #RECORD_BYTES}, or until the partitions hold {@link #GATHERED_BYTES} together and the largest goes, so a
+ * record is at least {@code GATHERED_BYTES / PARTITIONS}, 16 KB, but for the last of each partition and those of pages
+ * whose rows cannot be copied into another page. A record per page and partition would make a record of a few rows,
+ * an index entry for each, and a replay page as small. The run's index takes 16 bytes per record and its arrays grow
+ * by doubling, and it is counted on the breaker without being refused: at most 48 bytes per 16 KB written, about 3 MB
+ * per GB a run holds, by which its index may take the breaker past its limit.
  */
 public abstract class KeyedSpill implements Releasable {
+    /** A partition's rows make a record once they hold this much. */
+    static final long RECORD_BYTES = 64 * 1024;
+    /** The most the partitions hold together between records: past it the largest makes a record. */
+    static final long GATHERED_BYTES = 1024 * 1024;
+
     protected final DriverContext driverContext;
     protected final QueryScope scope;
     private final int[] groupChannels;
@@ -44,6 +62,12 @@ public abstract class KeyedSpill implements Releasable {
     /** A page admitted after the freeze while the writer was still being created; routed when it exists. */
     @Nullable
     private Page pending;
+    /** Whether rows of every type the operator holds can be copied into another page, as gathering them takes. */
+    private final boolean gathers;
+    /** The rows routed to each partition and not yet in a record; created as rows come. */
+    private final Gathered[] gathered = new Gathered[SpillReplay.PARTITIONS];
+    private long gatheredBytes;
+    private long gatheredRows;
 
     /**
      * Whether an operator under {@code driverContext} spills at all: only in a query whose scope spills.
@@ -70,6 +94,7 @@ public abstract class KeyedSpill implements Releasable {
         this.scope = driverContext.queryScope();
         this.groupChannels = groupChannels;
         this.elementTypes = elementTypes;
+        this.gathers = elementTypes.stream().noneMatch(type -> type == ElementType.COMPOSITE || type == ElementType.UNKNOWN);
         // the replay reads nothing of its host before the host's constructor is done
         this.replay = new SpillReplay(driverContext, scope, new SpillReplay.Host() {
             @Override
@@ -249,15 +274,185 @@ public abstract class KeyedSpill implements Releasable {
                 if (partitionCounts[partition] == 0) {
                     continue;
                 }
-                Page part = page.filter(false, byPartition[partition], 0, partitionCounts[partition]);
-                try {
-                    replay.append(partition, part);
-                } finally {
-                    part.releaseBlocks();
-                }
+                gather(partition, page.filter(false, byPartition[partition], 0, partitionCounts[partition]));
             }
+            writeFullPartitions();
         } finally {
             page.releaseBlocks();
+        }
+    }
+
+    // ---- the records
+
+    /**
+     * Adds {@code part}, which this takes, to its partition's rows. A part whose rows cannot be copied, or whose documents
+     * are referenced apart from the rows gathered, makes the records it needs at once, after the rows before it.
+     */
+    private void gather(int partition, Page part) {
+        try {
+            IndexedByShardId<? extends RefCounted> documents = null;
+            boolean copies = gathers;
+            int docBlocks = 0;
+            for (int b = 0; b < part.getBlockCount(); b++) {
+                if (part.getBlock(b) instanceof DocBlock docBlock) {
+                    docBlocks++;
+                    documents = docBlock.asVector().refCounteds();
+                    // rows read through origins of their own number them in tables apart
+                    copies &= docBlock.asVector().origins() == null;
+                }
+            }
+            copies &= docBlocks <= 1;
+            Gathered rows = gathered[partition];
+            if (copies == false || (rows != null && rows.rows > 0 && rows.documents != documents)) {
+                writeRecord(partition);
+            }
+            if (copies == false) {
+                Page record = part;
+                part = null;
+                append(partition, record);
+                return;
+            }
+            if (rows == null) {
+                rows = new Gathered();
+                gathered[partition] = rows;
+            }
+            long bytes = part.ramBytesUsedByBlocks();
+            rows.parts.add(part);
+            rows.rows += part.getPositionCount();
+            rows.bytes += bytes;
+            rows.documents = documents;
+            gatheredRows += part.getPositionCount();
+            gatheredBytes += bytes;
+            part = null;
+        } finally {
+            if (part != null) {
+                part.releaseBlocks();
+            }
+        }
+    }
+
+    /** Makes a record of every partition that holds {@link #RECORD_BYTES}, then of the largest while all hold too much. */
+    private void writeFullPartitions() {
+        for (int partition = 0; partition < SpillReplay.PARTITIONS; partition++) {
+            Gathered rows = gathered[partition];
+            if (rows != null && rows.bytes >= RECORD_BYTES) {
+                writeRecord(partition);
+            }
+        }
+        while (gatheredBytes > GATHERED_BYTES) {
+            int largest = 0;
+            for (int partition = 1; partition < SpillReplay.PARTITIONS; partition++) {
+                if (gathered[partition] != null && (gathered[largest] == null || gathered[partition].bytes > gathered[largest].bytes)) {
+                    largest = partition;
+                }
+            }
+            writeRecord(largest);
+        }
+    }
+
+    /** Makes a record of every partition's rows: before the run is finished. */
+    private void writeAllRecords() {
+        if (gatheredRows == 0) {
+            return;
+        }
+        for (int partition = 0; partition < SpillReplay.PARTITIONS; partition++) {
+            writeRecord(partition);
+        }
+    }
+
+    /** Makes one record of the rows {@code partition} gathered, if any. */
+    private void writeRecord(int partition) {
+        Gathered rows = gathered[partition];
+        if (rows == null || rows.rows == 0) {
+            return;
+        }
+        Page record = rows.concat(driverContext.blockFactory());
+        gatheredRows -= rows.rows;
+        gatheredBytes -= rows.bytes;
+        rows.clear();
+        append(partition, record);
+    }
+
+    /** Queues {@code record}, which this takes, at the writer. */
+    private void append(int partition, Page record) {
+        try {
+            replay.append(partition, record);
+        } finally {
+            record.releaseBlocks();
+        }
+    }
+
+    /** The parts routed to one partition and not yet in a record, in the order they came. */
+    private static final class Gathered implements Releasable {
+        private final List<Page> parts = new ArrayList<>();
+        private int rows;
+        private long bytes;
+        /** The shard references of the parts' documents, which a record's documents take; null without documents. */
+        @Nullable
+        private IndexedByShardId<? extends RefCounted> documents;
+
+        /**
+         * One page of every part, the parts' own when there is one; the parts stay here if the copy fails, for the close
+         * to release them.
+         */
+        Page concat(BlockFactory blockFactory) {
+            if (parts.size() == 1) {
+                Page only = parts.getFirst();
+                parts.clear();
+                return only;
+            }
+            Page first = parts.getFirst();
+            Block[] blocks = new Block[first.getBlockCount()];
+            boolean success = false;
+            try {
+                for (int b = 0; b < blocks.length; b++) {
+                    try (Block.Builder builder = builderFor(b, blockFactory)) {
+                        for (Page part : parts) {
+                            builder.copyFrom(part.getBlock(b), 0, part.getPositionCount());
+                        }
+                        blocks[b] = builder.build();
+                    }
+                }
+                Page record = new Page(rows, blocks);
+                success = true;
+                close();
+                return record;
+            } finally {
+                if (success == false) {
+                    Releasables.closeExpectNoException(blocks);
+                }
+            }
+        }
+
+        /** A builder of the type of the parts' blocks at {@code b}: a block of nulls goes into a builder of any type. */
+        private Block.Builder builderFor(int b, BlockFactory blockFactory) {
+            ElementType type = ElementType.NULL;
+            for (Page part : parts) {
+                ElementType partType = part.getBlock(b).elementType();
+                if (partType != ElementType.NULL) {
+                    type = partType;
+                    break;
+                }
+            }
+            Block.Builder builder = type.newBlockBuilder(rows, blockFactory);
+            if (type == ElementType.DOC) {
+                ((DocBlock.Builder) builder).shardRefCounters(documents);
+            }
+            return builder;
+        }
+
+        void clear() {
+            rows = 0;
+            bytes = 0;
+            documents = null;
+        }
+
+        @Override
+        public void close() {
+            for (Page part : parts) {
+                part.releaseBlocks();
+            }
+            parts.clear();
         }
     }
 
@@ -285,8 +480,14 @@ public abstract class KeyedSpill implements Releasable {
         return true;
     }
 
-    /** Starts finishing the run once the input has ended and no page is held; called whenever one of those changes. */
+    /**
+     * Starts finishing the run once the input has ended and no page is held, after the last records; called whenever one
+     * of those changes.
+     */
     public final void maybeStartFinishing(boolean inputFinished) {
+        if (inputFinished && pending == null && replay.frozen()) {
+            writeAllRecords();
+        }
         replay.maybeStartFinishing(inputFinished, pending != null);
     }
 
@@ -304,8 +505,9 @@ public abstract class KeyedSpill implements Releasable {
         return replay.blocked(pending != null);
     }
 
+    /** The rows routed to the runs, those gathered for a record included. */
     public final long rowsSpilled() {
-        return replay.rowsSpilled();
+        return replay.rowsSpilled() + gatheredRows;
     }
 
     public final int partitionsReplayed() {
@@ -317,15 +519,23 @@ public abstract class KeyedSpill implements Releasable {
         return replay.spillStatus();
     }
 
-    /** What the spill side holds: the key encoder and the replay. */
+    /** What the spill side holds: the key encoder, the rows gathered for records and the replay. */
     public final long ramBytesUsed() {
-        return (encoder == null ? 0 : encoder.ramBytesUsed()) + replay.replayBytes();
+        return (encoder == null ? 0 : encoder.ramBytesUsed()) + gatheredBytes + replay.replayBytes();
     }
 
     @Override
     public void close() {
-        Releasables.closeExpectNoException(pending == null ? () -> {} : pending::releaseBlocks, replay, encoder);
+        Releasables.closeExpectNoException(
+            pending == null ? () -> {} : pending::releaseBlocks,
+            () -> Releasables.close(gathered),
+            replay,
+            encoder
+        );
         pending = null;
         encoder = null;
+        Arrays.fill(gathered, null);
+        gatheredBytes = 0;
+        gatheredRows = 0;
     }
 }

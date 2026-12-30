@@ -52,8 +52,9 @@ import java.util.List;
  * group whose queue is not full goes to the runs and so do the rows that group holds, ahead of that row and in the
  * order of the group's heap, so that its top rows are taken once, in the replay, by the same heap seeing the same rows
  * as in memory, which breaks ties the same way; a row of any other group goes to the runs. Memory stops growing at the
- * freeze, but for a row wider than the one it replaces, and a trip on that sends the group to the runs too. Each run is
- * replayed through a fresh operator.
+ * freeze, but for a row wider than the one it replaces, and a trip on that sends the group to the runs too, and for the
+ * rows gathered into the runs' records and the runs' index, see {@link KeyedSpill}. Each run is replayed through a
+ * fresh operator.
  * <p>
  * With {@link OutputOrdering#NOT_SORTED} output, on the data nodes and in the node-level reduce, the held groups and
  * then each replay emit their rows as they come. With {@link OutputOrdering#SORTED} output, the coordinator's final

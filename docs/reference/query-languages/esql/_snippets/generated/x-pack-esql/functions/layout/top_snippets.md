@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/top_snippets.svg
-:alt: Embedded
+:alt: Syntax diagram for the TOP_SNIPPETS function
 :class: text-center
 :::
+
+```esql
+TOP_SNIPPETS(field, query[, options])
+```
 
 
 :::{include} ../parameters/top_snippets.md

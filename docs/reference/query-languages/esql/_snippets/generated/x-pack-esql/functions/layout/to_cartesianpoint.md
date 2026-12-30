@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_cartesianpoint.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_CARTESIANPOINT function
 :class: text-center
 :::
+
+```esql
+TO_CARTESIANPOINT(field)
+```
 
 
 :::{include} ../parameters/to_cartesianpoint.md

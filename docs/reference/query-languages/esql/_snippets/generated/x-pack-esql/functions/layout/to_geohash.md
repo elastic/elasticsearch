@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_geohash.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_GEOHASH function
 :class: text-center
 :::
+
+```esql
+TO_GEOHASH(field)
+```
 
 
 :::{include} ../parameters/to_geohash.md

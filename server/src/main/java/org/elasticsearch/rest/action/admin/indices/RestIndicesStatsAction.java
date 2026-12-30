@@ -81,7 +81,9 @@ public class RestIndicesStatsAction extends BaseRestHandler {
     static {
         Map<String, Consumer<IndicesStatsRequest>> metrics = new HashMap<>();
         for (Flag flag : CommonStatsFlags.Flag.values()) {
-            metrics.put(flag.getRestName(), m -> m.flags().set(flag, true));
+            if (flag.getRestName() != null) {
+                metrics.put(flag.getRestName(), m -> m.flags().set(flag, true));
+            }
         }
         METRICS = Collections.unmodifiableMap(metrics);
     }

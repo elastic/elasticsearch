@@ -68,7 +68,8 @@ public final class GeometryNormalizer {
                         shapes.add(geometry);
                     }
                 }
-                if (collection.isEmpty()) {
+                if (shapes.isEmpty()) {
+                    // either the collection was empty, or all its parts normalized to empty geometries
                     return GeometryCollection.EMPTY;
                 } else if (shapes.size() == 1) {
                     return shapes.get(0);
@@ -139,6 +140,10 @@ public final class GeometryNormalizer {
 
             @Override
             public Geometry visit(Point point) {
+                if (point.isEmpty()) {
+                    // Point.EMPTY holds placeholder coordinates, which must not become a real point
+                    return Point.EMPTY;
+                }
                 double[] latlon = new double[] { point.getX(), point.getY() };
                 normalizePoint(latlon);
                 return new Point(latlon[0], latlon[1]);

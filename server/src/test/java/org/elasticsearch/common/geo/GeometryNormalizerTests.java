@@ -298,8 +298,12 @@ public class GeometryNormalizerTests extends ESTestCase {
      * limit applies to the whole geometry, not to each segment, since every crossing allocates a new line.
      */
     public void testManySegmentsWithManyCrossingsCausesTooManyCrossingsError() {
-        int numPoints = randomIntBetween(10, 1000);
-        double step = crossingsToDegrees(randomIntBetween(1000, 9000));
+        int crossingsPerSegment = randomIntBetween(1000, 9000);
+        // Segments not starting at 0 may cross one fewer time, and the first crossing of each segment is free,
+        // so each segment contributes at least crossingsPerSegment - 2 extra crossings.
+        int minSegments = GeoLineDecomposer.MAX_EXTRA_CROSSINGS / (crossingsPerSegment - 2) + 1;
+        int numPoints = randomIntBetween(minSegments, 1000) + 1;
+        double step = crossingsToDegrees(crossingsPerSegment);
         double[] lons = new double[numPoints];
         double[] lats = new double[numPoints];
         for (int i = 0; i < numPoints; i++) {

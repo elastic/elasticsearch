@@ -16,6 +16,7 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.util.LongArray;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -25,12 +26,17 @@ import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.AggregatorTestCase;
 import org.elasticsearch.search.aggregations.InternalAggregation;
 import org.elasticsearch.search.aggregations.LeafBucketCollector;
+import org.elasticsearch.search.aggregations.bucket.global.GlobalAggregationBuilder;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.junit.After;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 public class BucketsAggregatorTests extends AggregatorTestCase {
 
@@ -82,6 +88,22 @@ public class BucketsAggregatorTests extends AggregatorTestCase {
                         return null;
                     }
                 };
+            }
+        }
+    }
+
+    public void testBuildSubAggsForBucketsWhenCancelled() throws IOException {
+        try (Directory directory = newDirectory()) {
+            new RandomIndexWriter(random(), directory).close();
+            try (IndexReader indexReader = DirectoryReader.open(directory)) {
+                AggregationContext context = spy(createAggregationContext(indexReader, Queries.ALL_DOCS_INSTANCE));
+                TaskCancelledException cancelled = new TaskCancelledException("task cancelled [test reason]");
+                doThrow(cancelled).when(context).ensureNotCancelled();
+                BucketsAggregator aggregator = createAggregator(new GlobalAggregationBuilder("global"), context);
+
+                try (LongArray bucketOrds = context.bigArrays().newLongArray(1)) {
+                    assertSame(cancelled, expectThrows(TaskCancelledException.class, () -> aggregator.buildSubAggsForBuckets(bucketOrds)));
+                }
             }
         }
     }

@@ -339,6 +339,9 @@ public class AggConstructionContentionBenchmark {
         }
 
         @Override
+        public void ensureNotCancelled() {}
+
+        @Override
         public CircuitBreaker breaker() {
             return breaker;
         }

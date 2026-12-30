@@ -27,7 +27,6 @@ import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.ValuesSource;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
-import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.io.IOException;
 import java.util.Map;
@@ -80,9 +79,7 @@ final class RoaringBitmapAggregator extends MetricsAggregator {
     }
 
     private void checkCancelled() {
-        if (context.isCancelled()) {
-            throw new TaskCancelledException("cancelled");
-        }
+        context.ensureNotCancelled();
         if (context.searcher() instanceof ContextIndexSearcher searcher) {
             searcher.checkCancelled();
         }

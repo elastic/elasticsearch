@@ -50,6 +50,7 @@ import org.elasticsearch.search.profile.aggregation.ProfilingAggregator;
 import org.elasticsearch.search.sort.BucketedSort;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -273,6 +274,12 @@ public abstract class AggregationContext implements Releasable {
     public abstract boolean isCancelled();
 
     /**
+     * Throws a {@link TaskCancelledException} carrying the cancellation reason if the search
+     * has been cancelled. Prefer this over throwing after checking {@link #isCancelled}, which loses the reason.
+     */
+    public abstract void ensureNotCancelled();
+
+    /**
      * The circuit breaker used to account for aggs.
      */
     public abstract CircuitBreaker breaker();
@@ -362,6 +369,7 @@ public abstract class AggregationContext implements Releasable {
         private final int randomSeed;
         private final LongSupplier relativeTimeInMillis;
         private final Supplier<Boolean> isCancelled;
+        private final Runnable ensureNotCancelled;
         private final Function<Query, Query> filterQuery;
         private final boolean enableRewriteToFilterByFilter;
         private final boolean inSortOrderExecutionRequired;
@@ -383,6 +391,7 @@ public abstract class AggregationContext implements Releasable {
             int randomSeed,
             LongSupplier relativeTimeInMillis,
             Supplier<Boolean> isCancelled,
+            Runnable ensureNotCancelled,
             Function<Query, Query> filterQuery,
             boolean enableRewriteToFilterByFilter,
             boolean inSortOrderExecutionRequired
@@ -417,6 +426,7 @@ public abstract class AggregationContext implements Releasable {
             this.randomSeed = randomSeed;
             this.relativeTimeInMillis = relativeTimeInMillis;
             this.isCancelled = isCancelled;
+            this.ensureNotCancelled = ensureNotCancelled;
             this.filterQuery = filterQuery;
             this.enableRewriteToFilterByFilter = enableRewriteToFilterByFilter;
             this.inSortOrderExecutionRequired = inSortOrderExecutionRequired;
@@ -592,6 +602,11 @@ public abstract class AggregationContext implements Releasable {
         @Override
         public boolean isCancelled() {
             return isCancelled.get();
+        }
+
+        @Override
+        public void ensureNotCancelled() {
+            ensureNotCancelled.run();
         }
 
         @Override

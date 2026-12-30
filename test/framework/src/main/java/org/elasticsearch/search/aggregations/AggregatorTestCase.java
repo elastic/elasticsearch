@@ -462,6 +462,11 @@ public abstract class AggregatorTestCase extends ESTestCase {
             randomInt(),
             () -> 0L,
             isCancelled,
+            () -> {
+                if (isCancelled.get()) {
+                    throw new TaskCancelledException("cancelled");
+                }
+            },
             q -> q,
             true,
             isInSortOrderExecutionRequired

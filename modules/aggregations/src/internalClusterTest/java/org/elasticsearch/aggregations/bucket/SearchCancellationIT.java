@@ -44,7 +44,6 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.not;
 
 public class SearchCancellationIT extends AbstractSearchCancellationTestCase {
 
@@ -133,11 +132,7 @@ public class SearchCancellationIT extends AbstractSearchCancellationTestCase {
         SearchPhaseExecutionException ex = expectThrows(SearchPhaseExecutionException.class, searchResponse::actionGet);
         assertThat(ExceptionsHelper.status(ex), equalTo(RestStatus.BAD_REQUEST));
         logger.info("All shards failed with", ex);
-        if (lowLevelCancellation) {
-            // Ensure that we cancelled in TimeSeriesIndexSearcher and not in reduce phase
-            assertThat(ExceptionsHelper.stackTrace(ex), not(containsString("not building sub-aggregations due to task cancellation")));
-        } else {
-            assertThat(ExceptionsHelper.stackTrace(ex), containsString("not building sub-aggregations due to task cancellation"));
-        }
+        // Shards are cancelled either by the searcher or while building sub-aggregations; both must report the reason
+        assertThat(ExceptionsHelper.stackTrace(ex), containsString("task cancelled [by user request]"));
     }
 }

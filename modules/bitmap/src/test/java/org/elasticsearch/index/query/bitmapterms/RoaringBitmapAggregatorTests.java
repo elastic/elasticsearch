@@ -62,8 +62,8 @@ import java.util.function.Predicate;
 import static org.elasticsearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.when;
 
 public class RoaringBitmapAggregatorTests extends AggregatorTestCase {
 
@@ -445,7 +445,7 @@ public class RoaringBitmapAggregatorTests extends AggregatorTestCase {
                 // AggregatorTestCase does not expose a cancellation supplier, so spy on an otherwise
                 // real aggregation context to exercise the production cancellation path.
                 AggregationContext context = spy(realContext);
-                when(context.isCancelled()).thenReturn(true);
+                doThrow(new TaskCancelledException("test")).when(context).ensureNotCancelled();
                 Aggregator aggregator = createAggregator(new RoaringBitmapAggregationBuilder("ids").field(FIELD), context);
                 assertTrue(((RoaringBitmapAggregator) aggregator).usesTermsIndex());
                 aggregator.preCollection();

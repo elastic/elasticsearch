@@ -320,11 +320,21 @@ public class QueryScopeTests extends ComputeTestCase {
         assertThat(request.getUsed(), equalTo(0L));
     }
 
+    /**
+     * What a driver allocates is on two accounts, the query's and, through it, the request's. The query is a part of a
+     * scheduler over the node's request breaker, as a compute's is, and the request breaker holds something of another
+     * query's as well, so that the two counts are not one read twice: they differ by what the other query holds.
+     */
     public void testDriverAllocationChargesTheQueryAndTheRequest() {
         BlockFactory node = blockFactory();
         CircuitBreaker request = node.breaker();
-        QueryScope scope = newScope(node, ByteSizeValue.ofMb(8).getBytes(), null, new ArrayList<>());
+        PartQuery query = PartQuery.open(node);
+        QueryScope scope = query.scope(ByteSizeValue.ofMb(8).getBytes(), null);
         QueryScope.Lease lease = scope.tryAcquire();
+        long others = ByteSizeValue.ofKb(64).getBytes();
+        request.addEstimateBytesAndMaybeBreak(others, "another query");
+        assertThat(scope.usedBytes(), equalTo(0L));
+
         QueryScope.DriverAllocation allocation = scope.newDriverAllocation(new LocalCircuitBreaker.SizeSettings(1024, 4096));
         assertThat(allocation.blockFactory().parent(), sameInstance(scope.blockFactory()));
 
@@ -337,22 +347,27 @@ public class QueryScopeTests extends ComputeTestCase {
         }
         LongArray array = allocation.bigArrays().newLongArray(5000, false);
         long live = block.ramBytesUsed() + array.ramBytesUsed();
-        assertThat(request.getUsed(), greaterThan(live - 1));
-        assertThat(scope.usedBytes(), equalTo(request.getUsed()));
-        assertThat("the scope's breaker and factory are the query's", scope.breaker(), sameInstance(request));
+        assertThat("the query holds the live bytes and the driver's reserve", scope.usedBytes(), greaterThan(live - 1));
+        assertThat("the request holds what the query does and what the other does", request.getUsed(), equalTo(scope.usedBytes() + others));
+        assertThat("the scope's breaker is the query's", scope.breaker(), sameInstance(query.part().breaker()));
+        assertThat("and its factory", scope.blockFactory(), sameInstance(query.factory()));
         assertThat(scope.rootView(), sameInstance(scope.breaker()));
 
         // the block is handed on: it now releases against the query's factory, from any thread, after the driver closed
         block.allowPassingToDifferentDriver();
         assertThat(block.blockFactory(), sameInstance(scope.blockFactory()));
         allocation.close();
-        assertThat("the driver's reserve chunk went back, the live bytes stay", request.getUsed(), equalTo(live));
+        assertThat("the driver's reserve chunk went back, the live bytes stay", scope.usedBytes(), equalTo(live));
+        assertThat(request.getUsed(), equalTo(live + others));
         block.close();
         array.close();
-        assertThat(request.getUsed(), equalTo(0L));
         assertThat(scope.usedBytes(), equalTo(0L));
+        assertThat("only the other query's bytes are left", request.getUsed(), equalTo(others));
+        request.addWithoutBreaking(-others);
         lease.close();
         assertTrue(closed(scope));
+        query.part().close();
+        assertThat(request.getUsed(), equalTo(0L));
     }
 
     public void testCloseListenerRunsInlineOnceClosed() {

@@ -24,11 +24,13 @@ import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.QueryStringDecoder;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Randomness;
@@ -43,6 +45,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.http.AggregatingDispatcher;
+import org.elasticsearch.http.HttpHeadersValidationException;
 import org.elasticsearch.http.HttpResponse;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestStatus;
@@ -305,6 +308,192 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         embeddedChannel.writeInbound(request);
         final Netty4HttpRequest nettyRequest = embeddedChannel.readInbound();
         assertThat(nettyRequest.getInboundException(), sameInstance(cause));
+    }
+
+    private static void sendFailedChunk(EmbeddedChannel channel) {
+        final var chunk = new DefaultLastHttpContent();
+        chunk.setDecoderResult(DecoderResult.failure(new IllegalArgumentException("invalid chunk size")));
+        channel.writeInbound(chunk);
+        assertEquals(0, chunk.refCnt());
+    }
+
+    public void testDecoderFailureAfterHeaderValidationFailed() {
+        for (boolean responseSent : new boolean[] { true, false }) {
+            final var failure = new HttpHeadersValidationException(new ElasticsearchException("rejected headers"));
+            final var channel = new EmbeddedChannel(
+                new Netty4HttpHeaderValidator((request, ch, listener) -> listener.onFailure(failure), threadPool.getThreadContext()),
+                new Netty4HttpContentSizeHandler(1024),
+                getTestHttpHandler()
+            );
+            try {
+                final var headers = new DefaultHttpRequest(HTTP_1_1, HttpMethod.POST, "/");
+                HttpUtil.setTransferEncodingChunked(headers, true);
+                channel.writeInbound(headers);
+                final Netty4HttpRequest request = channel.readInbound();
+                assertSame(failure, request.getInboundException());
+                if (responseSent) {
+                    final var response = request.createResponse(RestStatus.UNAUTHORIZED, BytesArray.EMPTY);
+                    channel.writeOutbound(response);
+                    assertSame(response, channel.outboundMessages().peek());
+                    channel.releaseOutbound();
+                }
+
+                // The validator is now dropping body chunks, but a decoder failure must still reach the pipelining handler.
+                assertTrue(channel.isOpen());
+                sendFailedChunk(channel);
+                if (responseSent) {
+                    assertFalse(channel.isOpen());
+                    assertNull(channel.readOutbound());
+                } else {
+                    assertBadRequestAndClosed(channel);
+                }
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    public void testDecoderFailureAfterResponseStarted() {
+        for (boolean complete : new boolean[] { true, false }) {
+            final var channel = new EmbeddedChannel(getTestHttpHandler());
+            try {
+                channel.writeInbound(new DefaultHttpRequest(HTTP_1_1, HttpMethod.POST, "/"));
+                final Netty4HttpRequest request = channel.readInbound();
+                final var promise = channel.newPromise();
+                if (complete) {
+                    channel.writeAndFlush(request.createResponse(RestStatus.OK, BytesArray.EMPTY), promise);
+                    assertTrue(promise.isSuccess());
+                } else {
+                    // Hold the response open by exceeding the high watermark without flushing.
+                    final var chunk = new BytesArray(new byte[channel.config().getWriteBufferHighWaterMark() + 1]);
+                    channel.write(request.createResponse(RestStatus.OK, getRepeatedChunkResponseBody(2, chunk)), promise);
+                    assertFalse(promise.isDone());
+                }
+                channel.releaseOutbound();
+                sendFailedChunk(channel);
+                assertFalse(channel.isOpen());
+                assertNull(channel.readOutbound());
+                if (complete == false) {
+                    assertDoneWithClosedChannel(promise);
+                }
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    public void testDecoderFailureWhileWaitingForChunkedResponseContinuation() {
+        final var channel = new EmbeddedChannel(getTestHttpHandler());
+        try {
+            channel.writeInbound(new DefaultHttpRequest(HTTP_1_1, HttpMethod.POST, "/"));
+            final Netty4HttpRequest request = channel.readInbound();
+            final var promise = channel.newPromise();
+            final var continuation = startChunkedResponse(channel, request, promise);
+            sendFailedChunk(channel);
+            assertFalse(channel.isOpen());
+            assertNull(channel.readOutbound());
+
+            // A continuation arriving after the close must still complete the original write promise.
+            continuation.onResponse(getRepeatedChunkResponseBody(1, new BytesArray("second")));
+            channel.runPendingTasks();
+            assertDoneWithClosedChannel(promise);
+            assertNull(channel.readOutbound());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    public void testDecoderFailureWhileWaitingForPreviousResponseContinuation() {
+        final var channel = new EmbeddedChannel(getTestHttpHandler());
+        try {
+            channel.writeInbound(createHttpRequest("/first"));
+            final Netty4HttpRequest first = channel.readInbound();
+            final var promise = channel.newPromise();
+            final var continuation = startChunkedResponse(channel, first, promise);
+
+            channel.writeInbound(new DefaultHttpRequest(HTTP_1_1, HttpMethod.POST, "/second"));
+            final Netty4HttpRequest second = channel.readInbound();
+            assertEquals("/second", second.uri());
+            sendFailedChunk(channel);
+            assertTrue(channel.isOpen());
+            assertFalse(promise.isDone());
+            assertNull(channel.readOutbound());
+
+            continuation.onResponse(getRepeatedChunkResponseBody(1, new BytesArray("last")));
+            channel.runPendingTasks();
+            assertTrue(promise.isSuccess());
+            final var lastChunk = asInstanceOf(LastHttpContent.class, channel.readOutbound());
+            try {
+                assertEquals("last", lastChunk.content().toString(StandardCharsets.UTF_8));
+            } finally {
+                lastChunk.release();
+            }
+            assertBadRequestAndClosed(channel);
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    private static ActionListener<ChunkedRestResponseBodyPart> startChunkedResponse(
+        EmbeddedChannel channel,
+        Netty4HttpRequest request,
+        ChannelPromise promise
+    ) {
+        final var continuation = new SetOnce<ActionListener<ChunkedRestResponseBodyPart>>();
+        final var firstPart = getRepeatedChunkResponseBody(1, new BytesArray("first"), continuation);
+        channel.writeAndFlush(request.createResponse(RestStatus.OK, firstPart), promise);
+
+        assertNotNull(continuation.get());
+        assertFalse(promise.isDone());
+        assertThat(channel.readOutbound(), instanceOf(Netty4ChunkedHttpResponse.class));
+        final var chunk = asInstanceOf(DefaultHttpContent.class, channel.readOutbound());
+        try {
+            assertThat(chunk, not(instanceOf(LastHttpContent.class)));
+            assertEquals("first", chunk.content().toString(StandardCharsets.UTF_8));
+        } finally {
+            chunk.release();
+        }
+        return continuation.get();
+    }
+
+    private static void assertBadRequestAndClosed(EmbeddedChannel channel) {
+        final FullHttpResponse response = channel.readOutbound();
+        try {
+            assertEquals(400, response.status().code());
+            assertEquals("close", response.headers().get("connection"));
+            assertEquals("0", response.headers().get(CONTENT_LENGTH));
+        } finally {
+            response.release();
+        }
+        assertFalse(channel.isOpen());
+        assertNull(channel.readOutbound());
+    }
+
+    public void testDecoderFailureWhilePreviousResponsePending() {
+        final var channel = new EmbeddedChannel(getTestHttpHandler());
+        try {
+            channel.writeInbound(createHttpRequest("/first"));
+            final Netty4HttpRequest first = channel.readInbound();
+            channel.writeInbound(new DefaultHttpRequest(HTTP_1_1, HttpMethod.POST, "/second"));
+            final Netty4HttpRequest second = channel.readInbound();
+            final var promise = channel.newPromise();
+            final boolean queued = randomBoolean();
+            if (queued) {
+                channel.writeAndFlush(second.createResponse(RestStatus.OK, BytesArray.EMPTY), promise);
+            }
+            sendFailedChunk(channel);
+            if (queued == false) {
+                channel.writeAndFlush(second.createResponse(RestStatus.OK, BytesArray.EMPTY), promise);
+            }
+            assertTrue(channel.isOpen());
+            assertNull(channel.readOutbound());
+            channel.writeAndFlush(first.createResponse(RestStatus.OK, new BytesArray("first")));
+            assertReadHttpMessageHasContent(channel, "first");
+            assertBadRequestAndClosed(channel);
+            assertDoneWithClosedChannel(promise);
+        } finally {
+            channel.finishAndReleaseAll();
+        }
     }
 
     public void testResumesChunkedMessage() {
@@ -691,6 +880,14 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
     }
 
     private static ChunkedRestResponseBodyPart getRepeatedChunkResponseBody(int chunkCount, BytesReference chunk) {
+        return getRepeatedChunkResponseBody(chunkCount, chunk, null);
+    }
+
+    private static ChunkedRestResponseBodyPart getRepeatedChunkResponseBody(
+        int chunkCount,
+        BytesReference chunk,
+        SetOnce<ActionListener<ChunkedRestResponseBodyPart>> continuation
+    ) {
         return new ChunkedRestResponseBodyPart() {
 
             private int remaining = chunkCount;
@@ -702,12 +899,13 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
 
             @Override
             public boolean isLastPart() {
-                return true;
+                return continuation == null;
             }
 
             @Override
             public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
-                fail("no continuations here");
+                assertNotNull(continuation);
+                continuation.set(listener);
             }
 
             @Override

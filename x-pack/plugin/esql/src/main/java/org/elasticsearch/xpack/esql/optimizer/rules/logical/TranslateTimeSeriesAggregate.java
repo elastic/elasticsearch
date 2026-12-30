@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.DateTrunc;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -550,11 +551,11 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
                 new ReferenceAttribute(group.source(), null, group.name(), attribute.dataType(), Nullability.TRUE, group.id(), false)
             );
         } else {
-            // VALUES turns TEXT into KEYWORD. Keep the original type on the grouping so that the output type does not drift
-            // from what parent plans (e.g. a Project created by DROP/KEEP) resolved against before this translation.
-            Attribute values = valuesAgg.toAttribute();
-            if (values.dataType() != attribute.dataType() && values.dataType() == attribute.dataType().noText()) {
-                values = values.withDataType(attribute.dataType());
+            // VALUES returns KEYWORD for TEXT. Re-typing its attribute leaves two types for the same id, so
+            // combining projections can restore KEYWORD. Keep the conversion on the grouping expression instead.
+            Expression values = valuesAgg.toAttribute();
+            if (attribute.dataType() == DataType.TEXT && values.dataType() == DataType.KEYWORD) {
+                values = new ToText(group.source(), values);
             }
             secondPassGroupings.add(new Alias(group.source(), group.name(), values, group.id()));
         }

@@ -20,6 +20,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -359,7 +360,8 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
                 GroupedTopNOperator.OutputOrdering.NOT_SORTED,
                 ctx,
                 0,
-                0
+                0,
+                null
             )
         ) {
             int next = 0;
@@ -566,6 +568,18 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
      * the input and spilled, and their shards stay referenced from the spill to the output, then all go back.
      */
     public void testDocumentsOfASplitGroupKeepTheirShardsPinned() {
+        documentsKeepTheirShardsPinned(GroupedTopNOperator.OutputOrdering.NOT_SORTED);
+    }
+
+    /**
+     * As {@link #testDocumentsOfASplitGroupKeepTheirShardsPinned}, with sorted output: the rows also pass through sorted
+     * runs, which hold their shards until the merge has emitted them.
+     */
+    public void testDocumentsOfASortedStageKeepTheirShardsPinned() {
+        documentsKeepTheirShardsPinned(GroupedTopNOperator.OutputOrdering.SORTED);
+    }
+
+    private void documentsKeepTheirShardsPinned(GroupedTopNOperator.OutputOrdering ordering) {
         MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
         DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         // the rest of the query holds half its budget, which arms the operator from its first page
@@ -581,7 +595,7 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             List.of(1),
             100,
             Long.MAX_VALUE,
-            GroupedTopNOperator.OutputOrdering.NOT_SORTED
+            ordering
         );
         try (GroupedTopNOperator op = factory.get(ctx)) {
             // group 1 holds one row, on shard 0, with room for another
@@ -592,6 +606,9 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             pastBudget(ctx, false);
             output.addAll(drain(op));
             assertThat(output.stream().mapToInt(Page::getPositionCount).sum(), equalTo(2));
+            if (ordering == GroupedTopNOperator.OutputOrdering.SORTED) {
+                assertThat("the merge emits the better row first", ((LongBlock) output.get(0).getBlock(0)).getLong(0), equalTo(5L));
+            }
             assertThat("the output holds its shards", shards.references(0), greaterThan(1));
             assertThat(shards.references(1), greaterThan(1));
             assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(2L));
@@ -618,24 +635,218 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         return new Page(blocks);
     }
 
-    /**
-     * Output sorted across groups, the coordinator's stage, stays in memory under a query that spills, and says so.
-     */
-    public void testSortedOutputStaysResident() {
-        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
-        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        BlockFactory blockFactory = ctx.blockFactory();
+    /** The rows of {@code pages}, each as one string of its values, in the order they come. */
+    private static List<String> rowsInOrder(List<Page> pages) {
+        List<String> rows = new ArrayList<>();
+        for (Page page : pages) {
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                StringBuilder row = new StringBuilder();
+                for (int b = 0; b < page.getBlockCount(); b++) {
+                    row.append(BlockTestUtils.valuesAtPositions(page.getBlock(b), p, p + 1)).append('|');
+                }
+                rows.add(row.toString());
+            }
+        }
+        return rows;
+    }
+
+    /** What a resident sorted operator gives, in its order. */
+    private List<String> residentSorted(int limit, List<Page> input) {
+        BlockFactory blockFactory = blockFactory();
         List<Page> output = new ArrayList<>();
-        try (GroupedTopNOperator op = factory(1, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
-            op.addInput(page(blockFactory, new long[] { 3, 2, 1 }, new long[] { 1, 2, 1 }));
+        DriverContext ctx = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        try (GroupedTopNOperator op = factory(limit, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
+            for (Page page : input) {
+                op.addInput(page);
+            }
             output.addAll(drain(op));
-            assertThat(byGroup(output), equalTo(Map.of(1L, List.of(1L), 2L, List.of(2L))));
-            GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
-            assertThat(status.rowsSpilled(), equalTo(0L));
-            assertTrue("the status says why it didn't spill", status.sortedOutputResident());
-            assertThat(store.operationsAccepted(), equalTo(0));
+            return rowsInOrder(output);
         } finally {
             output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Output sorted across groups, the coordinator's stage, under a freeze part way through the input: the held groups'
+     * rows and each replay's go to sorted runs, and their merge is the resident operator's output in its order. The
+     * sort values are distinct, so that order is the only one.
+     */
+    public void testSortedOutputSpillsAndMergesInOrder() {
+        int limit = between(1, 4);
+        List<Page> input = randomPages(blockFactory());
+        List<String> expected = residentSorted(limit, copy(input));
+        int freezeAt = between(1, input.size() - 1);
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(limit, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
+            for (int i = 0; i < input.size(); i++) {
+                if (i == freezeAt) {
+                    pastBudget(ctx, true);
+                }
+                op.addInput(input.get(i));
+                assertThat("nothing is emitted before the end of the input", op.getOutput(), equalTo(null));
+            }
+            pastBudget(ctx, false);
+            output.addAll(drain(op));
+            assertThat(rowsInOrder(output), equalTo(expected));
+            GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
+            assertThat(status.rowsSpilled(), greaterThan(0L));
+            assertFalse(status.sortedOutputResident());
+            assertThat("the partition run and the sorted runs", status.spill().spillRuns(), greaterThan(1));
+            assertThat(status.rowsEmitted(), equalTo((long) expected.size()));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * With the budget gone, every replay of a sorted operator freezes again down to the deepest level, and every level
+     * hands its rows to the planned operator's runs: one merge, in order.
+     */
+    public void testSortedReplaysFreezeAgainDownToTheDeepestLevel() {
+        int limit = between(1, 3);
+        List<Page> input = randomPages(blockFactory());
+        List<String> expected = residentSorted(limit, copy(input));
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(limit, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
+            for (Page page : input) {
+                op.addInput(page);
+            }
+            output.addAll(drain(op));
+            assertThat(rowsInOrder(output), equalTo(expected));
+            assertThat("runs at more than one level", op.spillStatus().spillRuns(), greaterThan(2));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * A sorted stage over a store that completes later: it waits on every write, seal, open and read of its runs, and
+     * gives the resident order.
+     */
+    public void testSortedOutputWithADelayedStore() throws Exception {
+        int limit = between(1, 3);
+        List<Page> input = randomPages(blockFactory());
+        List<String> expected = residentSorted(limit, copy(input));
+        MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(limit, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
+            int rounds = 0;
+            int next = 0;
+            while (op.isFinished() == false) {
+                // a round per operation the store holds, and the budget leaves the merge a fan-in of two: hundreds of runs
+                // merged in passes take about a million rounds
+                assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(20_000_000));
+                if (op.isBlocked().listener().isDone() == false) {
+                    store.releaseRandom();
+                    Thread.onSpinWait();
+                    continue;
+                }
+                if (next < input.size()) {
+                    if (op.needsInput()) {
+                        op.addInput(input.get(next++));
+                    }
+                } else if (next == input.size()) {
+                    op.finish();
+                    next++;
+                }
+                Page page = op.getOutput();
+                if (page != null) {
+                    output.add(page);
+                }
+            }
+            assertThat(rowsInOrder(output), equalTo(expected));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * A sorted stage closed at a random point of its output, with the store holding what is in flight: once it lands,
+     * the runs, the merge's windows and the frames are all gone.
+     */
+    public void testSortedOutputClosedMidwayReleasesEverything() throws Exception {
+        List<Page> input = randomPages(blockFactory());
+        MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        GroupedTopNOperator op = factory(between(1, 3), GroupedTopNOperator.OutputOrdering.SORTED).get(ctx);
+        List<Page> output = new ArrayList<>();
+        int stopAt = between(0, 2000);
+        try {
+            int next = 0;
+            for (int round = 0; round < stopAt && op.isFinished() == false; round++) {
+                if (op.isBlocked().listener().isDone() == false) {
+                    store.release(between(0, 1));
+                    continue;
+                }
+                if (next < input.size()) {
+                    if (op.needsInput()) {
+                        op.addInput(input.get(next++));
+                    }
+                } else if (next == input.size()) {
+                    op.finish();
+                    next++;
+                }
+                Page page = op.getOutput();
+                if (page != null) {
+                    output.add(page);
+                }
+            }
+            Releasables.close(input.subList(Math.min(next, input.size()), input.size()));
+        } finally {
+            op.close();
+            output.forEach(Page::releaseBlocks);
+        }
+        ctx.finish();
+        PlainActionFuture<Void> quiet = new PlainActionFuture<>();
+        ctx.waitForAsyncActions(quiet);
+        for (int i = 0; i < 100_000 && quiet.isDone() == false; i++) {
+            store.releaseAll();
+            Thread.yield();
+        }
+        quiet.get(30, TimeUnit.SECONDS);
+        // an abort completes before the store delivers what it had in flight, which holds its chunk until then
+        assertBusy(() -> {
+            store.releaseAll();
+            assertThat("the store has nothing in flight", store.pendingOperations(), equalTo(0));
+        });
+        assertThat("every run is gone", store.bytesInUse(), equalTo(0L));
+        // the driver's local breaker keeps up to its over-reservation until its allocation closes; the breakers are
+        // checked to be empty after that, when the test's scopes close
+        assertThat(
+            "the windows, frames and buffers are back",
+            ctx.queryScope().rootView().getUsed(),
+            lessThanOrEqualTo(ByteSizeValue.ofKb(16).getBytes())
+        );
+    }
+
+    /**
+     * A sorted stage whose rows hold document references detached from their node stays in memory, and says so: its
+     * replays would number the references' origins in tables of their own.
+     */
+    public void testSortedOutputWithDetachedDocumentsStaysResident() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        GroupedTopNOperator.GroupedTopNOperatorFactory factory = new GroupedTopNOperator.GroupedTopNOperatorFactory(
+            1,
+            List.of(ElementType.LONG, ElementType.LONG, ElementType.DOC),
+            List.of(TopNEncoder.DEFAULT_SORTABLE, TopNEncoder.DEFAULT_UNSORTABLE, DocVectorEncoder.detached()),
+            ASC,
+            List.of(1),
+            100,
+            Long.MAX_VALUE,
+            GroupedTopNOperator.OutputOrdering.SORTED
+        );
+        try (GroupedTopNOperator op = factory.get(ctx)) {
+            GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
+            assertTrue("the status says why it doesn't spill", status.sortedOutputResident());
+            assertThat(op.spillStatus(), equalTo(SpillStatus.NONE));
         }
     }
 }

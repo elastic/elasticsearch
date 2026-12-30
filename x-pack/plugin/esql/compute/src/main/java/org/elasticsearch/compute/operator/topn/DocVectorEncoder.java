@@ -62,12 +62,19 @@ public class DocVectorEncoder extends DefaultUnsortableTopNEncoder {
      */
     @Nullable
     static DocOriginTable originTableFor(List<TopNEncoder> encoders, CircuitBreaker breaker) {
+        return anyDetached(encoders) ? new DocOriginTable(breaker) : null;
+    }
+
+    /**
+     * Whether a column of {@code encoders} holds document references detached from their node.
+     */
+    static boolean anyDetached(List<TopNEncoder> encoders) {
         for (TopNEncoder encoder : encoders) {
             if (encoder instanceof DocVectorEncoder docEncoder && docEncoder.detached) {
-                return new DocOriginTable(breaker);
+                return true;
             }
         }
-        return null;
+        return false;
     }
 
     /**

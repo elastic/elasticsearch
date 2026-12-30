@@ -10,6 +10,7 @@ package org.elasticsearch.compute.operator.topn;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.BitArray;
@@ -22,6 +23,10 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.spill.DriverSpillOperation;
+import org.elasticsearch.compute.spill.SortedRun;
+import org.elasticsearch.compute.spill.SortedRunMerger;
+import org.elasticsearch.compute.spill.SortedRunWriter;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -42,17 +47,20 @@ import java.util.List;
  * or {@link SharedMinCompetitive} tracking, as these optimizations are not applicable
  * to grouped top-N.
  * <p>
- * Spilling, when the driver's query has a scope that spills and the output is {@link OutputOrdering#NOT_SORTED}: the
- * operator freezes its key set as {@code LIMIT BY} does (see {@link KeyedSpill}), when the query would cross its budget
- * or when the breaker trips while a page is added. From the freeze on, a row of a group whose queue is full keeps
- * competing in memory, which allocates nothing new; a row of a group whose queue is not full goes to the runs and so do,
- * at the end of the input, the rows that group holds, so that its top rows are taken once, in the replay; a row of any
- * other group goes to the runs. Memory stops growing at the freeze, but for a row wider than the one it replaces, and
- * a trip on that sends the group to the runs too. Each run is replayed through a fresh operator.
+ * Spilling, when the driver's query has a scope that spills: the operator freezes its key set as {@code LIMIT BY} does
+ * (see {@link KeyedSpill}), when the query would cross its budget or when the breaker trips while a page is added. From
+ * the freeze on, a row of a group whose queue is full keeps competing in memory, which allocates nothing new; a row of a
+ * group whose queue is not full goes to the runs and so do, at the end of the input, the rows that group holds, so that
+ * its top rows are taken once, in the replay; a row of any other group goes to the runs. Memory stops growing at the
+ * freeze, but for a row wider than the one it replaces, and a trip on that sends the group to the runs too. Each run is
+ * replayed through a fresh operator.
  * <p>
- * Output sorted across groups, the coordinator's final stage, can't be assembled from runs replayed one at a time
- * without a merge of sorted runs, so that stage stays in memory: a query whose key set doesn't fit there still fails,
- * even when the data nodes and the node-level reduce spilled. Its status says so.
+ * With {@link OutputOrdering#NOT_SORTED} output, on the data nodes and in the node-level reduce, the held groups and
+ * then each replay emit their rows as they come. With {@link OutputOrdering#SORTED} output, the coordinator's final
+ * stage, the held groups' rows and each replay's rows go, sorted, to a run of their own, and the output is the merge of
+ * those runs ({@link SortedRunMerger}). The operator is not told the limit after it, so the merge reads every run to its
+ * end. A sorted stage whose rows hold document references detached from their node stays in memory, since its replays
+ * would number their origins apart; its status says so.
  */
 public class GroupedTopNOperator implements Operator, Accountable {
 
@@ -102,7 +110,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 outputOrdering,
                 driverContext,
                 0,
-                0
+                0,
+                null
             );
         }
 
@@ -158,13 +167,14 @@ public class GroupedTopNOperator implements Operator, Accountable {
     private long rowsEmitted;
 
     /**
-     * Everything spilling needs, present only when the driver's query has a scope that spills and the output is not
-     * sorted across groups: without it every path is the resident one.
+     * Everything spilling needs, present only when the driver's query has a scope that spills: without it every path is
+     * the resident one.
      */
     @Nullable
     private final Spill spill;
     /**
-     * Whether the query spills but this operator doesn't, since its output is sorted across groups.
+     * Whether the query spills but this operator doesn't: its output is sorted across groups and its rows hold document
+     * references detached from their node.
      */
     private final boolean sortedOutputResident;
 
@@ -196,7 +206,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
             outputOrdering,
             null,
             0,
-            0
+            0,
+            null
         );
     }
 
@@ -204,6 +215,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
      * @param driverContext the driver's context, whose query scope decides whether this operator may spill
      * @param depth how many freezes this operator's input went through already; zero for the planned operator
      * @param seed changes the partition routing at each depth, so a partition that freezes again splits differently
+     * @param sink where a replay of a sorted operator hands its sorted rows, as runs the planned operator merges; null
+     *             for the planned operator
      */
     @SuppressWarnings("this-escape")
     GroupedTopNOperator(
@@ -219,11 +232,13 @@ public class GroupedTopNOperator implements Operator, Accountable {
         OutputOrdering outputOrdering,
         @Nullable DriverContext driverContext,
         int depth,
-        int seed
+        int seed,
+        @Nullable SortedRuns sink
     ) {
         boolean spills = KeyedSpill.applies(driverContext) && topCount > 0;
-        this.sortedOutputResident = spills && outputOrdering == OutputOrdering.SORTED;
-        spills &= outputOrdering == OutputOrdering.NOT_SORTED;
+        // the replays of a sorted stage would number detached document origins in tables of their own
+        this.sortedOutputResident = spills && outputOrdering == OutputOrdering.SORTED && DocVectorEncoder.anyDetached(encoders);
+        spills &= sortedOutputResident == false;
         List<TopNEncoder> plannedEncoders = encoders;
         // spilling, the rows and queues charge through a counter, so the own size needs no walk over the groups
         breaker = spills ? new CountingBreaker(breaker) : breaker;
@@ -261,7 +276,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
         Spill spill = null;
         if (spills) {
             try {
-                spill = new Spill(driverContext, plannedEncoders, depth, seed);
+                spill = new Spill(driverContext, plannedEncoders, depth, seed, sink);
             } catch (RuntimeException e) {
                 Releasables.closeExpectNoException(keys, inputQueue, originTable);
                 throw e;
@@ -324,9 +339,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public void finish() {
-        if (spill != null && spill.frozen()) {
-            spill.inputFinished = true;
-            spill.flushSplitGroups();
+        if (spill != null && spill.ownsOutput()) {
+            spill.finishInput();
             return;
         }
         if (output == null) {
@@ -338,7 +352,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public boolean isFinished() {
-        if (spill != null && spill.frozen()) {
+        if (spill != null && spill.ownsOutput()) {
             return spill.isFinished();
         }
         return output != null && output.hasNext() == false;
@@ -346,7 +360,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
-        if (spill != null && spill.frozen()) {
+        if (spill != null && spill.ownsOutput()) {
             return spill.inputFinished || spill.holdsPage();
         }
         return output != null && output.hasNext();
@@ -355,15 +369,15 @@ public class GroupedTopNOperator implements Operator, Accountable {
     @Override
     public IsBlockedResult isBlocked() {
         // nothing to wait for before the freeze: no append, no held page and no replay exist yet
-        if (spill == null || spill.frozen() == false) {
+        if (spill == null || spill.ownsOutput() == false) {
             return NOT_BLOCKED;
         }
-        return spill.blocked();
+        return spill.outputBlocked();
     }
 
     @Override
     public Page getOutput() {
-        if (spill != null && spill.frozen()) {
+        if (spill != null && spill.ownsOutput()) {
             return spill.getOutput();
         }
         if (output == null || output.hasNext() == false) {
@@ -414,7 +428,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
      * This operator's spill counters with those of its replay operators, gone and current.
      */
     SpillStatus spillStatus() {
-        return spill == null ? SpillStatus.NONE : spill.spillStatus();
+        return spill == null ? SpillStatus.NONE : spill.spillStatus().plus(spill.sortedStatus());
     }
 
     @Override
@@ -531,42 +545,78 @@ public class GroupedTopNOperator implements Operator, Accountable {
             }
         }
 
-        private long totalSize(ResultBuilder[] builders) {
-            long total = 0;
-            for (ResultBuilder b : builders) {
-                total += b.estimatedBytes();
-            }
-            return total;
-        }
-
         @Override
         public void close() {
             Releasables.close(rows);
         }
+    }
 
-        private void readKeys(ResultBuilder[] builders, BytesRef keys) {
-            for (TopNOperator.SortOrder so : sortOrders) {
-                if (keys.bytes[keys.offset] == so.nul()) {
-                    keys.offset++;
-                    keys.length--;
-                    continue;
-                }
+    private static long totalSize(ResultBuilder[] builders) {
+        long total = 0;
+        for (ResultBuilder b : builders) {
+            total += b.estimatedBytes();
+        }
+        return total;
+    }
+
+    private void readKeys(ResultBuilder[] builders, BytesRef keys) {
+        for (TopNOperator.SortOrder so : sortOrders) {
+            if (keys.bytes[keys.offset] == so.nul()) {
                 keys.offset++;
                 keys.length--;
-                builders[so.channel()].decodeKey(keys, so.asc());
+                continue;
             }
-            if (keys.length != 0) {
-                throw new IllegalArgumentException("didn't read all keys");
+            keys.offset++;
+            keys.length--;
+            builders[so.channel()].decodeKey(keys, so.asc());
+        }
+        if (keys.length != 0) {
+            throw new IllegalArgumentException("didn't read all keys");
+        }
+    }
+
+    private void readValues(ResultBuilder[] builders, BytesRef values) {
+        for (ResultBuilder builder : builders) {
+            builder.decodeValue(values);
+        }
+        if (values.length != 0) {
+            throw new IllegalArgumentException("didn't read all values");
+        }
+    }
+
+    private ResultBuilder[] newBuilders(int size) {
+        ResultBuilder[] builders = new ResultBuilder[elementTypes.size()];
+        boolean success = false;
+        try {
+            for (int b = 0; b < builders.length; b++) {
+                builders[b] = ResultBuilder.resultBuilderFor(blockFactory, elementTypes.get(b), encoders.get(b), channelInKey[b], size);
+            }
+            success = true;
+            return builders;
+        } finally {
+            if (success == false) {
+                Releasables.close(builders);
             }
         }
+    }
 
-        private void readValues(ResultBuilder[] builders, BytesRef values) {
-            for (ResultBuilder builder : builders) {
-                builder.decodeValue(values);
-            }
-            if (values.length != 0) {
-                throw new IllegalArgumentException("didn't read all values");
-            }
+    /**
+     * The runs a sorted operator's replays hand their rows to, in the order they come, which is the order ties are
+     * broken in; the planned operator owns them and merges them. Driver thread only, as every replay runs on the
+     * planned operator's driver.
+     */
+    static final class SortedRuns {
+        private final List<SortedRun> runs = new ArrayList<>();
+
+        void add(SortedRun run) {
+            runs.add(run);
+        }
+
+        /** Hands the runs over, to the merge or to their deletion. */
+        List<SortedRun> take() {
+            List<SortedRun> taken = List.copyOf(runs);
+            runs.clear();
+            return taken;
         }
     }
 
@@ -589,13 +639,65 @@ public class GroupedTopNOperator implements Operator, Accountable {
         private TopNOperator.RowFiller routeFiller;
         /** Whether the rows of split groups went to the runs, which happens once the input ended and no page is held. */
         private boolean flushed;
-        /** What the operator emits once frozen; see {@link FrozenOutput}. */
-        private final FrozenOutput frozenOutput = new ArrivalOrder();
+        /**
+         * The runs the sorted rows go to: the planned operator's, created at its freeze, or the planned operator's handed
+         * to a replay. Null for unsorted output.
+         */
+        @Nullable
+        private SortedRuns sortedRuns;
+        /** Whether this operator is a replay of a sorted operator: its rows go to {@link #sortedRuns}, never to pages. */
+        private final boolean sink;
+        /**
+         * What the operator emits once frozen, or, for a sink, the hand-over of its rows; see {@link FrozenOutput}. Made at
+         * the freeze, or with a sink, so that an operator that never freezes allocates none.
+         */
+        @Nullable
+        private FrozenOutput frozenOutput;
         private boolean inputFinished;
 
-        Spill(DriverContext driverContext, List<TopNEncoder> plannedEncoders, int depth, int seed) {
+        Spill(DriverContext driverContext, List<TopNEncoder> plannedEncoders, int depth, int seed, @Nullable SortedRuns sink) {
             super(driverContext, groupKeys, elementTypes, "grouped-topn", depth, seed);
             this.plannedEncoders = plannedEncoders;
+            this.sink = sink != null;
+            this.sortedRuns = sink;
+            if (sink != null) {
+                this.frozenOutput = newFrozenOutput();
+            }
+        }
+
+        private FrozenOutput newFrozenOutput() {
+            return outputOrdering == OutputOrdering.SORTED ? new SortedOutput() : new ArrivalOrder();
+        }
+
+        /**
+         * Whether the output is this object's: once frozen, and always for a sink, whose rows go to runs.
+         */
+        boolean ownsOutput() {
+            return sink || frozen();
+        }
+
+        void finishInput() {
+            inputFinished = true;
+            if (frozen()) {
+                flushSplitGroups();
+            }
+        }
+
+        /**
+         * The sorted runs this operator wrote and the merge read back; its replays report their own.
+         */
+        SpillStatus sortedStatus() {
+            return frozenOutput instanceof SortedOutput sorted ? sorted.status() : SpillStatus.NONE;
+        }
+
+        IsBlockedResult outputBlocked() {
+            if (frozen()) {
+                IsBlockedResult keyed = blocked();
+                if (keyed.listener().isDone() == false) {
+                    return keyed;
+                }
+            }
+            return frozenOutput.blocked();
         }
 
         void addInput(Page page) {
@@ -699,6 +801,12 @@ public class GroupedTopNOperator implements Operator, Accountable {
         }
 
         private void freeze(String reason) {
+            if (outputOrdering == OutputOrdering.SORTED && sortedRuns == null) {
+                sortedRuns = new SortedRuns();
+            }
+            if (frozenOutput == null) {
+                frozenOutput = newFrozenOutput();
+            }
             long groups = inputQueue.groupSlots();
             split = new BitArray(Math.max(1, groups), blockFactory.bigArrays());
             freeze(reason, groups);
@@ -759,7 +867,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
         }
 
         boolean isFinished() {
-            return inputFinished && holdsPage() == false && flushed && frozenOutput.isFinished();
+            return inputFinished && holdsPage() == false && (flushed || frozen() == false) && frozenOutput.isFinished();
         }
 
         /**
@@ -786,11 +894,15 @@ public class GroupedTopNOperator implements Operator, Accountable {
          */
         Page getOutput() {
             checkSpillFailure();
-            if (routeHeldPage() == false) {
-                return null;
-            }
-            flushSplitGroups();
-            if (flushed == false) {
+            if (frozen()) {
+                if (routeHeldPage() == false) {
+                    return null;
+                }
+                flushSplitGroups();
+                if (flushed == false) {
+                    return null;
+                }
+            } else if (inputFinished == false) {
                 return null;
             }
             Page out = frozenOutput.next();
@@ -831,7 +943,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 outputOrdering,
                 driverContext,
                 depth,
-                seed
+                seed,
+                sortedRuns
             );
         }
 
@@ -857,10 +970,9 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
         /**
          * The one seam through which a frozen operator's output leaves it. It has two sources: the rows of the groups
-         * held to the end, and the pages of each replayed partition's operator, one partition after the other. A
-         * {@code NOT_SORTED} stage takes them in arrival order. A {@code SORTED} stage will instead hand each source,
-         * sorted, to a run, and read the runs back through a merge that stops at its limit; that implementation of this
-         * interface is the only change its output needs.
+         * held to the end, and what each replayed partition's operator gives, one partition after the other. A
+         * {@code NOT_SORTED} stage takes them in arrival order ({@link ArrivalOrder}); a {@code SORTED} stage hands each
+         * source, sorted, to a run, and reads the runs back through a merge ({@link SortedOutput}).
          */
         private interface FrozenOutput extends Releasable {
             /**
@@ -872,6 +984,9 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
             /** Whether every source is drained. */
             boolean isFinished();
+
+            /** What the output waits on, past what the replay waits on. */
+            IsBlockedResult blocked();
         }
 
         /** The sources in arrival order: the held groups' rows first, then each replayed partition's pages as emitted. */
@@ -895,12 +1010,278 @@ public class GroupedTopNOperator implements Operator, Accountable {
             }
 
             @Override
+            public IsBlockedResult blocked() {
+                return NOT_BLOCKED;
+            }
+
+            @Override
             public void close() {
                 Releasables.close(held);
                 held = null;
             }
         }
+
+        /**
+         * Sorted output: the held groups' rows, sorted, go to a run; each replay, a sink, does the same with its own,
+         * frozen or not; the planned operator then merges every run into pages. Ties go to the run handed over first.
+         */
+        private final class SortedOutput implements FrozenOutput {
+            /** The held groups' rows in order, each released once in the run; null before the input ended and after. */
+            @Nullable
+            private List<TopNRow> held;
+            private int nextHeld;
+            private boolean heldWritten;
+            @Nullable
+            private DriverSpillOperation<SortedRunWriter> creating;
+            @Nullable
+            private SortedRunWriter writer;
+            @Nullable
+            private DriverSpillOperation<SortedRun> sealing;
+            @Nullable
+            private SortedRunMerger merger;
+            @Nullable
+            private ResultBuilder[] builders;
+            private int rowsInPage;
+            private long sortedBytes;
+            private int sortedRunCount;
+            private long mergeReadBytes;
+
+            @Override
+            public Page next() {
+                if (heldWritten == false && writeHeld() == false) {
+                    return null;
+                }
+                if (frozen() && replayDone() == false) {
+                    Page unexpected = replayOutput();
+                    if (unexpected != null) {
+                        unexpected.releaseBlocks();
+                        throw new IllegalStateException("a replay of a sorted operator emitted a page instead of a run");
+                    }
+                    if (replayDone() == false) {
+                        return null;
+                    }
+                }
+                if (sink) {
+                    return null;
+                }
+                if (merger == null) {
+                    List<SortedRun> runs = sortedRuns.take();
+                    long frames = 0;
+                    for (SortedRun run : runs) {
+                        frames += run.frames();
+                    }
+                    // the groups are written out by now: the merge takes a share of the budget, and fans in no less than two
+                    SortedRunMerger.Options options = MERGE_OPTIONS.fitting(scope.budgetBytes() / MERGE_BUDGET_SHARE, frames);
+                    merger = new SortedRunMerger(driverContext, scope, "grouped-topn-merge", runs, null, Long.MAX_VALUE, options);
+                }
+                return mergedPage();
+            }
+
+            /**
+             * Writes the held groups' rows to a run, sorted; false while waiting on the writer.
+             */
+            private boolean writeHeld() {
+                if (held == null) {
+                    if (spare != null) {
+                        spare.close();
+                        spare = null;
+                    }
+                    held = inputQueue == null ? List.of() : inputQueue.popAll(OutputOrdering.SORTED);
+                    if (frozen() == false) {
+                        // a sink that never froze: nothing releases its state but this
+                        Releasables.close(inputQueue, keys);
+                        inputQueue = null;
+                        keys = null;
+                    }
+                    if (held.isEmpty()) {
+                        heldWritten = true;
+                        held = null;
+                        return true;
+                    }
+                    String name = "grouped-topn-sorted";
+                    creating = DriverSpillOperation.issue(
+                        driverContext,
+                        "sorted run writer",
+                        l -> SortedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), WRITER_OPTIONS, l)
+                    );
+                }
+                if (writer == null) {
+                    if (creating.isDone() == false) {
+                        return false;
+                    }
+                    Exception failure = creating.failure();
+                    if (failure != null) {
+                        creating = null;
+                        throw failure instanceof RuntimeException e ? e : new IllegalStateException(failure);
+                    }
+                    writer = creating.result();
+                    creating = null;
+                }
+                if (sealing == null) {
+                    while (nextHeld < held.size()) {
+                        if (writer.mayAppend() == false) {
+                            return false;
+                        }
+                        try (TopNRow row = held.set(nextHeld++, null)) {
+                            if (row.shardRefCounter != null) {
+                                writer.pin(row.shardRefCounter);
+                            }
+                            writer.append(row.keys.bytesRefView(), row.values.bytesRefView());
+                        }
+                    }
+                    writer.checkFailure();
+                    SortedRunWriter sealed = writer;
+                    sealing = DriverSpillOperation.issue(driverContext, "sorted run seal", sealed::finish);
+                }
+                if (sealing.isDone() == false) {
+                    return false;
+                }
+                Exception failure = sealing.failure();
+                writer = null;
+                if (failure != null) {
+                    sealing = null;
+                    throw failure instanceof RuntimeException e ? e : new IllegalStateException(failure);
+                }
+                SortedRun run = sealing.result();
+                sealing = null;
+                sortedBytes += run.bytes();
+                sortedRunCount++;
+                sortedRuns.add(run);
+                held = null;
+                heldWritten = true;
+                return true;
+            }
+
+            /**
+             * The next page of the merge: full, or the last one; null while the merge waits on a read.
+             */
+            @Nullable
+            private Page mergedPage() {
+                long start = System.nanoTime();
+                try {
+                    while (true) {
+                        if (builders == null) {
+                            builders = newBuilders(maxPageSize);
+                            rowsInPage = 0;
+                        }
+                        int emitted = merger.emit((key, value) -> {
+                            readKeys(builders, key);
+                            readValues(builders, value);
+                            rowsInPage++;
+                            return rowsInPage < maxPageSize && totalSize(builders) <= jumboPageBytes;
+                        });
+                        mergeReadBytes = merger.bytesRead();
+                        boolean full = rowsInPage >= maxPageSize || (rowsInPage > 0 && totalSize(builders) > jumboPageBytes);
+                        if (full || (merger.isDone() && rowsInPage > 0)) {
+                            try {
+                                return new Page(ResultBuilder.buildAll(builders));
+                            } finally {
+                                Releasables.close(builders);
+                                builders = null;
+                            }
+                        }
+                        if (merger.isDone()) {
+                            Releasables.close(builders);
+                            builders = null;
+                            return null;
+                        }
+                        if (emitted == 0) {
+                            return null;
+                        }
+                    }
+                } finally {
+                    emitNanos += System.nanoTime() - start;
+                }
+            }
+
+            @Override
+            public boolean isFinished() {
+                if (heldWritten == false || (frozen() && replayDone() == false)) {
+                    return false;
+                }
+                return sink || (merger != null && builders == null && merger.isFinished());
+            }
+
+            @Override
+            public IsBlockedResult blocked() {
+                if (creating != null && creating.isDone() == false) {
+                    return creating.blocked();
+                }
+                if (writer != null && writer.mayAppend() == false) {
+                    return writer.blocked();
+                }
+                if (sealing != null && sealing.isDone() == false) {
+                    return sealing.blocked();
+                }
+                if (merger != null) {
+                    return merger.blocked();
+                }
+                return NOT_BLOCKED;
+            }
+
+            SpillStatus status() {
+                return new SpillStatus(sortedBytes, mergeReadBytes, sortedRunCount, 0);
+            }
+
+            /**
+             * Releases the rows not written, the page being built and the merge, which deletes its runs; aborts the writer;
+             * and deletes a run sealed after this close, and the runs this planned operator never merged.
+             */
+            @Override
+            public void close() {
+                if (held != null) {
+                    Releasables.close(held);
+                    held = null;
+                }
+                if (builders != null) {
+                    Releasables.closeExpectNoException(builders);
+                }
+                Releasables.closeExpectNoException(merger);
+                builders = null;
+                merger = null;
+                if (writer != null && sealing == null) {
+                    SortedRunWriter aborted = writer;
+                    driverContext.addAsyncAction();
+                    aborted.abort(ActionListener.running(driverContext::removeAsyncAction));
+                }
+                writer = null;
+                if (creating != null) {
+                    driverContext.addAsyncAction();
+                    creating.completion()
+                        .addListener(
+                            ActionListener.wrap(
+                                created -> created.abort(ActionListener.running(driverContext::removeAsyncAction)),
+                                e -> driverContext.removeAsyncAction()
+                            )
+                        );
+                    creating = null;
+                }
+                if (sealing != null) {
+                    driverContext.addAsyncAction();
+                    sealing.completion()
+                        .addListener(
+                            ActionListener.wrap(
+                                sealed -> sealed.delete(ActionListener.running(driverContext::removeAsyncAction)),
+                                e -> driverContext.removeAsyncAction()
+                            )
+                        );
+                    sealing = null;
+                }
+                if (sink == false && sortedRuns != null) {
+                    for (SortedRun run : sortedRuns.take()) {
+                        driverContext.addAsyncAction();
+                        run.delete(ActionListener.running(driverContext::removeAsyncAction));
+                    }
+                }
+            }
+        }
     }
+
+    /** Frames of 64 KB in chunks of 64 KB, two frames in flight: what one run being written holds. */
+    private static final SortedRunWriter.Options WRITER_OPTIONS = SortedRunWriter.Options.DEFAULT;
+    private static final SortedRunMerger.Options MERGE_OPTIONS = SortedRunMerger.Options.DEFAULT;
+    /** The coordinator's merge stays within the query's budget divided by this, see {@link SortedRunMerger.Options#fitting}. */
+    private static final int MERGE_BUDGET_SHARE = 4;
 
     /**
      * Counts what a spilling operator's rows and queues charge, so that its own size is known per page without a walk

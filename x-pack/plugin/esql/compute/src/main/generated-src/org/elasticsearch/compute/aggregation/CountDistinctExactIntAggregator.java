@@ -382,6 +382,7 @@ class CountDistinctExactIntAggregator {
 
         long estimatedStateBytesForPartitioning() {
             long total = firstValues != null ? firstValues.ramBytesUsed() : 0L;
+            total += batchTrackedBytes;
             if (counts != null) {
                 total += counts.ramBytesUsed();
             }

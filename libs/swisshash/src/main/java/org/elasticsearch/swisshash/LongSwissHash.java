@@ -123,9 +123,15 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
      * important that the size of keys be a power of two, so we can quickly
      * select the appropriate page and keys never span multiple pages.
      */
+    private static final int BATCH_CHUNK_SIZE = 128;
+    static final long BATCH_HASHES_BYTES = RamUsageEstimator.alignObjectSize(
+        RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_CHUNK_SIZE * Integer.BYTES
+    );
+
     private byte[][] keyPages;
     private SmallCore smallCore;
     private BigCore bigCore;
+    private int[] batchHashes;
     private final List<Releasable> toClose = new ArrayList<>();
 
     LongSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker) {
@@ -227,7 +233,18 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         if (nextGrowSize <= needed) {
             bigCore.grow(Math.toIntExact(needed + 1));
         }
-        bigCore.batchAddRaw(keys, rawIds, length);
+        bigCore.batchAddRaw(keys, rawIds, length, ensureBatchHashes());
+    }
+
+    private int[] ensureBatchHashes() {
+        int[] hashes = batchHashes;
+        if (hashes == null) {
+            breaker.addEstimateBytesAndMaybeBreak(BATCH_HASHES_BYTES, "LongSwissHash-batchHashes");
+            toClose.add(() -> breaker.addWithoutBreaking(-BATCH_HASHES_BYTES));
+            hashes = new int[BATCH_CHUNK_SIZE];
+            batchHashes = hashes;
+        }
+        return hashes;
     }
 
     /**
@@ -285,9 +302,9 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
 
     @Override
     public long ramBytesUsed() {
-        return BASE_RAM_BYTES_USED + (long) keyPages.length * PageCacheRecycler.PAGE_SIZE_IN_BYTES + (smallCore != null
-            ? smallCore.ramBytesUsed()
-            : bigCore.ramBytesUsed());
+        return BASE_RAM_BYTES_USED + (long) keyPages.length * PageCacheRecycler.PAGE_SIZE_IN_BYTES + (batchHashes != null
+            ? BATCH_HASHES_BYTES
+            : 0L) + (smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed());
     }
 
     @Override
@@ -599,12 +616,10 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             return bigCore.addImpl(key, hash);
         }
 
-        private static final int BATCH_CHUNK_SIZE = 128;
-        private final int[] batchHashes = new int[BATCH_CHUNK_SIZE];
         @SuppressWarnings("unused")
         private volatile int batchPrefetchSink;
 
-        private void batchAddRaw(long[] keys, int[] rawIds, int length) {
+        private void batchAddRaw(long[] keys, int[] rawIds, int length, int[] batchHashes) {
             int offset = 0;
             int sink = 0;
             while (offset < length) {

@@ -437,8 +437,12 @@ public class LongSwissHashTests extends ESTestCase {
         LongSwissHash.PREFETCH_THRESHOLD = between(1, 512);
         try {
             TestRecycler recycler = new TestRecycler();
-            CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
-            try (LongSwissHash bulk = new LongSwissHash(recycler, breaker); LongSwissHash scalar = new LongSwissHash(recycler, breaker)) {
+            CircuitBreaker bulkBreaker = new LimitedBreaker("bulk", ByteSizeValue.ofMb(16));
+            CircuitBreaker scalarBreaker = new LimitedBreaker("scalar", ByteSizeValue.ofMb(16));
+            try (
+                LongSwissHash bulk = new LongSwissHash(recycler, bulkBreaker);
+                LongSwissHash scalar = new LongSwissHash(recycler, scalarBreaker)
+            ) {
                 int batchLen = 300;
                 long[] keys = new long[batchLen];
                 int[] rawIds = new int[batchLen];
@@ -456,7 +460,19 @@ public class LongSwissHashTests extends ESTestCase {
                 }
                 assertTrue("expected table to cross PREFETCH_THRESHOLD", bulk.shouldPrefetch());
                 assertThat(bulk.size(), equalTo(scalar.size()));
+                assertThat(
+                    "batchHashes must be charged on the breaker once allocated",
+                    bulkBreaker.getUsed() - scalarBreaker.getUsed(),
+                    equalTo(LongSwissHash.BATCH_HASHES_BYTES)
+                );
+                assertThat(
+                    "batchHashes must be included in ramBytesUsed once allocated",
+                    bulk.ramBytesUsed() - scalar.ramBytesUsed(),
+                    equalTo(LongSwissHash.BATCH_HASHES_BYTES)
+                );
             }
+            assertThat("bulk breaker must return to 0 after close", bulkBreaker.getUsed(), equalTo(0L));
+            assertThat("scalar breaker must return to 0 after close", scalarBreaker.getUsed(), equalTo(0L));
         } finally {
             LongSwissHash.PREFETCH_THRESHOLD = oldThreshold;
         }

@@ -255,6 +255,9 @@ public class CountDistinctExactLongGroupingAggregatorFunctionTests extends Parti
                             assertThat("fvi[" + p + "]", actual.getFirstValueIndex(p), equalTo(expected.getFirstValueIndex(p)));
                             assertThat("count[" + p + "]", actual.getValueCount(p), equalTo(expected.getValueCount(p)));
                         }
+                        assertTrue("actual.equals(expected)", actual.equals(expected));
+                        assertTrue("expected.equals(actual)", expected.equals(actual));
+                        assertThat("hashCode parity", actual.hashCode(), equalTo(expected.hashCode()));
                     }
                 }
             }
@@ -280,6 +283,90 @@ public class CountDistinctExactLongGroupingAggregatorFunctionTests extends Parti
                     }
                 }
             }
+        }
+        assertThat("breaker bytes must return to 0 after close", breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Verifies partial-batch flushing, reordered selected-subset emission, {@code equals}/{@code hashCode}
+     * parity vs builder-built {@link LongBlock}, and partition-size estimation including charged batch scratch.
+     */
+    public void testPartialBatchSelectedSubsetAndSizeEstimate() {
+        MockBigArrays mock = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(64));
+        BigArrays bigArrays = mock.withCircuitBreaking();
+        CircuitBreaker breaker = mock.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        BlockFactory bf = new BlockFactory(breaker, bigArrays);
+        DriverContext ctx = new DriverContext(bigArrays, bf, null);
+
+        CountDistinctExactLongAggregator.GroupingState state = CountDistinctExactLongAggregator.initGrouping(ctx);
+        try {
+            // Leave values unflushed in the partial batch (< BATCH_SIZE=512).
+            CountDistinctExactLongAggregator.combine(state, 1, 100L);
+            CountDistinctExactLongAggregator.combine(state, 2, 10L);
+            CountDistinctExactLongAggregator.combine(state, 2, 20L);
+            CountDistinctExactLongAggregator.combine(state, 2, 20L);
+            CountDistinctExactLongAggregator.combine(state, 4, 7L);
+            CountDistinctExactLongAggregator.combine(state, 4, 9L);
+
+            long est = CountDistinctExactLongAggregator.estimatedStateBytesForPartitioning(state);
+            assertTrue(
+                "estimatedStateBytesForPartitioning must cover charged state including batch scratch: est="
+                    + est
+                    + " used="
+                    + breaker.getUsed(),
+                est >= breaker.getUsed()
+            );
+
+            // Emit a reordered subset [4, 0, 2] skipping groups 1 and 3.
+            try (
+                IntVector.FixedBuilder selBuilder = bf.newIntVectorFixedBuilder(3);
+                LongBlock.Builder expectedBuilder = bf.newLongBlockBuilder(3)
+            ) {
+                selBuilder.appendInt(0, 4);
+                selBuilder.appendInt(1, 0);
+                selBuilder.appendInt(2, 2);
+                try (
+                    IntVector selected = selBuilder.build();
+                    GroupingAggregatorFunction.PreparedForEvaluation prep = state.prepareForEmitting(bf, selected)
+                ) {
+                    Block[] out = new Block[1];
+                    prep.evaluate(out, 0, selected);
+                    try (LongBlock actual = (LongBlock) out[0]) {
+                        expectedBuilder.beginPositionEntry();
+                        expectedBuilder.appendLong(7L);
+                        expectedBuilder.appendLong(9L);
+                        expectedBuilder.endPositionEntry();
+                        expectedBuilder.appendNull();
+                        expectedBuilder.beginPositionEntry();
+                        expectedBuilder.appendLong(10L);
+                        expectedBuilder.appendLong(20L);
+                        expectedBuilder.endPositionEntry();
+                        try (LongBlock expected = expectedBuilder.build()) {
+                            assertTrue(actual.equals(expected));
+                            assertTrue(expected.equals(actual));
+                            assertThat(actual.hashCode(), equalTo(expected.hashCode()));
+                        }
+                    }
+                }
+            }
+
+            try (
+                IntVector.FixedBuilder selAll = bf.newIntVectorFixedBuilder(5);
+                GroupingAggregatorEvaluationContext evalCtx = new GroupingAggregatorEvaluationContext(ctx)
+            ) {
+                for (int i = 0; i < 5; i++) {
+                    selAll.appendInt(i, i);
+                }
+                try (IntVector all = selAll.build(); Block counts = CountDistinctExactLongAggregator.evaluateFinal(state, all, evalCtx)) {
+                    assertThat(BlockUtils.toJavaObject(counts, 0), equalTo(0L));
+                    assertThat(BlockUtils.toJavaObject(counts, 1), equalTo(1L));
+                    assertThat(BlockUtils.toJavaObject(counts, 2), equalTo(2L));
+                    assertThat(BlockUtils.toJavaObject(counts, 3), equalTo(0L));
+                    assertThat(BlockUtils.toJavaObject(counts, 4), equalTo(2L));
+                }
+            }
+        } finally {
+            state.close();
         }
         assertThat("breaker bytes must return to 0 after close", breaker.getUsed(), equalTo(0L));
     }

@@ -7,7 +7,12 @@
 
 package org.elasticsearch.compute.aggregation;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.aggregation.blockhash.LongIntBlockHash;
@@ -18,6 +23,7 @@ import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
@@ -205,5 +211,111 @@ public class CountDistinctExactDoubleGroupingAggregatorFunctionTests extends Par
             Releasables.close(outputPages);
             terminate(threadPool);
         }
+    }
+
+    /**
+     * Verifies partial-batch flushing, reordered selected-subset emission, {@code -0.0}/{@code +0.0}/{@code NaN}
+     * bit semantics, {@code equals}/{@code hashCode} parity vs builder-built {@link DoubleBlock}, and breaker release.
+     */
+    public void testPartialBatchSelectedSubsetAndSignedZeroNaNParity() {
+        MockBigArrays mock = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(64));
+        BigArrays bigArrays = mock.withCircuitBreaking();
+        CircuitBreaker breaker = mock.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        BlockFactory bf = new BlockFactory(breaker, bigArrays);
+        DriverContext ctx = new DriverContext(bigArrays, bf, null);
+
+        CountDistinctExactDoubleAggregator.GroupingState state = CountDistinctExactDoubleAggregator.initGrouping(ctx);
+        try {
+            CountDistinctExactDoubleAggregator.combine(state, 1, 1.5);
+            CountDistinctExactDoubleAggregator.combine(state, 2, -0.0);
+            CountDistinctExactDoubleAggregator.combine(state, 2, 0.0);
+            CountDistinctExactDoubleAggregator.combine(state, 2, 0.0);
+            CountDistinctExactDoubleAggregator.combine(state, 4, Double.NaN);
+            CountDistinctExactDoubleAggregator.combine(state, 4, Double.longBitsToDouble(0x7ff8_0000_0000_0001L));
+
+            try (
+                IntVector.FixedBuilder selBuilder = bf.newIntVectorFixedBuilder(3);
+                DoubleBlock.Builder expectedBuilder = bf.newDoubleBlockBuilder(3)
+            ) {
+                selBuilder.appendInt(0, 4);
+                selBuilder.appendInt(1, 0);
+                selBuilder.appendInt(2, 2);
+                try (
+                    IntVector selected = selBuilder.build();
+                    GroupingAggregatorFunction.PreparedForEvaluation prep = state.prepareForEmitting(bf, selected)
+                ) {
+                    Block[] out = new Block[1];
+                    prep.evaluate(out, 0, selected);
+                    try (DoubleBlock actual = (DoubleBlock) out[0]) {
+                        // NaN != NaN in DoubleBlock.equals; assert NaN directly, then exact bits for -0.0 / +0.0.
+                        assertFalse(actual.isNull(0));
+                        assertThat(actual.getValueCount(0), equalTo(1));
+                        assertTrue(Double.isNaN(actual.getDouble(actual.getFirstValueIndex(0))));
+                        assertTrue(actual.isNull(1));
+                        assertThat(actual.getValueCount(2), equalTo(2));
+                        int fvi2 = actual.getFirstValueIndex(2);
+                        assertThat(Double.doubleToRawLongBits(actual.getDouble(fvi2)), equalTo(Double.doubleToRawLongBits(-0.0)));
+                        assertThat(Double.doubleToRawLongBits(actual.getDouble(fvi2 + 1)), equalTo(Double.doubleToRawLongBits(0.0)));
+
+                        expectedBuilder.appendDouble(Double.NaN);
+                        expectedBuilder.appendNull();
+                        expectedBuilder.beginPositionEntry();
+                        expectedBuilder.appendDouble(-0.0);
+                        expectedBuilder.appendDouble(0.0);
+                        expectedBuilder.endPositionEntry();
+                        try (DoubleBlock expected = expectedBuilder.build()) {
+                            assertThat(actual.hashCode(), equalTo(expected.hashCode()));
+                        }
+                    }
+                }
+            }
+            // Non-NaN reordered subset [2, 0, 1] verifies DoubleBlock.equals / hashCode parity directly.
+            try (
+                IntVector.FixedBuilder selBuilder = bf.newIntVectorFixedBuilder(3);
+                DoubleBlock.Builder expectedBuilder = bf.newDoubleBlockBuilder(3)
+            ) {
+                selBuilder.appendInt(0, 2);
+                selBuilder.appendInt(1, 0);
+                selBuilder.appendInt(2, 1);
+                try (
+                    IntVector selected = selBuilder.build();
+                    GroupingAggregatorFunction.PreparedForEvaluation prep = state.prepareForEmitting(bf, selected)
+                ) {
+                    Block[] out = new Block[1];
+                    prep.evaluate(out, 0, selected);
+                    try (DoubleBlock actual = (DoubleBlock) out[0]) {
+                        expectedBuilder.beginPositionEntry();
+                        expectedBuilder.appendDouble(-0.0);
+                        expectedBuilder.appendDouble(0.0);
+                        expectedBuilder.endPositionEntry();
+                        expectedBuilder.appendNull();
+                        expectedBuilder.appendDouble(1.5);
+                        try (DoubleBlock expected = expectedBuilder.build()) {
+                            assertTrue(actual.equals(expected));
+                            assertTrue(expected.equals(actual));
+                            assertThat(actual.hashCode(), equalTo(expected.hashCode()));
+                        }
+                    }
+                }
+            }
+            try (
+                IntVector.FixedBuilder selAll = bf.newIntVectorFixedBuilder(5);
+                GroupingAggregatorEvaluationContext evalCtx = new GroupingAggregatorEvaluationContext(ctx)
+            ) {
+                for (int i = 0; i < 5; i++) {
+                    selAll.appendInt(i, i);
+                }
+                try (IntVector all = selAll.build(); Block counts = CountDistinctExactDoubleAggregator.evaluateFinal(state, all, evalCtx)) {
+                    assertThat(BlockUtils.toJavaObject(counts, 0), equalTo(0L));
+                    assertThat(BlockUtils.toJavaObject(counts, 1), equalTo(1L));
+                    assertThat(BlockUtils.toJavaObject(counts, 2), equalTo(2L));
+                    assertThat(BlockUtils.toJavaObject(counts, 3), equalTo(0L));
+                    assertThat(BlockUtils.toJavaObject(counts, 4), equalTo(1L));
+                }
+            }
+        } finally {
+            state.close();
+        }
+        assertThat("breaker bytes must return to 0 after close", breaker.getUsed(), equalTo(0L));
     }
 }

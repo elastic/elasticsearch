@@ -13,7 +13,6 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.compute.aggregation.blockhash.RowKeyHash;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocOriginTable;
@@ -50,8 +49,9 @@ import java.util.List;
  * Spilling, when the driver's query has a scope that spills: the operator freezes its key set as {@code LIMIT BY} does
  * (see {@link KeyedSpill}), when the query would cross its budget or when the breaker trips while a page is added. From
  * the freeze on, a row of a group whose queue is full keeps competing in memory, which allocates nothing new; a row of a
- * group whose queue is not full goes to the runs and so do, at the end of the input, the rows that group holds, so that
- * its top rows are taken once, in the replay; a row of any other group goes to the runs. Memory stops growing at the
+ * group whose queue is not full goes to the runs and so do the rows that group holds, ahead of that row and in the
+ * order of the group's heap, so that its top rows are taken once, in the replay, by the same heap seeing the same rows
+ * as in memory, which breaks ties the same way; a row of any other group goes to the runs. Memory stops growing at the
  * freeze, but for a row wider than the one it replaces, and a trip on that sends the group to the runs too. Each run is
  * replayed through a fresh operator.
  * <p>
@@ -629,16 +629,17 @@ public class GroupedTopNOperator implements Operator, Accountable {
         /** The encoders the operator was planned with, before {@code _doc} columns were bound to its origin table. */
         private final List<TopNEncoder> plannedEncoders;
         /**
-         * The groups that went to the runs after the freeze although they hold rows in memory: a row arrived that the
-         * queue had room for, or a row too wide for the memory left. Sized at the freeze to every group with a queue.
+         * The rows of the groups that went to the runs while the page being routed was offered, although they held rows
+         * in memory: a row arrived that the queue had room for, or a row too wide for the memory left. Taken out of their
+         * queues at once, so the group's later rows go to the runs, and sent there at {@link #endRoute}, ahead of the
+         * page's own rows, so a run has every group's rows in arrival order.
          */
-        @Nullable
-        private BitArray split;
+        private final List<TopNRow> splitRows = new ArrayList<>();
         /** Fills rows from the page being routed, between {@link #beginRoute} and {@link #endRoute}. */
         @Nullable
         private TopNOperator.RowFiller routeFiller;
-        /** Whether the rows of split groups went to the runs, which happens once the input ended and no page is held. */
-        private boolean flushed;
+        /** Whether the run is finishing, which happens once the input ended and no page is held. */
+        private boolean finishing;
         /**
          * The runs the sorted rows go to: the planned operator's, created at its freeze, or the planned operator's handed
          * to a replay. Null for unsorted output.
@@ -679,7 +680,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
         void finishInput() {
             inputFinished = true;
             if (frozen()) {
-                flushSplitGroups();
+                startFinishing();
             }
         }
 
@@ -807,9 +808,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
             if (frozenOutput == null) {
                 frozenOutput = newFrozenOutput();
             }
-            long groups = inputQueue.groupSlots();
-            split = new BitArray(Math.max(1, groups), blockFactory.bigArrays());
-            freeze(reason, groups);
+            freeze(reason, inputQueue.groupSlots());
         }
 
         @Override
@@ -825,7 +824,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
         /**
          * A row of a group whose queue is full competes there, replacing the top or dropped, as without spilling; that
          * allocates nothing but for a wider row. Any other row goes to the runs; a row of a group that holds rows splits
-         * it, and the group's rows follow at the end of the input.
+         * it, and the group's rows go to the runs at the end of the page, ahead of the page's own.
          */
         @Override
         protected boolean keep(Page page, int position, int groupId) {
@@ -833,11 +832,11 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 return false;
             }
             TopNQueue queue = inputQueue.queueOrNull(groupId);
-            if (queue == null || split.get(groupId)) {
+            if (queue == null) {
                 return false;
             }
             if (queue.size() < queue.topCount) {
-                split.set(groupId);
+                split(groupId);
                 return false;
             }
             try {
@@ -856,41 +855,52 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 return true;
             } catch (CircuitBreakingException e) {
                 // the queue is untouched: the group gives up memory, as one with room would
-                split.set(groupId);
+                split(groupId);
                 return false;
             }
         }
 
-        @Override
-        protected void endRoute(Page page) {
-            routeFiller = null;
-        }
-
-        boolean isFinished() {
-            return inputFinished && holdsPage() == false && (flushed || frozen() == false) && frozenOutput.isFinished();
+        private void split(int groupId) {
+            inputQueue.takeGroupInto(groupId, splitRows);
         }
 
         /**
-         * Once the input ended and no page is held for the writer: the rows the split groups hold go to the runs, and
-         * the run is finished. Their appends queue at the writer at once, as the finish needs them all; they are rows
-         * the operator held already, released as their pages are built.
+         * The rows the groups split by this page held go to the runs now, before the page's own rows do: every one of
+         * them came before the row that split its group. Taken in the order of the group's heap, they rebuild the same
+         * heap in the replay, which then sees the group's later rows in the order they came, so it keeps the rows the
+         * operator would have kept in memory, ties included.
          */
-        void flushSplitGroups() {
-            if (flushed || inputFinished == false || holdsPage()) {
+        @Override
+        protected void endRoute(Page page) {
+            routeFiller = null;
+            if (splitRows.isEmpty()) {
                 return;
             }
-            flushed = true;
-            try (Result rows = takeSplitRows()) {
-                while (rows.hasNext()) {
-                    spill(rows.next());
+            List<TopNRow> rows = new ArrayList<>(splitRows);
+            splitRows.clear();
+            try (Result result = new Result(rows)) {
+                while (result.hasNext()) {
+                    spill(result.next());
                 }
             }
+        }
+
+        boolean isFinished() {
+            return inputFinished && holdsPage() == false && (finishing || frozen() == false) && frozenOutput.isFinished();
+        }
+
+        /** Once the input ended and no page is held for the writer, the run is finished. */
+        void startFinishing() {
+            if (finishing || inputFinished == false || holdsPage()) {
+                return;
+            }
+            finishing = true;
             maybeStartFinishing(true);
         }
 
         /**
-         * The output once frozen: nothing before the input ended and the split groups went to the runs; then the
-         * groups held to the end, and then the replay.
+         * The output once frozen: nothing before the input ended and every row routed; then the groups held to the end,
+         * and then the replay.
          */
         Page getOutput() {
             checkSpillFailure();
@@ -898,8 +908,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 if (routeHeldPage() == false) {
                     return null;
                 }
-                flushSplitGroups();
-                if (flushed == false) {
+                startFinishing();
+                if (finishing == false) {
                     return null;
                 }
             } else if (inputFinished == false) {
@@ -911,15 +921,6 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 rowsEmitted += out.getPositionCount();
             }
             return out;
-        }
-
-        private Result takeSplitRows() {
-            List<TopNRow> rows = new ArrayList<>();
-            long slots = inputQueue.groupSlots();
-            for (long group = split.nextSetBit(0); group < slots; group = split.nextSetBit(group + 1)) {
-                inputQueue.popGroupInto(group, rows);
-            }
-            return new Result(rows);
         }
 
         @Override
@@ -950,11 +951,10 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
         @Override
         protected void releaseFrozenState() {
-            Releasables.close(spare, inputQueue, keys, split);
+            Releasables.close(spare, inputQueue, keys);
             spare = null;
             inputQueue = null;
             keys = null;
-            split = null;
         }
 
         @Override
@@ -964,8 +964,9 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
         @Override
         public void close() {
-            Releasables.closeExpectNoException(super::close, split, frozenOutput);
-            split = null;
+            // rows of split groups are left only by a failure while their page was routed
+            Releasables.closeExpectNoException(super::close, Releasables.wrap(splitRows), frozenOutput);
+            splitRows.clear();
         }
 
         /**
@@ -976,8 +977,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
          */
         private interface FrozenOutput extends Releasable {
             /**
-             * The next page, or {@code null} when there's none now. Called only once the input ended and the rows of the
-             * split groups went to the runs.
+             * The next page, or {@code null} when there's none now. Called only once the input ended and every row was
+             * routed.
              */
             @Nullable
             Page next();

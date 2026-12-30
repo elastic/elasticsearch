@@ -52,8 +52,8 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * Spilling of {@link GroupedTopNOperator}: the groups held at the freeze keep competing in memory, the others come back
  * from the replay, and the output is the resident operator's as a multiset.
  * <p>
- * Every test sorts by a column of distinct values, so that a group's top rows are one set whatever the order the rows
- * arrive in, and puts the group key in channel 1.
+ * Most tests sort by a column of distinct values, so that a group's top rows are one set whatever the order the rows
+ * arrive in; the tie tests add a sequence column to tell apart rows that tie. Every test puts the group key in channel 1.
  */
 public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     /** The budget of a query whose tests put it half way and past: well below the test breaker's limit. */
@@ -270,7 +270,8 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
 
     /**
      * The three kinds of rows after the freeze, one by one: a row of a full held group competes in memory, a row of a
-     * held group with room sends it to the runs with the rows it holds, and a row of a new group goes to the runs.
+     * held group with room sends it to the runs with the rows it holds, ahead of its own, and a row of a new group goes
+     * to the runs.
      */
     public void testHeldGroupsCompeteSplitOrStay() {
         MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
@@ -287,11 +288,157 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             op.addInput(page(blockFactory, new long[] { 5, 0, 9, 7 }, new long[] { 1, 2, 2, 3 }));
             pastBudget(ctx, false);
             GroupedTopNOperatorStatus frozen = (GroupedTopNOperatorStatus) op.status();
-            assertThat("the rows of groups 1 and 3", frozen.rowsSpilled(), equalTo(2L));
+            assertThat("the rows of groups 1 and 3, and the two rows group 1 held", frozen.rowsSpilled(), equalTo(4L));
             output.addAll(drain(op));
             assertThat(byGroup(output), equalTo(Map.of(1L, List.of(5L, 10L, 20L), 2L, List.of(0L, 1L, 2L), 3L, List.of(7L))));
             GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) op.status();
-            assertThat("and the two rows group 1 held, at the end of the input", status.rowsSpilled(), equalTo(4L));
+            assertThat("nothing more at the end of the input", status.rowsSpilled(), equalTo(4L));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    private static final List<ElementType> TIE_TYPES = List.of(ElementType.LONG, ElementType.LONG, ElementType.LONG);
+    private static final List<TopNEncoder> TIE_ENCODERS = List.of(
+        TopNEncoder.DEFAULT_SORTABLE,
+        TopNEncoder.DEFAULT_UNSORTABLE,
+        TopNEncoder.DEFAULT_UNSORTABLE
+    );
+
+    /** Rows of {@code (sort, group, sequence)}: the sequence tells apart rows that tie on the sort key. */
+    private static GroupedTopNOperator.GroupedTopNOperatorFactory tieFactory(int limit, GroupedTopNOperator.OutputOrdering ordering) {
+        return new GroupedTopNOperator.GroupedTopNOperatorFactory(
+            limit,
+            TIE_TYPES,
+            TIE_ENCODERS,
+            ASC,
+            List.of(1),
+            100,
+            Long.MAX_VALUE,
+            ordering
+        );
+    }
+
+    private static Page tiePage(BlockFactory blockFactory, long[] sorts, long[] groups, long[] seqs) {
+        return new Page(
+            blockFactory.newLongArrayVector(sorts, sorts.length).asBlock(),
+            blockFactory.newLongArrayVector(groups, groups.length).asBlock(),
+            blockFactory.newLongArrayVector(seqs, seqs.length).asBlock()
+        );
+    }
+
+    /** The {@code sort|sequence} of the rows each group kept, sorted: which of the rows that tie were kept. */
+    private static Map<Long, List<String>> keptByGroup(List<Page> pages) {
+        Map<Long, List<String>> kept = new HashMap<>();
+        for (Page page : pages) {
+            LongBlock sorts = page.getBlock(0);
+            LongBlock groups = page.getBlock(1);
+            LongBlock seqs = page.getBlock(2);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                kept.computeIfAbsent(groups.getLong(p), k -> new ArrayList<>()).add(sorts.getLong(p) + "|" + seqs.getLong(p));
+            }
+        }
+        kept.values().forEach(Collections::sort);
+        return kept;
+    }
+
+    private List<Page> runResident(GroupedTopNOperator.GroupedTopNOperatorFactory factory, List<Page> input) {
+        BlockFactory blockFactory = blockFactory();
+        try (GroupedTopNOperator op = factory.get(new DriverContext(blockFactory.bigArrays(), blockFactory, null))) {
+            for (Page page : input) {
+                op.addInput(page);
+            }
+            return drain(op);
+        }
+    }
+
+    /**
+     * A group with room at the freeze gets rows that tie with the one it holds: the resident operator keeps the rows
+     * that came first, and so does the spilling one, which sends the held row to the run ahead of the later ones.
+     */
+    public void testTiesOfASplitGroupKeepTheRowsThatCameFirst() {
+        GroupedTopNOperator.OutputOrdering ordering = randomFrom(GroupedTopNOperator.OutputOrdering.values());
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = tieFactory(2, ordering).get(ctx)) {
+            op.addInput(tiePage(blockFactory, new long[] { 5 }, new long[] { 1 }, new long[] { 0 }));
+            pastBudget(ctx, true);
+            op.addInput(tiePage(blockFactory, new long[] { 5, 5 }, new long[] { 1, 1 }, new long[] { 1, 2 }));
+            pastBudget(ctx, false);
+            output.addAll(drain(op));
+            assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(3L));
+            assertThat(keptByGroup(output), equalTo(Map.of(1L, List.of("5|0", "5|1"))));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Sort values of a handful of distinct values, so that rows tie at every group's cut, across a freeze part way and,
+     * half the time, replays that freeze again down to the deepest level: every group keeps the very rows the resident
+     * operator keeps, which of those that tie being up to its queue's heap, and a sorted stage gives them in sort order.
+     */
+    public void testTiesKeepTheRowsOfTheResidentOperatorAtEveryStage() {
+        GroupedTopNOperator.OutputOrdering ordering = randomFrom(GroupedTopNOperator.OutputOrdering.values());
+        int limit = between(1, 4);
+        BlockFactory inputFactory = blockFactory();
+        List<Page> input = new ArrayList<>();
+        int pages = between(3, 10);
+        long seq = 0;
+        for (int i = 0; i < pages; i++) {
+            int size = between(20, 200);
+            long[] sorts = new long[size];
+            long[] groups = new long[size];
+            long[] seqs = new long[size];
+            for (int p = 0; p < size; p++) {
+                sorts[p] = between(0, 3);
+                // later pages bring new groups, and more rows of the old ones, some of which have room at the freeze
+                groups[p] = between(0, 10 * (i + 1));
+                seqs[p] = seq++;
+            }
+            input.add(tiePage(inputFactory, sorts, groups, seqs));
+        }
+        List<Page> residentOutput = runResident(tieFactory(limit, ordering), copy(input));
+        Map<Long, List<String>> expected;
+        try {
+            expected = keptByGroup(residentOutput);
+        } finally {
+            residentOutput.forEach(Page::releaseBlocks);
+        }
+        boolean replaysFreeze = randomBoolean();
+        int freezeAt = between(1, pages - 1);
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the rest of the query holds half its budget, which arms the operator from its first page
+        pastBudget(ctx, false);
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = tieFactory(limit, ordering).get(ctx)) {
+            for (int i = 0; i < pages; i++) {
+                if (i == freezeAt) {
+                    pastBudget(ctx, true);
+                }
+                op.addInput(input.get(i));
+            }
+            if (replaysFreeze == false) {
+                pastBudget(ctx, false);
+            }
+            output.addAll(drain(op));
+            assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), greaterThan(0L));
+            assertThat(keptByGroup(output), equalTo(expected));
+            if (ordering == GroupedTopNOperator.OutputOrdering.SORTED) {
+                List<Long> sorts = new ArrayList<>();
+                for (Page page : output) {
+                    LongBlock block = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        sorts.add(block.getLong(p));
+                    }
+                }
+                assertThat("in sort order", sorts, equalTo(sorts.stream().sorted().toList()));
+            }
         } finally {
             output.forEach(Page::releaseBlocks);
         }

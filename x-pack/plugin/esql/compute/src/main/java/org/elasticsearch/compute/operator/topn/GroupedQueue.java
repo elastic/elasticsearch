@@ -87,12 +87,18 @@ class GroupedQueue implements Accountable, Releasable {
     }
 
     /**
-     * Removes the rows of {@code groupId} into {@code target} and closes its queue, if it has one.
+     * Removes the rows of {@code groupId} into {@code target} and closes its queue, if it has one. The rows come in the
+     * order of the queue's heap, so that a queue that takes them in that order, as a replay of them does, is the same
+     * heap, and breaks later ties as this one would have.
      */
-    void popGroupInto(long groupId, List<TopNRow> target) {
+    void takeGroupInto(long groupId, List<TopNRow> target) {
         TopNQueue queue = queueOrNull(groupId);
         if (queue != null) {
-            queue.popAllInto(target);
+            for (int i = 1; i <= queue.size(); i++) {
+                target.add(queue.slot(i));
+            }
+            // the rows are the target's now: the queue closes without them
+            queue.clear();
             queue.close();
             queues.set(groupId, null);
         }

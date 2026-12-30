@@ -939,7 +939,7 @@ public final class AsymmetricHashingQuantizer {
      *
      * @param vecCentroidDot ⟨x, μ⟩ for the original, uncentered vector
      */
-    private static float computeOffset(float vecCentroidDot, float scale, float[] code, VectorAndNorm precomputed) {
+    static float computeOffset(float vecCentroidDot, float scale, float[] code, VectorAndNorm precomputed) {
         float correction = ESVectorUtil.dotProduct(precomputed.vector(), code);
         return vecCentroidDot - precomputed.normSq() - scale * correction;
     }
@@ -1047,6 +1047,14 @@ public final class AsymmetricHashingQuantizer {
          *        vectors belong to, from {@link AsymmetricHashingQuantizer#precomputeCentroid}
          */
         public final void encode(VectorAndNorm precomputed) {
+            encode();
+            for (int i = 0; i < size; i++) {
+                offsets[i] = computeOffset(vecCentroidDots[i], scales[i], codes[i], precomputed);
+            }
+        }
+
+        /** As {@link #encode(VectorAndNorm)}, without the offsets. */
+        public final void encode() {
             project();
 
             for (int i = 0; i < size; i++) {
@@ -1062,7 +1070,6 @@ public final class AsymmetricHashingQuantizer {
                     scale = (float) (gain(cosine, GAIN_WEIGHT) * Math.sqrt(normSqs[i]) / codeNorm);
                 }
                 scales[i] = scale;
-                offsets[i] = computeOffset(vecCentroidDots[i], scale, code, precomputed);
             }
         }
 

@@ -11,16 +11,20 @@ package org.elasticsearch.index.codec.vectors.ash;
 
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FloatVectorValues;
+import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.TaskExecutor;
-import org.apache.lucene.store.DataAccessHint;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.packed.PackedInts;
 import org.apache.lucene.util.packed.PackedLongValues;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidSupplier;
 import org.elasticsearch.index.codec.vectors.diskbbq.ClusterAssignmentBuilder;
 import org.elasticsearch.index.codec.vectors.diskbbq.DocIdsWriter;
@@ -31,6 +35,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
@@ -179,6 +184,7 @@ public class AshPostingsListWriter {
      * @param breaker the breaker that checking or learning W reserves its working memory on. If it refuses, the segment is
      *        written with the matrix of {@code projectionSource} unchanged, or with the seeded projection if W was to be
      *        trained, so a flush or merge under memory pressure completes with a W that needs no memory to get.
+     * @param mergedSegment the segment a merge writes, whose directory holds the encoded vectors; {@code null} on flush.
      */
     public PostingsOffsetAndLength buildAndWrite(
         FieldInfo fieldInfo,
@@ -194,7 +200,8 @@ public class AshPostingsListWriter {
         boolean skipDocIds,
         ProjectionSource projectionSource,
         int trainingFactor,
-        CircuitBreaker breaker
+        CircuitBreaker breaker,
+        @Nullable SegmentInfo mergedSegment
     ) throws IOException {
         int nVectors = assignments.length;
         int originalDim = fieldInfo.getVectorDimension();
@@ -204,10 +211,8 @@ public class AshPostingsListWriter {
         // ordinal rather than cloning the whole corpus on-heap:
         // - flush: the vectors are already resident on-heap in the flat-vector writer's buffer.
         // - merge: the vectors are backed by an off-heap temp file (streamed via seek+readFloats).
-        // The encode loop and training both fetch each vector once and consume it before requesting
-        // the next ordinal, so a provider that returns a shared/reused buffer (the merge case) is
-        // safe. This mirrors the OSQ (BBQ) writer, which also encodes directly from the off-heap
-        // values at merge without cloning the corpus.
+        // The encode loop and training both consume each vector before requesting the next ordinal,
+        // so a provider that returns a shared/reused buffer (the merge case) is safe.
         final CheckedIntFunction<float[], IOException> vectors = floatVectorValues::vectorValue;
 
         AsymmetricHashingQuantizer ashQuantizer = AsymmetricHashingQuantizer.of(ashConfig, trainingFactor, quantizerExec, breaker);
@@ -271,7 +276,10 @@ public class AshPostingsListWriter {
             fileOffset,
             ashConfig,
             similarityFunction,
-            skipDocIds
+            skipDocIds,
+            assignments,
+            overspillAssignments,
+            mergedSegment
         );
     }
 
@@ -337,7 +345,10 @@ public class AshPostingsListWriter {
         long fileOffset,
         IvfSegmentConfig.AshConfig ashConfig,
         VectorSimilarityFunction similarityFunction,
-        boolean skipDocIds
+        boolean skipDocIds,
+        int[] assignments,
+        OverspillAssignments overspillAssignments,
+        @Nullable SegmentInfo mergedSegment
     ) throws IOException {
         int nClusters = assignmentsByCluster.length;
         int nDims = w.length / originalDim;
@@ -357,22 +368,27 @@ public class AshPostingsListWriter {
         // the unsigned levels of a block, which are packed once the block is complete
         final byte[] blockLevels = new byte[BULK_SIZE * nDims];
         final boolean isEuclidean = similarityFunction == VectorSimilarityFunction.EUCLIDEAN;
-        final float[] blockVecCentroidSqDists = new float[ENCODE_SIZE];
+        final Chunk chunk = new Chunk(nDims);
         DocIdsWriter idsWriter = new DocIdsWriter();
-
-        // On merge the vectors are read from an off-heap temp file in cluster order, which is a
-        // scattered (random) access pattern rather than the sequential scan the file was opened with.
-        // Switch the read-advice to RANDOM for the encode phase so the OS does not waste read-ahead on
-        // pages we will not touch next, and restore SEQUENTIAL afterwards. This is a no-op on flush,
-        // where the values are resident on-heap (not a KMeansFloatVectorValues).
-        final KMeansFloatVectorValues offHeapValues = floatVectorValues instanceof KMeansFloatVectorValues kmeans ? kmeans : null;
-        if (offHeapValues != null) {
-            offHeapValues.updateReadAdvice(DataAccessHint.RANDOM);
-        }
 
         // Encodes a whole block in one matrix multiply, so W is read once per block rather than once
         // per vector. Created here and reused for every posting list, since W does not change.
-        try (AsymmetricHashingQuantizer.BlockEncoder encoder = ashQuantizer.newBlockEncoder(w, originalDim, ENCODE_SIZE)) {
+        try (
+            AsymmetricHashingQuantizer.BlockEncoder encoder = ashQuantizer.newBlockEncoder(w, originalDim, ENCODE_SIZE);
+            EncodedVectors encoded = mergedSegment == null
+                ? null
+                : EncodedVectors.write(
+                    mergedSegment,
+                    vectors,
+                    centroidSupplier,
+                    assignments,
+                    overspillAssignments,
+                    encoder,
+                    nDims,
+                    centerOffset,
+                    isEuclidean
+                )
+        ) {
             for (int c = 0; c < nClusters; c++) {
                 float[] centroid = centroidSupplier.centroid(c);
                 // Precompute centroid projection + norm once per posting list
@@ -412,19 +428,32 @@ public class AshPostingsListWriter {
                 while (written < size) {
 
                     if (encodeOffset == ENCODE_SIZE) {
-                        // encode the next encoder block, then project and quantize it in one go.
-                        // Providers may return a shared/live buffer, so everything that needs the original vector is read here,
-                        // before the next ordinal is requested
-                        encoder.reset();
-                        for (int j = 0; j < Math.min(ENCODE_SIZE, size - written); j++) {
-                            int vectorOrd = cluster[clusterOrds[written + j]];
-                            float[] vec = vectors.apply(vectorOrd);
-                            encoder.add(vec, centroid);
-                            if (isEuclidean) {
-                                blockVecCentroidSqDists[j] = ESVectorUtil.squareDistance(vec, centroid);
+                        int count = Math.min(ENCODE_SIZE, size - written);
+                        if (encoded != null) {
+                            for (int j = 0; j < count; j++) {
+                                encoded.read(cluster[clusterOrds[written + j]], c, precomputed, chunk, j);
+                            }
+                        } else {
+                            // encode the next encoder block, then project and quantize it in one go.
+                            // Providers may return a shared/live buffer, so everything that needs the original vector is read
+                            // here, before the next ordinal is requested
+                            encoder.reset();
+                            for (int j = 0; j < count; j++) {
+                                int vectorOrd = cluster[clusterOrds[written + j]];
+                                float[] vec = vectors.apply(vectorOrd);
+                                encoder.add(vec, centroid);
+                                if (isEuclidean) {
+                                    chunk.vecCentroidSqDists[j] = ESVectorUtil.squareDistance(vec, centroid);
+                                }
+                            }
+                            encoder.encode(precomputed);
+                            for (int j = 0; j < count; j++) {
+                                toLevels(encoder.code(j), centerOffset, chunk.levels, j * nDims);
+                                chunk.scales[j] = encoder.scale(j);
+                                chunk.offsets[j] = encoder.offset(j);
+                                chunk.vecCentroidDots[j] = encoder.vecCentroidDot(j);
                             }
                         }
-                        encoder.encode(precomputed);
                         encodeOffset = 0;
                     }
 
@@ -434,38 +463,29 @@ public class AshPostingsListWriter {
                         idsWriter.writeDocIds(d -> docDeltas[blockStart + d], blockSize, encoding, postingsOutput);
                     }
 
-                    for (int j = 0; j < blockSize; j++) {
-                        float[] code = encoder.code(encodeOffset + j);
-                        for (int d = 0; d < nDims; d++) {
-                            blockLevels[j * nDims + d] = (byte) Math.round(code[d] + centerOffset);
-                        }
-                    }
+                    System.arraycopy(chunk.levels, encodeOffset * nDims, blockLevels, 0, blockSize * nDims);
                     layout.packBlock(blockLevels, blockSize, nDims, blockCodesBuf);
                     postingsOutput.writeBytes(blockCodesBuf, 0, blockSize * packedCodeBytes);
                     // Corrections are little-endian floats in SoA order: [scales][offsets], then for EUCLIDEAN
                     // [vecCentroidDots][vecCentroidSqDists], ⟨μ*,x⟩ and ‖x-μ*‖² from the original float vectors
                     for (int j = 0; j < blockSize; j++) {
-                        postingsOutput.writeInt(Float.floatToIntBits(encoder.scale(encodeOffset + j)));
+                        postingsOutput.writeInt(Float.floatToIntBits(chunk.scales[encodeOffset + j]));
                     }
                     for (int j = 0; j < blockSize; j++) {
-                        postingsOutput.writeInt(Float.floatToIntBits(encoder.offset(encodeOffset + j)));
+                        postingsOutput.writeInt(Float.floatToIntBits(chunk.offsets[encodeOffset + j]));
                     }
                     if (isEuclidean) {
                         for (int j = 0; j < blockSize; j++) {
-                            postingsOutput.writeInt(Float.floatToIntBits(encoder.vecCentroidDot(encodeOffset + j)));
+                            postingsOutput.writeInt(Float.floatToIntBits(chunk.vecCentroidDots[encodeOffset + j]));
                         }
                         for (int j = 0; j < blockSize; j++) {
-                            postingsOutput.writeInt(Float.floatToIntBits(blockVecCentroidSqDists[encodeOffset + j]));
+                            postingsOutput.writeInt(Float.floatToIntBits(chunk.vecCentroidSqDists[encodeOffset + j]));
                         }
                     }
                     written += blockSize;
                     encodeOffset += blockSize;
                 }
                 lengths.add(postingsOutput.getFilePointer() - fileOffset - offset);
-            }
-        } finally {
-            if (offHeapValues != null) {
-                offHeapValues.updateReadAdvice(DataAccessHint.SEQUENTIAL);
             }
         }
 
@@ -474,6 +494,202 @@ public class AshPostingsListWriter {
         }
 
         return new PostingsOffsetAndLength(offsets.build(), lengths.build());
+    }
+
+    /** Writes the unsigned levels of a centered code. */
+    private static void toLevels(float[] code, float centerOffset, byte[] levels, int offset) {
+        for (int d = 0; d < code.length; d++) {
+            levels[offset + d] = (byte) Math.round(code[d] + centerOffset);
+        }
+    }
+
+    /** The encodings of up to {@link #ENCODE_SIZE} vectors of a posting list. */
+    private static final class Chunk {
+        final byte[] levels;
+        final float[] scales = new float[ENCODE_SIZE];
+        final float[] offsets = new float[ENCODE_SIZE];
+        final float[] vecCentroidDots = new float[ENCODE_SIZE];
+        final float[] vecCentroidSqDists = new float[ENCODE_SIZE];
+
+        Chunk(int nDims) {
+            this.levels = new byte[ENCODE_SIZE * nDims];
+        }
+    }
+
+    /**
+     * The vectors of a merge encoded in ordinal order into a temp file: the levels, the scale, ⟨x, μ⟩ and, for EUCLIDEAN,
+     * ‖x - μ‖² for each centroid a vector is assigned to, the primary one first.
+     */
+    private static final class EncodedVectors implements Closeable {
+        private final Directory dir;
+        private final String tempName;
+        private final IndexInput input;
+        private final PackedLongValues vectorCentroidOffsets;
+        private final int[] assignments;
+        private final OverspillAssignments overspillAssignments;
+        private final int nDims;
+        private final int recordBytes;
+        private final float centerOffset;
+        private final boolean isEuclidean;
+        private final float[] code;
+
+        private EncodedVectors(
+            Directory dir,
+            String tempName,
+            PackedLongValues vectorCentroidOffsets,
+            int[] assignments,
+            OverspillAssignments overspillAssignments,
+            int nDims,
+            float centerOffset,
+            boolean isEuclidean
+        ) throws IOException {
+            this.dir = dir;
+            this.tempName = tempName;
+            this.vectorCentroidOffsets = vectorCentroidOffsets;
+            this.assignments = assignments;
+            this.overspillAssignments = overspillAssignments;
+            this.nDims = nDims;
+            this.recordBytes = recordBytes(nDims, isEuclidean);
+            this.centerOffset = centerOffset;
+            this.isEuclidean = isEuclidean;
+            this.code = new float[nDims];
+            this.input = dir.openInput(tempName, IOContext.DEFAULT);
+        }
+
+        private static int recordBytes(int nDims, boolean isEuclidean) {
+            return nDims + (isEuclidean ? 3 : 2) * Float.BYTES;
+        }
+
+        @SuppressForbidden(reason = "require usage of Lucene's IOUtils#deleteFilesIgnoringExceptions(...)")
+        static EncodedVectors write(
+            SegmentInfo segment,
+            CheckedIntFunction<float[], IOException> vectors,
+            CentroidSupplier centroidSupplier,
+            int[] assignments,
+            OverspillAssignments overspillAssignments,
+            AsymmetricHashingQuantizer.BlockEncoder encoder,
+            int nDims,
+            float centerOffset,
+            boolean isEuclidean
+        ) throws IOException {
+            String tempName = null;
+            boolean success = false;
+            try {
+                PackedLongValues.Builder vectorCentroidOffsets = PackedLongValues.monotonicBuilder(PackedInts.COMPACT);
+                try (IndexOutput out = segment.dir.createTempOutput(segment.name, "qvec_", IOContext.DEFAULT)) {
+                    tempName = out.getName();
+                    Appender appender = new Appender(encoder, out, nDims, centerOffset, isEuclidean);
+                    long records = 0;
+                    for (int ord = 0; ord < assignments.length; ord++) {
+                        // record where this vector's centroid data starts
+                        vectorCentroidOffsets.add(records * recordBytes(nDims, isEuclidean));
+                        float[] vector = vectors.apply(ord);
+                        appender.append(vector, centroidSupplier.centroid(assignments[ord]));
+                        records++;
+                        // the overspill assignments immediately afterwards
+                        for (var it = overspillAssignments.getAssignmentsFor(ord); it.hasNext(); records++) {
+                            appender.append(vector, centroidSupplier.centroid(it.nextInt()));
+                        }
+                    }
+                    appender.flush();
+                }
+                var encoded = new EncodedVectors(
+                    segment.dir,
+                    tempName,
+                    vectorCentroidOffsets.build(),
+                    assignments,
+                    overspillAssignments,
+                    nDims,
+                    centerOffset,
+                    isEuclidean
+                );
+                success = true;
+                return encoded;
+            } finally {
+                if (success == false && tempName != null) {
+                    org.apache.lucene.util.IOUtils.deleteFilesIgnoringExceptions(segment.dir, tempName);
+                }
+            }
+        }
+
+        /** Encodes vectors a block at a time and appends their records. */
+        private static final class Appender {
+            private final AsymmetricHashingQuantizer.BlockEncoder encoder;
+            private final IndexOutput out;
+            private final float centerOffset;
+            private final boolean isEuclidean;
+            private final byte[] levels;
+            private final float[] vecCentroidSqDists = new float[ENCODE_SIZE];
+
+            Appender(AsymmetricHashingQuantizer.BlockEncoder encoder, IndexOutput out, int nDims, float centerOffset, boolean isEuclidean) {
+                this.encoder = encoder;
+                this.out = out;
+                this.centerOffset = centerOffset;
+                this.isEuclidean = isEuclidean;
+                this.levels = new byte[nDims];
+                encoder.reset();
+            }
+
+            void append(float[] vector, float[] centroid) throws IOException {
+                if (encoder.size() == ENCODE_SIZE) {
+                    flush();
+                }
+                if (isEuclidean) {
+                    vecCentroidSqDists[encoder.size()] = ESVectorUtil.squareDistance(vector, centroid);
+                }
+                encoder.add(vector, centroid);
+            }
+
+            void flush() throws IOException {
+                if (encoder.size() == 0) {
+                    return;
+                }
+                encoder.encode();
+                for (int j = 0; j < encoder.size(); j++) {
+                    toLevels(encoder.code(j), centerOffset, levels, 0);
+                    out.writeBytes(levels, levels.length);
+                    out.writeInt(Float.floatToIntBits(encoder.scale(j)));
+                    out.writeInt(Float.floatToIntBits(encoder.vecCentroidDot(j)));
+                    if (isEuclidean) {
+                        out.writeInt(Float.floatToIntBits(vecCentroidSqDists[j]));
+                    }
+                }
+                encoder.reset();
+            }
+        }
+
+        /** Reads the encoding of vector {@code ord} against centroid {@code c} into row {@code row} of the chunk. */
+        void read(int ord, int c, AsymmetricHashingQuantizer.VectorAndNorm precomputed, Chunk chunk, int row) throws IOException {
+            int overspillIdx = 0;
+            if (assignments[ord] != c) {
+                overspillIdx = 1;
+                for (var it = overspillAssignments.getAssignmentsFor(ord); it.nextInt() != c; overspillIdx++) {
+                    assert it.hasNext() : "vector [" + ord + "] is not assigned to centroid [" + c + "]";
+                }
+            }
+            input.seek(vectorCentroidOffsets.get(ord) + (long) overspillIdx * recordBytes);
+            input.readBytes(chunk.levels, row * nDims, nDims);
+            float scale = Float.intBitsToFloat(input.readInt());
+            float vecCentroidDot = Float.intBitsToFloat(input.readInt());
+            for (int d = 0; d < nDims; d++) {
+                code[d] = Byte.toUnsignedInt(chunk.levels[row * nDims + d]) - centerOffset;
+            }
+            chunk.scales[row] = scale;
+            chunk.vecCentroidDots[row] = vecCentroidDot;
+            chunk.vecCentroidSqDists[row] = isEuclidean ? Float.intBitsToFloat(input.readInt()) : 0f;
+            // the offset needs the projected centroid of the posting list
+            chunk.offsets[row] = AsymmetricHashingQuantizer.computeOffset(vecCentroidDot, scale, code, precomputed);
+        }
+
+        @Override
+        @SuppressForbidden(reason = "require usage of Lucene's IOUtils#deleteFilesIgnoringExceptions(...)")
+        public void close() throws IOException {
+            try {
+                input.close();
+            } finally {
+                org.apache.lucene.util.IOUtils.deleteFilesIgnoringExceptions(dir, tempName);
+            }
+        }
     }
 
     private static void printClusterQualityStatistics(int[][] clusters) {

@@ -12,6 +12,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LongArray;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
@@ -23,6 +24,8 @@ import org.elasticsearch.core.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -85,6 +88,56 @@ public class QueryScopeTests extends ComputeTestCase {
         store.releaseAll();
         assertTrue(closed(scope));
         assertThat(store.liveScopes(), equalTo(0));
+    }
+
+    /**
+     * A question about the budget stops at the query's peak for as long as the peak says no: the count, which the node
+     * keeps under a lock, is read only once the query has been near the line.
+     */
+    public void testTheCountIsReadOnlyOnceThePeakAllowsAYes() {
+        long budget = ByteSizeValue.ofKb(100).getBytes();
+        AtomicLong used = new AtomicLong(budget / 4);
+        AtomicLong peak = new AtomicLong(budget / 4);
+        AtomicInteger countReads = new AtomicInteger();
+        QueryScope.Memory memory = new QueryScope.Memory() {
+            @Override
+            public long usedBytes() {
+                countReads.incrementAndGet();
+                return used.get();
+            }
+
+            @Override
+            public long peakBytes() {
+                return peak.get();
+            }
+        };
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.limit",
+            new Random(1)
+        );
+        QueryScope scope = QueryScope.create("q", blockFactory(), memory, budget, MIN, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, s -> {});
+        QueryScope.Lease lease = scope.tryAcquire();
+        assertFalse(scope.wouldCrossBudget(budget / 2));
+        assertFalse(scope.shouldSpill(MIN, budget / 2));
+        assertFalse(scope.halfWayToBudget());
+        assertThat("the peak answered", countReads.get(), equalTo(0));
+
+        // the query went past the line and came back: the peak cannot say no any more, the count does
+        peak.set(budget);
+        assertFalse(scope.wouldCrossBudget(budget / 2));
+        assertFalse(scope.halfWayToBudget());
+        assertThat(countReads.get(), equalTo(2));
+
+        used.set(budget * 3 / 4);
+        assertTrue(scope.wouldCrossBudget(budget / 2));
+        assertTrue(scope.shouldSpill(MIN, budget / 2));
+        assertFalse("under the own-state minimum the count is not read", scope.shouldSpill(MIN - 1, budget / 2));
+        assertTrue(scope.halfWayToBudget());
+        assertThat(countReads.get(), equalTo(5));
+        lease.close();
     }
 
     public void testSpillScopeRequiresAStore() {

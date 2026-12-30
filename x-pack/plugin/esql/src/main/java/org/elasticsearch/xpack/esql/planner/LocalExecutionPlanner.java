@@ -562,8 +562,8 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * @param queryScope the query's scope on this node, whose per-driver allocations every driver of this plan takes, or
-     *                   null to run on the node's factory and arrays as before
+     * @param queryScope the scope of the compute this plan is for, which every driver of the plan carries and whose
+     *                   per-driver allocation those with an operator that reserves take, or null when spilling is off
      */
     public LocalExecutionPlanner(
         String sessionId,
@@ -602,6 +602,8 @@ public class LocalExecutionPlanner {
         this.parentTask = parentTask;
         this.bigArrays = bigArrays;
         this.blockFactory = blockFactory;
+        // a driver takes its factory from the scope or from here, by what its operators need: the two must be one account
+        assert queryScope == null || queryScope.blockFactory() == blockFactory : "the scope allocates through the plan's block factory";
         this.queryScope = queryScope;
         this.settings = settings;
         this.crossProjectEnabled = new CrossProjectModeDecider(settings).crossProjectEnabled();
@@ -4259,6 +4261,19 @@ public class LocalExecutionPlanner {
             intermediateOperatorFactories.stream().map(opFactory -> opFactory.get(driverContext)).forEach(operators::add);
         }
 
+        /**
+         * Whether any operator of a driver of this operation may reserve memory before a page, which is what a driver
+         * needs a credit breaker for.
+         */
+        boolean reservesMemory() {
+            for (OperatorFactory factory : intermediateOperatorFactories) {
+                if (factory.reservesMemory()) {
+                    return true;
+                }
+            }
+            return sourceOperatorFactory.reservesMemory() || (sinkOperatorFactory != null && sinkOperatorFactory.reservesMemory());
+        }
+
         public SinkOperator sink(DriverContext driverContext) {
             return sinkOperatorFactory.get(driverContext);
         }
@@ -4488,7 +4503,8 @@ public class LocalExecutionPlanner {
             final DriverContext driverContext;
             // closed by the driver: the local breaker alone, or the whole per-driver allocation of the query's scope
             final Releasable allocation;
-            if (queryScope != null) {
+            if (queryScope != null && physicalOperation.reservesMemory()) {
+                // only a driver with an operator that reserves pays for the credit breaker
                 QueryScope.DriverAllocation driverAllocation = queryScope.newDriverAllocation(localBreakerSettings);
                 driverContext = new DriverContext(
                     driverAllocation.bigArrays(),
@@ -4504,7 +4520,13 @@ public class LocalExecutionPlanner {
                     localBreakerSettings.overReservedBytes(),
                     localBreakerSettings.maxOverReservedBytes()
                 );
-                driverContext = new DriverContext(bigArrays, blockFactory.newChildFactory(localBreaker), localBreakerSettings, description);
+                driverContext = new DriverContext(
+                    bigArrays,
+                    blockFactory.newChildFactory(localBreaker),
+                    localBreakerSettings,
+                    description,
+                    queryScope
+                );
                 allocation = localBreaker;
             }
             try {

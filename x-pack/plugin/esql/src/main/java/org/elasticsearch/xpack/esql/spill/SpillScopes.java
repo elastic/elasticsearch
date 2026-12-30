@@ -67,10 +67,17 @@ public final class SpillScopes {
      * @param queryId the query's id, its coordinator's task, which names the scope and finds the query's memory
      * @param queryFactory the query's block factory on this node, which the scope allocates through
      * @param scheduler where the query's memory on this node is counted
+     * @param part the compute's part of the query, open for as long as the compute runs, which reads the query's peak
      * @param pragmas the query's pragmas: the test ones replace the setting's budget and the own-state minimum
      */
     @Nullable
-    public QueryScope.Lease open(TaskId queryId, BlockFactory queryFactory, QueryScheduler scheduler, QueryPragmas pragmas) {
+    public QueryScope.Lease open(
+        TaskId queryId,
+        BlockFactory queryFactory,
+        QueryScheduler scheduler,
+        QueryScheduler.QueryPart part,
+        QueryPragmas pragmas
+    ) {
         if (store == null || settings == null) {
             return null;
         }
@@ -83,7 +90,7 @@ public final class SpillScopes {
         QueryScope scope = QueryScope.create(
             queryId.toString(),
             queryFactory,
-            () -> scheduler.memoryBytes(queryId),
+            new PartMemory(scheduler, queryId, part),
             pragmaBudget >= 0 ? pragmaBudget : current.budgetBytes(queryFactory.breaker()),
             pragmaMinimum >= 0 ? pragmaMinimum : SpillSettings.MIN_SPILL_BYTES,
             store,
@@ -94,6 +101,22 @@ public final class SpillScopes {
         QueryScope.Lease lease = scope.tryAcquire();
         assert lease != null : "a fresh scope hands out its first lease";
         return lease;
+    }
+
+    /**
+     * What the query holds, as the node's scheduler counts it. The count is found by the query's id, under the query's
+     * lock; the peak is one read through the part, which is why the scope asks it first.
+     */
+    private record PartMemory(QueryScheduler scheduler, TaskId queryId, QueryScheduler.QueryPart part) implements QueryScope.Memory {
+        @Override
+        public long usedBytes() {
+            return scheduler.memoryBytes(queryId);
+        }
+
+        @Override
+        public long peakBytes() {
+            return part.peakMemoryBytes();
+        }
     }
 
     /**

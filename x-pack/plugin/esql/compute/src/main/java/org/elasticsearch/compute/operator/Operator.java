@@ -138,6 +138,16 @@ public interface Operator extends Releasable {
     interface OperatorFactory extends Describable {
         /** Creates a new intermediate operator. */
         Operator get(DriverContext driverContext);
+
+        /**
+         * Whether an operator this factory creates may reserve memory before a page, on
+         * {@link DriverContext#queryView()}. Only a driver with such an operator gets a credit breaker to reserve on, and
+         * pays for the layer; every other driver of a query that may spill allocates exactly as it does without
+         * spilling. An operator of a factory that says no finds no credit breaker, so it must not rely on one.
+         */
+        default boolean reservesMemory() {
+            return false;
+        }
     }
 
     /**

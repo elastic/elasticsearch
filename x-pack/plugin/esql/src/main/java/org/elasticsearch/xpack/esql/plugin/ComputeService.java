@@ -3322,6 +3322,7 @@ public class ComputeService {
                 context.queryId(),
                 queryBlockFactory,
                 searchService.queryScheduler(),
+                computePart,
                 context.configuration().pragmas()
             );
             if (computeLease != null) {

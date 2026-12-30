@@ -53,6 +53,15 @@ public final class QueryScope {
          * The bytes the query holds on this node now.
          */
         long usedBytes();
+
+        /**
+         * The most the query has held on this node so far: a bound on {@link #usedBytes} that, where the node keeps
+         * one, is cheaper to read. A question about a line the query never came near stops at it. It may trail a charge
+         * that is being made on another thread, which the next question sees. By default the count itself.
+         */
+        default long peakBytes() {
+            return usedBytes();
+        }
     }
 
     private final String queryId;
@@ -198,8 +207,9 @@ public final class QueryScope {
     }
 
     /**
-     * The bytes the query holds on this node now, reservations included. Not free: for a decision use
-     * {@link #wouldCrossBudget} or {@link #halfWayToBudget}.
+     * The bytes the query holds on this node now, reservations included. Not free where the node counts it under a
+     * lock: for a decision use {@link #wouldCrossBudget} or {@link #halfWayToBudget}, which read it only once the
+     * query's peak says the answer may be yes.
      */
     public long usedBytes() {
         return memory.usedBytes();
@@ -207,17 +217,19 @@ public final class QueryScope {
 
     /**
      * The soft signal: true when charging {@code estimateBytes} more would take the query past its budget. Reading it
-     * never changes any count; the caller decides what to do about it.
+     * never changes any count; the caller decides what to do about it. Cheap enough to ask before working out anything
+     * else: for a query that never came within the estimate of its budget it is one read of the peak.
      */
     public boolean wouldCrossBudget(long estimateBytes) {
-        return memory.usedBytes() + estimateBytes > budgetBytes;
+        return memory.peakBytes() + estimateBytes > budgetBytes && memory.usedBytes() + estimateBytes > budgetBytes;
     }
 
     /**
-     * True once the query holds half its budget: the point at which an operator that is still small prepares to spill.
+     * True while the query holds half its budget or more: the point at which an operator that is still small prepares
+     * to spill. One read of the peak for a query that never got there.
      */
     public boolean halfWayToBudget() {
-        return memory.usedBytes() * 2 >= budgetBytes;
+        return memory.peakBytes() * 2 >= budgetBytes && memory.usedBytes() * 2 >= budgetBytes;
     }
 
     /**
@@ -250,9 +262,11 @@ public final class QueryScope {
     }
 
     /**
-     * What a driver that reserves allocates through: a credit breaker over the query's, a local breaker over it, a
-     * {@link BigArrays} over it and a child of the query's block factory over both, so that blocks and arrays consume
-     * one reservation. Closed when the driver closes; its blocks may still be released afterwards, against the query.
+     * What a driver with an operator that reserves allocates through: a credit breaker over the query's, a local
+     * breaker over it, a {@link BigArrays} over it and a child of the query's block factory over both, so that blocks
+     * and arrays consume one reservation. Closed when the driver closes; its blocks may still be released afterwards,
+     * against the query. Every other driver of the scope allocates as it does without one, on the query's factory and
+     * arrays, and only carries the scope.
      */
     public DriverAllocation newDriverAllocation(LocalCircuitBreaker.SizeSettings settings) {
         CreditBreaker credit = new CreditBreaker(blockFactory.breaker());

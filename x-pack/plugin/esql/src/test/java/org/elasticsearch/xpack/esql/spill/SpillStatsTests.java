@@ -57,12 +57,10 @@ public class SpillStatsTests extends ESTestCase {
         assertThat(before.get(SpillStats.CLEANUP_DEBT_BYTES), equalTo(0L));
 
         BlockFactory node = TestBlockFactory.getNonBreakingInstance();
-        QueryScope.Lease lease = scopes.open(
-            new TaskId("coordinator", 1),
-            node,
-            new QueryScheduler(System::nanoTime, node.breaker()),
-            new QueryPragmas(Settings.EMPTY)
-        );
+        TaskId queryId = new TaskId("coordinator", 1);
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, node.breaker());
+        QueryScheduler.QueryPart part = scheduler.part(queryId, 1);
+        QueryScope.Lease lease = scopes.open(queryId, node, scheduler, part, new QueryPragmas(Settings.EMPTY));
         Counters open = new Counters();
         stats.populate(open);
         assertThat(open.get(SpillStats.SCOPES), equalTo(1L));
@@ -70,6 +68,7 @@ public class SpillStatsTests extends ESTestCase {
         PlainActionFuture<Void> closed = new PlainActionFuture<>();
         lease.scope().addCloseListener(closed);
         lease.close();
+        part.close();
         closed.get(10, TimeUnit.SECONDS);
         Counters after = new Counters();
         stats.populate(after);

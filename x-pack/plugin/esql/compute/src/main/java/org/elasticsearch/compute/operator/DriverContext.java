@@ -225,7 +225,8 @@ public class DriverContext {
 
     /**
      * The driver's credit breaker over the query's breaker, so that an operator can reserve before a page and have the
-     * page's allocations consume the reservation; null without a query scope.
+     * page's allocations consume the reservation; null without a query scope, and in a driver none of whose operator
+     * factories {@link Operator.OperatorFactory#reservesMemory reserves}.
      */
     @Nullable
     public CreditBreaker queryView() {

@@ -343,6 +343,17 @@ public class HashAggregationOperator implements Operator {
             return hash;
         }
 
+        /**
+         * True where the operator may be {@link HashAggregationOperator#freezeEligible}, as far as that shows before one
+         * is built: it reserves before each page then, and its driver needs the credit breaker to reserve on.
+         */
+        @Override
+        public boolean reservesMemory() {
+            return aggregatorMode.isInputPartial()
+                && topAggregation == null
+                && groups.stream().noneMatch(BlockHash.GroupSpec::isCategorize);
+        }
+
         @Override
         public final String describe() {
             return "HashAggregationOperator[mode = "

@@ -81,7 +81,6 @@ public class TopNSpillBenchmark {
     private MemorySpillStore store;
     private QueryScope scope;
     private QueryScope.Lease lease;
-    private QueryScope.DriverAllocation allocation;
     private List<Page> pages;
 
     @Param({ "100000", "1000000" })
@@ -126,8 +125,10 @@ public class TopNSpillBenchmark {
             long minSpillBytes = run ? 0 : PRODUCTION_MIN_SPILL_BYTES;
             scope = QueryScope.create("benchmark", nodeFactory, budget, minSpillBytes, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, s -> {});
             lease = scope.tryAcquire();
-            allocation = scope.newDriverAllocation(sizes);
-            driverContext = new DriverContext(allocation.bigArrays(), allocation.blockFactory(), sizes, "benchmark", scope);
+            // as the planner builds it: no operator of a Top-N driver reserves, so it allocates as the resident one does
+            // and only carries the scope
+            localBreaker = new LocalCircuitBreaker(breaker, sizes.overReservedBytes(), sizes.maxOverReservedBytes());
+            driverContext = new DriverContext(bigArrays, nodeFactory.newChildFactory(localBreaker), sizes, "benchmark", scope);
         }
         pages = generatePages(new SplittableRandom(SEED));
     }
@@ -138,9 +139,9 @@ public class TopNSpillBenchmark {
             page.releaseBlocks();
         }
         if (scope != null) {
-            // the driver's allocation holds a reservation until it closes, the local breaker's over-reservation and the
-            // view's credit, so the account is checked once it is closed
-            allocation.close();
+            // the driver's local breaker holds its over-reservation until it closes, so the account is checked once it is
+            // closed
+            localBreaker.close();
             long used = scope.usedBytes();
             if (used != 0) {
                 throw new IllegalStateException("the query's account holds [" + used + "] bytes after the invocations: a leak");

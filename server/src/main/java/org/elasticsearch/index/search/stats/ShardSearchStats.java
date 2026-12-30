@@ -427,20 +427,22 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
-     * Notes the bytes of the segments of {@code reader} in each window, unless they were noted for the same reader less than
-     * {@link #WINDOWS_MAX_AGE_NANOS} ago, since a segment changes window as it ages. The load that no segment accounts for is split
-     * by them, so a search of the current reader should note it.
+     * Notes the bytes of the segments of {@code reader} in each window, if none are noted yet or they are older than
+     * {@link #WINDOWS_MAX_AGE_NANOS}, since a segment changes window as it ages, or if {@code current} and they are of another
+     * reader. The load that no segment accounts for is split by them.
+     *
+     * @param current whether {@code reader} is the one the shard serves, and not one that a point in time or a scroll keeps
      */
-    public void observeReader(IndexReader reader) {
+    public void observeReader(IndexReader reader, boolean current) {
         if (windows != null) {
-            observeReader(reader, System.nanoTime());
+            observeReader(reader, current, System.nanoTime());
         }
     }
 
-    void observeReader(IndexReader reader, long nowInNanos) {
+    void observeReader(IndexReader reader, boolean current, long nowInNanos) {
         Windows windows = this.windows;
         if (windows != null) {
-            windows.observe(reader, nowInNanos);
+            windows.observe(reader, current, nowInNanos);
         }
     }
 
@@ -496,12 +498,14 @@ public final class ShardSearchStats implements SearchOperationListener {
             }
         }
 
-        void observe(IndexReader reader, long nowInNanos) {
+        void observe(IndexReader reader, boolean current, long nowInNanos) {
             // wrapped readers share the cache key of the reader they wrap, so the windows are noted once per refresh
             IndexReader.CacheHelper cacheHelper = reader.getReaderCacheHelper();
             Object readerKey = cacheHelper == null ? reader : cacheHelper.getKey();
             SegmentWindows noted = segmentWindows;
-            if (noted != null && noted.readerKey == readerKey && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS) {
+            if (noted != null
+                && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS
+                && (current == false || noted.readerKey == readerKey)) {
                 return;
             }
             long[] bytes = new long[load.length];
@@ -565,12 +569,9 @@ public final class ShardSearchStats implements SearchOperationListener {
          */
         private void split(@Nullable long[] weights, long nanos, long cpuNanos, Share consumer) {
             SegmentWindows noted = segmentWindows;
-            if (noted == null) {
-                return;
-            }
-            long[] by = hasWeight(weights) ? weights : noted.bytes;
+            long[] by = hasWeight(weights) || noted == null ? weights : noted.bytes;
             if (hasWeight(by) == false) {
-                // no segments in any window: nothing to charge
+                // nothing says where the load went: it stays in the totals
                 return;
             }
             ShardSearchStats.split(by.length, i -> by[i], nanos, cpuNanos, consumer);

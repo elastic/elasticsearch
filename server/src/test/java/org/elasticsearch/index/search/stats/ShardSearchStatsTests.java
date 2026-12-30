@@ -45,7 +45,7 @@ public class ShardSearchStatsTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 ShardSearchStats stats = withWindows(3, new AtomicInteger());
                 long now = System.nanoTime();
-                stats.observeReader(reader, now);
+                stats.observeReader(reader, true, now);
                 stats.accumulateSearchLoad(1_000_000, 400_000, now);
                 stats.accumulateSearchWaiting(500_000, now);
 
@@ -61,6 +61,22 @@ public class ShardSearchStatsTests extends ESTestCase {
     }
 
     /**
+     * What a search says it read from each window splits its load even before any segment is noted.
+     */
+    public void testWhatASearchReadSplitsItsLoadWithoutNotedSegments() {
+        ShardSearchStats stats = withWindows(3, new AtomicInteger());
+        long now = System.nanoTime();
+        stats.accumulateSearchLoad(1_000_000, 0, now, new long[] { 0, 1, 3 });
+        stats.accumulateSearchLoad(1_000_000, 0, now);
+
+        List<SearchStats.WindowStats> windows = stats.stats().getTotal().getWindows();
+        // the second charge has nothing to split by, so it stays in the totals
+        assertThat(windows.get(2).recentSearchLoad(), closeTo(3 * windows.get(1).recentSearchLoad(), 1e-12));
+        assertThat(windows.get(0).recentSearchLoad(), equalTo(0.0));
+        assertThat(windows.get(1).recentSearchLoad(), greaterThan(0.0));
+    }
+
+    /**
      * The load no segment accounts for is split by the bytes of the segments in each window, so the windows still add up to the
      * totals.
      */
@@ -70,7 +86,7 @@ public class ShardSearchStatsTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 ShardSearchStats stats = withWindows(3, new AtomicInteger());
                 long now = System.nanoTime();
-                stats.observeReader(reader, now);
+                stats.observeReader(reader, true, now);
                 stats.accumulateSearchLoad(1_000_000, 400_000, now);
 
                 SearchStats.Stats total = stats.stats().getTotal();
@@ -101,7 +117,7 @@ public class ShardSearchStatsTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 ShardSearchStats stats = withWindows(3, new AtomicInteger());
                 long now = System.nanoTime();
-                stats.observeReader(reader, now);
+                stats.observeReader(reader, true, now);
                 stats.accumulateSearchLoad(1_000_000, 400_000, now);
 
                 SearchStats.Stats total = stats.stats().getTotal();
@@ -126,7 +142,7 @@ public class ShardSearchStatsTests extends ESTestCase {
                 ShardSearchStats some = withWindows(3, new AtomicInteger());
                 long now = System.nanoTime();
                 for (ShardSearchStats stats : List.of(all, some)) {
-                    stats.observeReader(reader, now);
+                    stats.observeReader(reader, true, now);
                 }
                 all.accumulateSearchWaiting(800_000, now);
                 some.accumulateSearchWaiting(800_000, now, 1L << 2);
@@ -152,7 +168,7 @@ public class ShardSearchStatsTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 ShardSearchStats stats = withWindows(3, new AtomicInteger());
                 long now = System.nanoTime();
-                stats.observeReader(reader, now);
+                stats.observeReader(reader, true, now);
                 stats.accumulateSearchLoad(1_000_000, 0, now, new long[] { 0, 0, 5 });
                 stats.accumulateSearchLoad(1_000_000, 0, now, new long[] { 0, 0, 0 });
 
@@ -174,16 +190,42 @@ public class ShardSearchStatsTests extends ESTestCase {
             ShardSearchStats stats = withWindows(3, lookups);
             long now = System.nanoTime();
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                stats.observeReader(reader, now);
-                stats.observeReader(reader, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS - 1);
+                stats.observeReader(reader, true, now);
+                stats.observeReader(reader, true, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS - 1);
                 assertThat(lookups.get(), equalTo(2));
-                stats.observeReader(reader, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS);
+                stats.observeReader(reader, true, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS);
                 assertThat(lookups.get(), equalTo(4));
             }
             segments(dir, new int[][] { { 1, 2 } });
             try (DirectoryReader refreshed = DirectoryReader.open(dir)) {
-                stats.observeReader(refreshed, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS);
+                stats.observeReader(refreshed, true, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS);
                 assertThat(lookups.get(), equalTo(7));
+            }
+        }
+    }
+
+    /**
+     * A reader that is not the current one, like one a point in time keeps, is noted when nothing is noted yet or the bytes are
+     * old, and does not replace those of another reader before that.
+     */
+    public void testAReaderThatIsNotCurrentIsNotedOnlyWhenNothingIs() throws IOException {
+        try (Directory dir = newDirectory()) {
+            segments(dir, new int[][] { { 0, 3 } });
+            try (DirectoryReader first = DirectoryReader.open(dir)) {
+                segments(dir, new int[][] { { 2, 3 } });
+                try (DirectoryReader second = DirectoryReader.open(dir)) {
+                    AtomicInteger lookups = new AtomicInteger();
+                    ShardSearchStats stats = withWindows(3, lookups);
+                    long now = System.nanoTime();
+                    stats.observeReader(first, false, now);
+                    assertThat(lookups.get(), equalTo(1));
+                    stats.observeReader(second, false, now + 1);
+                    assertThat(lookups.get(), equalTo(1));
+                    stats.observeReader(second, true, now + 1);
+                    assertThat(lookups.get(), equalTo(3));
+                    stats.observeReader(first, false, now + ShardSearchStats.WINDOWS_MAX_AGE_NANOS + 1);
+                    assertThat(lookups.get(), equalTo(4));
+                }
             }
         }
     }
@@ -214,7 +256,7 @@ public class ShardSearchStatsTests extends ESTestCase {
             segments(dir, new int[][] { { 0, 30 }, { 2, 10 } });
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 ShardSearchStats stats = withWindows(3, new AtomicInteger());
-                stats.observeReader(reader, System.nanoTime());
+                stats.observeReader(reader, true, System.nanoTime());
                 stats.windowTarget(2).charge(1_000_000, 400_000, System.nanoTime());
 
                 SearchStats.Stats total = stats.stats().getTotal();
@@ -237,8 +279,8 @@ public class ShardSearchStatsTests extends ESTestCase {
                 ShardSearchStats first = withWindows(3, new AtomicInteger());
                 ShardSearchStats second = withWindows(3, new AtomicInteger());
                 long now = System.nanoTime();
-                first.observeReader(reader, now);
-                second.observeReader(reader, now);
+                first.observeReader(reader, true, now);
+                second.observeReader(reader, true, now);
                 ShardSearchStats.charge(List.of(first, second), new long[] { 3, 1 }, new long[][] { { 1, 0, 1 }, null }, 4_000_000, 0, now);
 
                 List<SearchStats.WindowStats> firstWindows = first.stats().getTotal().getWindows();
@@ -301,7 +343,7 @@ public class ShardSearchStatsTests extends ESTestCase {
             segments(dir, new int[][] { { 0, 1 } });
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 ShardSearchStats stats = new ShardSearchStats(settings());
-                stats.observeReader(reader);
+                stats.observeReader(reader, true);
                 stats.accumulateSearchLoad(1_000_000, 0, System.nanoTime(), new long[] { 1 });
                 SearchStats.Stats total = stats.stats().getTotal();
                 assertThat(total.getWindows(), equalTo(List.of()));

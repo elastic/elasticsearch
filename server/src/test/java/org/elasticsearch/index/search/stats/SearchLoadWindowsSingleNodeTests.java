@@ -15,13 +15,16 @@ import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexModule;
+import org.elasticsearch.index.engine.Segment;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
@@ -95,8 +98,20 @@ public class SearchLoadWindowsSingleNodeTests extends ESSingleNodeTestCase {
             .getWindows();
         double read = windows.get(2).recentSearchLoad();
         double skipped = windows.get(0).recentSearchLoad();
-        // split by the segment bytes alone, the window read would get about a tenth
-        assertThat(read / (read + skipped), greaterThan(0.1 + 1e-6));
+        // split by the segment bytes alone, the window read would get the share of the bytes of its segment
+        assertThat(read / (read + skipped), greaterThan(byteShare("by-field", 0) + 1e-6));
+    }
+
+    /**
+     * The share of the bytes of the single shard of {@code index} that is in its {@code ordinal}th segment, in creation order.
+     */
+    private double byteShare(String index, int ordinal) {
+        List<Segment> segments = new ArrayList<>(
+            indicesAdmin().prepareSegments(index).get().getIndices().get(index).getShards().get(0).shards()[0].getSegments()
+        );
+        segments.sort(Comparator.comparingLong(Segment::getGeneration));
+        long total = segments.stream().mapToLong(segment -> segment.sizeInBytes).sum();
+        return segments.get(ordinal).sizeInBytes / (double) total;
     }
 
     private void segment(String index, int window, int documents) {

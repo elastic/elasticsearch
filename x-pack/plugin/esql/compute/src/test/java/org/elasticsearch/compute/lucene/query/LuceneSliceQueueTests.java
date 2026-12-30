@@ -343,7 +343,7 @@ public class LuceneSliceQueueTests extends ESTestCase {
                         return leaf.ord + shift.get();
                     }
                 });
-                shard.stats().observeReader(reader);
+                shard.stats().observeReader(reader, true);
                 List<LuceneSlice> sliceList = new ArrayList<>();
                 for (LeafReaderContext leaf : reader.leaves()) {
                     sliceList.add(

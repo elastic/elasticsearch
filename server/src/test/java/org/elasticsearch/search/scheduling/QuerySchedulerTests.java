@@ -1013,7 +1013,7 @@ public class QuerySchedulerTests extends ESTestCase {
                         return leaf.ord;
                     }
                 });
-                stats.observeReader(reader);
+                stats.observeReader(reader, true);
                 AtomicLong windowsWithWork = new AtomicLong(0b10);
                 QueryScheduler.Shard shard = QueryScheduler.shard(stats, () -> true, windowsWithWork::get);
                 shard.searchWaiting().accumulateSearchWaiting(1_000_000, System.nanoTime(), shard.windowsWithWork().getAsLong());

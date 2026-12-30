@@ -2440,10 +2440,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 breaker,
                 this::directoryMetricsDelta
             );
-            // notes the windows of the shard's segments, if its index has windows, from a search of the reader that is current
-            if (reader.singleSession()) {
-                reader.indexShard().shardSearchStats().observeReader(searchContext.searcher().getIndexReader());
-            }
+            // notes the windows of the shard's segments, if its index has windows
+            reader.indexShard().shardSearchStats().observeReader(searchContext.searcher().getIndexReader(), reader.singleSession());
             // we clone the query shard context here just for rewriting otherwise we
             // might end up with incorrect state since we are using now() or script services
             // during rewrite and normalized / evaluate templates etc.

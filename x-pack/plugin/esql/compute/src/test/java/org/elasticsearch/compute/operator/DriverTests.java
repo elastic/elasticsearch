@@ -287,7 +287,7 @@ public class DriverTests extends ESTestCase {
                         return leaf.ord * 2;
                     }
                 });
-                acrossWindows.stats().observeReader(reader);
+                acrossWindows.stats().observeReader(reader, true);
                 var plain = new LuceneSourceOperatorTests.MockShardContext((IndexReader) null, 1);
                 boolean alone = randomBoolean();
                 SourceOperator source = new CannedSourceOperator(List.<Page>of().iterator()) {

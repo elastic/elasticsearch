@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171885
+summary: Sort the right block in `LongLongBlockAdd`
+type: bug

@@ -3490,9 +3490,93 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
+        private boolean hasSpeculativeToShedLocked(int demandSlotIndex) {
+            if (demandDrainWaiter != null || sheddingForDemand) {
+                return false;
+            }
+            if (speculativeInFlightCount > 0 || pendingSpeculativeRefunds > 0) {
+                return true;
+            }
+            for (int i = demandSlotIndex + 1; i < slotStates.length; i++) {
+                if (slotStates[i].readyPage != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void shedAndRetryDemandSlot(Waiter waiter, int slotIndex, @Nullable String token, Exception failErr) {
+            Runnable retry = () -> {
+                DispatchTask reserved = null;
+                Waiter toFail = null;
+                synchronized (lock) {
+                    if (closed || fatalFailure != null) {
+                        if (activeWaiter == waiter) {
+                            toFail = activeWaiter;
+                            activeWaiter = null;
+                        }
+                    } else if (activeWaiter == waiter) {
+                        SlotState slot = slotStates[slotIndex];
+                        if (slot.inFlight == false && slot.readyPage == null && slot.exhausted == false) {
+                            slot.inFlight = true;
+                            inFlightCount++;
+                            reserved = new DispatchTask(slotIndex, token, false);
+                        }
+                    }
+                }
+                if (toFail != null) {
+                    toFail.listener().onFailure(failErr);
+                } else if (reserved != null) {
+                    submitDispatches(List.of(reserved));
+                }
+            };
+            final ShedResult shed;
+            try {
+                shed = tryShedSpeculativeForDemand(retry);
+            } catch (Throwable t) {
+                Waiter toFail = null;
+                synchronized (lock) {
+                    if (activeWaiter == waiter) {
+                        slotStates[slotIndex].breakerPaused = true;
+                        toFail = activeWaiter;
+                        activeWaiter = null;
+                    }
+                }
+                if (t instanceof Error err) {
+                    if (toFail != null) {
+                        toFail.listener().onFailure(failErr);
+                    }
+                    throw err;
+                }
+                if (toFail != null) {
+                    if (t != failErr) {
+                        t.addSuppressed(failErr);
+                    }
+                    toFail.listener().onFailure(t instanceof Exception ex ? ex : failErr);
+                }
+                return;
+            }
+            if (shed == ShedResult.SHED_NOW) {
+                retry.run();
+            } else if (shed == ShedResult.NONE) {
+                Waiter toFail = null;
+                synchronized (lock) {
+                    if (activeWaiter == waiter) {
+                        slotStates[slotIndex].breakerPaused = true;
+                        toFail = activeWaiter;
+                        activeWaiter = null;
+                    }
+                }
+                if (toFail != null) {
+                    toFail.listener().onFailure(failErr);
+                }
+            }
+        }
+
         private void onSlotFailure(int slotIndex, @Nullable String token, boolean speculative, Exception e) {
             if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
                 DispatchTask retryTask = null;
+                Waiter shedAndRetryWaiter = null;
                 Waiter waiterToFail = null;
                 Runnable drainToRun;
                 List<DispatchTask> dispatches = List.of();
@@ -3510,6 +3594,9 @@ public class FileSplitProvider implements SplitProvider {
                                 s.inFlight = true;
                                 inFlightCount++;
                                 retryTask = new DispatchTask(slotIndex, token, false);
+                            } else if (hasSpeculativeToShedLocked(slotIndex)) {
+                                // Shed buffered/in-flight speculative look-ahead before failing demand on a tight breaker.
+                                shedAndRetryWaiter = activeWaiter;
                             } else {
                                 s.breakerPaused = true;
                                 waiterToFail = activeWaiter;
@@ -3524,7 +3611,9 @@ public class FileSplitProvider implements SplitProvider {
                     drainToRun = takeDrainWaiterIfReadyLocked();
                 }
                 try {
-                    if (retryTask != null) {
+                    if (shedAndRetryWaiter != null) {
+                        shedAndRetryDemandSlot(shedAndRetryWaiter, slotIndex, token, e);
+                    } else if (retryTask != null) {
                         submitDispatches(List.of(retryTask));
                     } else {
                         if (dispatches.isEmpty() == false) {

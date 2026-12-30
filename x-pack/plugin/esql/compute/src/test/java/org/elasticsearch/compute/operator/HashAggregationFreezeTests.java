@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -42,6 +43,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -56,6 +58,7 @@ import java.util.stream.IntStream;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -266,6 +269,57 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                 store.shutdown(shutdown);
                 shutdown.get(30, TimeUnit.SECONDS);
             }
+        }
+    }
+
+    /**
+     * A writer the breaker refused answers every later record, and its finish, with a note of the earlier failure.
+     * Whichever of them the driver hears first, the query fails with the breaker's exception and its status, not with
+     * the note: past its allowance of records a run's index is a charge like any other, and its refusal is no server
+     * error. Anything else keeps its type.
+     */
+    public void testAWritersEarlierRefusalIsTheBreakers() {
+        CircuitBreakingException refused = new CircuitBreakingException("spill run index", CircuitBreaker.Durability.TRANSIENT);
+        assertSame(refused, SpillReplay.rethrow(refused));
+        IllegalStateException earlier = new IllegalStateException("spill run [x] failed earlier", refused);
+        assertSame(refused, SpillReplay.rethrow(earlier));
+        assertSame(refused, SpillReplay.rethrow(new IOException("spill append failed", earlier)));
+        IllegalStateException other = new IllegalStateException("spill run [x] failed earlier", new IOException("disk"));
+        assertSame(other, SpillReplay.rethrow(other));
+        assertThat(SpillReplay.rethrow(new IOException("disk")), instanceOf(ElasticsearchException.class));
+    }
+
+    /**
+     * The same from end to end: the store fails the first chunk of a frozen stage's run with a breaker's refusal, as
+     * a run past its index allowance is refused, and every record of the chunk and the finish hear of it. The driver
+     * fails with the refusal itself, and nothing stays in the breaker or in the store.
+     */
+    public void testARefusalWhileRoutingFailsTheQueryAsTheBreakerDoes() throws Exception {
+        List<ElementType> keys = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
+        long budget = 8L * SpillReplay.CHUNK_BYTES;
+        MemorySpillStore store = inlineStore();
+        store.setFailureInjection(
+            operation -> operation.equals("append")
+                ? new CircuitBreakingException("spill run index", CircuitBreaker.Durability.TRANSIENT)
+                : null
+        );
+        try {
+            BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            try (Driver d = finalStageDriver(ctx, keys, (int) (3 * budget / (4 * 124)), 64, new AtomicLong())) {
+                CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> new TestDriverRunner().run(d));
+                assertThat(e.getMessage(), equalTo("spill run index"));
+            }
+            closeSpillingScopes();
+            assertThat(store.pendingOperations(), equalTo(0));
+            assertThat(store.bytesInUse(), equalTo(0L));
+            assertThat(store.liveReaders(), equalTo(0));
+            assertThat(node.breaker().getUsed(), equalTo(0L));
+        } finally {
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
         }
     }
 

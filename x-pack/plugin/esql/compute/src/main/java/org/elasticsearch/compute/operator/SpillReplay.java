@@ -11,9 +11,11 @@ import com.carrotsearch.hppc.BitMixer;
 
 import org.apache.lucene.util.Accountable;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
@@ -282,6 +284,11 @@ final class SpillReplay implements Releasable {
     /**
      * Queues one partition's part of a page; the caller releases {@code part} afterwards, since the writer serializes
      * from its own copy. A filtered page is one the host produced, so its memory is reclaimed in full once serialized.
+     * <p>
+     * A part is one record of the run, so a run holds up to {@link #PARTITIONS} records for every page routed. Its
+     * index is counted without a check up to the writer's allowance,
+     * {@link FramedRunWriter.Options#UNCHECKED_INDEX_ENTRIES}, which 16,384 pages reach; past it the index is a
+     * charge the breaker may refuse, and the refusal fails the query as any other does, see {@link #rethrow}.
      */
     void append(int partition, Page part) {
         pinDocuments(part);
@@ -383,7 +390,15 @@ final class SpillReplay implements Releasable {
         }
     }
 
-    private static RuntimeException rethrow(Exception e) {
+    /**
+     * The failure of a spill as the driver throws it. A writer that failed answers every later record and its finish
+     * with a note of the earlier failure, and whichever of them the driver hears first is what it would throw: when
+     * the breaker's refusal is under it, the refusal itself is the query's failure, with the status that says so.
+     */
+    static RuntimeException rethrow(Exception e) {
+        if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException refused) {
+            return refused;
+        }
         if (e instanceof RuntimeException runtime) {
             return runtime;
         }

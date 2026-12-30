@@ -40,8 +40,8 @@ public class PostWriteRefresh {
         this.refreshExecutor = transportService.getThreadPool().executor(ThreadPool.Names.REFRESH);
     }
 
-    // `forced` on whether the write caused a refresh, and `unpromotableRequest` is not null for a `refresh=true` write that contains
-    // the request to sent to the search shards
+    // `forced` is set if the write caused a refresh
+    // `unpromotableRequest` is not null for a `refresh=true` write and contains the request to send to the search shards
     record RefreshShardResult(boolean forced, @Nullable UnpromotableShardRefreshRequest unpromotableRequest) {}
 
     public void refreshShard(

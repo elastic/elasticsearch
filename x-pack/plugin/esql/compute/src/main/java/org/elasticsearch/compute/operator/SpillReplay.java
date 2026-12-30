@@ -91,7 +91,11 @@ final class SpillReplay implements Releasable {
     static final int MAX_APPENDS_IN_FLIGHT = 2;
     /** Rounds a replay may spend neither producing, consuming, finishing nor waiting before it is declared stalled. */
     static final int MAX_IDLE_ROUNDS = 100_000;
-    /** Payload bytes per chunk of a run, and the reader's window. */
+    /**
+     * Payload bytes per chunk of a run, and the reader's window. The headroom is two chunks and a replay's read holds
+     * its window twice, so the route takes four chunks whatever the input: under a budget smaller than that, at half
+     * the breaker, the headroom is refused and the host stays resident, or the query fails at a replay's read.
+     */
     static final int CHUNK_BYTES = 256 * 1024;
     private static final FramedRunWriter.Options RUN_OPTIONS = new FramedRunWriter.Options(
         FramedRunLayout.KIND_PAGE,

@@ -21,6 +21,7 @@ import org.elasticsearch.compute.aggregation.ValuesIntAggregatorFunctionSupplier
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
@@ -34,6 +35,7 @@ import org.elasticsearch.compute.test.TestResultPageSinkOperator;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
@@ -46,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -173,6 +176,157 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);
         }
+    }
+
+    /**
+     * The route against a breaker that refuses at twice the budget, from the smallest budget it is promised under: four
+     * chunks of a run, the headroom's two and the window a replay's read holds twice. The final stage of wide keys in
+     * small pages, and of long keys, over several budgets of groups freezes, routes and replays to the end. Under that
+     * budget the headroom is refused and the stage stays resident, or the replay's read is.
+     */
+    public void testFreezesWithinTwiceTheBudgetFromFourChunksUp() throws Exception {
+        List<ElementType> wide = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
+        for (List<ElementType> keys : List.of(wide, List.of(ElementType.LONG))) {
+            // what a group takes: four 120-byte keys with their offsets, or a long in its hash
+            long groupBytes = keys == wide ? 4 * 124 : 48;
+            int rowsPerPage = keys == wide ? 64 : 8000;
+            for (int i = 0; i < 6; i++) {
+                long budget = (long) (4 * SpillReplay.CHUNK_BYTES * Math.pow(4, i / 5.0));
+                int rows = (int) (3 * budget / groupBytes);
+                MemorySpillStore store = new MemorySpillStore(
+                    MemorySpillStore.Completion.INLINE,
+                    null,
+                    Long.MAX_VALUE,
+                    "test.spill",
+                    new Random(randomLong())
+                );
+                try {
+                    DriverContext ctx = spillingDriverContext(
+                        blockFactory(ByteSizeValue.ofBytes(2 * budget)),
+                        ByteSizeValue.ofBytes(budget),
+                        0,
+                        store,
+                        EsExecutors.DIRECT_EXECUTOR_SERVICE
+                    );
+                    AtomicLong groups = new AtomicLong();
+                    DriverProfile profile;
+                    try (
+                        Driver d = TestDriverFactory.create(
+                            ctx,
+                            new PartialsSource(ctx.blockFactory(), keys, rows, rowsPerPage),
+                            List.of(stages(keys).last().get(ctx)),
+                            new PageConsumerOperator(page -> {
+                                groups.addAndGet(page.getPositionCount());
+                                page.releaseBlocks();
+                            })
+                        )
+                    ) {
+                        new TestDriverRunner().run(d);
+                        profile = d.profile();
+                    }
+                    String shape = "keys " + keys + " budget " + budget;
+                    assertThat(shape, groups.get(), equalTo((long) rows));
+                    HashAggregationOperator.FreezeStatus freeze = null;
+                    for (OperatorStatus status : profile.operators()) {
+                        HashAggregationOperator.FreezeStatus found = freezeOf(status.status());
+                        if (found != null) {
+                            freeze = found;
+                        }
+                    }
+                    assertNotNull(shape, freeze);
+                    assertThat(shape, freeze.rowsSpilled(), greaterThan(0L));
+                } finally {
+                    closeSpillingScopes();
+                    PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+                    store.shutdown(shutdown);
+                    shutdown.get(30, TimeUnit.SECONDS);
+                }
+            }
+        }
+    }
+
+    /**
+     * Partial pages of {@code SUM(value) BY keys} with a group per row, made a page at a time by the driver's block
+     * factory, so that they count against the query as the pages an exchange receives do: the keys, wide when they
+     * are strings, then the sum's intermediate state.
+     */
+    private static final class PartialsSource extends SourceOperator {
+        private final BlockFactory blockFactory;
+        private final List<ElementType> keys;
+        private final int rows;
+        private final int rowsPerPage;
+        private int next;
+        private boolean finished;
+
+        PartialsSource(BlockFactory blockFactory, List<ElementType> keys, int rows, int rowsPerPage) {
+            this.blockFactory = blockFactory;
+            this.keys = keys;
+            this.rows = rows;
+            this.rowsPerPage = rowsPerPage;
+        }
+
+        @Override
+        public Page getOutput() {
+            if (next >= rows) {
+                finished = true;
+                return null;
+            }
+            int count = Math.min(rowsPerPage, rows - next);
+            int k = keys.size();
+            Block[] blocks = new Block[k + 2];
+            try {
+                for (int c = 0; c < k; c++) {
+                    switch (keys.get(c)) {
+                        case BYTES_REF -> {
+                            try (var builder = blockFactory.newBytesRefBlockBuilder(count)) {
+                                for (int r = next; r < next + count; r++) {
+                                    builder.appendBytesRef(new BytesRef(Strings.format("%120d", (long) r * k + c)));
+                                }
+                                blocks[c] = builder.build();
+                            }
+                        }
+                        case LONG -> {
+                            try (var builder = blockFactory.newLongBlockBuilder(count)) {
+                                for (int r = next; r < next + count; r++) {
+                                    builder.appendLong(r);
+                                }
+                                blocks[c] = builder.build();
+                            }
+                        }
+                        default -> throw new IllegalArgumentException(keys.get(c).toString());
+                    }
+                }
+                blocks[k] = blockFactory.newConstantLongBlockWith(1, count);
+                blocks[k + 1] = blockFactory.newConstantBooleanBlockWith(true, count);
+                Page page = new Page(blocks);
+                blocks = null;
+                next += count;
+                return page;
+            } finally {
+                if (blocks != null) {
+                    Releasables.close(blocks);
+                }
+            }
+        }
+
+        @Override
+        public boolean isFinished() {
+            return finished;
+        }
+
+        @Override
+        public void finish() {
+            finished = true;
+        }
+
+        @Override
+        public boolean canProduceMoreDataWithoutExtraInput() {
+            // pages are made on demand: nothing is buffered
+            return false;
+        }
+
+        @Override
+        public void close() {}
     }
 
     /** What the final stage must have done. */

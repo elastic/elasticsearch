@@ -141,6 +141,7 @@ import static org.elasticsearch.telemetry.RecordingMeterRegistry.measures;
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.clusterStateInitializingSearchReplicaWithActivePeer;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.initializingSearchReplica;
+import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.measurementsTotal;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.NO_RECOVERY_WAIT_TO_CANCEL;
 import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING;
 import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING_BCC_HEADER_PREWARM;
@@ -1462,11 +1463,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(runningBlobs(meterRegistry), equalTo(0L));
                 assertThat(queuedRegions(meterRegistry), equalTo(0L));
                 assertThat(
-                    measurementsTotal(
-                        meterRegistry,
-                        InstrumentType.LONG_COUNTER,
-                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
-                    ),
+                    measurementsTotal(meterRegistry, InstrumentType.LONG_COUNTER, SearchOfflineWarmingMetrics.BCC_BLOBS_DONE_TOTAL_METRIC),
                     equalTo(2L)
                 );
 
@@ -1558,11 +1555,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(runningBlobs(meterRegistry), equalTo(0L));
                 assertThat(queuedRegions(meterRegistry), equalTo(0L));
                 assertThat(
-                    measurementsTotal(
-                        meterRegistry,
-                        InstrumentType.LONG_COUNTER,
-                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
-                    ),
+                    measurementsTotal(meterRegistry, InstrumentType.LONG_COUNTER, SearchOfflineWarmingMetrics.BCC_BLOBS_DONE_TOTAL_METRIC),
                     equalTo(2L)
                 );
                 assertBusy(() -> assertThat(runningRegions(meterRegistry), equalTo(0L)));
@@ -1576,7 +1569,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         return measurementsTotal(
             meterRegistry,
             InstrumentType.LONG_UP_DOWN_COUNTER,
-            SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+            SearchOfflineWarmingMetrics.BCC_BLOBS_ENQUEUED_CURRENT_METRIC
         );
     }
 
@@ -1605,7 +1598,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         return measurementsTotal(
             meterRegistry,
             InstrumentType.LONG_UP_DOWN_COUNTER,
-            SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC
+            SearchOfflineWarmingMetrics.BCC_BLOBS_RUNNING_CURRENT_METRIC
         );
     }
 
@@ -3231,7 +3224,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             safeGet(warmListener);
 
             List<Measurement> measurements = recordingMeterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_RATIO_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchOfflineWarmingMetrics.RATIO_METRIC);
             assertThat(measurements, hasSize(numBlobs));
 
             for (var blobSpec : blobSpecs) {
@@ -3250,10 +3243,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             // requested bytes counter: one measurement per blob with the requested range length and BCC size bucket label
             List<Measurement> requestedBytesMeasurements = recordingMeterRegistry.getRecorder()
-                .getMeasurements(
-                    InstrumentType.LONG_COUNTER,
-                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC
-                );
+                .getMeasurements(InstrumentType.LONG_COUNTER, SearchOfflineWarmingMetrics.REQUESTED_BYTES_TOTAL_METRIC);
             assertThat(requestedBytesMeasurements, hasSize(numBlobs));
             Comparator<Map.Entry<Long, String>> byValueThenBucket = Comparator.<Map.Entry<Long, String>, Long>comparing(Map.Entry::getKey)
                 .thenComparing(Map.Entry::getValue);
@@ -3440,7 +3430,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 measurementsTotal(
                     recordingMeterRegistry,
                     InstrumentType.LONG_UP_DOWN_COUNTER,
-                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+                    SearchOfflineWarmingMetrics.BCC_BLOBS_ENQUEUED_CURRENT_METRIC
                 ),
                 equalTo((long) enqueuedCount)
             );
@@ -3455,7 +3445,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     measurementsTotal(
                         recordingMeterRegistry,
                         InstrumentType.LONG_UP_DOWN_COUNTER,
-                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC
+                        SearchOfflineWarmingMetrics.BCC_BLOBS_RUNNING_CURRENT_METRIC
                     ),
                     equalTo((long) ++runningCount)
                 );
@@ -3464,7 +3454,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     measurementsTotal(
                         recordingMeterRegistry,
                         InstrumentType.LONG_UP_DOWN_COUNTER,
-                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+                        SearchOfflineWarmingMetrics.BCC_BLOBS_ENQUEUED_CURRENT_METRIC
                     ),
                     equalTo((long) --enqueuedCount)
                 );
@@ -3479,7 +3469,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 measurementsTotal(
                     recordingMeterRegistry,
                     InstrumentType.LONG_UP_DOWN_COUNTER,
-                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+                    SearchOfflineWarmingMetrics.BCC_BLOBS_ENQUEUED_CURRENT_METRIC
                 ),
                 equalTo(0L)
             );
@@ -3488,27 +3478,20 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 measurementsTotal(
                     recordingMeterRegistry,
                     InstrumentType.LONG_UP_DOWN_COUNTER,
-                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC
+                    SearchOfflineWarmingMetrics.BCC_BLOBS_RUNNING_CURRENT_METRIC
                 ),
                 equalTo(0L)
             );
             assertThat(
                 "done counter must equal the number of warmed blobs",
                 recordingMeterRegistry.getRecorder()
-                    .getMeasurements(
-                        InstrumentType.LONG_COUNTER,
-                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
-                    )
+                    .getMeasurements(InstrumentType.LONG_COUNTER, SearchOfflineWarmingMetrics.BCC_BLOBS_DONE_TOTAL_METRIC)
                     .stream()
                     .mapToLong(Measurement::getLong)
                     .sum(),
                 equalTo((long) numBlobs)
             );
         }
-    }
-
-    private static long measurementsTotal(RecordingMeterRegistry registry, InstrumentType type, String name) {
-        return registry.getRecorder().getMeasurements(type, name).stream().mapToLong(Measurement::getLong).sum();
     }
 
     public void testShardRecoveryWarmingPropagatesTimestamp() throws Exception {

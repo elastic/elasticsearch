@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171900
+summary: Optimize local external aggregations
+type: enhancement

@@ -9,6 +9,7 @@ package org.elasticsearch.compute.aggregation;
 
 // begin generated imports
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 $if(BytesRef)$
 import org.elasticsearch.common.util.BytesRefArray;
@@ -33,6 +34,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
+import java.util.BitSet;
 // end generated imports
 
 /**
@@ -107,6 +109,7 @@ $endif$
     }
 
     public static Block evaluateFinal(GroupingState state, IntVector selected, GroupingAggregatorEvaluationContext ctx) {
+        state.flushBatch();
         int positionCount = selected.getPositionCount();
         long countsSize = state.counts.size();
         try (LongBlock.Builder builder = ctx.blockFactory().newLongBlockBuilder(positionCount)) {
@@ -119,6 +122,7 @@ $endif$
     }
 
     public static long estimatedStateBytesForPartitioning(GroupingState state) {
+        state.flushBatch();
         return state.estimatedStateBytesForPartitioning();
     }
 
@@ -130,6 +134,7 @@ $endif$
         int[] dstIds,
         int length
     ) {
+        state.flushBatch();
         if (length == 0) {
             return;
         }
@@ -250,6 +255,22 @@ $endif$
      * an unseen group).
      */
     public static class GroupingState implements GroupingAggregatorState {
+        private static final int BATCH_SIZE = 512;
+$if(long||double)$
+        private static final long BATCH_BYTES = RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_SIZE * Long.BYTES
+        ) * 2 + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_SIZE * Integer.BYTES);
+        private long[] batchKey1;
+        private long[] batchKey2;
+$else$
+        private static final long BATCH_BYTES = RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_SIZE * Long.BYTES
+        ) + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_SIZE * Integer.BYTES);
+        private long[] batchKeys;
+$endif$
+        private int[] batchRawIds;
+        private int batchLen;
+        private long batchTrackedBytes;
         private final BlockFactory blockFactory;
 $if(BytesRef)$
         private final BytesRefHashTable bytes;
@@ -273,6 +294,15 @@ $else$
 $endif$
                 this.counts = blockFactory.bigArrays().newLongArray(1, true);
                 this.nextValues = new ValuesNextLong$if(long||double)$Long$endif$(blockFactory);
+                blockFactory.adjustBreaker(BATCH_BYTES);
+                batchTrackedBytes = BATCH_BYTES;
+$if(long||double)$
+                this.batchKey1 = new long[BATCH_SIZE];
+                this.batchKey2 = new long[BATCH_SIZE];
+$else$
+                this.batchKeys = new long[BATCH_SIZE];
+$endif$
+                this.batchRawIds = new int[BATCH_SIZE];
                 success = true;
             } finally {
                 if (success == false) {
@@ -280,6 +310,54 @@ $endif$
                 }
             }
         }
+
+        void flushBatch() {
+            final int len = batchLen;
+            if (len == 0) {
+                return;
+            }
+            batchLen = 0;
+$if(long||double)$
+            nextValues.bulkAddRaw(batchKey1, batchKey2, batchRawIds, len);
+            for (int i = 0; i < len; i++) {
+                if (batchRawIds[i] >= 0) {
+                    int g = (int) batchKey1[i];
+                    counts.set(g, counts.get(g) + 1L);
+                }
+            }
+$else$
+            nextValues.bulkAddRaw(batchKeys, batchRawIds, len);
+            for (int i = 0; i < len; i++) {
+                if (batchRawIds[i] >= 0) {
+                    int g = (int) (batchKeys[i] >>> Integer.SIZE);
+                    counts.set(g, counts.get(g) + 1L);
+                }
+            }
+$endif$
+        }
+
+$if(long||double)$
+        private void bufferNextValue(int groupId, long valueBits) {
+            int idx = batchLen;
+            batchKey1[idx] = groupId;
+            batchKey2[idx] = valueBits;
+            idx++;
+            batchLen = idx;
+            if (idx == BATCH_SIZE) {
+                flushBatch();
+            }
+        }
+$else$
+        private void bufferNextValue(int groupId, int value) {
+            int idx = batchLen;
+            batchKeys[idx] = (((long) groupId) << Integer.SIZE) | (value & 0xFFFFFFFFL);
+            idx++;
+            batchLen = idx;
+            if (idx == BATCH_SIZE) {
+                flushBatch();
+            }
+        }
+$endif$
 
 $if(BytesRef)$
         void addValueOrdinal(int groupId, int valueOrdinal) {
@@ -306,12 +384,13 @@ $if(BytesRef)$
                         maxGroupId = groupId;
                     }
                 } else if (firstValues.get(groupId) - 1 != valueOrdinal) {
-                    if (nextValues.add(groupId, valueOrdinal)) {
-                        counts.set(groupId, count + 1L);
-                    }
+                    bufferNextValue(groupId, valueOrdinal);
                 }
             }
         }
+
+$endif$
+$if(long||double)$
 
 $endif$
         void addValue(int groupId, $type$ v) {
@@ -343,13 +422,13 @@ $else$
                     }
 $if(double)$
                 } else if (Double.doubleToLongBits(firstValues.get(groupId)) != Double.doubleToLongBits(v)) {
+                    bufferNextValue(groupId, Double.doubleToLongBits(v));
+                }
 $else$
                 } else if (firstValues.get(groupId) != v) {
-$endif$
-                    if (nextValues.add(groupId, v)) {
-                        counts.set(groupId, count + 1L);
-                    }
+                    bufferNextValue(groupId, v);
                 }
+$endif$
             }
 $endif$
         }
@@ -360,6 +439,7 @@ $endif$
         }
 
         GroupingAggregatorFunction.PreparedForEvaluation prepareForEmitting(BlockFactory blockFactory, IntVector selected) {
+            flushBatch();
             return new PreparedForEmitting(selected, blockFactory);
         }
 
@@ -400,40 +480,116 @@ $endif$
         Block buildOutputBlock(BlockFactory blockFactory, IntVector selected, ValuesNextPreparedForEmitting next) {
 $if(BytesRef)$
             BytesRef scratch = new BytesRef();
-$endif$
             long countsSize = counts.size();
-            try ($Type$Block.Builder builder = blockFactory.new$Type$BlockBuilder(selected.getPositionCount())) {
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(selected.getPositionCount())) {
                 for (int s = 0; s < selected.getPositionCount(); s++) {
                     int group = selected.getInt(s);
                     if (group >= countsSize || counts.get(group) == 0L) {
                         builder.appendNull();
                         continue;
                     }
-$if(BytesRef)$
                     int firstValue = firstValues.get(group) - 1;
-$else$
-                    $type$ firstValue = firstValues.get(group);
-$endif$
                     final int nextValuesStart = next.nextValuesStart(group);
                     final int nextValuesEnd = next.nextValuesEnd(group);
                     if (nextValuesEnd == nextValuesStart) {
-                        builder.append$Type$($if(BytesRef)$bytes.get(firstValue, scratch)$else$firstValue$endif$);
+                        builder.appendBytesRef(bytes.get(firstValue, scratch));
                     } else {
                         builder.beginPositionEntry();
-                        builder.append$Type$($if(BytesRef)$bytes.get(firstValue, scratch)$else$firstValue$endif$);
+                        builder.appendBytesRef(bytes.get(firstValue, scratch));
                         for (int i = nextValuesStart; i < nextValuesEnd; i++) {
-$if(BytesRef)$
                             var nextValue = nextValues.getInt(next, i);
-                            builder.append$Type$(bytes.get(nextValue, scratch));
-$else$
-                            builder.append$Type$(nextValues.get$Type$(next, i));
-$endif$
+                            builder.appendBytesRef(bytes.get(nextValue, scratch));
                         }
                         builder.endPositionEntry();
                     }
                 }
                 return builder.build();
             }
+$else$
+            final int positionCount = selected.getPositionCount();
+            final long countsSize = counts.size();
+            int totalValues = 0;
+            boolean hasNull = false;
+            boolean hasMv = false;
+            for (int s = 0; s < positionCount; s++) {
+                int group = selected.getInt(s);
+                if (group >= countsSize || counts.get(group) == 0L) {
+                    hasNull = true;
+                    totalValues++;
+                } else {
+                    int nextCount = next.nextValuesEnd(group) - next.nextValuesStart(group);
+                    if (nextCount > 0) {
+                        hasMv = true;
+                    }
+                    totalValues += 1 + nextCount;
+                }
+            }
+            long valuesBytes = RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) totalValues * $if(int)$Integer$else$$Type$$endif$.BYTES
+            );
+            long fviBytes = hasMv
+                ? RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) (positionCount + 1) * Integer.BYTES)
+                : 0L;
+            long preAdjusted = valuesBytes + fviBytes;
+            blockFactory.adjustBreaker(preAdjusted);
+            $type$[] values;
+            int[] fvi = null;
+            BitSet nulls = null;
+            boolean adjusted = true;
+            try {
+                values = new $type$[totalValues];
+                if (hasMv) {
+                    fvi = new int[positionCount + 1];
+                }
+                if (hasNull) {
+                    nulls = new BitSet(positionCount);
+                }
+                int pos = 0;
+                for (int s = 0; s < positionCount; s++) {
+                    int group = selected.getInt(s);
+                    if (fvi != null) {
+                        fvi[s] = pos;
+                    }
+                    if (group >= countsSize || counts.get(group) == 0L) {
+                        nulls.set(s);
+                        values[pos++] = 0;
+                        continue;
+                    }
+                    values[pos++] = firstValues.get(group);
+                    int nextStart = next.nextValuesStart(group);
+                    int nextEnd = next.nextValuesEnd(group);
+                    for (int i = nextStart; i < nextEnd; i++) {
+                        values[pos++] = nextValues.get$Type$(next, i);
+                    }
+                }
+                if (fvi != null) {
+                    fvi[positionCount] = pos;
+                }
+                if (hasMv || hasNull) {
+$if(double)$
+                    var block = blockFactory.newDoubleArrayBlock(
+                        values,
+                        positionCount,
+                        fvi,
+                        nulls,
+                        Block.MvOrdering.UNORDERED,
+                        preAdjusted
+                    );
+$else$
+                    var block = blockFactory.new$Type$ArrayBlock(values, positionCount, fvi, nulls, Block.MvOrdering.UNORDERED, preAdjusted);
+$endif$
+                    adjusted = false;
+                    return block;
+                }
+                var block = blockFactory.new$Type$ArrayVector(values, positionCount, preAdjusted).asBlock();
+                adjusted = false;
+                return block;
+            } finally {
+                if (adjusted) {
+                    blockFactory.adjustBreaker(-preAdjusted);
+                }
+            }
+$endif$
         }
 
 $if(BytesRef)$
@@ -454,40 +610,78 @@ $if(BytesRef)$
             long nextValuesSize
         ) {
             // Compute the checked size before acquiring dictArray so an overflow cannot leak the ref.
-            int estimateSize = Math.toIntExact(Math.addExact(firstValuesSize, nextValuesSize));
+            Math.toIntExact(Math.addExact(firstValuesSize, nextValuesSize));
+            final int positionCount = selected.getPositionCount();
+            final long countsSize = counts.size();
+            int totalValues = 0;
+            boolean hasNull = false;
+            boolean hasMv = false;
+            for (int s = 0; s < positionCount; s++) {
+                int group = selected.getInt(s);
+                if (group >= countsSize || counts.get(group) == 0L) {
+                    hasNull = true;
+                    totalValues++;
+                } else {
+                    int nextCount = next.nextValuesEnd(group) - next.nextValuesStart(group);
+                    if (nextCount > 0) {
+                        hasMv = true;
+                    }
+                    totalValues += 1 + nextCount;
+                }
+            }
+            long valuesBytes = RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) totalValues * Integer.BYTES
+            );
+            long fviBytes = hasMv
+                ? RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) (positionCount + 1) * Integer.BYTES)
+                : 0L;
+            long preAdjusted = valuesBytes + fviBytes;
+            blockFactory.adjustBreaker(preAdjusted);
+            boolean adjusted = true;
             BytesRefVector dict = null;
             IntBlock ordinals = null;
             BytesRefBlock result = null;
             var dictArray = bytes.getBytesRefs();
             dictArray.incRef();
-            long countsSize = counts.size();
-            try (var builder = blockFactory.newIntBlockBuilder(estimateSize)) {
-                for (int s = 0; s < selected.getPositionCount(); s++) {
+            try {
+                int[] ordValues = new int[totalValues];
+                int[] fvi = hasMv ? new int[positionCount + 1] : null;
+                BitSet nulls = hasNull ? new BitSet(positionCount) : null;
+                int pos = 0;
+                for (int s = 0; s < positionCount; s++) {
                     final int group = selected.getInt(s);
+                    if (fvi != null) {
+                        fvi[s] = pos;
+                    }
                     if (group >= countsSize || counts.get(group) == 0L) {
-                        builder.appendNull();
+                        nulls.set(s);
+                        ordValues[pos++] = 0;
                         continue;
                     }
-                    final int firstValue = firstValues.get(group) - 1;
+                    ordValues[pos++] = firstValues.get(group) - 1;
                     final int nextValuesStart = next.nextValuesStart(group);
                     final int nextValuesEnd = next.nextValuesEnd(group);
-                    if (nextValuesEnd == nextValuesStart) {
-                        builder.appendInt(firstValue);
-                    } else {
-                        builder.beginPositionEntry();
-                        builder.appendInt(firstValue);
-                        for (int i = nextValuesStart; i < nextValuesEnd; i++) {
-                            builder.appendInt(nextValues.getInt(next, i));
-                        }
-                        builder.endPositionEntry();
+                    for (int i = nextValuesStart; i < nextValuesEnd; i++) {
+                        ordValues[pos++] = nextValues.getInt(next, i);
                     }
                 }
-                ordinals = builder.build();
+                if (fvi != null) {
+                    fvi[positionCount] = pos;
+                }
+                if (hasMv || hasNull) {
+                    ordinals = blockFactory.newIntArrayBlock(ordValues, positionCount, fvi, nulls, Block.MvOrdering.UNORDERED, preAdjusted);
+                } else {
+                    ordinals = blockFactory.newIntArrayVector(ordValues, positionCount, preAdjusted).asBlock();
+                }
+                adjusted = false;
                 dict = blockFactory.newBytesRefArrayVector(dictArray, Math.toIntExact(dictArray.size()));
                 dictArray = null;
                 result = new OrdinalBytesRefBlock(ordinals, dict);
                 return result;
             } finally {
+                if (adjusted) {
+                    blockFactory.adjustBreaker(-preAdjusted);
+                }
                 if (result == null) {
                     Releasables.close(dictArray, dict, ordinals);
                 }
@@ -521,6 +715,7 @@ $endif$
         }
 
         GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+            flushBatch();
 $if(long||double)$
             return ValuesPartitionedState.newLongSplitter(
                 breaker,
@@ -552,6 +747,11 @@ $endif$
 
         @Override
         public void close() {
+            batchLen = 0;
+            if (batchTrackedBytes != 0L) {
+                blockFactory.adjustBreaker(-batchTrackedBytes);
+                batchTrackedBytes = 0L;
+            }
             Releasables.closeExpectNoException($if(BytesRef)$bytes, $endif$firstValues, counts, nextValues);
         }
     }

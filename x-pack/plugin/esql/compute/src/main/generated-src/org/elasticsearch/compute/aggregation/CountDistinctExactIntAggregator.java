@@ -9,6 +9,7 @@ package org.elasticsearch.compute.aggregation;
 
 // begin generated imports
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BytesRefHashTable;
 import org.elasticsearch.common.util.LongArray;
@@ -30,6 +31,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
+import java.util.BitSet;
 // end generated imports
 
 /**
@@ -86,6 +88,7 @@ class CountDistinctExactIntAggregator {
     }
 
     public static Block evaluateFinal(GroupingState state, IntVector selected, GroupingAggregatorEvaluationContext ctx) {
+        state.flushBatch();
         int positionCount = selected.getPositionCount();
         long countsSize = state.counts.size();
         try (LongBlock.Builder builder = ctx.blockFactory().newLongBlockBuilder(positionCount)) {
@@ -98,6 +101,7 @@ class CountDistinctExactIntAggregator {
     }
 
     public static long estimatedStateBytesForPartitioning(GroupingState state) {
+        state.flushBatch();
         return state.estimatedStateBytesForPartitioning();
     }
 
@@ -109,6 +113,7 @@ class CountDistinctExactIntAggregator {
         int[] dstIds,
         int length
     ) {
+        state.flushBatch();
         if (length == 0) {
             return;
         }
@@ -174,6 +179,14 @@ class CountDistinctExactIntAggregator {
      * an unseen group).
      */
     public static class GroupingState implements GroupingAggregatorState {
+        private static final int BATCH_SIZE = 512;
+        private static final long BATCH_BYTES = RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_SIZE * Long.BYTES
+        ) + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) BATCH_SIZE * Integer.BYTES);
+        private long[] batchKeys;
+        private int[] batchRawIds;
+        private int batchLen;
+        private long batchTrackedBytes;
         private final BlockFactory blockFactory;
         private IntArray firstValues;
         private LongArray counts;
@@ -187,11 +200,40 @@ class CountDistinctExactIntAggregator {
                 this.firstValues = blockFactory.bigArrays().newIntArray(1, false);
                 this.counts = blockFactory.bigArrays().newLongArray(1, true);
                 this.nextValues = new ValuesNextLong(blockFactory);
+                blockFactory.adjustBreaker(BATCH_BYTES);
+                batchTrackedBytes = BATCH_BYTES;
+                this.batchKeys = new long[BATCH_SIZE];
+                this.batchRawIds = new int[BATCH_SIZE];
                 success = true;
             } finally {
                 if (success == false) {
                     this.close();
                 }
+            }
+        }
+
+        void flushBatch() {
+            final int len = batchLen;
+            if (len == 0) {
+                return;
+            }
+            batchLen = 0;
+            nextValues.bulkAddRaw(batchKeys, batchRawIds, len);
+            for (int i = 0; i < len; i++) {
+                if (batchRawIds[i] >= 0) {
+                    int g = (int) (batchKeys[i] >>> Integer.SIZE);
+                    counts.set(g, counts.get(g) + 1L);
+                }
+            }
+        }
+
+        private void bufferNextValue(int groupId, int value) {
+            int idx = batchLen;
+            batchKeys[idx] = (((long) groupId) << Integer.SIZE) | (value & 0xFFFFFFFFL);
+            idx++;
+            batchLen = idx;
+            if (idx == BATCH_SIZE) {
+                flushBatch();
             }
         }
 
@@ -219,9 +261,7 @@ class CountDistinctExactIntAggregator {
                         maxGroupId = groupId;
                     }
                 } else if (firstValues.get(groupId) != v) {
-                    if (nextValues.add(groupId, v)) {
-                        counts.set(groupId, count + 1L);
-                    }
+                    bufferNextValue(groupId, v);
                 }
             }
         }
@@ -232,6 +272,7 @@ class CountDistinctExactIntAggregator {
         }
 
         GroupingAggregatorFunction.PreparedForEvaluation prepareForEmitting(BlockFactory blockFactory, IntVector selected) {
+            flushBatch();
             return new PreparedForEmitting(selected, blockFactory);
         }
 
@@ -256,29 +297,77 @@ class CountDistinctExactIntAggregator {
         }
 
         Block buildOutputBlock(BlockFactory blockFactory, IntVector selected, ValuesNextPreparedForEmitting next) {
-            long countsSize = counts.size();
-            try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(selected.getPositionCount())) {
-                for (int s = 0; s < selected.getPositionCount(); s++) {
+            final int positionCount = selected.getPositionCount();
+            final long countsSize = counts.size();
+            int totalValues = 0;
+            boolean hasNull = false;
+            boolean hasMv = false;
+            for (int s = 0; s < positionCount; s++) {
+                int group = selected.getInt(s);
+                if (group >= countsSize || counts.get(group) == 0L) {
+                    hasNull = true;
+                    totalValues++;
+                } else {
+                    int nextCount = next.nextValuesEnd(group) - next.nextValuesStart(group);
+                    if (nextCount > 0) {
+                        hasMv = true;
+                    }
+                    totalValues += 1 + nextCount;
+                }
+            }
+            long valuesBytes = RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) totalValues * Integer.BYTES
+            );
+            long fviBytes = hasMv
+                ? RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) (positionCount + 1) * Integer.BYTES)
+                : 0L;
+            long preAdjusted = valuesBytes + fviBytes;
+            blockFactory.adjustBreaker(preAdjusted);
+            int[] values;
+            int[] fvi = null;
+            BitSet nulls = null;
+            boolean adjusted = true;
+            try {
+                values = new int[totalValues];
+                if (hasMv) {
+                    fvi = new int[positionCount + 1];
+                }
+                if (hasNull) {
+                    nulls = new BitSet(positionCount);
+                }
+                int pos = 0;
+                for (int s = 0; s < positionCount; s++) {
                     int group = selected.getInt(s);
+                    if (fvi != null) {
+                        fvi[s] = pos;
+                    }
                     if (group >= countsSize || counts.get(group) == 0L) {
-                        builder.appendNull();
+                        nulls.set(s);
+                        values[pos++] = 0;
                         continue;
                     }
-                    int firstValue = firstValues.get(group);
-                    final int nextValuesStart = next.nextValuesStart(group);
-                    final int nextValuesEnd = next.nextValuesEnd(group);
-                    if (nextValuesEnd == nextValuesStart) {
-                        builder.appendInt(firstValue);
-                    } else {
-                        builder.beginPositionEntry();
-                        builder.appendInt(firstValue);
-                        for (int i = nextValuesStart; i < nextValuesEnd; i++) {
-                            builder.appendInt(nextValues.getInt(next, i));
-                        }
-                        builder.endPositionEntry();
+                    values[pos++] = firstValues.get(group);
+                    int nextStart = next.nextValuesStart(group);
+                    int nextEnd = next.nextValuesEnd(group);
+                    for (int i = nextStart; i < nextEnd; i++) {
+                        values[pos++] = nextValues.getInt(next, i);
                     }
                 }
-                return builder.build();
+                if (fvi != null) {
+                    fvi[positionCount] = pos;
+                }
+                if (hasMv || hasNull) {
+                    var block = blockFactory.newIntArrayBlock(values, positionCount, fvi, nulls, Block.MvOrdering.UNORDERED, preAdjusted);
+                    adjusted = false;
+                    return block;
+                }
+                var block = blockFactory.newIntArrayVector(values, positionCount, preAdjusted).asBlock();
+                adjusted = false;
+                return block;
+            } finally {
+                if (adjusted) {
+                    blockFactory.adjustBreaker(-preAdjusted);
+                }
             }
         }
 
@@ -303,6 +392,7 @@ class CountDistinctExactIntAggregator {
         }
 
         GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+            flushBatch();
             return ValuesPartitionedState.newIntSplitter(
                 breaker,
                 nextValues,
@@ -315,6 +405,11 @@ class CountDistinctExactIntAggregator {
 
         @Override
         public void close() {
+            batchLen = 0;
+            if (batchTrackedBytes != 0L) {
+                blockFactory.adjustBreaker(-batchTrackedBytes);
+                batchTrackedBytes = 0L;
+            }
             Releasables.closeExpectNoException(firstValues, counts, nextValues);
         }
     }

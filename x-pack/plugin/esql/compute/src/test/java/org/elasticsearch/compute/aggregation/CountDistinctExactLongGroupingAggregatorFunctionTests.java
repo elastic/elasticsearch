@@ -159,4 +159,128 @@ public class CountDistinctExactLongGroupingAggregatorFunctionTests extends Parti
             }
         }
     }
+
+    /**
+     * Verifies Fix 2 array-backed intermediate emission matches builder-built layout invariants
+     * across unseen/null-only, single-valued, and multi-valued groups, and returns breaker usage to 0 on close.
+     */
+    public void testIntermediateArrayBlockNullSlotParityAndFlush() {
+        MockBigArrays mock = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(64));
+        BigArrays bigArrays = mock.withCircuitBreaking();
+        CircuitBreaker breaker = mock.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        BlockFactory bf = new BlockFactory(breaker, bigArrays);
+        DriverContext ctx = new DriverContext(bigArrays, bf, null);
+        SeenGroupIds seen = new SeenGroupIds.Range(0, 4);
+
+        try (
+            GroupingAggregatorFunction agg = new CountDistinctExactLongAggregatorFunctionSupplier().groupingAggregator(ctx, List.of(0));
+            IntVector.FixedBuilder selBuilder = bf.newIntVectorFixedBuilder(4)
+        ) {
+            // group 0: unseen (null in intermediate); group 1: single value; group 2: multi-value w/ intra-batch dupes; group 3:
+            // >BATCH_SIZE
+            int rows = 602;
+            try (
+                IntVector.FixedBuilder gBuilder = bf.newIntVectorFixedBuilder(rows);
+                LongBlock.Builder vBuilder = bf.newLongBlockBuilder(rows)
+            ) {
+                int idx = 0;
+                gBuilder.appendInt(idx, 1);
+                vBuilder.appendLong(42L);
+                idx++;
+                gBuilder.appendInt(idx, 2);
+                vBuilder.appendLong(10L);
+                idx++;
+                gBuilder.appendInt(idx, 2);
+                vBuilder.appendLong(20L);
+                idx++;
+                gBuilder.appendInt(idx, 2);
+                vBuilder.appendLong(20L);
+                idx++;
+                gBuilder.appendInt(idx, 2);
+                vBuilder.appendLong(30L);
+                idx++;
+                while (idx < rows) {
+                    gBuilder.appendInt(idx, 3);
+                    vBuilder.appendLong(idx % 550);
+                    idx++;
+                }
+                try (
+                    IntVector groupIds = gBuilder.build();
+                    Page page = new Page(vBuilder.build());
+                    GroupingAggregatorFunction.AddInput addInput = agg.prepareProcessRawInputPage(seen, page)
+                ) {
+                    addInput.add(0, groupIds);
+                }
+            }
+            for (int g = 0; g < 4; g++) {
+                selBuilder.appendInt(g, g);
+            }
+            try (
+                IntVector selected = selBuilder.build();
+                GroupingAggregatorEvaluationContext evalCtx = new GroupingAggregatorEvaluationContext(ctx);
+                GroupingAggregatorFunction.PreparedForEvaluation prep = agg.prepareEvaluateIntermediate(selected, evalCtx);
+                LongBlock.Builder expectedBuilder = bf.newLongBlockBuilder(4)
+            ) {
+                Block[] out = new Block[1];
+                prep.evaluate(out, 0, selected);
+                try (LongBlock actual = (LongBlock) out[0]) {
+                    assertThat(actual.getPositionCount(), equalTo(4));
+                    assertTrue(actual.isNull(0));
+                    assertThat(actual.getValueCount(0), equalTo(0));
+                    assertThat(actual.getFirstValueIndex(1), equalTo(1));
+                    assertFalse(actual.isNull(1));
+                    assertThat(actual.getValueCount(1), equalTo(1));
+                    assertThat(actual.getLong(actual.getFirstValueIndex(1)), equalTo(42L));
+                    assertFalse(actual.isNull(2));
+                    assertThat(actual.getValueCount(2), equalTo(3));
+                    assertFalse(actual.isNull(3));
+                    assertThat(actual.getValueCount(3), equalTo(550));
+
+                    // Build equivalent block via builder for exact slot-layout parity.
+                    expectedBuilder.appendNull();
+                    expectedBuilder.appendLong(42L);
+                    expectedBuilder.beginPositionEntry();
+                    expectedBuilder.appendLong(10L);
+                    expectedBuilder.appendLong(20L);
+                    expectedBuilder.appendLong(30L);
+                    expectedBuilder.endPositionEntry();
+                    expectedBuilder.beginPositionEntry();
+                    for (int i = actual.getFirstValueIndex(3); i < actual.getFirstValueIndex(3) + actual.getValueCount(3); i++) {
+                        expectedBuilder.appendLong(actual.getLong(i));
+                    }
+                    expectedBuilder.endPositionEntry();
+                    try (LongBlock expected = expectedBuilder.build()) {
+                        for (int p = 0; p < 4; p++) {
+                            assertThat("isNull[" + p + "]", actual.isNull(p), equalTo(expected.isNull(p)));
+                            assertThat("fvi[" + p + "]", actual.getFirstValueIndex(p), equalTo(expected.getFirstValueIndex(p)));
+                            assertThat("count[" + p + "]", actual.getValueCount(p), equalTo(expected.getValueCount(p)));
+                        }
+                    }
+                }
+            }
+            // Final evaluation after intermediate emit must still reflect exact flushed counts.
+            try (
+                IntVector.FixedBuilder selBuilder2 = bf.newIntVectorFixedBuilder(4);
+                GroupingAggregatorEvaluationContext evalCtx = new GroupingAggregatorEvaluationContext(ctx)
+            ) {
+                for (int g = 0; g < 4; g++) {
+                    selBuilder2.appendInt(g, g);
+                }
+                try (
+                    IntVector selected2 = selBuilder2.build();
+                    GroupingAggregatorFunction.PreparedForEvaluation prep = agg.prepareEvaluateFinal(selected2, evalCtx)
+                ) {
+                    Block[] out = new Block[1];
+                    prep.evaluate(out, 0, selected2);
+                    try (Block counts = out[0]) {
+                        assertThat(BlockUtils.toJavaObject(counts, 0), equalTo(0L));
+                        assertThat(BlockUtils.toJavaObject(counts, 1), equalTo(1L));
+                        assertThat(BlockUtils.toJavaObject(counts, 2), equalTo(3L));
+                        assertThat(BlockUtils.toJavaObject(counts, 3), equalTo(550L));
+                    }
+                }
+            }
+        }
+        assertThat("breaker bytes must return to 0 after close", breaker.getUsed(), equalTo(0L));
+    }
 }

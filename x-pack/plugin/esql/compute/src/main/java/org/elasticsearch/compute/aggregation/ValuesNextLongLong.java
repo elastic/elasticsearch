@@ -38,6 +38,13 @@ public class ValuesNextLongLong implements Releasable {
     }
 
     /**
+     * Adds {@code length} {@code (groupId, v)} pairs in bulk, writing raw signed ids into {@code rawIds}.
+     */
+    void bulkAddRaw(long[] groupIds, long[] values, int[] rawIds, int length) {
+        hashes.bulkAddRaw(groupIds, values, rawIds, length);
+    }
+
+    /**
      * Records {@code (groupId, v)} using IEEE bit representation and returns {@code true} if the pair was newly inserted.
      */
     boolean add(int groupId, double v) {

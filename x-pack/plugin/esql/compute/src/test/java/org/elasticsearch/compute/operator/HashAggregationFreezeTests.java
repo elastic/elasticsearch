@@ -10,6 +10,7 @@ package org.elasticsearch.compute.operator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
@@ -193,13 +194,7 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             for (int i = 0; i < 6; i++) {
                 long budget = (long) (4 * SpillReplay.CHUNK_BYTES * Math.pow(4, i / 5.0));
                 int rows = (int) (3 * budget / groupBytes);
-                MemorySpillStore store = new MemorySpillStore(
-                    MemorySpillStore.Completion.INLINE,
-                    null,
-                    Long.MAX_VALUE,
-                    "test.spill",
-                    new Random(randomLong())
-                );
+                MemorySpillStore store = inlineStore();
                 try {
                     DriverContext ctx = spillingDriverContext(
                         blockFactory(ByteSizeValue.ofBytes(2 * budget)),
@@ -210,17 +205,7 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                     );
                     AtomicLong groups = new AtomicLong();
                     DriverProfile profile;
-                    try (
-                        Driver d = TestDriverFactory.create(
-                            ctx,
-                            new PartialsSource(ctx.blockFactory(), keys, rows, rowsPerPage),
-                            List.of(stages(keys).last().get(ctx)),
-                            new PageConsumerOperator(page -> {
-                                groups.addAndGet(page.getPositionCount());
-                                page.releaseBlocks();
-                            })
-                        )
-                    ) {
+                    try (Driver d = finalStageDriver(ctx, keys, rows, rowsPerPage, groups)) {
                         new TestDriverRunner().run(d);
                         profile = d.profile();
                     }
@@ -243,6 +228,65 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                 }
             }
         }
+    }
+
+    /**
+     * Under a budget of less than four chunks the stage still freezes where it gets its headroom, and where it cannot
+     * go on the query fails as any query the breaker refuses does: with the breaker's exception, not with a writer's
+     * or a reader's word about an earlier failure, and with nothing left in the breaker or in the store. The three
+     * budgets fail after the freeze: the first while it routes a page, the others at a replay's read.
+     */
+    public void testUnderFourChunksTheBreakerFailsTheQueryAndNothingStays() throws Exception {
+        List<ElementType> keys = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
+        int rowsPerPage = 64;
+        int rows = 400 * rowsPerPage;
+        for (long budget : new long[] { 440_871, 588_493, 785_544 }) {
+            MemorySpillStore store = inlineStore();
+            try {
+                BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+                DriverContext ctx = spillingDriverContext(
+                    node,
+                    ByteSizeValue.ofBytes(budget),
+                    0,
+                    store,
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE
+                );
+                try (Driver d = finalStageDriver(ctx, keys, rows, rowsPerPage, new AtomicLong())) {
+                    expectThrows(CircuitBreakingException.class, () -> new TestDriverRunner().run(d));
+                }
+                assertThat("budget " + budget + " spilled before it failed", store.operationsAccepted(), greaterThan(0));
+                closeSpillingScopes();
+                assertThat("budget " + budget, store.pendingOperations(), equalTo(0));
+                assertThat("budget " + budget, store.bytesInUse(), equalTo(0L));
+                assertThat("budget " + budget, store.liveReaders(), equalTo(0));
+                assertThat("budget " + budget, node.breaker().getUsed(), equalTo(0L));
+            } finally {
+                closeSpillingScopes();
+                PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+                store.shutdown(shutdown);
+                shutdown.get(30, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private MemorySpillStore inlineStore() {
+        return new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "test.spill", new Random(randomLong()));
+    }
+
+    /**
+     * A driver of the final stage of {@code SUM(value) BY keys} over {@code rows} groups in streamed partial pages,
+     * counting the groups it emits.
+     */
+    private static Driver finalStageDriver(DriverContext ctx, List<ElementType> keys, int rows, int rowsPerPage, AtomicLong groups) {
+        return TestDriverFactory.create(
+            ctx,
+            new PartialsSource(ctx.blockFactory(), keys, rows, rowsPerPage),
+            List.of(stages(keys).last().get(ctx)),
+            new PageConsumerOperator(page -> {
+                groups.addAndGet(page.getPositionCount());
+                page.releaseBlocks();
+            })
+        );
     }
 
     /**

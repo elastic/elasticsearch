@@ -727,6 +727,54 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * Under its floor the aggregation still spills, and where it cannot go on the query fails as any query the breaker
+     * refuses does: with the breaker's exception, not with a writer's or a reader's word about an earlier failure, and
+     * with nothing left in the breaker or in the store. Budgets of a few pages against 12mb of keys, whose generations'
+     * metadata alone is more than the breaker has.
+     */
+    public void testUnderTheFloorTheBreakerFailsTheQueryAndNothingStays() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int rowsPerPage = 64;
+        int rows = 400 * rowsPerPage;
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            var config = new HashAggregationOperator.ParallelConfig(
+                four.executor("four"),
+                4,
+                ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                1024,
+                HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+            );
+            for (int kb : new int[] { 150, 300, 600 }) {
+                long budget = ByteSizeValue.ofKb(kb).getBytes();
+                StoreAndCodec sc = newStoreAndCodec();
+                BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+                DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, sc.store(), sc.codec());
+                try (
+                    Driver d = TestDriverFactory.create(
+                        driverContext,
+                        new WideKeysSource(driverContext.blockFactory(), 4, rows, rowsPerPage),
+                        List.of(sumByWideKeysOperator(driverContext, config, 4)),
+                        new PageConsumerOperator(Page::releaseBlocks)
+                    )
+                ) {
+                    expectThrows(CircuitBreakingException.class, () -> new TestDriverRunner().run(d));
+                }
+                closeSpillingScopes();
+                assertBusy(() -> assertThat("budget " + budget, sc.store().pendingOperations(), equalTo(0)));
+                assertThat("budget " + budget, sc.store().bytesInUse(), equalTo(0L));
+                assertThat("budget " + budget, sc.store().liveReaders(), equalTo(0));
+                assertBusy(() -> assertThat("budget " + budget, node.breaker().getUsed(), equalTo(0L)));
+            }
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * The in-flight shape is the configured one unless the budget is small for the pages and batches: a large budget, or
      * pages of unknown size, bound nothing; a 1 GB heap's default budget only shortens the input's queue; the budget of a
      * 5% breaker on a 1 GB heap, against pages of 2.4mb, leaves one worker and one page.
@@ -1028,22 +1076,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
         DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, newStore(), codecExecutor());
         int keyColumns = 4;
-        List<BlockHash.GroupSpec> groups = new ArrayList<>();
-        for (int c = 0; c < keyColumns; c++) {
-            groups.add(new BlockHash.GroupSpec(c, ElementType.BYTES_REF));
-        }
-        HashAggregationOperator hash = new HashAggregationOperator(
-            AggregatorMode.SINGLE,
-            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(keyColumns))),
-            dc -> BlockHash.build(groups, dc.blockFactory(), 1024, false),
-            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
-            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
-            1024,
-            null,
-            driverContext,
-            config,
-            false
-        );
+        HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, keyColumns);
         List<Page> results = new ArrayList<>();
         DriverStatus status;
         try (
@@ -1071,6 +1104,29 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         } finally {
             Releasables.close(results);
         }
+    }
+
+    private static HashAggregationOperator sumByWideKeysOperator(
+        DriverContext driverContext,
+        HashAggregationOperator.ParallelConfig config,
+        int keyColumns
+    ) {
+        List<BlockHash.GroupSpec> groups = new ArrayList<>();
+        for (int c = 0; c < keyColumns; c++) {
+            groups.add(new BlockHash.GroupSpec(c, ElementType.BYTES_REF));
+        }
+        return new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(keyColumns))),
+            dc -> BlockHash.build(groups, dc.blockFactory(), 1024, false),
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
     }
 
     /**

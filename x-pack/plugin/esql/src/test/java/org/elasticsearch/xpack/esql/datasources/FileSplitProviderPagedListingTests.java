@@ -12218,7 +12218,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 coord.nextPage(1, null, ctx, io, null, null, p1Future);
                 allowSlot1First.countDown();
                 assertTrue("demand trip must occur while part=2 is still in flight", demandTripped.await(10, TimeUnit.SECONDS));
-                assertBusy(() -> assertEquals(2, slot1Calls.get()));
+                assertBusy(() -> assertTrue("coordinator must register demand drain waiter", coord.isAwaitingDemandDrain()));
+                assertEquals(2, slot1Calls.get());
                 assertFalse("retry must wait for in-flight speculative slot to drain", p1Future.isDone());
                 assertEquals(2, slot1ReserveAttempts.get());
 
@@ -12402,6 +12403,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             }));
             allowSlot1First.countDown();
             assertTrue(demandTripped.await(10, TimeUnit.SECONDS));
+            assertBusy(() -> assertTrue("coordinator must register demand drain waiter", coord.isAwaitingDemandDrain()));
             assertEquals(2, slot1ReserveAttempts.get());
 
             coord.close();

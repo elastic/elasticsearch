@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.esql.spatial;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.geometry.Circle;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.GeometryCollection;
@@ -22,8 +25,10 @@ import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.geometry.utils.GeometryValidator;
 import org.elasticsearch.geometry.utils.SpatialEnvelopeVisitor;
 import org.elasticsearch.geometry.utils.WellKnownText;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.lucene.spatial.CentroidCalculator;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlPluginWithEnterpriseOrTrialLicense;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
@@ -43,13 +48,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.closeTo;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.nullValue;
 
 public abstract class SpatialPushDownShapeTestCase extends SpatialPushDownTestCase<Geometry> {
     @Override
@@ -167,6 +179,144 @@ public abstract class SpatialPushDownShapeTestCase extends SpatialPushDownTestCa
             assertFunction(i + 100, datum.bigJson(), "ST_CONTAINS", datum.smallQuery(), datum.contains);
             assertFunction(i + 100, datum.bigJson(), "ST_INTERSECTS", datum.smallQuery(), true);
         }
+    }
+
+    /**
+     * An empty geometry is a null value in shape fields: a document holding one is accepted, and has no value to match. Before it was
+     * accepted, {@code LINESTRING EMPTY} and {@code POLYGON EMPTY} were rejected at index time, so no document could hold them.
+     * <p>
+     * ES|QL must give null for a spatial relation evaluated on such a value, instead of failing the whole query. The {@code EVAL}
+     * forms are never pushed down to Lucene, so they evaluate the relation in the compute engine on the value read from the source,
+     * which is the only way an empty value reaches the relation. The {@code WHERE} forms are pushed down on the indexed fields, and
+     * must give the same result whether or not they are, and as the search API does.
+     */
+    public void testEmptyGeometries() throws Exception {
+        assumeTrue("Test for shapes only", fieldType().contains("shape"));
+        initIndexes();
+        final String nonEmpty = "POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0))";
+        final List<String> empties = List.of(
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        );
+        for (int i = 0; i < empties.size(); i++) {
+            addToIndexes(i, "\"" + empties.get(i) + "\"", ALL_INDEXES);
+        }
+        final int nonEmptyId = empties.size();
+        addToIndexes(nonEmptyId, "\"" + nonEmpty + "\"", ALL_INDEXES);
+        refresh(ALL_INDEXES);
+
+        // The empty values were ingested: they are documents, with no value in the field
+        for (String index : ALL_INDEXES) {
+            assertHitCount(prepareSearch(index).setSize(0), empties.size() + 1);
+        }
+
+        // Each relation holds for the non-empty polygon, with a query geometry that makes it so
+        final Map<String, String> queryGeometries = Map.of(
+            "ST_INTERSECTS",
+            "POLYGON ((-10 -10, 10 -10, 10 10, -10 10, -10 -10))",
+            "ST_WITHIN",
+            "POLYGON ((-10 -10, 10 -10, 10 10, -10 10, -10 -10))",
+            "ST_CONTAINS",
+            "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))",
+            "ST_DISJOINT",
+            "POLYGON ((50 50, 60 50, 60 60, 50 60, 50 50))"
+        );
+        for (var relation : queryGeometries.entrySet()) {
+            final String predicate = String.format(
+                Locale.ROOT,
+                "%s(location, %s(\"%s\"))",
+                relation.getKey(),
+                castingFunction(),
+                relation.getValue()
+            );
+
+            // Not pushed down: the relation is evaluated on every value. It is null for the empty ones, as for a missing value, and
+            // that is not a failure to evaluate, so it must not warn that the evaluation failed and was treated as null
+            final List<String> sources = new ArrayList<>(Arrays.asList(ALL_INDEXES));
+            sources.add(String.join(",", ALL_INDEXES));
+            for (String source : sources) {
+                final String query = "FROM " + source + " METADATA _id | EVAL r = " + predicate + " | KEEP _id, r | SORT _id";
+                final QueryResult result = runWithWarnings(query);
+                assertThat(
+                    "evaluation warnings for " + query,
+                    result.warnings().stream().filter(warning -> warning.contains("evaluation of [")).toList(),
+                    empty()
+                );
+                assertThat(query, result.rows().size(), greaterThanOrEqualTo(empties.size() + 1));
+                for (List<Object> row : result.rows()) {
+                    final boolean isNonEmpty = row.get(0).toString().equals(String.valueOf(nonEmptyId));
+                    assertThat(
+                        relation.getKey() + " on document " + row.get(0) + " for " + query,
+                        row.get(1),
+                        isNonEmpty ? equalTo(true) : nullValue()
+                    );
+                }
+            }
+
+            // Pushed down where the field is indexed, or not: only the non-empty value can match, and the empty ones never do
+            for (String query : getQueries("FROM index | WHERE " + predicate + " | STATS COUNT(*)")) {
+                try (TestQueryResponseCollection responses = new TestQueryResponseCollection(List.of(query))) {
+                    final long expected = query.contains(String.join(",", ALL_INDEXES)) ? ALL_INDEXES.length : 1;
+                    assertThat(relation.getKey() + " count for " + query, responses.getResponse(0, 0), equalTo(expected));
+                }
+            }
+        }
+
+        // The search API, on the fields that can be searched, matches only the non-empty value, and does not fail on the empty ones
+        for (String relation : List.of("intersects", "within", "contains", "disjoint")) {
+            final String queryGeometry = queryGeometries.get("ST_" + relation.toUpperCase(Locale.ROOT));
+            for (String index : new String[] { "indexed", "not-indexed", "no-doc-values" }) {
+                assertHitCount(
+                    prepareSearch(index).setSize(0)
+                        .setQuery(
+                            QueryBuilders.wrapperQuery(
+                                String.format(
+                                    Locale.ROOT,
+                                    "{\"%s\": {\"location\": {\"shape\": \"%s\", \"relation\": \"%s\"}}}",
+                                    fieldType(),
+                                    queryGeometry,
+                                    relation
+                                )
+                            )
+                        ),
+                    1
+                );
+            }
+        }
+    }
+
+    private record QueryResult(List<List<Object>> rows, List<String> warnings) {}
+
+    /** Runs an ES|QL query on a known coordinating node, and returns its rows with the warnings that it gave, which are in the response headers. */
+    private QueryResult runWithWarnings(String query) throws Exception {
+        final DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        final AtomicReference<QueryResult> result = new AtomicReference<>();
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query), ActionListener.wrap(response -> {
+            try {
+                final ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                    .getThreadPool()
+                    .getThreadContext();
+                final List<List<Object>> rows = new ArrayList<>();
+                getValuesList(response).forEach(row -> rows.add(new ArrayList<>(row)));
+                result.set(new QueryResult(rows, new ArrayList<>(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()))));
+            } finally {
+                latch.countDown();
+            }
+        }, e -> {
+            failure.set(e);
+            latch.countDown();
+        }));
+        assertTrue("timed out running " + query, latch.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw new AssertionError("failed running " + query, failure.get());
+        }
+        return result.get();
     }
 
     private String collectionToMultiPolygon(String geometrytCollection) {

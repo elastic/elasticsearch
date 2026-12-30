@@ -35,9 +35,11 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -135,10 +137,17 @@ public final class MergedNestedReads {
 
     /**
      * Whether a read of each row's nested documents gives the same rows below {@code plan}: {@code plan} keeps each row it keeps
-     * whole, and is the same for the rows of each branch as for the merged rows. A filter or an expansion moves past such a plan.
+     * whole, and is the same for the rows of each branch as for the merged rows, as a command of each row on its own is. A filter or
+     * an expansion moves past such a plan. A filter's condition reads no column {@code plan} makes, as it reads the merge's columns
+     * only, see {@link #of}.
      */
     public static boolean movesPast(LogicalPlan plan) {
-        return plan instanceof Project || plan instanceof Eval || plan instanceof Filter || plan instanceof OrderBy;
+        return plan instanceof Project
+            || plan instanceof Eval
+            || plan instanceof Filter
+            || plan instanceof OrderBy
+            || plan instanceof MvExpand
+            || plan instanceof RegexExtract;
     }
 
     /**

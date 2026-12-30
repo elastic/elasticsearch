@@ -73,6 +73,7 @@ import static org.hamcrest.Matchers.is;
 public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTests {
     /** Leaves out the {@code geo_point} child, which the expansion cannot read. */
     private static final String KEEP = " | KEEP id, items.sku, items.qty";
+    private static final List<String> ROW_COMMANDS = List.of("MV_EXPAND id", "DISSECT id \"%{a}\"", "GROK id \"%{WORD:a}\"");
 
     public NestedExpandOptimizerTests(VersionMode versionMode) {
         super(versionMode);
@@ -598,8 +599,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         for (String query : List.of(
             "FROM ne, (FROM ne) | SORT id | LIMIT 10 | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | WHERE NOT NESTED_ANY(items.qty > 1) | KEEP id",
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | MV_EXPAND id | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | WHERE NOT NESTED_ANY(items.qty > 1) | KEEP id"
         )) {
             LogicalPlan plan = nestedPlan(query);
             assertPredicateInEveryBranch(plan, 2);
@@ -607,6 +607,66 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
                 assertThat(query, branch.collect(Filter.class).stream().noneMatch(AbstractNestedPredicate::usedBy), is(true));
             }
         }
+    }
+
+    /** A command that works on each row on its own is the same for each branch's rows, so a filter moves past it into each branch. */
+    public void testPredicateAfterAMergeMovesPastACommandOfEachRow() {
+        for (String command : ROW_COMMANDS) {
+            String query = "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | "
+                + command
+                + " | WHERE NESTED_ANY(items.sku == \"a\")";
+            LogicalPlan plan = nestedPlan(query);
+            assertPredicateInEveryBranch(plan, 2);
+            for (LogicalPlan branch : merge(plan).children()) {
+                assertThat(query, branch.collect(Filter.class).stream().anyMatch(AbstractNestedPredicate::usedBy), is(true));
+            }
+        }
+    }
+
+    /** A condition on a column such a command makes stays above it, and the rest of the filter moves into each branch. */
+    public void testConditionOnAColumnOfACommandOfEachRowStaysAboveIt() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | DISSECT id \"%{a}\""
+                + " | WHERE NESTED_ANY(items.sku == \"a\") AND a == \"1\""
+        );
+        assertPredicateInEveryBranch(plan, 2);
+        List<Filter> above = plan.collect(Filter.class).stream().filter(filter -> filter.anyMatch(MergePlan.class::isInstance)).toList();
+        assertThat(above, hasSize(1));
+        assertThat(Expressions.names(above.getFirst().condition().references()), contains("a"));
+    }
+
+    /** An expansion repeats each row on its own, so it moves past a command of each row into each branch. */
+    public void testExpansionAfterAMergeMovesPastACommandOfEachRow() {
+        for (String command : ROW_COMMANDS) {
+            String query = "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | " + command + " | NESTED_EXPAND items" + KEEP;
+            LogicalPlan plan = nestedPlan(query);
+            assertThat(query, names(plan.output()), contains("id", "items.sku", "items.qty"));
+            assertExpandedInEveryBranch(plan, 2);
+        }
+    }
+
+    /** Each expansion moves into each branch, the second over the rows of the first, as on the rows of one index. */
+    public void testTwoExpansionsAfterAMergeMoveIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | NESTED_EXPAND events"
+                + " | KEEP id, items.sku, events.start"
+        );
+        assertThat(names(plan.output()), contains("id", "items.sku", "events.start"));
+        MergePlan merge = merge(plan);
+        for (LogicalPlan branch : merge.children()) {
+            assertThat(branch.toString(), branch.collect(NestedExpand.class), hasSize(2));
+        }
+        assertThat(plan.collect(AbstractNestedExpand.class), hasSize(4));
+    }
+
+    /** A child of the expansion replaces a column of the same name, as on the rows of one index. */
+    public void testExpansionAfterAMergeReplacesAColumnOfTheSameName() {
+        String shadowing =
+            " | EVAL items.sku = CONCAT(id, \"-\"), n = CONCAT(items.sku, \"!\") | NESTED_EXPAND items | KEEP id, n, items.sku";
+        for (String query : List.of("FROM ne" + shadowing, "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\")" + shadowing)) {
+            assertThat(query, names(nestedPlan(query).output()), contains("id", "n", "items.sku"));
+        }
+        assertExpandedInEveryBranch(nestedPlan("FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\")" + shadowing), 2);
     }
 
     /** An expansion repeats the rows, so it cannot move below a LIMIT of the merged rows. */

@@ -416,6 +416,67 @@ id:keyword | items.sku:keyword
 3          | c
 ;
 
+twoExpansionsAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| NESTED_EXPAND items
+| NESTED_EXPAND events
+| KEEP id, items.sku, events.start
+| SORT id, items.sku, events.start
+;
+
+id:keyword | items.sku:keyword | events.start:integer
+1          | a                 | 10
+1          | b                 | 10
+2          | null              | null
+3          | c                 | 30
+3          | c                 | 31
+;
+
+expandAfterForkAndDissect
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| DISSECT id "%{d}"
+| NESTED_EXPAND items
+| KEEP d, items.sku
+| SORT d, items.sku
+;
+
+d:keyword | items.sku:keyword
+1         | a
+1         | b
+2         | null
+3         | c
+;
+
+expandAfterForkReplacesAColumnOfTheSameName
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| EVAL items.sku = CONCAT(id, "-"), n = CONCAT(items.sku, "!")
+| NESTED_EXPAND items
+| KEEP id, n, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | n:keyword | items.sku:keyword
+1          | 1-!       | a
+1          | 1-!       | b
+2          | 2-!       | null
+3          | 3-!       | c
+;
+
 expandAfterSubqueriesOfIndicesWithDifferentChildren
 required_capability: nested_expand
 required_capability: subquery_in_from_command

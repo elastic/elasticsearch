@@ -79,25 +79,44 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
         if (chain == null
             || merged == null
             || merged.merge() != chain.merge()
-            || read.branches().size() != chain.merge().children().size()
-            || chain.defines(read.expanded())) {
+            || read.branches().size() != chain.merge().children().size()) {
             return read;
         }
+        // A child replaces a column of its name, as above the merge. Below a plan that defines that name, it goes by another name
+        // up to the read, so that the plan's column does not hide it.
+        boolean hidden = chain.defines(read.expanded());
+        List<Attribute> carried = hidden ? read.expanded().stream().map(PushCollectionReadsIntoMerges::renamed).toList() : read.expanded();
         List<LogicalPlan> branches = new ArrayList<>();
         for (int i = 0; i < chain.merge().children().size(); i++) {
             LogicalPlan branch = chain.merge().children().get(i);
             AbstractNestedExpand own = read.branches().get(i).expansion(read.source(), branch, merged.in(branch));
-            branches.add(withChildren(read, branch, own));
+            branches.add(withChildren(read, carried, branch, own));
         }
-        MergePlan merge = chain.merge().replaceSubPlansAndOutput(branches, combine(chain.merge().output(), read.expanded()));
-        return new Project(read.source(), chain.over(merge, read.expanded()), read.output());
+        MergePlan merge = chain.merge().replaceSubPlansAndOutput(branches, combine(chain.merge().output(), carried));
+        List<NamedExpression> output = new ArrayList<>(read.output());
+        if (hidden) {
+            for (int i = 0; i < carried.size(); i++) {
+                Attribute child = read.expanded().get(i);
+                output.set(output.indexOf(child), new Alias(read.source(), child.name(), carried.get(i), child.id()));
+            }
+        }
+        return new Project(read.source(), chain.over(merge, carried), output);
+    }
+
+    private static Attribute renamed(Attribute child) {
+        return child.withName(TemporaryNameGenerator.locallyUniqueTemporaryName(child.name())).withId(new NameId());
     }
 
     /**
-     * {@code branch} with the child columns of {@code read} after its own columns: those of its own expansion {@code own}, and
-     * {@code null} where it has none of that path and type.
+     * {@code branch} with the child columns of {@code read}, as {@code carried} names them, after its own columns: those of its own
+     * expansion {@code own}, and {@code null} where it has none of that path and type.
      */
-    private static LogicalPlan withChildren(MergedNestedExpand read, LogicalPlan branch, @Nullable AbstractNestedExpand own) {
+    private static LogicalPlan withChildren(
+        MergedNestedExpand read,
+        List<Attribute> carried,
+        LogicalPlan branch,
+        @Nullable AbstractNestedExpand own
+    ) {
         Map<String, Attribute> ownByPath = new HashMap<>();
         if (own != null) {
             for (int i = 0; i < own.paths().size(); i++) {
@@ -106,8 +125,8 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
         }
         Source source = read.source();
         List<Alias> children = new ArrayList<>();
-        for (int i = 0; i < read.expanded().size(); i++) {
-            Attribute merged = read.expanded().get(i);
+        for (int i = 0; i < carried.size(); i++) {
+            Attribute merged = carried.get(i);
             Attribute child = ownByPath.get(read.paths().get(i));
             children.add(
                 child != null && child.dataType() == merged.dataType() && merged.dataType() != DataType.UNSUPPORTED

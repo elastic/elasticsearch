@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sha1.svg
-:alt: Embedded
+:alt: Syntax diagram for the SHA1 function
 :class: text-center
 :::
+
+```esql
+SHA1(input)
+```
 
 
 :::{include} ../parameters/sha1.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/starts_with.svg
-:alt: Embedded
+:alt: Syntax diagram for the STARTS_WITH function
 :class: text-center
 :::
+
+```esql
+STARTS_WITH(str, prefix)
+```
 
 
 :::{include} ../parameters/starts_with.md

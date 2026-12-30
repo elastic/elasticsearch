@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -124,7 +123,6 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
     }
 
     public void testLimitPushdownPreservesMetadataColumns() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan optimized = optimizer().addIndex("eql_test", "mapping-eql_test.json")
             .coordinatorPlan("EQL eql_test \"process where true\" METADATA _id" + HEAD + " | LIMIT 5");
         List<EqlRelation> leaves = new ArrayList<>();
@@ -258,7 +256,6 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
     }
 
     private static List<Boolean> runtimeSearches(String query) {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan optimized = optimizer().addIndex("eql_test", "mapping-eql_test.json").coordinatorPlan(query);
         List<Boolean> runtime = new ArrayList<>();
         optimized.forEachExpressionDown(Match.class, match -> runtime.add(match.isRuntimeSearch()));
@@ -266,7 +263,6 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
     }
 
     private static void assertOptimizationFails(String query, String error) {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         VerificationException e = expectThrows(
             VerificationException.class,
             () -> optimizer().addIndex("eql_test", "mapping-eql_test.json").coordinatorPlan(query)
@@ -275,7 +271,6 @@ public class LogicalPlanOptimizerEqlTests extends ESTestCase {
     }
 
     private static List<EqlRelation> relations(String query) {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan optimized = optimizer().addIndex("eql_test", "mapping-eql_test.json").coordinatorPlan(query);
         List<EqlRelation> leaves = new ArrayList<>();
         optimized.forEachDown(EqlRelation.class, leaves::add);

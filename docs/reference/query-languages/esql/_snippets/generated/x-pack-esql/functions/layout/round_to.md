@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/round_to.svg
-:alt: Embedded
+:alt: Syntax diagram for the ROUND_TO function
 :class: text-center
 :::
+
+```esql
+ROUND_TO(field, points, ...)
+```
 
 
 :::{include} ../parameters/round_to.md

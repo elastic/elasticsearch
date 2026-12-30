@@ -100,12 +100,8 @@ class GeoLineDecomposer {
 
         double shift = 0;
         int i = 1;
-        // Tracks dateline crossings for the current segment (same i). Resets when i advances.
-        // A legitimate geographic line segment can cross the dateline at most once; any further crossings
-        // are charged to the geometry-wide budget, which guards against extreme coordinate values causing
-        // effectively-infinite loops or unbounded allocations, while still permitting deliberately-unwrapped
-        // multi-revolution paths in tests and edge cases.
-        int segmentCrossings = 0;
+        // Whether the current segment (same i) has already crossed the dateline. Resets when i advances.
+        boolean segmentAlreadyCrossed = false;
         while (i < lons.length) {
             // Check where the line is going east (+1), west (-1) or directly north/south (0)
             int direction = Double.compare(lons[i], lons[i - 1]);
@@ -124,9 +120,16 @@ class GeoLineDecomposer {
                 shift = newShift;
                 double t = intersection(lons[i - 1] + shift, lons[i] + shift);
                 if (Double.isNaN(t) == false) {
-                    if (++segmentCrossings > 1) {
+                    // A legitimate geographic segment crosses the dateline at most once, so the first crossing of each
+                    // segment is always allowed: a line with many segments that each cross once is valid data, however
+                    // long it is. Only repeated crossings within one segment, which require longitudes more than 360
+                    // degrees apart, are charged to the geometry-wide budget. This guards against extreme coordinate
+                    // values causing effectively-infinite loops or unbounded allocations, while still permitting
+                    // deliberately-unwrapped multi-revolution paths.
+                    if (segmentAlreadyCrossed) {
                         budget.consumeExtraCrossing(lons[i]);
                     }
+                    segmentAlreadyCrossed = true;
                     // Found intersection, all previous segments are now part of the linestring
                     double[] partLons = Arrays.copyOfRange(lons, offset, i + 1);
                     double[] partLats = Arrays.copyOfRange(lats, offset, i + 1);
@@ -137,7 +140,7 @@ class GeoLineDecomposer {
                     collector.add(new Line(partLons, partLats));
                 } else {
                     // Didn't find intersection - just continue checking
-                    segmentCrossings = 0;
+                    segmentAlreadyCrossed = false;
                     i++;
                 }
             }

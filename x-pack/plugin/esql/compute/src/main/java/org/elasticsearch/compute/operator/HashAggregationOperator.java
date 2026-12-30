@@ -538,6 +538,14 @@ public class HashAggregationOperator implements Operator {
                 && aggregators.stream().allMatch(a -> a.aggregatorFunction().supportPartitioning(a.mode()));
             this.partitionedPartialOutput = this.supportPartitioning && allowPartitionedOutput && aggregatorMode.isOutputPartial();
             QueryScope queryScope = driverContext.queryScope();
+            if (supportPartitioning && SpillReplay.applies(queryScope) && partitionCodecs()) {
+                // a batch is split, into a copy, before it can spill: it and its copy must fit while the workers hold
+                // theirs, so the batch is a share of the budget; the workers inherit it from spawnWorker
+                partitioningMemoryThreshold = Math.min(
+                    partitioningMemoryThreshold,
+                    PartitionedHashAggregations.spillSplitThreshold(queryScope.budgetBytes(), parallelConfig.numWorkers())
+                );
+            }
             this.scope = groups != null && SpillReplay.applies(queryScope) && freezeEligible() ? queryScope : null;
             // the replay's host is this operator; it reads nothing of it before the constructor is done
             this.spill = this.scope == null
@@ -583,6 +591,8 @@ public class HashAggregationOperator implements Operator {
                     );
                 }
             };
+            // a worker's context has no query scope: it splits at the threshold this operator chose for the query
+            operator.partitioningMemoryThreshold = partitioningMemoryThreshold;
             mainDriverContext.addAsyncAction();
             success = true;
             return operator;
@@ -987,7 +997,16 @@ public class HashAggregationOperator implements Operator {
         }
     }
 
-    private long estimatedBytesForPartitioning() {
+    /**
+     * Whether the hash and every aggregator write and read back a partition, which a registry needs to spill.
+     */
+    boolean partitionCodecs() {
+        return blockHash instanceof PartitionedBlockHash hash
+            && hash.supportsPartitionCodec()
+            && aggregators.stream().allMatch(a -> a.aggregatorFunction().supportsPartitionCodec());
+    }
+
+    long estimatedBytesForPartitioning() {
         if (blockHash instanceof PartitionedBlockHash partitioned) {
             return partitioned.estimatedBytesForPartitioning() + estimatedAggregatorStateBytesForPartitioning();
         } else {

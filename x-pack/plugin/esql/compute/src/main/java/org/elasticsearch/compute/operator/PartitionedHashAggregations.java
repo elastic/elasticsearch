@@ -163,6 +163,17 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
+     * The memory threshold a worker splits at under a query that may spill, at most {@link #MAX_SPILL_SPLIT_THRESHOLD}.
+     * Up to the budget may be resident before generations spill; what is in flight beyond it must fit the breaker's
+     * margin: each worker's batch, held at about twice its key bytes and copied by its split before it can go to disk,
+     * and each write's copy. A quarter of the budget shared by those keeps them within about three quarters of it.
+     */
+    static long spillSplitThreshold(long budgetBytes, int workers) {
+        int w = Math.clamp(workers, 1, ParallelHashAggregationOperator.MAX_WORKERS);
+        return Math.min(MAX_SPILL_SPLIT_THRESHOLD, Math.max(1, budgetBytes / (4L * (w + MAX_WRITES_IN_FLIGHT))));
+    }
+
+    /**
      * Whether the registry may spill at all: without a spill every generation stays resident, nothing is written or
      * restored, and the operator waits as it does without a query scope.
      */
@@ -231,7 +242,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         if (op.blockHash.numKeys() == 0) {
             return;
         }
-        if (spill != null && spill.shouldSpill(0)) {
+        if (spill != null && spill.shouldSpill(op.estimatedBytesForPartitioning())) {
             // charged to the root view, so that the codec pool may release the arrays as it serializes them
             PartitionedKeyAndAggs partitioned = splitKeysAndAggs(spill.scope.rootView(), op);
             // handed over before the batch is cleared, as the resident path registers first: the replacement aggregators
@@ -354,7 +365,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     void addPartitionedBlock(PartitionedAggregationBlock block) {
         var generation = new PartitionedKeyAndAggs(block.takeKeys(), new MultiAggsPartitionedState(block.takeAggs()));
-        if (spill != null && spill.shouldSpill(0)) {
+        if (spill != null && spill.shouldSpill(block.ramBytesUsed())) {
             // released through the global breaker, the thread-safe account the block was charged against
             spill.write(generation, globalBreaker, true);
             return;
@@ -677,18 +688,18 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             this.codecHash = (PartitionedBlockHash) decoder.blockHash;
             this.decoders = decoder.aggregators.stream().map(GroupingAggregator::aggregatorFunction).toList();
             this.events = events;
-            this.splitThreshold = Math.min(MAX_SPILL_SPLIT_THRESHOLD, Math.max(1, scope.budgetBytes() / (4L * Math.max(1, workers))));
+            this.splitThreshold = spillSplitThreshold(scope.budgetBytes(), workers);
         }
 
         /**
          * The admission rule: once one generation spilled, all later ones do; before that, the scope's policy over what
-         * the registry holds resident.
+         * the registry would hold resident with the generation of {@code estimate} bytes being admitted.
          */
         boolean shouldSpill(long estimate) {
             if (spilling) {
                 return true;
             }
-            if (scope.shouldSpill(residentBytes.get(), estimate)) {
+            if (scope.shouldSpill(residentBytes.get() + estimate, estimate)) {
                 spilling = true;
                 return true;
             }

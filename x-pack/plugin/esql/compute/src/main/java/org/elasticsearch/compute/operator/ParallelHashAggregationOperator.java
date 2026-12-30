@@ -17,8 +17,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
-import org.elasticsearch.compute.aggregation.GroupingAggregator;
-import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.operator.exchange.ExchangeBuffer;
@@ -175,9 +173,7 @@ public final class ParallelHashAggregationOperator implements Operator {
     private PartitionedHashAggregations newRegistry(DriverContext mainDriverContext, HashAggregationOperator operator, int numWorkers) {
         var globalBreaker = mainDriverContext.blockFactory().parent().breaker();
         QueryScope scope = mainDriverContext.queryScope();
-        boolean codecs = operator.blockHash instanceof PartitionedBlockHash hash
-            && hash.supportsPartitionCodec()
-            && operator.aggregators.stream().map(GroupingAggregator::aggregatorFunction).allMatch(f -> f.supportsPartitionCodec());
+        boolean codecs = operator.partitionCodecs();
         if (scope == null || scope.spillEnabled() == false || codecs == false) {
             return new PartitionedHashAggregations(globalBreaker);
         }

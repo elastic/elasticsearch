@@ -40,6 +40,7 @@ import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.FakeCpuClock;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.TestResultPageSinkOperator;
@@ -634,6 +635,85 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         ParallelHashAggregationOperator.PartitioningStatus partitioning = partitioningStatus(status);
         assertSpilled(partitioning);
         assertThat(partitioning.spill().spillRuns(), greaterThan(PartitionedHashAggregations.READ_AHEAD * 4));
+    }
+
+    /**
+     * Four wide keys under a budget at half the breaker, as a small heap's query, with a configured split threshold that
+     * is most of the budget (as 16mb is of a 25.6mb budget): a batch must stay a share of the budget, so that it and the
+     * copy its split makes fit while the other workers hold theirs. Split at the configured threshold, the batches and the
+     * first split's copy crossed the breaker before anything spilled.
+     */
+    public void testWideKeysSpillWithinTheBreaker() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(4).getBytes();
+        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+        DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, newStore(), codecExecutor());
+        // a configured threshold most of the budget, as 16mb is of a 25.6mb one, and several workers, each of which
+        // may hold a batch that large
+        var config = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 4, between(1, 8), 1024, budget * 5 / 8);
+        int keyColumns = 4;
+        // about ten times the budget in keys
+        int rows = between(70_000, 90_000);
+        List<Page> input = new ArrayList<>();
+        BlockFactory inputFactory = TestBlockFactory.getNonBreakingInstance();
+        // pages well under a worker's share of the budget
+        for (int start = 0; start < rows; start += 64) {
+            int count = Math.min(64, rows - start);
+            Block[] blocks = new Block[keyColumns + 1];
+            for (int c = 0; c < keyColumns; c++) {
+                try (BytesRefBlock.Builder builder = inputFactory.newBytesRefBlockBuilder(count)) {
+                    for (int r = start; r < start + count; r++) {
+                        builder.appendBytesRef(new BytesRef(Strings.format("%120d", (long) r * keyColumns + c)));
+                    }
+                    blocks[c] = builder.build();
+                }
+            }
+            blocks[keyColumns] = inputFactory.newConstantIntBlockWith(1, count);
+            input.add(new Page(blocks));
+        }
+        List<BlockHash.GroupSpec> groups = new ArrayList<>();
+        for (int c = 0; c < keyColumns; c++) {
+            groups.add(new BlockHash.GroupSpec(c, ElementType.BYTES_REF));
+        }
+        HashAggregationOperator hash = new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(keyColumns))),
+            dc -> BlockHash.build(groups, dc.blockFactory(), 1024, false),
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
+        List<Page> results = new ArrayList<>();
+        DriverStatus status;
+        try (
+            Driver d = TestDriverFactory.create(
+                driverContext,
+                new CannedSourceOperator(input.iterator()),
+                List.of(hash),
+                new TestResultPageSinkOperator(results::add)
+            )
+        ) {
+            new TestDriverRunner().run(d);
+            status = d.status();
+        }
+        try {
+            long positions = 0;
+            for (Page page : results) {
+                positions += page.getPositionCount();
+                LongBlock sums = page.getBlock(keyColumns);
+                for (int p = 0; p < page.getPositionCount(); p++) {
+                    assertThat(sums.getLong(sums.getFirstValueIndex(p)), equalTo(1L));
+                }
+            }
+            assertThat(positions, equalTo((long) rows));
+            assertSpilled(partitioningStatus(status));
+        } finally {
+            Releasables.close(results);
+        }
     }
 
     /**

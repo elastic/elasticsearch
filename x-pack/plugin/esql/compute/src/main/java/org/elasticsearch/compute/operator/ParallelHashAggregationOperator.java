@@ -597,25 +597,37 @@ public final class ParallelHashAggregationOperator implements Operator {
                 if (worker.tryLock() == false) {
                     return;
                 }
+                boolean parked;
                 try {
-                    if (worker.splitLastInput || partitions.writesBacklogged()) {
-                        // a backlogged write parks the worker; the write's completion reschedules it
+                    if (worker.splitLastInput) {
                         return;
                     }
-                    driverContext.meteredCpu(() -> {
-                        Page p;
-                        while (partitions.writesBacklogged() == false && (p = in.pollPage()) != null) {
-                            worker.processOnePage(p);
-                        }
-                        if (in.isFinished() && partitions.writesBacklogged() == false) {
-                            worker.splitLastInput();
-                        }
-                        worker.updateStatus();
-                    });
+                    parked = partitions.writesBacklogged();
+                    if (parked == false) {
+                        driverContext.meteredCpu(() -> {
+                            Page p;
+                            while (partitions.writesBacklogged() == false && (p = in.pollPage()) != null) {
+                                worker.processOnePage(p);
+                            }
+                            if (in.isFinished() && partitions.writesBacklogged() == false) {
+                                worker.splitLastInput();
+                            }
+                            worker.updateStatus();
+                        });
+                        parked = worker.splitLastInput == false && partitions.writesBacklogged();
+                    }
                 } finally {
                     // Outside the measurement: once the lock is released the driver thread can close the worker, which
                     // removes its async action and can let the driver publish its final status.
                     worker.unlock();
+                }
+                if (parked) {
+                    // A backlogged write parks the worker and its completion reschedules it. A completion while this
+                    // thread held the lock scheduled a task that found the worker locked and gave up, so look again.
+                    if (partitions.writesBacklogged()) {
+                        return;
+                    }
+                    continue;
                 }
                 if (in.noMoreInputs() == false) {
                     return;

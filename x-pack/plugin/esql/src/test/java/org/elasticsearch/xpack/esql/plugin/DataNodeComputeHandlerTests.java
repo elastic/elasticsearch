@@ -83,7 +83,9 @@ import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportException;
+import org.elasticsearch.transport.TransportInterceptor;
 import org.elasticsearch.transport.TransportRequest;
+import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.TransportSettings;
@@ -1831,6 +1833,10 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
     }
 
     private static MockTransportService startExternalTransport(String name, ThreadPool threadPool) {
+        return startExternalTransport(name, threadPool, TransportService.NOOP_TRANSPORT_INTERCEPTOR);
+    }
+
+    private static MockTransportService startExternalTransport(String name, ThreadPool threadPool, TransportInterceptor interceptor) {
         Settings settings = Settings.builder().put("node.name", name).build();
         List<NamedWriteableRegistry.Entry> writeables = new ArrayList<>();
         writeables.addAll(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables());
@@ -1841,7 +1847,8 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             VersionInformation.CURRENT,
             threadPool,
             null,
-            Set.of()
+            Set.of(),
+            interceptor
         );
         transport.getTaskManager().setTaskCancellationService(new TaskCancellationService(transport));
         transport.start();
@@ -1984,5 +1991,254 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
                 return new CancellableTask(id, type, action, "test query", parentTaskId, headers);
             }
         });
+    }
+
+    /**
+     * Verifies that {@code ExternalSplitWalk} enables {@code singleNodeOptimizations} (and disables
+     * redundant {@code nodeLevelReduction}) only when the target worker is the coordinator itself and
+     * the pragma allows it; remote workers keep {@code singleNodeOptimizations=false} and retain
+     * {@code nodeLevelReduction=true}. Also verifies the parent-task node id matches the coordinator.
+     */
+    public void testExternalWalkSetsSingleNodeOptsOnlyForLocalWorker() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        AtomicReference<DataNodeRequest> capturedRequest = new AtomicReference<>();
+        AtomicReference<String> capturedParentNodeId = new AtomicReference<>();
+        AtomicReference<ExchangeService> coordExchangeRef = new AtomicReference<>();
+        TransportInterceptor captureDataRequests = new TransportInterceptor() {
+            @Override
+            public <T extends TransportRequest> TransportRequestHandler<T> interceptHandler(
+                String action,
+                Executor executor,
+                boolean forceExecution,
+                TransportRequestHandler<T> actualHandler
+            ) {
+                if (ComputeService.DATA_ACTION_NAME.equals(action)) {
+                    return (req, ch, t) -> {
+                        DataNodeRequest dataReq = (DataNodeRequest) req;
+                        capturedRequest.set(dataReq);
+                        capturedParentNodeId.set(t.getParentTaskId().getNodeId());
+                        var sinkHandler = coordExchangeRef.get().getSinkHandlerIfOpen(dataReq.sessionId());
+                        if (sinkHandler != null) {
+                            sinkHandler.createExchangeSink(() -> {}).finish();
+                            coordExchangeRef.get().finishSinkHandler(dataReq.sessionId(), null);
+                        }
+                        ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
+                    };
+                }
+                return actualHandler;
+            }
+        };
+        MockTransportService coordinator = startExternalTransport("coord-sno", threadPool, captureDataRequests);
+        MockTransportService remoteWorker = startExternalTransport("remote-sno", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, remoteWorker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), remoteWorker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            coordExchangeRef.set(coordExchange);
+            ExchangeService remoteExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            coordExchange.registerTransportHandler(coordinator);
+            remoteExchange.registerTransportHandler(remoteWorker);
+
+            Transport.Connection localConn = coordinator.getConnection(coordinator.getLocalNode());
+            Transport.Connection remoteConn = coordinator.getConnection(remoteWorker.getLocalNode());
+            remoteWorker.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> {
+                    capturedRequest.set(req);
+                    capturedParentNodeId.set(t.getParentTaskId().getNodeId());
+                    var sinkHandler = remoteExchange.getSinkHandlerIfOpen(req.sessionId());
+                    if (sinkHandler != null) {
+                        sinkHandler.createExchangeSink(() -> {}).finish();
+                        remoteExchange.finishSinkHandler(req.sessionId(), null);
+                    }
+                    ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
+                }
+            );
+
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory
+            );
+            DataNodeComputeHandler handler = computeService.dataNodeComputeHandler();
+            Configuration pragmaOffCfg = new ConfigurationBuilder(EsqlTestUtils.TEST_CFG).pragmas(
+                new QueryPragmas(Settings.builder().put(QueryPragmas.SINGLE_NODE_OPTIMIZATIONS.getKey(), false).build())
+            ).build();
+
+            // 1. Local worker, default pragmas -> singleNodeOptimizations=true, runNodeLevelReduction=false.
+            runSingleAttemptExternalWalk(
+                coordinator,
+                handler,
+                threadPool,
+                new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn),
+                EsqlTestUtils.TEST_CFG,
+                "sess-sno-local"
+            );
+            assertNotNull(capturedRequest.get());
+            assertTrue(capturedRequest.get().singleNodeOptimizations());
+            assertFalse(capturedRequest.get().runNodeLevelReduction());
+            assertEquals(coordinator.getLocalNode().getId(), capturedParentNodeId.get());
+
+            // 2. Local worker, pragma single_node_optimizations=false -> both false.
+            capturedRequest.set(null);
+            runSingleAttemptExternalWalk(
+                coordinator,
+                handler,
+                threadPool,
+                new DataNodeComputeHandler.ExternalWorkerTarget(coordinator.getLocalNode(), localConn),
+                pragmaOffCfg,
+                "sess-sno-local-off"
+            );
+            assertNotNull(capturedRequest.get());
+            assertFalse(capturedRequest.get().singleNodeOptimizations());
+            assertFalse(capturedRequest.get().runNodeLevelReduction());
+
+            // 3. Remote worker, default pragmas -> singleNodeOptimizations=false, runNodeLevelReduction=true.
+            capturedRequest.set(null);
+            runSingleAttemptExternalWalk(
+                coordinator,
+                handler,
+                threadPool,
+                new DataNodeComputeHandler.ExternalWorkerTarget(remoteWorker.getLocalNode(), remoteConn),
+                EsqlTestUtils.TEST_CFG,
+                "sess-sno-remote"
+            );
+            assertNotNull(capturedRequest.get());
+            assertFalse(capturedRequest.get().singleNodeOptimizations());
+            assertTrue(capturedRequest.get().runNodeLevelReduction());
+        } finally {
+            IOUtils.close(clusterService, coordinator, remoteWorker);
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * Verifies that {@link DataNodeComputeHandler#startExternalCompute} asserts the parent task belongs
+     * to the local node whenever {@code singleNodeOptimizations=true}.
+     */
+    public void testStartExternalComputeAssertsParentTaskForSingleNodeOpts() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService coordinator = startExternalTransport("coord-assert", threadPool);
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService exchangeService = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                exchangeService,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory
+            );
+            DataNodeComputeHandler handler = computeService.dataNodeComputeHandler();
+            ExchangeSinkExec plan = externalSinkPlan();
+            DataNodeRequest badRequest = new DataNodeRequest(
+                "sess-assert",
+                new TaskId("other-node", 1L),
+                EsqlTestUtils.TEST_CFG,
+                "",
+                List.of(),
+                Map.of(),
+                plan,
+                new String[0],
+                IndicesOptions.STRICT_EXPAND_OPEN,
+                false,
+                false,
+                true,
+                List.of(testExternalSplit()),
+                1L,
+                null,
+                null
+            );
+            CancellableTask wrongParentTask = new CancellableTask(
+                42L,
+                "transport",
+                ComputeService.DATA_ACTION_NAME,
+                "test",
+                new TaskId("other-node", 99L),
+                Map.of()
+            );
+            AssertionError err = expectThrows(
+                AssertionError.class,
+                () -> handler.startExternalCompute(
+                    badRequest,
+                    wrongParentTask,
+                    ActionListener.noop(),
+                    null,
+                    "sess-assert",
+                    null,
+                    plan,
+                    EsqlTestUtils.TEST_CFG,
+                    null,
+                    null,
+                    plan,
+                    null
+                )
+            );
+            assertThat(err.getMessage(), containsString("single node optimizations enabled but wrong parent task"));
+        } finally {
+            IOUtils.close(clusterService, coordinator);
+            terminate(threadPool);
+        }
+    }
+
+    private static void runSingleAttemptExternalWalk(
+        MockTransportService coordinator,
+        DataNodeComputeHandler handler,
+        TestThreadPool threadPool,
+        DataNodeComputeHandler.ExternalWorkerTarget workerTarget,
+        Configuration cfg,
+        String sessionId
+    ) throws Exception {
+        CancellableTask parentTask = registerParentTask(coordinator);
+        ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, threadPool.executor(ThreadPool.Names.SEARCH));
+        var localExchangeSource = exchangeSource.createExchangeSource();
+        parentTask.addListener(localExchangeSource::finish);
+        DataNodeComputeHandler.ExternalWalkSeed seed = new DataNodeComputeHandler.ExternalWalkSeed(
+            List.of(testExternalSplit()),
+            List.of(workerTarget),
+            0,
+            null
+        );
+        DataNodeComputeHandler.ExternalDispatch dispatch = new DataNodeComputeHandler.ExternalDispatch(
+            sessionId,
+            parentTask,
+            cfg,
+            externalSinkPlan(),
+            false,
+            1L,
+            TransportVersion.current(),
+            exchangeSource,
+            ConcurrentHashMap.newKeySet(),
+            false,
+            null
+        );
+        CountDownLatch walkDone = new CountDownLatch(1);
+        try {
+            try (
+                var computeListener = new ComputeListener(
+                    () -> {},
+                    ActionListener.wrap(ignored -> walkDone.countDown(), e -> walkDone.countDown()),
+                    ignored -> {}
+                )
+            ) {
+                handler.new ExternalSplitWalk(dispatch, 0, seed, parentTask, computeListener, new AtomicReference<>(), null).start();
+            }
+            assertTrue("external walk must complete", walkDone.await(10, TimeUnit.SECONDS));
+        } finally {
+            localExchangeSource.finish();
+            coordinator.getTaskManager().unregister(parentTask);
+        }
     }
 }

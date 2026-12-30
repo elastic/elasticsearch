@@ -323,7 +323,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * Lowers a predicate over a collection column of a merge's rows, whose names {@link #scope} bound to the fields of every
      * branch, see {@link MergedNestedPredicate}. Each branch binds the predicate as a predicate of its own rows, so that its errors are
      * reported here, and the merged predicate keeps what it reads there. {@code null} if the collection the predicate reads is no
-     * column of a merge.
+     * column of a merge. A conversion of a field the indices map as different types is an error, see
+     * {@link MergedNestedReads#afterAMergeConflict}.
      */
     @Nullable
     private static Expression bindMerged(
@@ -332,6 +333,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, Attribute> assigned,
         Configuration configuration
     ) {
+        nested.body().forEachDown(FieldAttribute.class, field -> {
+            if (field.field() instanceof UnionTypeEsField && input.outputSet().contains(field) == false) {
+                throw error(nested, MergedNestedReads.afterAMergeConflict(field.sourceText()));
+            }
+        });
         String name = mergedCollection(nested, input, assigned);
         Attribute column = name == null ? null : columnOrCopy(name, input.output(), assigned);
         MergedNestedReads.MergedColumn merged = column == null ? null : MergedNestedReads.of(input, column);

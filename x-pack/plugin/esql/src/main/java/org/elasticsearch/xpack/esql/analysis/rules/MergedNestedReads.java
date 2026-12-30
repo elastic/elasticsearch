@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -328,11 +329,37 @@ public final class MergedNestedReads {
         for (LogicalPlan branch : merged.merge().children()) {
             branches.add(expandBranch(source, branch, merged.in(branch), name, at));
         }
-        Map<String, Attribute> children = union(
-            branches,
-            (path, read) -> merge(source, name + "." + path, read, agreed -> referenceTo(source, name + "." + path, agreed))
-        );
+        Map<String, Attribute> children = union(branches, (path, read) -> {
+            String childName = name + "." + path;
+            Attribute conflicted = typeConflicted(source, childName, read);
+            return conflicted != null ? conflicted : merge(source, childName, read, agreed -> referenceTo(source, childName, agreed));
+        });
         return new MergedNestedExpand(source, child, column, List.copyOf(children.values()), List.copyOf(children.keySet()), branches);
+    }
+
+    /**
+     * The column {@code name} of a merge's expansion where a branch reads its field as different types in different indices, or
+     * {@code null}. Each index's type is known only in the branch, so a conversion of the column cannot be read there yet.
+     * <p>
+     * TODO: convert the field in each branch, as the expansion of one index's rows does.
+     */
+    @Nullable
+    private static Attribute typeConflicted(Source source, String name, List<Attribute> fields) {
+        for (Attribute field : fields) {
+            if (field instanceof FieldAttribute mapped && mapped.hasTypeConflicts()) {
+                UnsupportedAttribute flagged = (UnsupportedAttribute) mapped.flagTypeConflicts();
+                return new UnsupportedAttribute(source, name, flagged.field(), afterAMergeConflict(name));
+            }
+        }
+        return null;
+    }
+
+    /** The error of reading {@code name}, a field the indices map as different types, after a merge. */
+    public static String afterAMergeConflict(String name) {
+        return "Cannot use field ["
+            + name
+            + "] after a FORK or a subquery: the indices map it as different types, and a type conversion of it is not supported there"
+            + " yet";
     }
 
     /**

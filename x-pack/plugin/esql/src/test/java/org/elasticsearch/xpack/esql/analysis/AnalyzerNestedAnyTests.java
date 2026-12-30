@@ -786,6 +786,22 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).inputs(), hasSize(1));
     }
 
+    /** Each index's type of a conflicting child is known only in a branch, so a predicate cannot convert it after a merge. */
+    public void testCastOfConflictingChildAfterAMergeIsRefused() {
+        for (String query : List.of(
+            "FROM ne_types | FORK (WHERE id == \"1\") (WHERE id == \"2\")" + " | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1) | KEEP id",
+            "FROM ne_types, (FROM ne_types | WHERE id == \"1\") | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "Cannot use field [items.v] after a FORK or a subquery: the indices map it as different types, and a type "
+                        + "conversion of it is not supported there yet"
+                )
+            );
+        }
+    }
+
     public void testCastOfConflictingChildInTheNestedCollectionForm() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1)");
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("v")));

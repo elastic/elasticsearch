@@ -536,7 +536,8 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             equalTo(
                 "1:"
                     + (query.lastIndexOf("items") + 1)
-                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's"
+                    + " index rows"
             )
         );
     }

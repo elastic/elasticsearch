@@ -185,6 +185,26 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(names(relations.getFirst().output()), everyItem(not(containsString("converted_to"))));
     }
 
+    /** Each index's type of a conflicting child is known only in a branch, so the child cannot be converted after a merge. */
+    public void testCastOfConflictingChildAfterAMergeIsRefused() {
+        for (String query : List.of(
+            "FROM ne_types | FORK (WHERE id == \"1\") (WHERE id == \"2\")" + " | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x",
+            "FROM ne_types, (FROM ne_types | WHERE id == \"1\") | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "Cannot use field [items.v] after a FORK or a subquery: the indices map it as different types, and a type "
+                        + "conversion of it is not supported there yet"
+                )
+            );
+        }
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne_types | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP items.small"
+        );
+        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.INTEGER));
+    }
+
     /** A child that conflicts across indices and that another index maps as an object keeps both its conflict and its children. */
     public void testCastOfAConflictingChildThatAnotherIndexMapsAsAnObject() {
         LogicalPlan plan = nestedAnalyzer().statement(
@@ -799,7 +819,8 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             equalTo(
                 "1:"
                     + (query.lastIndexOf("items") + 1)
-                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's"
+                    + " index rows"
             )
         );
     }

@@ -10,12 +10,14 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.rules.RuleUtils;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.InsertEmptyBuckets;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MMR;
@@ -49,6 +51,23 @@ public final class PropagateEvalFoldables extends ParameterizedRule<LogicalPlan,
             }
             if (p instanceof Filter || p instanceof Eval || p instanceof Row || p instanceof LimitBy || p instanceof MMR) {
                 p = p.transformExpressionsOnly(ReferenceAttribute.class, r -> collectRefs.resolve(r, r));
+            } else if (p instanceof InsertEmptyBuckets insert) {
+                // Expression transforms don't visit the copy of each BUCKET held in the attribute map.
+                // Keep its output attribute and fold the arguments used to build the empty-bucket cursor.
+                AttributeMap.Builder<Bucket> updated = null;
+                for (var entry : insert.buckets().entrySet()) {
+                    Bucket bucket = entry.getValue();
+                    Bucket folded = (Bucket) bucket.transformUp(ReferenceAttribute.class, r -> collectRefs.resolve(r, r));
+                    if (folded != bucket) {
+                        if (updated == null) {
+                            updated = AttributeMap.<Bucket>builder().putAll(insert.buckets());
+                        }
+                        updated.put(entry.getKey(), folded);
+                    }
+                }
+                if (updated != null) {
+                    p = new InsertEmptyBuckets(insert.source(), insert.child(), updated.build(), insert.groups(), insert.defaultValues());
+                }
             } else if (p instanceof ChangePoint cp) {
                 // Among ChangePoint's fields, only `groupings` accepts arbitrary expressions;
                 // Applying replacement to `groupings` only

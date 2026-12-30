@@ -10,15 +10,20 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.DocWriteRequest.OpType;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
+import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStreamFailureStore;
+import org.elasticsearch.cluster.metadata.DataStreamOptions;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.Template;
@@ -33,6 +38,7 @@ import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -136,7 +142,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             IngestCommonPlugin.class,
             MockTransportService.TestPlugin.class,
             FailingFieldPlugin.class,
-            DataStreamsPlugin.class
+            DataStreamsPlugin.class,
+            // The mapping of a failure store uses match_only_text
+            MapperExtrasPlugin.class
         );
     }
 
@@ -1277,6 +1285,42 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             () -> run(query).close()
         );
         assertThat(e.status(), equalTo(RestStatus.CONFLICT));
+    }
+
+    public void testDestinationCannotAlsoBeReadThroughItsFailureStore() {
+        String dataStream = DATA_STREAM_PREFIX + "with-failure-store";
+        assertAcked(
+            client().execute(
+                TransportPutComposableIndexTemplateAction.TYPE,
+                new TransportPutComposableIndexTemplateAction.Request("into-fs-template").indexTemplate(
+                    ComposableIndexTemplate.builder()
+                        .indexPatterns(List.of(dataStream))
+                        .template(
+                            Template.builder()
+                                .dataStreamOptions(new DataStreamOptions.Template(new DataStreamFailureStore.Template(true, null)))
+                        )
+                        .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                        .build()
+                )
+            )
+        );
+        assertAcked(
+            client().execute(
+                CreateDataStreamAction.INSTANCE,
+                new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, dataStream)
+            )
+        );
+        // A document that does not fit its mapping is redirected to the failure store, which also creates it
+        client().bulk(
+            new BulkRequest().add(client().prepareIndex(dataStream).setOpType(OpType.CREATE).setSource("@timestamp", 1).request())
+                .add(client().prepareIndex(dataStream).setOpType(OpType.CREATE).setSource("@timestamp", "invalid").request())
+        ).actionGet();
+        // The rows that fail to be written to the data stream land in the failure store that the query is reading
+        expectThrows(
+            VerificationException.class,
+            containsString("INTO destination [" + dataStream + "] is also read by the query, through [" + dataStream + "::failures]"),
+            () -> run("FROM " + dataStream + "::failures | KEEP @timestamp | EVAL n = 3000000000 | INTO " + dataStream).close()
+        );
     }
 
     private void disableDestinationRefresh() {

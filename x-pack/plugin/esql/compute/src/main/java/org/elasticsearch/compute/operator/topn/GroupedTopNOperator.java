@@ -362,14 +362,14 @@ public class GroupedTopNOperator implements Operator, Accountable {
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
         if (spill != null && spill.ownsOutput()) {
-            return spill.inputFinished || spill.holdsPage();
+            return spill.inputFinished;
         }
         return output != null && output.hasNext();
     }
 
     @Override
     public IsBlockedResult isBlocked() {
-        // nothing to wait for before the freeze: no append, no held page and no replay exist yet
+        // nothing to wait for before the freeze: no append and no replay exist yet
         if (spill == null || spill.ownsOutput() == false) {
             return NOT_BLOCKED;
         }
@@ -639,7 +639,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
         /** Fills rows from the page being routed, between {@link #beginRoute} and {@link #endRoute}. */
         @Nullable
         private TopNOperator.RowFiller routeFiller;
-        /** Whether the run is finishing, which happens once the input ended and no page is held. */
+        /** Whether the run is finishing, which happens once the input ended. */
         private boolean finishing;
         /**
          * The runs the sorted rows go to: the planned operator's, created at its freeze, or the planned operator's handed
@@ -705,14 +705,14 @@ public class GroupedTopNOperator implements Operator, Accountable {
         void addInput(Page page) {
             long start = System.nanoTime();
             int positionCount = page.getPositionCount();
-            // the page is the operator's from here on: a throw before it was admitted, routed or held releases it
+            // the page is the operator's from here on: a throw before it was admitted or routed releases it
             boolean handedOver = false;
             try {
                 if (frozen()) {
                     // only an append fails spilling, and appends start at the freeze
                     checkSpillFailure();
                     handedOver = true;
-                    routeOrHold(page);
+                    route(page);
                     return;
                 }
                 if (acquireHeadroom()) {
@@ -720,7 +720,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     if (shouldSpill(own, estimateFor(own, page))) {
                         freeze("the query would cross its budget");
                         handedOver = true;
-                        routeOrHold(page);
+                        route(page);
                         return;
                     }
                 }
@@ -758,7 +758,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     }
                     freeze("the breaker tripped while adding the keys of a page");
                     routed = true;
-                    routeOrHold(page);
+                    route(page);
                     return;
                 }
                 int positionCount = page.getPositionCount();
@@ -774,13 +774,13 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     freeze("the breaker tripped while adding the rows of a page");
                     if (position == 0) {
                         routed = true;
-                        routeOrHold(page);
+                        route(page);
                     } else {
                         int[] rest = new int[positionCount - position];
                         for (int i = 0; i < rest.length; i++) {
                             rest[i] = position + i;
                         }
-                        routeOrHold(page.filter(false, rest, 0, rest.length));
+                        route(page.filter(false, rest, 0, rest.length));
                     }
                 }
             } finally {
@@ -887,12 +887,12 @@ public class GroupedTopNOperator implements Operator, Accountable {
         }
 
         boolean isFinished() {
-            return inputFinished && holdsPage() == false && (finishing || frozen() == false) && frozenOutput.isFinished();
+            return inputFinished && (finishing || frozen() == false) && frozenOutput.isFinished();
         }
 
-        /** Once the input ended and no page is held for the writer, the run is finished. */
+        /** Once the input ended, the run is finished. */
         void startFinishing() {
-            if (finishing || inputFinished == false || holdsPage()) {
+            if (finishing || inputFinished == false) {
                 return;
             }
             finishing = true;
@@ -906,10 +906,6 @@ public class GroupedTopNOperator implements Operator, Accountable {
         Page getOutput() {
             checkSpillFailure();
             if (frozen()) {
-                if (routeHeldPage() == false) {
-                    return null;
-                }
-                startFinishing();
                 if (finishing == false) {
                     return null;
                 }

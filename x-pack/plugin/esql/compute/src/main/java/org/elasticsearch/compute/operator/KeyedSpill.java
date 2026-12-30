@@ -7,6 +7,8 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.PagedBytesBuilder;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -34,8 +36,16 @@ import java.util.List;
  * order.
  * <p>
  * What stays with the operator: when to freeze, which groups it holds, what it does with a row it holds, and its replay
- * operators. What is here: the headroom, the routing of rows to the runs, a page held while the run writer is being
- * created, and the replay. Every method is called by the driver thread only.
+ * operators. What is here: the headroom, the routing of rows to the runs, and the replay. Every method is called by the
+ * driver thread only.
+ * <p>
+ * The headroom is {@link #ROUTING_RESERVE_BYTES} held on the driver's breaker and the run writer, both taken once the
+ * scope arms the operator, see {@link QueryScope#mayArm}, the reserve first. Once the writer has landed, with the key
+ * encoder routing takes, the operator may freeze, on the budget or on a trip, and the freeze gives the reserve back to
+ * the breaker: what routing allocates after a trip, the lookup of a page's keys, its parts, the rows gathered for
+ * records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Until then the operator stays in
+ * memory, and a trip fails the query as it does without spilling. A reserve the breaker refuses, or a writer the store
+ * does, leaves the operator so for good, holding nothing it would not hold without spilling.
  * <p>
  * The rows a page routes to a partition gather with those of the pages before until they make a record of
  * {@link #RECORD_BYTES}, or until the partitions hold {@link #GATHERED_BYTES} together and the largest goes, so a
@@ -50,18 +60,26 @@ public abstract class KeyedSpill implements Releasable {
     static final long RECORD_BYTES = 64 * 1024;
     /** The most the partitions hold together between records: past it the largest makes a record. */
     static final long GATHERED_BYTES = 1024 * 1024;
+    /**
+     * Held from the writer's landing to the freeze, for what routing allocates: the rows gathered, and, per page, its
+     * keys' lookup, its parts, a record made of them and the pages an operator makes of rows it gives up.
+     */
+    public static final long ROUTING_RESERVE_BYTES = GATHERED_BYTES + 4L * Operator.TARGET_PAGE_SIZE;
 
     protected final DriverContext driverContext;
     protected final QueryScope scope;
     private final int[] groupChannels;
     private final List<ElementType> elementTypes;
     private final SpillReplay replay;
-    /** Encodes the key of a row routed to a partition; created at the freeze, since only routing needs it. */
+    /** Encodes the key of a row routed to a partition; created with the reserve, so that the freeze allocates nothing. */
     @Nullable
     private GroupKeyEncoder encoder;
-    /** A page admitted after the freeze while the writer was still being created; routed when it exists. */
-    @Nullable
-    private Page pending;
+    /** Whether {@link #ROUTING_RESERVE_BYTES} are held on the driver's breaker: from the arming to the freeze. */
+    private boolean reserved;
+    /** Whether the writer landed and the encoder exists, with the reserve held: the operator may freeze. */
+    private boolean ready;
+    /** Whether the breaker refused the reserve or the store the writer: the operator stays in memory for good. */
+    private boolean unarmable;
     /** Whether rows of every type the operator holds can be copied into another page, as gathering them takes. */
     private final boolean gathers;
     /** The rows routed to each partition and not yet in a record; created as rows come. */
@@ -157,12 +175,9 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
-     * Whether the operator may take a page: not while it holds one for the writer, nor while the appends are queued.
+     * Whether the operator may take a page: not while the appends are queued.
      */
     public final boolean needsInput() {
-        if (pending != null) {
-            return false;
-        }
         // appends exist only after the freeze, so the monitor is taken only then
         return replay.frozen() == false || replay.appendsBlocked().listener().isDone();
     }
@@ -178,20 +193,70 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
-     * Asks for the headroom once the scope says the operator may arm, see {@link QueryScope#mayArm}, takes it when it
-     * landed, and returns whether the operator may freeze. Called once per page; until armed it costs what
-     * {@code mayArm} costs and the operator holds nothing it would not hold without spilling, so a trip fails the
-     * query as it does then.
+     * Takes the reserve and asks for the writer once the scope says the operator may arm, see {@link QueryScope#mayArm},
+     * creates the encoder once the writer landed, and returns whether the operator may freeze. Called once per page;
+     * until armed it costs one {@code mayArm} and the operator holds nothing it would not hold without spilling, so a
+     * trip fails the query as it does then.
      */
     public final boolean acquireHeadroom() {
-        replay.maybeAcquireHeadroom();
-        replay.resolveHeadroom();
-        return replay.mayFreeze();
+        if (ready) {
+            return true;
+        }
+        if (unarmable) {
+            return false;
+        }
+        if (reserved == false) {
+            if (scope.mayArm(ownBytes()) == false) {
+                return false;
+            }
+            try {
+                driverContext.breaker().addEstimateBytesAndMaybeBreak(ROUTING_RESERVE_BYTES, "spill routing reserve");
+            } catch (CircuitBreakingException e) {
+                // asked again at each page, a refusal would trip the breaker at each page: a node this full fails the
+                // query on the operator's next trip either way
+                unarmable = true;
+                return false;
+            }
+            reserved = true;
+            replay.maybeAcquireHeadroom();
+            if (replay.mayFreeze() == false) {
+                // the scope answered no on its second look; ask again at the next page
+                releaseReserve();
+                return false;
+            }
+        }
+        if (replay.writerReady() == false) {
+            if (replay.mayFreeze() == false) {
+                // the store refused the writer
+                releaseReserve();
+                unarmable = true;
+            }
+            return false;
+        }
+        try {
+            CircuitBreaker breaker = driverContext.breaker();
+            BlockFactory blockFactory = driverContext.blockFactory();
+            PagedBytesBuilder row = new PagedBytesBuilder(blockFactory.bigArrays().recycler(), breaker, "group-key-encoder", 64);
+            encoder = new GroupKeyEncoder(groupChannels, elementTypes, row);
+        } catch (CircuitBreakingException e) {
+            releaseReserve();
+            unarmable = true;
+            return false;
+        }
+        ready = true;
+        return true;
     }
 
-    /** Whether the operator may freeze: headroom was asked for and not refused. */
+    private void releaseReserve() {
+        if (reserved) {
+            reserved = false;
+            driverContext.breaker().addWithoutBreaking(-ROUTING_RESERVE_BYTES);
+        }
+    }
+
+    /** Whether the operator may freeze: the writer landed and the reserve is held. */
     public final boolean mayFreeze() {
-        return replay.mayFreeze();
+        return ready;
     }
 
     /** Whether the query would cross its budget with {@code estimate} more, and {@code own} is enough to be the one to spill. */
@@ -200,38 +265,26 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
-     * Freezes the key set. From here on every page goes through {@link #routeOrHold}.
+     * Freezes the key set, which only {@link #mayFreeze} allows, and gives the reserve back to the breaker for routing.
+     * From here on every page goes through {@link #route}.
      * @param heldGroups the number of groups the operator holds, for the log
      */
     public final void freeze(String reason, long heldGroups) {
-        BlockFactory blockFactory = driverContext.blockFactory();
-        PagedBytesBuilder row = new PagedBytesBuilder(blockFactory.bigArrays().recycler(), blockFactory.breaker(), "group-key-encoder", 64);
-        encoder = new GroupKeyEncoder(groupChannels, elementTypes, row);
+        assert ready && reserved : "freezing without the reserve";
+        ready = false;
+        releaseReserve();
         replay.freeze(reason, heldGroups);
     }
 
-    /** Routes {@code page}, which this takes, or holds it until the writer exists. */
-    public final void routeOrHold(Page page) {
-        boolean ready;
-        try {
-            ready = replay.writerReady();
-        } catch (RuntimeException e) {
-            page.releaseBlocks();
-            throw e;
-        }
-        if (ready) {
-            route(page, true);
-        } else {
-            pending = page;
-        }
+    /** Routes {@code page}, which this takes: the operator keeps the rows it holds, the others go to the runs. */
+    public final void route(Page page) {
+        route(page, true);
     }
 
     /**
      * Sends every row of {@code page}, which this takes, to the runs: rows the operator held in memory and gives up.
-     * Only once the writer exists.
      */
     public final void spill(Page page) {
-        assert pending == null && replay.writerReady() : "spilling a page before the writer exists";
         route(page, false);
     }
 
@@ -458,37 +511,12 @@ public abstract class KeyedSpill implements Releasable {
 
     // ---- the end of the input and the replay
 
-    /** Whether a page is held for the writer. */
-    public final boolean holdsPage() {
-        return pending != null;
-    }
-
-    /**
-     * Routes the held page once the writer exists.
-     * @return {@code false} while the writer is still being created
-     */
-    public final boolean routeHeldPage() {
-        if (pending == null) {
-            return true;
-        }
-        if (replay.writerReady() == false) {
-            return false;
-        }
-        Page page = pending;
-        pending = null;
-        route(page, true);
-        return true;
-    }
-
-    /**
-     * Starts finishing the run once the input has ended and no page is held, after the last records; called whenever one
-     * of those changes.
-     */
+    /** Starts finishing the run once the input has ended, after the last records. */
     public final void maybeStartFinishing(boolean inputFinished) {
-        if (inputFinished && pending == null && replay.frozen()) {
+        if (inputFinished && replay.frozen()) {
             writeAllRecords();
         }
-        replay.maybeStartFinishing(inputFinished, pending != null);
+        replay.maybeStartFinishing(inputFinished, false);
     }
 
     /** The next page of the replay, or {@code null} when waiting or done. Publishes the run first, if not yet done. */
@@ -500,9 +528,9 @@ public abstract class KeyedSpill implements Releasable {
         return replay.replayDone();
     }
 
-    /** What the frozen operator waits on: the headroom for a held page, the appends, the finish, the replay. */
+    /** What the frozen operator waits on: the appends, the finish, the replay. */
     public final IsBlockedResult blocked() {
-        return replay.blocked(pending != null);
+        return replay.blocked(false);
     }
 
     /** The rows routed to the runs, those gathered for a record included. */
@@ -526,13 +554,9 @@ public abstract class KeyedSpill implements Releasable {
 
     @Override
     public void close() {
-        Releasables.closeExpectNoException(
-            pending == null ? () -> {} : pending::releaseBlocks,
-            () -> Releasables.close(gathered),
-            replay,
-            encoder
-        );
-        pending = null;
+        ready = false;
+        releaseReserve();
+        Releasables.closeExpectNoException(() -> Releasables.close(gathered), replay, encoder);
         encoder = null;
         Arrays.fill(gathered, null);
         gatheredBytes = 0;

@@ -236,17 +236,17 @@ public class GroupedLimitOperator implements Operator, Accountable {
         if (spill == null || spill.frozen() == false) {
             return lastOutput == null && finished;
         }
-        return finished && lastOutput == null && spill.holdsPage() == false && spill.replayDone();
+        return finished && lastOutput == null && spill.replayDone();
     }
 
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
-        return lastOutput != null || (spill != null && spill.frozen() && (spill.holdsPage() || finished));
+        return lastOutput != null || (spill != null && spill.frozen() && finished);
     }
 
     @Override
     public IsBlockedResult isBlocked() {
-        // nothing to wait for before the freeze: no append, no held page and no replay exist yet
+        // nothing to wait for before the freeze: no append and no replay exist yet
         if (spill == null || lastOutput != null || spill.frozen() == false) {
             return NOT_BLOCKED;
         }
@@ -348,11 +348,10 @@ public class GroupedLimitOperator implements Operator, Accountable {
         }
 
         void addInput(Page page) {
-            // the page is the operator's from here on: a throw before it was admitted, routed or held releases it
+            // the page is the operator's from here on: a throw before it was admitted or routed releases it
             boolean handedOver = false;
             try {
                 assert lastOutput == null : "has pending output page";
-                assert holdsPage() == false : "has a page held";
                 if (limitPerGroup == 0) {
                     handedOver = true;
                     admit(page);
@@ -363,7 +362,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
                     checkSpillFailure();
                     rowsReceived += page.getPositionCount();
                     handedOver = true;
-                    routeOrHold(page);
+                    route(page);
                     return;
                 }
                 if (acquireHeadroom()) {
@@ -372,7 +371,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
                         freeze("the query would cross its budget");
                         rowsReceived += page.getPositionCount();
                         handedOver = true;
-                        routeOrHold(page);
+                        route(page);
                         return;
                     }
                 }
@@ -406,7 +405,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
                     }
                     freeze("the breaker tripped while adding the keys of a page");
                     routed = true;
-                    routeOrHold(page);
+                    route(page);
                     return;
                 }
                 int[] accepted = new int[positionCount];
@@ -499,22 +498,12 @@ public class GroupedLimitOperator implements Operator, Accountable {
         }
 
         /**
-         * The output once frozen: a page that streamed, then the held page once the writer exists, then, after the
-         * input ended, the replay.
+         * The output once frozen: a page that streamed, then, after the input ended, the replay.
          */
         Page getOutput() {
             checkSpillFailure();
             if (lastOutput != null) {
                 return takeLastOutput();
-            }
-            if (holdsPage()) {
-                if (routeHeldPage() == false) {
-                    return null;
-                }
-                maybeStartFinishing(finished);
-                if (lastOutput != null) {
-                    return takeLastOutput();
-                }
             }
             if (finished == false) {
                 return null;

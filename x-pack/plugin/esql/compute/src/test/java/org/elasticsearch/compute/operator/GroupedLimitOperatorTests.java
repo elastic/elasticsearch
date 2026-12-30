@@ -10,6 +10,7 @@ package org.elasticsearch.compute.operator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.Block;
@@ -28,6 +29,7 @@ import org.elasticsearch.compute.test.operator.blocksource.SequenceLongBlockSour
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -35,21 +37,21 @@ import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.LongStream;
 
+import static org.elasticsearch.compute.operator.KeyedSpill.ROUTING_RESERVE_BYTES;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.allOf;
@@ -57,6 +59,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -497,7 +500,8 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         DriverContext residentContext = driverContext();
         List<Page> resident = new TestDriverRunner().builder(residentContext).input(origInput).run(factory.get(residentContext));
 
-        MemorySpillStore store = store(randomFrom(MemorySpillStore.Completion.INLINE, MemorySpillStore.Completion.EXECUTOR));
+        MemorySpillStore.Completion completion = randomFrom(MemorySpillStore.Completion.INLINE, MemorySpillStore.Completion.EXECUTOR);
+        MemorySpillStore store = store(completion);
         DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
         GroupedLimitOperator op = factory.get(ctx);
         // every row goes through the maximum depth of runs here, one record per run at the bottom: slow by design
@@ -505,9 +509,13 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         try {
             assertThat(rows(results, true), equalTo(rows(resident, true)));
             GroupedLimitOperator.Status status = op.status();
-            assertThat("every page froze at once", status.rowsSpilled(), greaterThan(0L));
-            assertThat("the replay froze again", status.spill().spillRuns(), greaterThan(1));
-            assertThat(status.partitionsReplayed(), greaterThan(0));
+            if (completion == MemorySpillStore.Completion.INLINE) {
+                // a writer that lands with its request freezes from the first page, and again in every replay; one that
+                // lands later leaves the pages before it resident, which may be all of them
+                assertThat("every page froze at once", status.rowsSpilled(), greaterThan(0L));
+                assertThat("the replay froze again", status.spill().spillRuns(), greaterThan(1));
+                assertThat(status.partitionsReplayed(), greaterThan(0));
+            }
             if (resident.stream().mapToInt(Page::getPositionCount).sum() > 100) {
                 assertThat("the replay emits several pages", results.size(), greaterThan(1));
             }
@@ -518,9 +526,10 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     }
 
     /**
-     * With a store that holds every completion, the operator reports blocked rather than spinning: the headroom, the
-     * appends, the finish, the open and every read complete only when the test releases them, in random order, and
-     * the output is still right.
+     * With a store that holds every completion: the operator stays in memory while its writer is being created, and
+     * freezes at the first page once it landed; from then on it reports blocked rather than spinning, as the appends,
+     * the finish, the open and every read complete only when the test releases them, in random order, and the output
+     * is still right.
      */
     public void testADelayedStoreBlocksTheOperator() throws Exception {
         MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
@@ -530,11 +539,13 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         List<Long> seen = new ArrayList<>();
         try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
             op.addInput(longPage(blockFactory, 1, 2, 1));
-            assertFalse("the page waits for the writer", op.needsInput());
-            assertFalse(op.isBlocked().listener().isDone());
+            assertFalse("no freeze before the writer lands", op.status().rowsSpilled() > 0);
+            output.add(op.getOutput());
+            seen.addAll(longs(output.getFirst(), 0));
             assertThat(store.releaseAll(), greaterThan(0));
-            assertTrue(op.isBlocked().listener().isDone());
-            assertThat(op.getOutput(), nullValue());
+            op.addInput(longPage(blockFactory, 3, 1, 4));
+            assertThat("the writer landed: 3 and 4 go to the runs", op.status().rowsSpilled(), equalTo(2L));
+            assertThat("1 is full", op.getOutput(), nullValue());
             op.finish();
             int rounds = 0;
             while (op.isFinished() == false) {
@@ -551,7 +562,7 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
                     seen.addAll(longs(page, 0));
                 }
             }
-            assertThat(seen.stream().sorted().toList(), equalTo(List.of(1L, 2L)));
+            assertThat(seen.stream().sorted().toList(), equalTo(List.of(1L, 2L, 3L, 4L)));
         } finally {
             output.forEach(Page::releaseBlocks);
         }
@@ -567,8 +578,10 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         BlockFactory blockFactory = ctx.blockFactory();
         GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx);
         op.addInput(longPage(blockFactory, 1, 2, 3));
+        op.getOutput().releaseBlocks();
         assertThat("the writer is being created", store.releaseAll(), greaterThan(0));
-        assertThat(op.getOutput(), nullValue());
+        op.addInput(longPage(blockFactory, 4, 5, 6));
+        assertThat("the writer landed and the operator froze", op.getOutput(), nullValue());
         // the end of the input writes the records of the rows gathered
         op.finish();
         awaitHeld(store);
@@ -732,38 +745,43 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     }
 
     /**
-     * With headroom in hand, a breaker trip while the keys of a page are added is the freeze rather than a failure, though
-     * the query's budget is never crossed. Here the trip comes as the key hash grows, in the middle of the page.
+     * A store that refuses the run writer: the operator, past the query's budget, stays in memory with nothing routed,
+     * gives back the reserve it took and asks the store no more, and the query goes on with the resident output.
      */
-    public void testATripWhileAddingKeysFreezes() {
-        // the node holds the headroom and the keys of about 57k groups, but not the hash grown past them, and the trip
-        // leaves it room for what the frozen path allocates
-        assertATripWhileAddingKeysFreezes(1, ByteSizeValue.ofKb(2300));
-    }
-
-    /**
-     * As {@link #testATripWhileAddingKeysFreezes} with two key columns, whose hash gives a key its group as it adds it:
-     * after the trip the hash holds keys of the page that tripped, which have groups but no count.
-     */
-    public void testATripWhileAddingTwoColumnKeysFreezes() {
-        // as for one column, with the larger keys of two
-        assertATripWhileAddingKeysFreezes(2, ByteSizeValue.ofKb(2800));
-    }
-
-    /**
-     * Feeds pages of new keys until the breaker trips, and checks the rule for the page that tripped: no row of it was
-     * counted, so it goes through the frozen path whole, and the groups frozen are those counted before it, so a key that
-     * page added before the trip goes to the runs with every later row of its own. Each key comes twice in a page, once
-     * in each half, and again in the next page, so a row counted twice, or lost, shows in the output, and a key of the
-     * page that tripped taken for a frozen one shows in the rows spilled.
-     */
-    private void assertATripWhileAddingKeysFreezes(int keyColumns, ByteSizeValue nodeLimit) {
-        int limit = between(1, 3);
+    public void testARefusedWriterLeavesTheOperatorResident() {
         MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
-        // the query's other drivers hold half its budget, which arms the operator, and leave it the room of nodeLimit on
-        // the node; the budget is far from crossed, so only the trip freezes
+        store.setFailureInjection(op -> op.equals("createWriter") ? new IOException("no room on the spill disk") : null);
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        pastBudget(ctx, true);
+        long restOfTheQuery = ctx.breaker().getUsed();
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Long> seen = new ArrayList<>();
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            for (long[] keys : new long[][] { { 1, 2, 1 }, { 3, 1, 4 }, { 4, 5, 2 } }) {
+                op.addInput(longPage(blockFactory, keys));
+                assertThat("the writer was asked for once", store.operationsAccepted(), equalTo(1));
+                assertThat("the reserve went back", ctx.breaker().getUsed() - restOfTheQuery, lessThan(ROUTING_RESERVE_BYTES));
+                Page out = op.getOutput();
+                if (out != null) {
+                    seen.addAll(longs(out, 0));
+                    out.releaseBlocks();
+                }
+            }
+            op.finish();
+            assertThat(op.status().rowsSpilled(), equalTo(0L));
+            assertThat(op.isFinished(), equalTo(true));
+        }
+        assertThat(seen, equalTo(List.of(1L, 2L, 3L, 4L, 5L)));
+    }
+
+    /**
+     * A node too full for the reserve: the breaker refuses it once and the operator, armed, stays in memory with
+     * nothing routed and no writer, and asks no more, so the node's breaker trips once rather than at every page.
+     */
+    public void testARefusedReserveLeavesTheOperatorResident() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
         long otherDrivers = ByteSizeValue.ofMb(64).getBytes();
-        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(nodeLimit.getBytes() + otherDrivers));
+        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(otherDrivers + ROUTING_RESERVE_BYTES / 2));
         DriverContext ctx = spillingDriverContext(
             node,
             ByteSizeValue.ofBytes(2 * otherDrivers),
@@ -771,88 +789,154 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             store,
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
+        // the query's other drivers hold half its budget, which arms the operator from its first page
         ctx.queryScope().breaker().addEstimateBytesAndMaybeBreak(otherDrivers, "other drivers");
-        // the input is built apart from the node breaker, which is to account the operator's own state alone
-        BlockFactory inputFactory = blockFactory();
+        List<Long> seen = new ArrayList<>();
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            for (long[] keys : new long[][] { { 1, 2, 1 }, { 3, 1, 4 }, { 4, 5, 2 } }) {
+                op.addInput(longPage(ctx.blockFactory(), keys));
+                assertThat("the reserve was refused once", node.breaker().getTrippedCount(), equalTo(1L));
+                Page out = op.getOutput();
+                if (out != null) {
+                    seen.addAll(longs(out, 0));
+                    out.releaseBlocks();
+                }
+            }
+            op.finish();
+            assertThat(op.status().rowsSpilled(), equalTo(0L));
+            assertThat(op.isFinished(), equalTo(true));
+        } finally {
+            ctx.queryScope().breaker().addWithoutBreaking(-otherDrivers);
+        }
+        assertThat("no writer was asked for", store.operationsAccepted(), equalTo(0));
+        assertThat(seen, equalTo(List.of(1L, 2L, 3L, 4L, 5L)));
+    }
+
+    /**
+     * A node with a real limit over a range of room for the operator, the input charged to it as a driver's is: the
+     * breaker trips while keys are added, and the operator either freezes, the frozen path allocating from the reserve
+     * it held, or, without the room for its headroom and reserve, fails with the trip as it does without spilling. A
+     * trip while the input comes after the freeze is what must not happen. The replay reads the run back and fills
+     * operators of its own, so a trip there fails the query with the breaker's exception, as without spilling, and
+     * releases everything; past a small room, the operator finishes with the right rows.
+     */
+    public void testATripOnAFullNodeFreezesOrFailsAsResident() {
+        tripsOnAFullNode(1);
+    }
+
+    /**
+     * As {@link #testATripOnAFullNodeFreezesOrFailsAsResident} with two key columns, whose hash gives a key its group as
+     * it adds it: after a trip the hash holds keys of the page that tripped, which have groups but no count.
+     */
+    public void testATripOnAFullNodeFreezesOrFailsAsResidentWithTwoColumnKeys() {
+        tripsOnAFullNode(2);
+    }
+
+    private void tripsOnAFullNode(int keyColumns) {
+        int froze = 0;
+        for (long roomKb : new long[] { 1100, 1500, 2000, 2600, 3000, 3500, 4000, 5000, 6000, 8000 }) {
+            if (tripOnAFullNode(keyColumns, ByteSizeValue.ofKb(roomKb).getBytes())) {
+                froze++;
+            }
+        }
+        assertThat("some rooms past the headroom and the reserve freeze and finish", froze, greaterThan(0));
+    }
+
+    /**
+     * The own size below which the operators of the full-node tests don't arm: a replay of a partition far below the
+     * room doesn't take headroom of its own, as with the default minimum, which is larger than these rooms.
+     */
+    private static final long MIN_SPILL_BYTES = ByteSizeValue.ofMb(1).getBytes();
+
+    /**
+     * Whether the operator froze and finished, with the right rows. A trip while the input comes fails only before the
+     * freeze; one at the finish may come either way.
+     */
+    private boolean tripOnAFullNode(int keyColumns, long room) {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        long otherDrivers = ByteSizeValue.ofMb(64).getBytes();
+        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(room + otherDrivers));
+        DriverContext ctx = spillingDriverContext(
+            node,
+            ByteSizeValue.ofBytes(2 * otherDrivers),
+            MIN_SPILL_BYTES,
+            store,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        // the query's other drivers hold half its budget, which arms the operator; the budget is never crossed
+        ctx.queryScope().breaker().addEstimateBytesAndMaybeBreak(otherDrivers, "other drivers");
         int half = 1000;
-        int pages = 130;
         List<Integer> channels = keyColumns == 1 ? List.of(0) : List.of(0, 1);
         List<ElementType> types = keyColumns == 1 ? List.of(ElementType.LONG) : List.of(ElementType.LONG, ElementType.LONG);
+        int limit = 2;
         Map<Long, Integer> received = new HashMap<>();
-        Set<Long> frozenKeys = new HashSet<>();
-        Set<Long> seen = new HashSet<>();
-        long rows = 0;
-        long rowsOfOtherKeys = 0;
-        int trippedAt = -1;
-        List<Page> output = new ArrayList<>();
-        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(limit, channels, types).get(ctx)) {
-            for (int p = 0; p < pages; p++) {
-                // the keys of a page: the second half of the last page's and as many new ones
-                List<Long> keys = new ArrayList<>();
-                for (int k = 0; k < half; k++) {
-                    keys.add((long) p * half / 2 + k);
-                }
+        long emitted = 0;
+        boolean froze = false;
+        GroupedLimitOperator op = new GroupedLimitOperator.Factory(limit, channels, types).get(ctx);
+        try {
+            for (int p = 0; p < 400; p++) {
                 long[] values = new long[2 * half];
-                Collections.shuffle(keys, random());
                 for (int k = 0; k < half; k++) {
-                    values[k] = keys.get(k);
+                    values[k] = (long) p * half / 2 + k;
+                    values[half + k] = values[k];
                 }
-                Collections.shuffle(keys, random());
-                for (int k = 0; k < half; k++) {
-                    values[half + k] = keys.get(k);
+                Block[] blocks = new Block[keyColumns];
+                try {
+                    blocks[0] = ctx.blockFactory().newLongArrayVector(values, values.length).asBlock();
+                    if (keyColumns == 2) {
+                        long[] second = new long[values.length];
+                        for (int i = 0; i < values.length; i++) {
+                            second[i] = values[i] % 7;
+                        }
+                        blocks[1] = ctx.blockFactory().newLongArrayVector(second, second.length).asBlock();
+                    }
+                } catch (CircuitBreakingException e) {
+                    // the input's own trip, as a source on a full node would see it
+                    Releasables.close(blocks);
+                    assertFalse("room [" + room + "]: a trip after the freeze, at page [" + p + "]: " + e, froze);
+                    logger.info("room [{}]: a trip before the freeze, at page [{}]", room, p);
+                    return false;
+                }
+                try {
+                    // the operator owns the page from here on, thrown or not
+                    op.addInput(new Page(blocks));
+                } catch (CircuitBreakingException e) {
+                    assertFalse("room [" + room + "]: a trip after the freeze, at page [" + p + "]: " + e, froze);
+                    logger.info("room [{}]: a trip before the freeze, at page [{}]", room, p);
+                    return false;
                 }
                 for (long value : values) {
                     received.merge(value, 1, Integer::sum);
                 }
-                rows += values.length;
-                Block[] blocks = new Block[keyColumns];
-                blocks[0] = inputFactory.newLongArrayVector(values, values.length).asBlock();
-                if (keyColumns == 2) {
-                    long[] second = new long[values.length];
-                    for (int i = 0; i < values.length; i++) {
-                        second[i] = values[i] % 7;
-                    }
-                    blocks[1] = inputFactory.newLongArrayVector(second, second.length).asBlock();
-                }
-                op.addInput(new Page(blocks));
+                froze |= op.status().rowsSpilled() > 0;
                 Page page = op.getOutput();
                 if (page != null) {
-                    output.add(page);
+                    emitted += page.getPositionCount();
+                    page.releaseBlocks();
                 }
-                if (trippedAt < 0 && node.breaker().getTrippedCount() > 0) {
-                    trippedAt = p;
-                    frozenKeys.addAll(seen);
-                }
-                if (trippedAt >= 0) {
-                    for (long value : values) {
-                        if (frozenKeys.contains(value) == false) {
-                            rowsOfOtherKeys++;
-                        }
+            }
+            op.finish();
+            try {
+                for (int rounds = 0; rounds < 1_000_000 && op.isFinished() == false; rounds++) {
+                    Page page = op.getOutput();
+                    if (page != null) {
+                        emitted += page.getPositionCount();
+                        page.releaseBlocks();
                     }
                 }
-                for (long value : values) {
-                    seen.add(value);
-                }
+            } catch (CircuitBreakingException e) {
+                // the replay reads the run back and fills operators of its own: a trip there fails the query as one
+                // without spilling fails, with everything released
+                logger.info("room [{}]: a trip at the finish, frozen [{}]: {}", room, froze, e.getMessage());
+                return false;
             }
-            assertThat("the breaker tripped", trippedAt, greaterThan(0));
-            GroupedLimitOperator.Status frozen = op.status();
-            assertThat("the groups frozen are those counted before the page that tripped", frozen.groupCount(), equalTo(frozenKeys.size()));
-            assertThat("every row of any other key, from that page on, went to disk", frozen.rowsSpilled(), equalTo(rowsOfOtherKeys));
-            output.addAll(drain(op));
-            Map<Long, Integer> emitted = new HashMap<>();
-            for (Page page : output) {
-                for (long value : longs(page, 0)) {
-                    emitted.merge(value, 1, Integer::sum);
-                }
-            }
-            Map<Long, Integer> expected = new HashMap<>();
-            received.forEach((key, count) -> expected.put(key, Math.min(count, limit)));
-            assertThat(emitted, equalTo(expected));
-            GroupedLimitOperator.Status status = op.status();
-            assertThat(status.rowsReceived(), equalTo(rows));
-            assertThat(status.rowsEmitted(), equalTo((long) output.stream().mapToInt(Page::getPositionCount).sum()));
+            assertTrue(op.isFinished());
+            long expected = received.values().stream().mapToLong(count -> Math.min(count, limit)).sum();
+            assertThat("room [" + room + "]", emitted, equalTo(expected));
+            logger.info("room [{}]: finished, frozen [{}]", room, froze);
+            return froze;
         } finally {
-            output.forEach(Page::releaseBlocks);
+            op.close();
             ctx.queryScope().breaker().addWithoutBreaking(-otherDrivers);
         }
     }

@@ -110,15 +110,15 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
 
         // Verify listing after relocation preserves original identity
 
-        final TaskInfo taskInfoBeforeRelocation = getSingleUnadjustedReindexTaskInfo();
+        final TaskInfo taskInfoBeforeListing = getSingleUnadjustedReindexTaskInfo();
         final Map<String, Object> relocatedTask = getSingleListedReindexTask();
-        final TaskInfo taskInfoAfterRelocation = getSingleUnadjustedReindexTaskInfo();
+        final TaskInfo taskInfoAfterListing = getSingleUnadjustedReindexTaskInfo();
 
-        assertThat(taskInfoAfterRelocation.taskId(), equalTo(taskInfoBeforeRelocation.taskId()));
-        assertThat(taskInfoBeforeRelocation.originalTaskId(), equalTo(originalTaskId));
-        assertThat(taskInfoBeforeRelocation.originalStartTimeMillis(), equalTo(originalStartTimeMillis));
-        assertThat("relocated task started after the original", taskInfoBeforeRelocation.startTime(), greaterThan(originalStartTimeMillis));
-        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeRelocation.startTime() - originalStartTimeMillis);
+        assertThat("both are the same task", taskInfoAfterListing.taskId(), equalTo(taskInfoBeforeListing.taskId()));
+        assertThat("original task ID is kept", taskInfoBeforeListing.originalTaskId(), equalTo(originalTaskId));
+        assertThat("original start time is kept", taskInfoBeforeListing.originalStartTimeMillis(), equalTo(originalStartTimeMillis));
+        assertThat("relocated task started after the original", taskInfoBeforeListing.startTime(), greaterThan(originalStartTimeMillis));
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeListing.startTime() - originalStartTimeMillis);
 
         assertThat("listed task ID is the original, not the relocated", relocatedTask.get("id"), equalTo(originalTaskId.toString()));
         assertThat("listed start time is the original", relocatedTask.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
@@ -128,8 +128,8 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
             "running time accounts for relocation gap",
             runningTimeNanos,
             allOf(
-                greaterThanOrEqualTo(taskInfoBeforeRelocation.runningTimeNanos() + relocationGapNanos),
-                lessThanOrEqualTo(taskInfoAfterRelocation.runningTimeNanos() + relocationGapNanos)
+                greaterThanOrEqualTo(taskInfoBeforeListing.runningTimeNanos() + relocationGapNanos),
+                lessThanOrEqualTo(taskInfoAfterListing.runningTimeNanos() + relocationGapNanos)
             )
         );
 
@@ -153,6 +153,8 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
         return ObjectPath.evaluate(responseMap, "reindex");
     }
 
+    /// Unadjusted means the task info is read straight from the tasks API, without rewriting it to show the original task's ID and
+    /// start time.
     private TaskInfo getSingleUnadjustedReindexTaskInfo() {
         final List<TaskInfo> tasks = clusterAdmin().prepareListTasks()
             .setActions(ReindexAction.NAME)

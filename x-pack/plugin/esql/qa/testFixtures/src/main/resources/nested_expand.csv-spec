@@ -511,6 +511,26 @@ rows:long | skus:long | qty:long
 8         | 7         | 21
 ;
 
+expandAfterSubqueriesOfDateAndDateNanos
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: nested_mixed_date_types
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_dates_millis, (FROM nested_dates_nanos)
+| NESTED_EXPAND items
+| KEEP id, ts, items.ts
+| SORT id, items.ts
+;
+
+id:keyword | ts:date_nanos                  | items.ts:date_nanos
+m1         | 2020-01-01T00:00:00.000Z       | 2020-01-01T00:00:00.000Z
+m1         | 2020-01-01T00:00:00.000Z       | 2021-06-01T12:30:45.123Z
+m2         | 2022-01-01T00:00:00.000Z       | null
+n1         | 2020-01-01T00:00:00.123456789Z | 2020-01-01T00:00:00.123456789Z
+n2         | 2022-01-01T00:00:00.000Z       | null
+;
+
 expandInSubqueryWithoutKeep
 required_capability: nested_expand
 required_capability: subquery_in_from_command

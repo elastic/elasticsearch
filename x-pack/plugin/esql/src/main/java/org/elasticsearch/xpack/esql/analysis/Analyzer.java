@@ -302,7 +302,6 @@ import static org.elasticsearch.xpack.esql.capabilities.TranslationAware.transla
 import static org.elasticsearch.xpack.esql.core.expression.Expressions.keepExistingUnsupportedAttributes;
 import static org.elasticsearch.xpack.esql.core.type.DataType.AGGREGATE_METRIC_DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
-import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_PERIOD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
@@ -2130,7 +2129,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && column.dataType() == DataType.NESTED
                 && CollectionColumnBoundary.mapsACollection(expand.child()) ? MergedNestedReads.of(expand.child(), column) : null;
             if (merged != null) {
-                return MergedNestedReads.expand(expand.source(), expand.child(), column, name, merged, target);
+                return MergedNestedReads.expand(expand.source(), expand.child(), column, name, merged, target, context.configuration());
             }
             LookupJoin lookup = column == null ? null : NestedRowChecks.lookupOfTheCollection(expand.child(), column);
             if (lookup != null) {
@@ -6951,7 +6950,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 boolean nestedAsUnsupported = MergeBranchAlignment.nestedMergesAsUnsupported(column);
                 DataType type = mergeType(column.get(0), nestedAsUnsupported);
                 for (Attribute attr : column) {
-                    type = commonType(type, mergeType(attr, nestedAsUnsupported));
+                    type = MergeBranchAlignment.commonType(type, mergeType(attr, nestedAsUnsupported));
                 }
                 commonTypes.add(type);
             }
@@ -6968,21 +6967,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         private static DataType mergeType(Attribute attr, boolean nestedAsUnsupported) {
             return nestedAsUnsupported && attr.dataType() == DataType.NESTED ? UNSUPPORTED : MergeBranchAlignment.alignmentDataType(attr);
-        }
-
-        private static DataType commonType(DataType t1, DataType t2) {
-            if (t1 == null || t2 == null) {
-                return null;
-            }
-            t1 = t1.isCounter() ? t1.noCounter() : t1;
-            t2 = t2.isCounter() ? t2.noCounter() : t2;
-            if (t1 == t2) {
-                return t1;
-            }
-            if (t1.isDate() && t2.isDate()) {
-                return DATE_NANOS;
-            }
-            return null;
         }
 
         /**

@@ -251,7 +251,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         }
         String name = attribute.name();
         NameId id = ids.computeIfAbsent(name, n -> new NameId());
-        return MergedNestedReads.merge(attribute.source(), name, fields, agreed -> agreed.withName(name).withId(id));
+        return MergedNestedReads.merge(merged.merge(), attribute, attribute.source(), name, fields, (agreed, type) -> {
+            // The branches convert the field, so a cast of the merged one is a function of its value, whichever branch comes first
+            boolean converts = agreed instanceof FieldAttribute field && field.field() instanceof UnionTypeEsField;
+            Attribute read = converts || agreed.dataType() != type ? MergedNestedReads.ofType(agreed, type) : agreed;
+            return read.withName(name).withId(id);
+        });
     }
 
     @Override
@@ -366,6 +371,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             });
             branches.add(inBranch(nested.source(), body, branch, branchColumn, configuration));
         }
+        checkSearchesMappedTypes(nested, paths, branches);
+        Map<String, Attribute> merges = new HashMap<>();
+        paths.forEach((id, path) -> merges.put(path, reads.get(id)));
         return new MergedNestedPredicate(
             nested.source(),
             name,
@@ -373,8 +381,40 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             List.copyOf(reads.values()),
             List.copyOf(paths.values()),
             column,
-            branches,
+            branches.stream().map(branch -> branch.readAs(merges, configuration)).toList(),
             configuration
+        );
+    }
+
+    /**
+     * Each full-text function of a merged predicate must search a field that every branch reads as the type its indices map, as a shard
+     * searches a child only as that type, see {@link #checkSearchesChildren}. {@code paths} has the path of each field by its id.
+     */
+    private static void checkSearchesMappedTypes(
+        NestedAny nested,
+        Map<NameId, String> paths,
+        List<MergedNestedReads.BranchCollection> branches
+    ) {
+        nested.body().forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (function.field() instanceof Attribute child && paths.containsKey(child.id())) {
+                for (MergedNestedReads.BranchCollection branch : branches) {
+                    Attribute own = branch.fields().get(paths.get(child.id()));
+                    if (own != null && own.dataType() != child.dataType()) {
+                        throw searchOfSeveralTypes(nested, child, function);
+                    }
+                }
+            }
+        });
+    }
+
+    private static VerificationException searchOfSeveralTypes(NestedAny nested, Attribute child, SingleFieldFullTextFunction function) {
+        return error(
+            nested,
+            "NESTED_ANY cannot search ["
+                + child.sourceText()
+                + "] with ["
+                + function.functionName()
+                + "]: only a field mapped as one type can be searched"
         );
     }
 
@@ -483,14 +523,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof Attribute child && reads.children().get(child.id()) instanceof Read read) {
                 if (read.attribute().field() instanceof UnionTypeEsField) {
-                    throw error(
-                        nested,
-                        "NESTED_ANY cannot search ["
-                            + child.sourceText()
-                            + "] with ["
-                            + function.functionName()
-                            + "]: only a field mapped as one type can be searched"
-                    );
+                    throw searchOfSeveralTypes(nested, child, function);
                 }
                 return;
             }

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 
@@ -135,6 +137,27 @@ public final class MergeBranchAlignment {
     public static boolean nestedMergesAsUnsupported(Collection<Attribute> columns) {
         return columns.stream().anyMatch(column -> column.dataType() == DataType.NESTED)
             && columns.stream().anyMatch(column -> column.dataType() != DataType.NESTED);
+    }
+
+    /**
+     * The type of a column of subqueries whose branches give it the types {@code t1} and {@code t2}: a counter merges as its base type
+     * and {@code date} beside {@code date_nanos} as {@code date_nanos}. Returns {@code null} where they have none, and so where either
+     * is {@code null}.
+     */
+    @Nullable
+    public static DataType commonType(@Nullable DataType t1, @Nullable DataType t2) {
+        if (t1 == null || t2 == null) {
+            return null;
+        }
+        t1 = t1.isCounter() ? t1.noCounter() : t1;
+        t2 = t2.isCounter() ? t2.noCounter() : t2;
+        if (t1 == t2) {
+            return t1;
+        }
+        if (t1.isDate() && t2.isDate()) {
+            return DATE_NANOS;
+        }
+        return null;
     }
 
     /**

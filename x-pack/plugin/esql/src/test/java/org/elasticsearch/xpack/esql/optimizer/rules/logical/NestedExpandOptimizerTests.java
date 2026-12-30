@@ -485,6 +485,22 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(plan.collect(AbstractNestedExpand.class).getFirst(), instanceOf(NestedExpand.class));
     }
 
+    /** Each branch reads a child as the type the merge gives it, so no branch gives nulls for a child it maps as another type. */
+    public void testReadsAfterSubqueriesReadTheCommonTypeInEveryBranch() {
+        LogicalPlan expanded = nestedPlan("FROM ne_dates_millis, (FROM ne_dates_nanos) | NESTED_EXPAND items | KEEP id, items.ts");
+        assertExpandedInEveryBranch(expanded, 2);
+        for (NestedExpand expand : expanded.collect(NestedExpand.class)) {
+            assertThat(expand.expanded().get(expand.paths().indexOf("ts")).dataType(), equalTo(DataType.DATE_NANOS));
+        }
+        LogicalPlan filtered = nestedPlan(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\") | KEEP id"
+        );
+        assertPredicateInEveryBranch(filtered, 2);
+        for (AbstractNestedPredicate predicate : predicates(filtered)) {
+            assertThat(predicate.inputs().getFirst().dataType(), equalTo(DataType.DATE_NANOS));
+        }
+    }
+
     public void testExpansionAfterAMergeInsideABranchMovesIntoEveryBranch() {
         LogicalPlan plan = nestedPlan(
             "FROM ne, (FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\")) | NESTED_EXPAND items | KEEP id, items.sku"

@@ -96,6 +96,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_dates_role}: two indices that map {@code items.sub.v} in the nested objects of {@code items}, with a {@code ts}
  *     of {@code date} and {@code date_nanos}, and a third that maps it in those of {@code items.sub}.</li>
  *     <li>{@code ne_dates_millis} and {@code ne_dates_nanos}: one index each, mapping them as {@code date} or {@code date_nanos}.</li>
+ *     <li>{@code ne_counter}: {@code id} and nested {@code items}, whose {@code qty} is a {@code long} counter.</li>
+ *     <li>{@code ne_two}: nested {@code items} and {@code events}, whose {@code v} is a {@code long} and a {@code keyword}.</li>
  *     <li>{@code ne_dates_keyword}: two indices that map them as {@code date} and {@code keyword}.</li>
  *     <li>{@code ne_dates_three}: three indices that map them as {@code date}, {@code date_nanos} and {@code keyword}.</li>
  * </ul>
@@ -469,6 +471,39 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
         LogicalPlan plan = nestedAnalyzer().query("FROM ne, (FROM ne_qty_keyword) | NESTED_EXPAND items | KEEP items.sku, items.qty");
         assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+    }
+
+    /** Subqueries give a child the common type of its types, as they give a column, whichever branch comes first. */
+    public void testExpansionAfterSubqueriesGivesAChildTheCommonType() {
+        for (String query : List.of(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | NESTED_EXPAND items | KEEP ts, items.ts",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis) | NESTED_EXPAND items | KEEP ts, items.ts",
+            "FROM ne_dates, (FROM ne_dates_millis) | NESTED_EXPAND items | KEEP ts, items.ts",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP ts, items)"
+                + " | NESTED_EXPAND items | KEEP ts, items.ts"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, types(plan.output()), contains(DataType.DATE_NANOS, DataType.DATE_NANOS));
+        }
+        for (String query : List.of(
+            "FROM ne_counter, (FROM ne) | NESTED_EXPAND items | KEEP items.qty",
+            "FROM ne, (FROM ne_counter) | NESTED_EXPAND items | KEEP items.qty"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, types(plan.output()), contains(DataType.LONG));
+        }
+    }
+
+    /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */
+    public void testExpansionAfterAForkOfChildrenOfDifferentTypes() {
+        nestedAnalyzer().error(
+            "FROM ne_two | FORK (EVAL items = events) (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id",
+            containsString("Column [items.v] has conflicting data types in FORK branches: [LONG] and [KEYWORD]")
+        );
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_dates | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP items.ts"
+        );
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
     }
 
     /** A branch of groups has no objects whichever branch it is, so the order of the branches does not decide the expansion. */
@@ -1017,6 +1052,34 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                         field("items", "nested"),
                         field("items.sku", "keyword"),
                         field("items.qty", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_counter",
+                resolution(
+                    "ne_counter",
+                    index(
+                        "ne_counter",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").metricType(TimeSeriesParams.MetricType.COUNTER).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_two",
+                resolution(
+                    "ne_two",
+                    index(
+                        "ne_two",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "long"),
+                        field("events", "nested"),
+                        field("events.v", "keyword")
                     )
                 )
             )

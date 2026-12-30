@@ -1111,6 +1111,61 @@ id:keyword
 3
 ;
 
+anyAfterSubqueriesOfDateAndDateNanos
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_mixed_date_types
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_dates_millis, (FROM nested_dates_nanos)
+| WHERE NESTED_ANY(items.ts > "2020-01-01T00:00:00.1Z")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+m1
+n1
+;
+
+// Lucene cannot run DATE_EXTRACT, so each branch reads its children and converts them.
+anyValueAfterSubqueriesOfDateAndDateNanos
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_mixed_date_types
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_dates_millis, (FROM nested_dates_nanos)
+| EVAL hit = NESTED_ANY(DATE_EXTRACT("year", items.ts) == 2021)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+m1         | true
+m2         | false
+n1         | false
+n2         | false
+;
+
+anyAfterForkOfDateAndDateNanos
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_mixed_date_types
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_dates_millis, nested_dates_nanos
+| FORK (WHERE id == "m1") (WHERE id != "m1")
+| WHERE NESTED_ANY(items.ts > "2020-01-01T00:00:00.1Z")
+| KEEP _fork, id
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword
+fork1         | m1
+fork2         | n1
+;
+
 anyAfterForkAndMvExpand
 required_capability: fn_nested_any
 required_capability: fork_v9

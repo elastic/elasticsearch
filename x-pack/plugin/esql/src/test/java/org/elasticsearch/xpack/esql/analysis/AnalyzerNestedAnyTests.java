@@ -237,6 +237,58 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(names(plan.output()), contains("id"));
     }
 
+    /** Subqueries give a child the common type of its types, as they give a column, and each branch reads it as that type. */
+    public void testPredicateAfterSubqueriesReadsAChildAsTheCommonType() {
+        for (String query : List.of(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\") | KEEP id",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis) | WHERE NESTED_ANY(TO_STRING(items.ts) == \"a\") | KEEP id",
+            "FROM ne_dates, (FROM ne_dates_millis) | EVAL h = NESTED_ANY(DATE_EXTRACT(\"year\", items.ts) == 2020) | KEEP id, h"
+        )) {
+            assertBranchesRead(query, DataType.DATE_NANOS);
+        }
+        assertBranchesRead("FROM ne_counter, (FROM ne) | WHERE NESTED_ANY(items.qty > 1) | KEEP id", DataType.LONG);
+    }
+
+    /** A child one index pattern maps as {@code date} and {@code date_nanos} is read after a {@code FORK} as it is without one. */
+    public void testPredicateAfterAForkOfADateAndDateNanosChild() {
+        assertBranchesRead(
+            "FROM ne_dates | FORK (WHERE id == \"1\") (WHERE id == \"2\")"
+                + " | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\"::date_nanos) | KEEP id",
+            DataType.DATE_NANOS
+        );
+    }
+
+    private void assertBranchesRead(String query, DataType type) {
+        List<MergedNestedPredicate> predicates = new ArrayList<>();
+        nestedAnalyzer().query(query).forEachExpressionDown(MergedNestedPredicate.class, predicates::add);
+        assertThat(query, predicates, hasSize(1));
+        assertThat(query, predicates.getFirst().inputs().stream().map(Attribute::dataType).toList(), contains(type));
+        for (MergedNestedReads.BranchCollection branch : predicates.getFirst().branches()) {
+            assertThat(query, branch.fields().values().stream().map(Attribute::dataType).toList(), contains(type));
+        }
+    }
+
+    /** A branch searches a child as the type it maps, so a child read as another type cannot be searched, as over one index pattern. */
+    public void testMatchOnAChildReadAsTheCommonTypeIsRejected() {
+        for (String query : List.of(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis) | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString("NESTED_ANY cannot search [items.ts] with [MATCH]: only a field mapped as one type can be searched")
+            );
+        }
+    }
+
+    /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */
+    public void testPredicateAfterAForkOfChildrenOfDifferentTypes() {
+        nestedAnalyzer().error(
+            "FROM ne_two | FORK (EVAL items = events) (WHERE id == \"2\") | WHERE NESTED_ANY(items.v IS NOT NULL) | KEEP id",
+            containsString("Column [items.v] has conflicting data types in FORK branches: [LONG] and [KEYWORD]")
+        );
+    }
+
     public void testChildNamesAreNotColumns() {
         nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP items.sku",

@@ -22,7 +22,9 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
@@ -32,7 +34,9 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
@@ -45,6 +49,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -53,7 +58,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
-import java.util.function.UnaryOperator;
 
 /**
  * Reads of the nested documents of a collection column of a merge's rows, a {@code FORK} or a subquery. The merged rows have no
@@ -216,6 +220,12 @@ public final class MergedNestedReads {
         AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column);
 
         /**
+         * This collection with each field read as the type that {@code merged}, the merge's fields by their path, gives it, so that every
+         * branch gives the merge values of one type. A field the merge cannot read stays as it is.
+         */
+        BranchCollection readAs(Map<String, Attribute> merged, Configuration configuration);
+
+        /**
          * An index's nested field at {@code path}, a collection of the branch's own rows, with the fields {@code inputs} at
          * {@code paths}.
          */
@@ -260,6 +270,14 @@ public final class MergedNestedReads {
         public AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column) {
             return new NestedExpand(source, branch, null, path, List.copyOf(fields.values()), List.copyOf(fields.keySet()));
         }
+
+        @Override
+        public BranchCollection readAs(Map<String, Attribute> merged, Configuration configuration) {
+            return new IndexCollection(
+                path,
+                fieldsReadAs(fields, merged, (field, type) -> converted((FieldAttribute) field, type, configuration))
+            );
+        }
     }
 
     /**
@@ -293,6 +311,14 @@ public final class MergedNestedReads {
                 ? null
                 : new MergedNestedExpand(source, branch, column, List.copyOf(fields.values()), List.copyOf(fields.keySet()), branches);
         }
+
+        @Override
+        public BranchCollection readAs(Map<String, Attribute> merged, Configuration configuration) {
+            return new MergeCollection(
+                fieldsReadAs(fields, merged, MergedNestedReads::ofType),
+                branches.stream().map(branch -> branch.readAs(merged, configuration)).toList()
+            );
+        }
     }
 
     /** No collection: the branch's rows have no objects, so no object matches a predicate and an expansion has nothing to add. */
@@ -319,6 +345,46 @@ public final class MergedNestedReads {
         public AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column) {
             return null;
         }
+
+        @Override
+        public BranchCollection readAs(Map<String, Attribute> merged, Configuration configuration) {
+            return this;
+        }
+    }
+
+    private static Map<String, Attribute> fieldsReadAs(
+        Map<String, Attribute> fields,
+        Map<String, Attribute> merged,
+        BiFunction<Attribute, DataType, Attribute> as
+    ) {
+        Map<String, Attribute> read = new LinkedHashMap<>();
+        fields.forEach((path, field) -> {
+            DataType type = merged.get(path).dataType();
+            read.put(path, type == DataType.UNSUPPORTED || type == field.dataType() ? field : as.apply(field, type));
+        });
+        return read;
+    }
+
+    /** {@code field}, which an index maps as one type, converted to {@code type} where it is loaded, as a union type is. */
+    private static Attribute converted(FieldAttribute field, DataType type, Configuration configuration) {
+        Expression conversion = EsqlDataTypeConverter.converterFunctionFactory(type).apply(field.source(), field, configuration);
+        return field.withField(
+            new CompactMultiTypeEsField(
+                field.field().getName(),
+                type,
+                false,
+                Map.of(field.dataType(), conversion),
+                EsField.TimeSeriesFieldType.NONE,
+                null
+            )
+        );
+    }
+
+    /** {@code field}, a field of a merge's rows, as one of type {@code type}. Only the branches know how an index maps it. */
+    public static Attribute ofType(Attribute field, DataType type) {
+        return field instanceof FieldAttribute mapped
+            ? mapped.withField(new EsField(mapped.field().getName(), type, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
+            : field.withDataType(type);
     }
 
     /**
@@ -332,18 +398,28 @@ public final class MergedNestedReads {
         Attribute column,
         String name,
         MergedColumn merged,
-        Expression at
+        Expression at,
+        Configuration configuration
     ) {
         List<BranchCollection> branches = new ArrayList<>();
         for (LogicalPlan branch : merged.merge().children()) {
-            branches.add(expandBranch(source, branch, merged.in(branch), name, at));
+            branches.add(expandBranch(source, branch, merged.in(branch), name, at, configuration));
         }
         Map<String, Attribute> children = union(branches, (path, read) -> {
             String childName = name + "." + path;
             Attribute conflicted = typeConflicted(source, childName, read);
-            return conflicted != null ? conflicted : merge(source, childName, read, agreed -> referenceTo(source, childName, agreed));
+            return conflicted != null
+                ? conflicted
+                : merge(merged.merge(), at, source, childName, read, (agreed, type) -> referenceTo(source, childName, type));
         });
-        return new MergedNestedExpand(source, child, column, List.copyOf(children.values()), List.copyOf(children.keySet()), branches);
+        return new MergedNestedExpand(
+            source,
+            child,
+            column,
+            List.copyOf(children.values()),
+            List.copyOf(children.keySet()),
+            branches.stream().map(branch -> branch.readAs(children, configuration)).toList()
+        );
     }
 
     /**
@@ -395,7 +471,8 @@ public final class MergedNestedReads {
         LogicalPlan branch,
         @Nullable Attribute branchColumn,
         String name,
-        Expression at
+        Expression at,
+        Configuration configuration
     ) {
         if (branchColumn == null) {
             return BranchCollection.NONE;
@@ -413,7 +490,7 @@ public final class MergedNestedReads {
         if (inner == null) {
             return noCollection(branch, branchColumn, at, "NESTED_EXPAND", name);
         }
-        MergedNestedExpand read = expand(source, branch, branchColumn, name, inner, at);
+        MergedNestedExpand read = expand(source, branch, branchColumn, name, inner, at, configuration);
         return BranchCollection.merged(read.expanded(), read.paths(), read.branches());
     }
 
@@ -450,13 +527,21 @@ public final class MergedNestedReads {
     }
 
     /**
-     * The column {@code name} of a merge that is one of {@code children}, the columns of that name of the branches that have one.
-     * Where their types differ, it is an unsupported column, which reports the types where the query uses it. Else it is the one
-     * {@code agreed} makes of the first.
+     * The column {@code name} of {@code merge} that is one of {@code children}, the columns of that name of the branches that have one:
+     * the one {@code agreed} makes of the first and of their type, see {@link #mergedType}. Where they have none, it is an unsupported
+     * column, which reports the types where the query uses it. Errors are reported at {@code at}.
      */
-    public static Attribute merge(Source source, String name, List<Attribute> children, UnaryOperator<Attribute> agreed) {
-        List<String> types = children.stream().map(child -> child.dataType().typeName()).distinct().toList();
-        if (types.size() > 1) {
+    public static Attribute merge(
+        MergePlan merge,
+        Expression at,
+        Source source,
+        String name,
+        List<Attribute> children,
+        BiFunction<Attribute, DataType, Attribute> agreed
+    ) {
+        DataType type = mergedType(merge, at, name, children);
+        if (type == null) {
+            List<String> types = children.stream().map(child -> child.dataType().typeName()).distinct().toList();
             return new UnsupportedAttribute(
                 source,
                 name,
@@ -468,10 +553,41 @@ public final class MergedNestedReads {
         if (first instanceof UnsupportedAttribute unsupported) {
             return new UnsupportedAttribute(source, name, unsupported.field(), unsupported.unresolvedMessage());
         }
-        return agreed.apply(first);
+        return agreed.apply(first, type);
     }
 
-    private static Attribute referenceTo(Source source, String name, Attribute child) {
-        return new ReferenceAttribute(source, null, name, child.dataType(), Nullability.TRUE, null, false);
+    /**
+     * The type of the column {@code name} of {@code merge} that is one of {@code children}, by the rules of any other column: the
+     * branches of a {@code FORK} must agree on it, and those of subqueries have a common type, see
+     * {@link MergeBranchAlignment#commonType}, or {@code null} where they have none.
+     */
+    @Nullable
+    private static DataType mergedType(MergePlan merge, Expression at, String name, List<Attribute> children) {
+        DataType first = children.getFirst().dataType();
+        DataType type = first;
+        for (Attribute child : children) {
+            if (child.dataType() == type) {
+                continue;
+            }
+            if (merge instanceof Fork) {
+                throw new VerificationException(
+                    List.of(
+                        Failure.fail(
+                            at,
+                            "Column [{}] has conflicting data types in FORK branches: [{}] and [{}]",
+                            name,
+                            child.dataType(),
+                            first
+                        )
+                    )
+                );
+            }
+            type = MergeBranchAlignment.commonType(type, child.dataType());
+        }
+        return type;
+    }
+
+    private static Attribute referenceTo(Source source, String name, DataType type) {
+        return new ReferenceAttribute(source, null, name, type, Nullability.TRUE, null, false);
     }
 }

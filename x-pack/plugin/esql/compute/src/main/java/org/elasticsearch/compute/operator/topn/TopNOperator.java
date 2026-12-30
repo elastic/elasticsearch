@@ -1368,7 +1368,7 @@ public class TopNOperator implements Operator, Accountable {
             return ReleasableIterator.empty();
         }
         if (run != null && run.spilledRows > 0) {
-            return new SpilledResult(rows);
+            return new SpilledResult(rows, boundGeneration);
         }
         return new Result(rows, boundGeneration);
     }
@@ -1439,11 +1439,13 @@ public class TopNOperator implements Operator, Accountable {
      * before the page is decoded in the rows' order. A gather takes at most a page's rows and, since every value it reads
      * is held until its page is decoded, at most the jumbo bound in value bytes, or its first row alone when that is
      * wider, so the memory held is the keys plus about one page's values. A page the jumbo bound cuts short, the
-     * decoded blocks outgrowing the values, leaves its gathered values for the next.
+     * decoded blocks outgrowing the values, leaves its gathered values for the next. The rows the competitive bound
+     * has come to dominate are dropped as the resident result drops them, before their values are read.
      */
     private class SpilledResult implements ReleasableIterator<Page> {
         private final List<TopNRow> rows;
         private int r;
+        private long boundGeneration;
         @Nullable
         private DriverSpillOperation<ReleasableBytesReference[]> gather;
         /** The gathered values of {@code rows[valuesFrom, valuesFrom + values.length)}, consumed as pages are decoded. */
@@ -1451,12 +1453,18 @@ public class TopNOperator implements Operator, Accountable {
         private ReleasableBytesReference[] values;
         private int valuesFrom;
 
-        private SpilledResult(List<TopNRow> rows) {
+        private SpilledResult(List<TopNRow> rows, long boundGeneration) {
             this.rows = rows;
+            this.boundGeneration = boundGeneration;
         }
 
         @Override
         public boolean hasNext() {
+            if (values == null && gather == null) {
+                // between gathers only: one in flight reads the rows it was given on the thread that completes it, and
+                // what one has read is held by its rows' positions until their page is decoded
+                boundGeneration = pruneDominatedRows(rows, r, boundGeneration);
+            }
             return r < rows.size();
         }
 

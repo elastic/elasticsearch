@@ -221,7 +221,8 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         try {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, threadPool.executor(ThreadPool.Names.SEARCH));
             TopNOperator op = factory(topCount, true, 1, null).get(ctx);
-            List<Page> input = input(ctx.blockFactory(), keys, values, between(1, 3));
+            // three pages or more: the policy arms the run before the second and switches before the third
+            List<Page> input = input(ctx.blockFactory(), keys, values, between(1, 2));
             int rounds = 0;
             for (Page page : input) {
                 while (op.needsInput() == false) {
@@ -361,7 +362,8 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         try {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, threadPool.executor(ThreadPool.Names.SEARCH));
             TopNOperator op = factory(between(3, 5), true, 1, null).get(ctx);
-            List<Page> input = input(ctx.blockFactory(), keys, values, between(1, 3));
+            // three pages or more: the policy arms the run before the second and switches before the third
+            List<Page> input = input(ctx.blockFactory(), keys, values, between(1, 2));
             int rounds = 0;
             for (Page page : input) {
                 while (op.needsInput() == false) {
@@ -490,6 +492,79 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             }
         } finally {
             Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A sibling tightens the shared competitive bound after the spilled result's first page: the rows the bound has come
+     * to dominate are dropped before the next gather, as the resident result drops them, and nothing is read for them.
+     */
+    public void testSpilledResultDropsDominatedRowsBetweenPages() throws Exception {
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            BlockFactory siblingFactory = blockFactory();
+            DriverContext siblingCtx = new DriverContext(siblingFactory.bigArrays(), siblingFactory, null);
+            SharedMinCompetitive.Supplier minCompetitive = new SharedMinCompetitive.Supplier(
+                siblingFactory.breaker(),
+                List.of(new SharedMinCompetitive.KeyConfig(ElementType.LONG, TopNEncoder.DEFAULT_SORTABLE, false, false))
+            );
+            // the best four by descending key, two to an output page
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                4,
+                List.of(ElementType.LONG, ElementType.BYTES_REF),
+                List.of(TopNEncoder.DEFAULT_SORTABLE, DEFAULT_UNSORTABLE),
+                List.of(new TopNOperator.SortOrder(0, false, false)),
+                2,
+                Long.MAX_VALUE,
+                TopNOperator.InputOrdering.NOT_SORTED,
+                minCompetitive
+            );
+            try (
+                SharedMinCompetitive held = minCompetitive.get();
+                TopNOperator spilling = factory.get(ctx);
+                TopNOperator sibling = factory.get(siblingCtx)
+            ) {
+                // three pages: the policy switches before the second
+                for (Page page : input(ctx.blockFactory(), new long[] { 100, 90, 80, 70, 60, 50 }, randomValues(6, 200, 200), 2)) {
+                    assertTrue(spilling.needsInput());
+                    spilling.addInput(page);
+                }
+                spilling.finish();
+                assertThat(((TopNOperatorStatus) spilling.status()).rowsSpilled(), equalTo(4L));
+
+                Page first = spilling.getOutput();
+                assertNotNull("the store completes inline", first);
+                try {
+                    LongBlock firstKeys = first.getBlock(0);
+                    assertThat(first.getPositionCount(), equalTo(2));
+                    assertThat(firstKeys.getLong(0), equalTo(100L));
+                    assertThat(firstKeys.getLong(1), equalTo(90L));
+                } finally {
+                    first.releaseBlocks();
+                }
+                long readForTheFirstPage = ((TopNOperatorStatus) spilling.status()).spill().readBackBytes();
+                assertThat("two values of 200 bytes", readForTheFirstPage, greaterThanOrEqualTo(400L));
+
+                // the sibling's worst kept row is 95: the rows of 80 and 70 no longer compete
+                for (Page page : input(siblingFactory, new long[] { 200, 190, 180, 95 }, randomValues(4, 200, 200), 4)) {
+                    sibling.addInput(page);
+                }
+                assertNull(spilling.getOutput());
+                assertTrue(spilling.isFinished());
+                assertThat(((TopNOperatorStatus) spilling.status()).spill().readBackBytes(), equalTo(readForTheFirstPage));
+            }
+        } finally {
             closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);

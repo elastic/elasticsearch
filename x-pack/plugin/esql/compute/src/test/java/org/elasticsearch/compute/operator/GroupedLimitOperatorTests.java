@@ -577,6 +577,83 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         }
     }
 
+    /**
+     * Before the operator holds headroom it takes no reservation: it couldn't freeze on a failed one, so a reservation of
+     * the page's upper bound would fail a query whose state fits. Here the page's upper bound is above the node's limit
+     * and its actual growth isn't, and the query is far from its budget, so no headroom is taken.
+     */
+    public void testNoReservationBeforeTheHeadroom() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        BlockFactory node = blockFactory(ByteSizeValue.ofMb(2));
+        DriverContext ctx = spillingDriverContext(
+            node,
+            ByteSizeValue.ofGb(1),
+            ByteSizeValue.ofGb(1).getBytes(),
+            store,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        // the input is built apart from the node breaker, which is to account the operator's own state alone
+        BlockFactory inputFactory = blockFactory();
+        int positions = 200_000;
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            for (int p = 0; p < 3; p++) {
+                long[] values = new long[positions];
+                Arrays.fill(values, p);
+                Page page = new Page(inputFactory.newLongArrayVector(values, positions).asBlock());
+                assertThat(
+                    "the page's upper bound is above the node's limit",
+                    2 * page.ramBytesUsedByBlocks(),
+                    greaterThan(node.breaker().getLimit())
+                );
+                op.addInput(page);
+                Page out = op.getOutput();
+                assertThat(longs(out, 0), equalTo(List.of((long) p)));
+                out.releaseBlocks();
+            }
+            assertThat(op.status().rowsSpilled(), equalTo(0L));
+        }
+        assertThat(node.breaker().getTrippedCount(), equalTo(0L));
+    }
+
+    /**
+     * With headroom in hand, a reservation that fails before a page is the freeze rather than a failure. The page is of a
+     * key seen before, which is full, so it streams nothing and nothing of it goes to disk; a key seen after it does, and
+     * comes back from the replay. The query's budget is never crossed, so only the reservation could have frozen it.
+     */
+    public void testAFailedReservationWithHeadroomFreezes() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        BlockFactory node = blockFactory(ByteSizeValue.ofMb(4));
+        DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the input is built apart from the node breaker, which is to account the operator's own state alone
+        BlockFactory inputFactory = blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            op.addInput(longPage(inputFactory, 1));
+            output.add(op.getOutput());
+            int positions = 300_000;
+            long[] ones = new long[positions];
+            Arrays.fill(ones, 1);
+            Page page = new Page(inputFactory.newLongArrayVector(ones, positions).asBlock());
+            assertThat(
+                "the page's upper bound is above the node's limit",
+                2 * page.ramBytesUsedByBlocks(),
+                greaterThan(node.breaker().getLimit())
+            );
+            op.addInput(page);
+            assertThat("the key is full", op.getOutput(), nullValue());
+            op.addInput(longPage(inputFactory, 2, 1, 2));
+            assertThat("frozen: the new key went to disk", op.status().rowsSpilled(), equalTo(2L));
+            output.addAll(drain(op));
+            List<Long> values = new ArrayList<>();
+            for (Page out : output) {
+                values.addAll(longs(out, 0));
+            }
+            assertThat(values, equalTo(List.of(1L, 2L)));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
     private List<Page> drain(GroupedLimitOperator op) {
         op.finish();
         List<Page> output = new ArrayList<>();

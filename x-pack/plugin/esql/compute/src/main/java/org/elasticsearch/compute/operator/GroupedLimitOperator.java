@@ -53,6 +53,9 @@ import java.util.Objects;
  * {@link SpillReplay#MAX_DEPTH}. Nothing of the key set is ever serialized: the keys in the runs are disjoint from the
  * frozen keys by construction, so no emitted row is emitted twice and no count travels to disk. Output order changes
  * for the keys first seen after the freeze only, which {@code LIMIT BY} and {@code DEDUP} allow without {@code SORT}.
+ * <p>
+ * Before it holds headroom the operator runs the resident path exactly, with no reservation: it could not freeze on a
+ * failed one, so a reservation would only fail a query that fits.
  */
 public class GroupedLimitOperator implements Operator, Accountable {
     public static final class Factory implements Operator.OperatorFactory {
@@ -382,9 +385,15 @@ public class GroupedLimitOperator implements Operator, Accountable {
                 }
                 replay.maybeAcquireHeadroom();
                 replay.resolveHeadroom();
+                if (replay.mayFreeze() == false) {
+                    // no headroom: the resident path, with no reservation to fail on
+                    handedOver = true;
+                    admit(page);
+                    return;
+                }
                 long own = keys.ramBytesUsed() + counts.ramBytesUsed();
                 long estimate = estimateFor(own, page);
-                if (replay.mayFreeze() && scope.shouldSpill(own, estimate)) {
+                if (scope.shouldSpill(own, estimate)) {
                     freeze("the query would cross its budget");
                     rowsReceived += page.getPositionCount();
                     handedOver = true;
@@ -393,7 +402,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
                 }
                 // The reservation before the page is the backstop at a safe point: it fails here, with the keys and the
                 // counts untouched, rather than in the middle of the page, where the key tables would be left half grown.
-                // With the headroom in hand that failure is the freeze, without it the query fails as it does today.
+                // With the headroom in hand that failure is the freeze.
                 QueryBreaker.View view = driverContext.queryView();
                 if (view == null) {
                     handedOver = true;
@@ -403,9 +412,6 @@ public class GroupedLimitOperator implements Operator, Accountable {
                 try {
                     view.reserve(estimate, "grouped limit page");
                 } catch (CircuitBreakingException e) {
-                    if (replay.mayFreeze() == false) {
-                        throw e;
-                    }
                     freeze("the reservation before the page failed");
                     rowsReceived += page.getPositionCount();
                     handedOver = true;

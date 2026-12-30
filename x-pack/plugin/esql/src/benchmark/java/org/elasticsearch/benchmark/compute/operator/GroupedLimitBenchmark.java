@@ -62,7 +62,8 @@ import java.util.concurrent.TimeUnit;
  * spilling existed; {@code context}, a driver context without a query scope, which is the operator when spilling is off;
  * {@code scope_min16mb}, a query scope whose budget is never crossed, with the production own-state minimum, so the
  * operator acquires its headroom only once it holds 16 MB; {@code scope_min0}, the same with no minimum, so it holds
- * headroom from the first page and takes a reservation before every page. Nothing spills in any of them.
+ * headroom from the first page and checks the query's budget against its estimate of every page. No arm reserves
+ * anything before a page, and nothing spills in any of them.
  */
 @Warmup(iterations = 3)
 @Measurement(iterations = 5)

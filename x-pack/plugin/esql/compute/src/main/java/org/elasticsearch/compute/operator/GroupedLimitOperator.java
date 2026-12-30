@@ -23,7 +23,6 @@ import org.elasticsearch.compute.aggregation.blockhash.RowKeyHash;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.spill.QueryBreaker;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
@@ -45,17 +44,20 @@ import java.util.Objects;
  * <p>
  * Spilling, when the driver's query has a scope that spills: the operator acquires its headroom, a run writer with its
  * buffers, once its own state reaches the query's own-state minimum or the query is half way to its budget, and from
- * then on it freezes its key set when the query would cross its budget, or when the reservation it takes before a page
- * fails. From the freeze on, a row of a key seen before keeps streaming in arrival order, counted as before, and a row of
- * any other key goes to one of {@link SpillReplay#PARTITIONS} runs chosen by a hash of its key, so memory stops growing at
- * that moment. After the input ends the frozen set is released and each partition is replayed, in arrival order, through
- * a fresh operator with the whole budget, which may freeze and partition again with another seed, up to
- * {@link SpillReplay#MAX_DEPTH}. Nothing of the key set is ever serialized: the keys in the runs are disjoint from the
- * frozen keys by construction, so no emitted row is emitted twice and no count travels to disk. Output order changes
- * for the keys first seen after the freeze only, which {@code LIMIT BY} and {@code DEDUP} allow without {@code SORT}.
+ * then on it freezes its key set when the query would cross its budget, or when the breaker trips while the keys of a
+ * page are added or their counts grow. From the freeze on, a row of a key counted before keeps streaming in arrival
+ * order, counted as before, and a row of any other key goes to one of {@link SpillReplay#PARTITIONS} runs chosen by a
+ * hash of its key, so memory stops growing at that moment. After the input ends the frozen set is released and each
+ * partition is replayed, in arrival order, through a fresh operator with the whole budget, which may freeze and
+ * partition again with another seed, up to {@link SpillReplay#MAX_DEPTH}. Nothing of the key set is ever serialized:
+ * the keys in the runs are disjoint from the frozen keys by construction, so no emitted row is emitted twice and no
+ * count travels to disk. Output order changes for the keys first seen after the freeze only, which {@code LIMIT BY} and
+ * {@code DEDUP} allow without {@code SORT}.
  * <p>
- * Before it holds headroom the operator runs the resident path exactly, with no reservation: it could not freeze on a
- * failed one, so a reservation would only fail a query that fits.
+ * Nothing is reserved before a page. A trip while the keys are added leaves the key hash whole, holding the keys added
+ * before it, but no row of that page is counted yet: the frozen set is the groups counted before the page, so the
+ * page's keys, those added and those not, go to the runs with every later row of theirs, and no row is counted twice or
+ * lost. Before the operator holds headroom it cannot freeze, and a trip fails the query as it does without spilling.
  */
 public class GroupedLimitOperator implements Operator, Accountable {
     public static final class Factory implements Operator.OperatorFactory {
@@ -287,7 +289,8 @@ public class GroupedLimitOperator implements Operator, Accountable {
     }
 
     private int groupCount() {
-        return keys != null ? keys.numKeys() : spill.frozenGroupCount;
+        // once frozen the keys may hold more than the groups: those of the page that tripped the breaker
+        return spill != null && spill.replay.frozen() ? spill.frozenGroupCount : keys.numKeys();
     }
 
     /**
@@ -385,50 +388,80 @@ public class GroupedLimitOperator implements Operator, Accountable {
                 }
                 replay.maybeAcquireHeadroom();
                 replay.resolveHeadroom();
-                if (replay.mayFreeze() == false) {
-                    // no headroom: the resident path, with no reservation to fail on
-                    handedOver = true;
-                    admit(page);
-                    return;
+                if (replay.mayFreeze()) {
+                    long own = keys.ramBytesUsed() + counts.ramBytesUsed();
+                    if (scope.shouldSpill(own, estimateFor(own, page))) {
+                        freeze("the query would cross its budget");
+                        rowsReceived += page.getPositionCount();
+                        handedOver = true;
+                        routeOrHold(page);
+                        return;
+                    }
                 }
-                long own = keys.ramBytesUsed() + counts.ramBytesUsed();
-                long estimate = estimateFor(own, page);
-                if (scope.shouldSpill(own, estimate)) {
-                    freeze("the query would cross its budget");
-                    rowsReceived += page.getPositionCount();
-                    handedOver = true;
-                    routeOrHold(page);
-                    return;
-                }
-                // The reservation before the page is the backstop at a safe point: it fails here, with the keys and the
-                // counts untouched, rather than in the middle of the page, where the key tables would be left half grown.
-                // With the headroom in hand that failure is the freeze.
-                QueryBreaker.View view = driverContext.queryView();
-                if (view == null) {
-                    handedOver = true;
-                    admit(page);
-                    return;
-                }
-                try {
-                    view.reserve(estimate, "grouped limit page");
-                } catch (CircuitBreakingException e) {
-                    freeze("the reservation before the page failed");
-                    rowsReceived += page.getPositionCount();
-                    handedOver = true;
-                    routeOrHold(page);
-                    return;
-                }
-                try {
-                    handedOver = true;
-                    admit(page);
-                } finally {
-                    view.releaseReserve();
-                }
+                handedOver = true;
+                admitOrFreeze(page);
             } catch (RuntimeException e) {
                 if (handedOver == false) {
                     page.releaseBlocks();
                 }
                 throw e;
+            }
+        }
+
+        /**
+         * The resident path, except that the counts grow before any row is counted, and that a breaker trip while the
+         * keys are added or the counts grow is the freeze when the headroom is in hand. Either way the trip comes before
+         * any row of the page is counted, and the page goes through the frozen path whole.
+         */
+        private void admitOrFreeze(Page page) {
+            boolean routed = false;
+            try {
+                int positionCount = page.getPositionCount();
+                rowsReceived += positionCount;
+                int[] groupIds;
+                try {
+                    groupIds = keys.add(page);
+                    growCounts();
+                } catch (CircuitBreakingException e) {
+                    if (replay.mayFreeze() == false) {
+                        throw e;
+                    }
+                    freeze("the breaker tripped while adding the keys of a page");
+                    routed = true;
+                    routeOrHold(page);
+                    return;
+                }
+                int[] accepted = new int[positionCount];
+                int acceptedCount = 0;
+                for (int position = 0; position < positionCount; position++) {
+                    if (accept(groupIds[position])) {
+                        accepted[acceptedCount++] = position;
+                    }
+                }
+                if (acceptedCount == 0) {
+                    return;
+                }
+                if (acceptedCount == positionCount) {
+                    lastOutput = page.shallowCopy();
+                } else {
+                    lastOutput = page.filter(false, accepted, 0, acceptedCount);
+                }
+            } finally {
+                if (routed == false) {
+                    page.releaseBlocks();
+                }
+            }
+        }
+
+        /**
+         * Grows the counts to every group the keys hold, so that counting the rows of a page allocates nothing.
+         */
+        private void growCounts() {
+            int groups = keys.numKeys();
+            if (groups > countedGroups) {
+                counts = bigArrays.grow(counts, groups);
+                counts.fill(countedGroups, groups, 0);
+                countedGroups = groups;
             }
         }
 
@@ -444,8 +477,12 @@ public class GroupedLimitOperator implements Operator, Accountable {
             return own + keyBytes + page.ramBytesUsedByBlocks();
         }
 
+        /**
+         * Freezes the groups counted so far. The key hash may hold more, added by a page whose add tripped the breaker,
+         * but none of their rows was counted, so they're left out and go to the runs like any key seen later.
+         */
         private void freeze(String reason) {
-            frozenGroupCount = keys.numKeys();
+            frozenGroupCount = Math.toIntExact(countedGroups);
             BlockFactory blockFactory = driverContext.blockFactory();
             PagedBytesBuilder row = new PagedBytesBuilder(
                 blockFactory.bigArrays().recycler(),
@@ -486,7 +523,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
                 int[] partitionCounts = new int[SpillReplay.PARTITIONS];
                 for (int pos = 0; pos < positionCount; pos++) {
                     int groupId = groupIds[pos];
-                    if (groupId >= 0) {
+                    if (groupId >= 0 && groupId < frozenGroupCount) {
                         if (accept(groupId)) {
                             accepted[acceptedCount++] = pos;
                         }

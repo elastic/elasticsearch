@@ -91,7 +91,6 @@ import org.elasticsearch.xpack.stateless.action.TransportGetVirtualBatchedCompou
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -300,13 +299,13 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 connection.sendRequest(requestId, action, request, options);
             });
         }), waitForWarmingsCompleted::countDown))) {
-            runOnWarmingComplete(indexNodeB, Type.INDEXING_EARLY, refs.acquire().map(ignored -> null));
-            runOnWarmingComplete(indexNodeB, Type.INDEXING, refs.acquire().map(ignored -> null));
+            runOnWarmingComplete(indexNodeB, WarmingType.INDEXING_EARLY, refs.acquire().map(ignored -> null));
+            runOnWarmingComplete(indexNodeB, WarmingType.INDEXING, refs.acquire().map(ignored -> null));
         }
 
         final MockLog.LoggingExpectation[] loggingExpectations = new MockLog.LoggingExpectation[] {
-            expectCacheWarmingCompleteEvent(Type.INDEXING_EARLY),
-            expectCacheWarmingCompleteEvent(Type.INDEXING) };
+            expectCacheWarmingCompleteEvent(WarmingType.INDEXING_EARLY),
+            expectCacheWarmingCompleteEvent(WarmingType.INDEXING) };
         assertThatLogger(() -> {
             // Lift the exclusion so the shard can move to indexNodeB once the shutdown handoff triggers relocation.
             updateIndexSettings(Settings.builder().putNull("index.routing.allocation.exclude._name"), indexName);
@@ -390,10 +389,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         );
 
         PlainActionFuture<CompletedWarmingDetails> earlyWarmingIsComplete = new PlainActionFuture<>();
-        runOnWarmingComplete(indexNodeB, Type.INDEXING_EARLY, earlyWarmingIsComplete);
+        runOnWarmingComplete(indexNodeB, WarmingType.INDEXING_EARLY, earlyWarmingIsComplete);
         final MockLog.LoggingExpectation[] loggingExpectations = new MockLog.LoggingExpectation[] {
-            expectCacheWarmingCompleteEvent(Type.INDEXING_EARLY),
-            expectCacheWarmingCompleteEvent(Type.INDEXING) };
+            expectCacheWarmingCompleteEvent(WarmingType.INDEXING_EARLY),
+            expectCacheWarmingCompleteEvent(WarmingType.INDEXING) };
         assertThatLogger(() -> {
             var shutdownNodeId = client().admin()
                 .cluster()
@@ -482,7 +481,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         awaitLogger(
             () -> client().admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).get(),
             SharedBlobCacheWarmingService.class,
-            expectCacheWarmingCompleteEvent(Type.INDEXING_MERGE)
+            expectCacheWarmingCompleteEvent(WarmingType.INDEXING_MERGE)
         );
 
         safeGet(warmingFuture);
@@ -518,7 +517,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
 
         ensureStableCluster(2);
 
-        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, indexNode, Type.INDEXING);
+        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, indexNode, WarmingType.INDEXING);
 
         assertThatLogger(() -> {
             try {
@@ -531,7 +530,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         },
             SharedBlobCacheWarmingService.class,
             // no "indexing early" warming here because it's a recovery not a relocation
-            expectCacheWarmingCompleteEvent(Type.INDEXING)
+            expectCacheWarmingCompleteEvent(WarmingType.INDEXING)
         );
     }
 
@@ -594,7 +593,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         // ban then trips. See ObservableSharedBlobCacheWarmingService Javadoc for the wrapper semantics.
         getSharedBlobCacheWarmingService(searchNodeA).setAwaitWarmingForSearchRecovery(true);
         // Verify that we performed pre-warming and don't need to hit the object store on searches
-        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, searchNodeA, Type.SEARCH);
+        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, searchNodeA, WarmingType.SEARCH);
 
         setReplicaCount(1, indexName);
         ensureGreen(indexName);
@@ -608,7 +607,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         // before the engine opens, so no reader can race the warming task for cache gaps.
         getSharedBlobCacheWarmingService(searchNodeB).setAwaitWarmingForSearchRecovery(true);
         // The cache also gets pre-warmed when a shard gets relocated to a new node
-        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, searchNodeB, Type.SEARCH);
+        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, searchNodeB, WarmingType.SEARCH);
         // Flip the exclusion from searchNodeB to searchNodeA so the search shard relocates to searchNodeB.
         // Simpler than SIGTERM-driven shutdown and equivalent for the recovery path under test.
         updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeA), indexName);
@@ -1003,10 +1002,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         hollowShardsServiceB.ensureHollowShard(indexShardB.shardId(), false);
 
         assertThat(metadataContainsReplicatedRanges.get(), equalTo(true));
-        assertBusy(() -> assertThat(getPrewarmedBytes(plugin, Type.UNHOLLOWING), greaterThan(0L)));
+        assertBusy(() -> assertThat(getPrewarmedBytes(plugin, WarmingType.UNHOLLOWING), greaterThan(0L)));
     }
 
-    private static long getPrewarmedBytes(TestTelemetryPlugin plugin, Type prewarmingType) {
+    private static long getPrewarmedBytes(TestTelemetryPlugin plugin, WarmingType prewarmingType) {
         List<Measurement> measurements = plugin.getLongCounterMeasurement(
             SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC
         );
@@ -1162,7 +1161,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         // so the engine can open while warming is still in progress. When warming then blocks the object store, any
         // in-flight reads from the engine fail. Awaiting warming ensures the object store is blocked before the engine opens.
         getSharedBlobCacheWarmingService(searchNode).setAwaitWarmingForSearchRecovery(true);
-        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, searchNode, Type.SEARCH);
+        failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(indexName, searchNode, WarmingType.SEARCH);
 
         setReplicaCount(1, indexName);
         ensureGreen(indexName);
@@ -1214,7 +1213,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             );
             assertThat(preWarmReqs.size(), equalTo(2));
             var types = preWarmReqs.stream().map(m -> m.attributes().get("es_blob_cache_prewarming_type")).toList();
-            assertThat(types, containsInAnyOrder(Type.INDEXING_EARLY.name(), Type.INDEXING.name()));
+            assertThat(types, containsInAnyOrder(WarmingType.INDEXING_EARLY.name(), WarmingType.INDEXING.name()));
         });
     }
 
@@ -1642,7 +1641,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         final var offlineWarmingCompleted = new PlainActionFuture<CompletedWarmingDetails>();
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
         warmingServiceOnTargetNode.addWarmingCompletedListener(ActionListener.wrap(details -> {
-            if (details.type() == Type.SEARCH) {
+            if (details.type() == WarmingType.SEARCH) {
                 offlineWarmingCompleted.onResponse(details);
             }
         }, offlineWarmingCompleted::onFailure));
@@ -1754,7 +1753,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         final var warmingEntered = new PlainActionFuture<CompletedWarmingDetails>();
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
         warmingServiceOnTargetNode.addWarmingCompletedListener(ActionListener.wrap(details -> {
-            if (details.type() == Type.SEARCH) {
+            if (details.type() == WarmingType.SEARCH) {
                 warmingEntered.onResponse(details);
             }
         }, warmingEntered::onFailure));
@@ -2003,7 +2002,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             assertThat(
                 telemetryPlugin.getLongCounterMeasurement(SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC)
                     .stream()
-                    .filter(m -> Type.INDEXING_BCC_HEADER_PREWARM.name().equals(m.attributes().get("prewarming_type")))
+                    .filter(m -> WarmingType.INDEXING_BCC_HEADER_PREWARM.name().equals(m.attributes().get("prewarming_type")))
                     .count(),
                 // Transferred hollow metadata allows opening the engine without warming any blob regions.
                 equalTo(hollowShardEnabled ? 0L : 1L)
@@ -2048,7 +2047,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         final var earlyPrewarmingBlocked = new CountDownLatch(1);
         final var releaseEarlyPrewarming = new CountDownLatch(1);
         getSharedBlobCacheWarmingService(targetNode).addBeforeWarmingStartsListener(type -> {
-            if (type == Type.INDEXING_EARLY) {
+            if (type == WarmingType.INDEXING_EARLY) {
                 earlyPrewarmingBlocked.countDown();
                 safeAwait(releaseEarlyPrewarming);
             }
@@ -2056,7 +2055,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
 
         // completed when the early prewarming has finished
         final var earlyPrewarmingDone = new PlainActionFuture<CompletedWarmingDetails>();
-        runOnWarmingComplete(targetNode, Type.INDEXING_EARLY, earlyPrewarmingDone);
+        runOnWarmingComplete(targetNode, WarmingType.INDEXING_EARLY, earlyPrewarmingDone);
 
         final var prewarmReplied = new AtomicBoolean();
         final var earlyPrewarmingDoneAtPrewarmReply = new AtomicBoolean();
@@ -2135,7 +2134,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         // hold the early prewarming on the target, so that it cannot reply to the prewarm on time
         final var releaseEarlyPrewarming = new CountDownLatch(1);
         getSharedBlobCacheWarmingService(targetNode).addBeforeWarmingStartsListener(type -> {
-            if (type == Type.INDEXING_EARLY) {
+            if (type == WarmingType.INDEXING_EARLY) {
                 safeAwait(releaseEarlyPrewarming);
             }
         });
@@ -2238,7 +2237,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
      * {@code "{} {} warming completed in {} ms ..."}). Production code logs at DEBUG when the run is under 5s and at
      * INFO otherwise, so we accept either level to avoid flaky CI on slow machines.
      */
-    private static MockLog.LoggingExpectation expectCacheWarmingCompleteEvent(Type type) {
+    private static MockLog.LoggingExpectation expectCacheWarmingCompleteEvent(WarmingType type) {
         final String messagePattern = Strings.format("* %s warming completed in *", type);
         final String loggerName = SharedBlobCacheWarmingService.class.getCanonicalName();
         final String expectationName = Strings.format("notifies that %s warming completed", type);
@@ -2277,7 +2276,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
     private void blockAccessToGenerationBeforePostHandoffPreWarmingStarts(String node, long generationToBlock) {
         getSharedBlobCacheWarmingService(node).addBeforeWarmingStartsListener(warmingType -> {
             logger.info("Disabling object store access to generation {}", generationToBlock);
-            if (Type.INDEXING == warmingType) {
+            if (WarmingType.INDEXING == warmingType) {
                 String pattern = ".*" + BccBlob.blobNameFromGeneration(generationToBlock) + ".*";
                 final var mockRepositoryB = getObjectStoreMockRepository(getObjectStoreService(node));
                 // set exception filename pattern FIRST, before toggling IO exceptions for the repo
@@ -2289,7 +2288,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         });
     }
 
-    private void failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(String indexName, String node, Type type) {
+    private void failObjectStoreAndFetchFromIndexingNodeAfterPrewarming(String indexName, String node, WarmingType type) {
         final long generationToBlock = findIndexShard(indexName).commitStats().getGeneration();
         final var mockRepository = getObjectStoreMockRepository(getObjectStoreService(node));
         final var transportService = MockTransportService.getInstance(node);
@@ -2309,7 +2308,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         }));
     }
 
-    private static void runOnWarmingComplete(String node, Type type, ActionListener<CompletedWarmingDetails> listener) {
+    private static void runOnWarmingComplete(String node, WarmingType type, ActionListener<CompletedWarmingDetails> listener) {
         final var warmingService = getSharedBlobCacheWarmingService(node);
         warmingService.addWarmingCompletedListener(listener.delegateFailure((l, results) -> {
             if (type.equals(results.type())) {

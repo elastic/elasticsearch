@@ -144,7 +144,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         ) {
             @Override
             protected void warmCacheForShardOpen(
-                Type type,
+                WarmingType type,
                 IndexShard indexShard,
                 StatelessCompoundCommit commit,
                 BlobStoreCacheDirectory directory,
@@ -504,7 +504,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
                 @Override
                 protected void warmCacheForShardOpen(
-                    Type type,
+                    WarmingType type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
@@ -1004,7 +1004,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             ) {
                 @Override
                 protected void warmCacheForShardOpen(
-                    Type type,
+                    WarmingType type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,

@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.capabilities.PostOptimizationPlanVerificatio
 import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
@@ -59,7 +60,28 @@ public final class LogicalVerifier extends PostOptimizationPhasePlanVerifier<Log
         );
         checkKnnRuntimeSearchSupported(optimizedPlan, failures, minimumVersion);
         checkRuntimeMatchOptionsSupported(optimizedPlan, failures, minimumVersion);
+        checkCountDistinctExactSupported(optimizedPlan, failures, minimumVersion);
         return failures;
+    }
+
+    /**
+     * Rejects {@link CountDistinctExact} when any participating node predates {@link CountDistinctExact#ESQL_COUNT_DISTINCT_EXACT}
+     * so mixed clusters fail fast with a 4xx instead of a deserialization error.
+     */
+    private static void checkCountDistinctExactSupported(LogicalPlan plan, Failures failures, TransportVersion minimumVersion) {
+        if (minimumVersion.supports(CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT)) {
+            return;
+        }
+        plan.forEachExpressionDown(
+            CountDistinctExact.class,
+            fn -> failures.add(
+                fail(
+                    fn,
+                    "COUNT_DISTINCT_EXACT is not supported on every participating node; "
+                        + "rolling upgrade in progress, or a remote cluster is on an older version"
+                )
+            )
+        );
     }
 
     /**

@@ -14,7 +14,7 @@ import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClientBuilder;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
-import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
+import org.apache.hc.client5.http.nio.AsyncClientConnectionManager;
 import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.core5.concurrent.FutureCallback;
 import org.apache.hc.core5.http.HttpResponse;
@@ -60,7 +60,7 @@ public class HttpClient implements Closeable {
     public static HttpClient create(
         HttpSettings settings,
         ThreadPool threadPool,
-        PoolingAsyncClientConnectionManager connectionManager,
+        AsyncClientConnectionManager connectionManager,
         ThrottlerManager throttlerManager,
         CircuitBreaker circuitBreaker
     ) {
@@ -69,10 +69,7 @@ public class HttpClient implements Closeable {
         return new HttpClient(settings, client, threadPool, throttlerManager, circuitBreaker);
     }
 
-    private static CloseableHttpAsyncClient createAsyncClient(
-        PoolingAsyncClientConnectionManager connectionManager,
-        HttpSettings settings
-    ) {
+    private static CloseableHttpAsyncClient createAsyncClient(AsyncClientConnectionManager connectionManager, HttpSettings settings) {
         var clientBuilder = HttpAsyncClients.custom()
             .setConnectionManager(connectionManager)
             .setIOReactorConfig(IOReactorConfig.custom().setSoKeepAlive(true).build());

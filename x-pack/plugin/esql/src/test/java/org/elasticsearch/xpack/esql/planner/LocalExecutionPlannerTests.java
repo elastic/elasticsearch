@@ -4600,7 +4600,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             ),
             nullValue()
         );
-        // Excluded: DenseVectorCountAggregatorFunction.
+        // DenseVectorCountGroupingAggregatorFunction inherits exact count selectTopN, so both single-key and multi-key keep TopAggregation.
         Alias countVec = new Alias(Source.EMPTY, "cv", new Count(Source.EMPTY, vec));
         AggregateExec countVecAgg = new AggregateExec(
             Source.EMPTY,
@@ -4612,16 +4612,22 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             64
         );
         Order descCountVec = new Order(Source.EMPTY, countVec.toAttribute(), Order.OrderDirection.DESC, Order.NullsPosition.LAST);
-        assertThat(
-            topAggregationOf(
-                planSingleDriverOperator(
-                    testPlanner,
-                    new TopNExec(Source.EMPTY, countVecAgg, List.of(descCountVec), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
-                    HashAggregationOperator.Factory.class
-                )
-            ),
-            nullValue()
+        HashAggregationOperator.TopAggregation singleKeyDenseVecTop = topAggregationOf(
+            planSingleDriverOperator(
+                testPlanner,
+                new TopNExec(Source.EMPTY, countVecAgg, List.of(descCountVec), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                HashAggregationOperator.Factory.class
+            )
         );
+        assertThat(singleKeyDenseVecTop, equalTo(new HashAggregationOperator.TopAggregation(0, false, 10, false)));
+        HashAggregationOperator.TopAggregation multiKeyDenseVecTop = topAggregationOf(
+            planSingleDriverOperator(
+                testPlanner,
+                new TopNExec(Source.EMPTY, countVecAgg, List.of(descCountVec, ascGrp), new Literal(Source.EMPTY, 10, DataType.INTEGER), 64),
+                HashAggregationOperator.Factory.class
+            )
+        );
+        assertThat(multiKeyDenseVecTop, equalTo(new HashAggregationOperator.TopAggregation(0, false, 10, true)));
         // Excluded: SUM (non-COUNT aggregator in Stage 1).
         Alias sumAlias = new Alias(Source.EMPTY, "s", new Sum(Source.EMPTY, id));
         AggregateExec sumAgg = new AggregateExec(

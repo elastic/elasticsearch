@@ -58,10 +58,5 @@ public class DenseVectorCountAggregatorFunction extends CountAggregatorFunction 
         public DenseVectorCountGroupingAggregatorFunction groupingAggregator(DriverContext driverContext, List<Integer> channels) {
             return new DenseVectorCountGroupingAggregatorFunction(channels, driverContext);
         }
-
-        @Override
-        public boolean supportsTopAggregation() {
-            return false;
-        }
     }
 }

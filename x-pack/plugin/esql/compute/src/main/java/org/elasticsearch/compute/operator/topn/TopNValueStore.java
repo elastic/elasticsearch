@@ -365,6 +365,8 @@ final class TopNValueStore implements Releasable {
             assert row.values == source : "the source is the row's builder";
             BytesRef bytes = source.bytesRefView();
             int length = bytes.length;
+            // every value extractor writes a count at least; the in-flight accounting below counts in value bytes
+            assert length > 0 : "a row's values are never empty";
             long charge = source.ramBytesUsed();
             int generation;
             synchronized (lock) {

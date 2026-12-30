@@ -1157,7 +1157,9 @@ public class TopNOperator implements Operator, Accountable {
             }
             if (lane.ready() && lane.appendsBlocked().listener().isDone()) {
                 spillResident();
-                if (shouldCompact()) {
+                // not at the finish: the output would wait for every live value to be read and written once more,
+                // only to read it a last time
+                if (finished == false && shouldCompact()) {
                     compact();
                 }
             }

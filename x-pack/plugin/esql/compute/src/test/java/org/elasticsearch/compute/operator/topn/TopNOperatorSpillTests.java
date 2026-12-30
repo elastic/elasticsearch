@@ -1173,6 +1173,58 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * The dead bytes outgrow the live ones in the last page: no compaction is started at the finish, where its only use
+     * would be the output that follows, which would wait for every live value to be read and written once more.
+     */
+    public void testNoCompactionIsStartedAtTheFinish() throws Exception {
+        int kept = between(100, 200);
+        int rows = 4 * kept;
+        long[] keys = new long[rows];
+        for (int i = 0; i < rows; i++) {
+            // ascending sort, descending input: every row beats every row before it
+            keys[i] = rows - i;
+        }
+        // of one width, so that the dead bytes equal the live ones after the second page and no compaction starts
+        // there; after the last they are three times the live ones, 900 KB or more, well past a chunk
+        BytesRef[] values = randomValues(rows, 3 * 1024, 3 * 1024);
+        List<Page> expected = runResident(keys, values, kept, true, 50, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            TopNOperator op = factory(kept, true, 50, null).get(ctx);
+            // the run is armed and, the store completing inline, switches before the second page, which replaces the
+            // heap once; the third replaces it twice more
+            List<Page> input = new ArrayList<>();
+            input.addAll(input(ctx.blockFactory(), Arrays.copyOfRange(keys, 0, 2 * kept), Arrays.copyOfRange(values, 0, 2 * kept), kept));
+            input.addAll(
+                input(ctx.blockFactory(), Arrays.copyOfRange(keys, 2 * kept, rows), Arrays.copyOfRange(values, 2 * kept, rows), 2 * kept)
+            );
+            assertThat(input.size(), equalTo(3));
+            List<Page> actual = new TestDriverRunner().builder(ctx).input(input).run(op);
+            try {
+                TopNOperatorStatus status = (TopNOperatorStatus) op.status();
+                assertThat("the heap at the switch and every row since went to the lane", status.rowsSpilled(), equalTo(4L * kept));
+                assertThat(status.compactions(), equalTo(0));
+                assertRows(expected, actual);
+            } finally {
+                Releasables.close(actual);
+            }
+        } finally {
+            Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * The reserves of a driver's local breaker, over-reserve and maximum: none, {@link #spillingDriverContext}'s, and the
      * planner's defaults for a heap under 4 GB, under 8 GB and above.
      */

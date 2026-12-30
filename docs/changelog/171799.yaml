@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171799
+summary: "ESQL:DS: Keep Parquet rows whole under top-N skips"
+type: bug

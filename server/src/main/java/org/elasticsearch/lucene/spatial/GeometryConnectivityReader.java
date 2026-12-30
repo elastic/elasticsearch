@@ -160,6 +160,9 @@ public class GeometryConnectivityReader {
 
     private Polygon readPolygon() throws IOException {
         int numRings = input.readVInt();
+        if (numRings == 0) {
+            return Polygon.EMPTY;
+        }
         LinearRing outerRing = readRing();
         if (numRings == 1) {
             return new Polygon(outerRing);

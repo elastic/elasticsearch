@@ -675,7 +675,8 @@ final class PageColumnReader implements Releasable {
     static final int BULK_DECODE_MIN_SURVIVOR_PERCENT = 10;
 
     /**
-     * Decodes the surviving rows of one two-phase batch. Per-run ({@link #readBatchSparse}) when
+     * Decodes the surviving rows of one two-phase batch, or the selected rows of a standard batch
+     * under row ranges. Per-run ({@link #readBatchSparse}) when
      * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
      * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
      * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.
@@ -731,7 +732,7 @@ final class PageColumnReader implements Releasable {
      * rejects is never converted: under a strict policy it does not fail the read, and under a
      * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
      * coordinates. Callers ({@link #readSurvivors} and late materialization) do not arm
-     * {@link #failedPositionSink}.
+     * {@link #failedPositionSink}, or read partial row ranges, which never take this path.
      * Columns read without a page reader (LIST columns) do not come through here and are still
      * cast before the filter, as are casts fused into the decode itself (see
      * {@link DeclaredTypeCoercions#fusedInDecode(DataType, DataType, boolean)}, e.g. string to datetime).
@@ -773,7 +774,7 @@ final class PageColumnReader implements Releasable {
      * safe when the reader has {@link RowRanges} that cause page skipping in
      * {@link #loadNextPage()}, because every skip/read call advances the reader's cursor
      * in the same sequential order as a plain read — no post-read coordinate translation
-     * is needed.
+     * is needed. Failed rows are reported at their output positions.
      *
      * @param sourceRows        total rows in the source batch (defines the coordinate space)
      * @param blockFactory      factory for block construction
@@ -850,11 +851,19 @@ final class PageColumnReader implements Releasable {
                 }
                 int runLength = runEnd - runStart;
 
-                chunks.add(
-                    coerceOnce
-                        ? decodeBatchAs(fileType, runLength, blockFactory, survivorPositions, runStart)
-                        : readBatch(runLength, blockFactory, survivorPositions, runStart)
-                );
+                if (coerceOnce) {
+                    chunks.add(decodeBatchAs(fileType, runLength, blockFactory, survivorPositions, runStart));
+                } else {
+                    // A run reports its failed rows from its own first one: shift them to the output's positions.
+                    IntConsumer sink = failedPositionSink;
+                    int offset = runStart;
+                    failedPositionSink = sink == null ? null : p -> sink.accept(offset + p);
+                    try {
+                        chunks.add(readBatch(runLength, blockFactory, survivorPositions, runStart));
+                    } finally {
+                        failedPositionSink = sink;
+                    }
+                }
                 cursor += runLength;
                 runStart = runEnd;
             }

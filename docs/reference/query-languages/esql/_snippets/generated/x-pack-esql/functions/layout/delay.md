@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/delay.svg
-:alt: Embedded
+:alt: Syntax diagram for the DELAY function
 :class: text-center
 :::
+
+```esql
+DELAY(ms)
+```
 
 
 :::{include} ../parameters/delay.md

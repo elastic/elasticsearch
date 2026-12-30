@@ -42,6 +42,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -724,6 +725,49 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         nestedAnalyzer().error(
             "FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1 AND items.n > 1)",
             containsString("Cannot use field [items.n] due to ambiguities being mapped as [2] incompatible types")
+        );
+    }
+
+    public void testDateAndDateNanosChildIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_dates | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\"::date_nanos) | KEEP id"
+        );
+        NestedPredicate predicate = predicate(plan);
+        assertThat(predicate.relativePaths(), equalTo(List.of("ts")));
+        assertThat(predicate.inputs(), hasSize(1));
+        assertThat(((FieldAttribute) predicate.inputs().getFirst()).field(), instanceOf(UnionTypeEsField.class));
+        assertThat(predicate.inputs().getFirst().dataType(), equalTo(DataType.DATE_NANOS));
+    }
+
+    /**
+     * Each index searches the child as the type it maps, so the {@code date} index cannot take the {@code date_nanos} search the
+     * union would give it. Analysis rejects it rather than leaving that shard to fail.
+     */
+    public void testMatchOnDateAndDateNanosChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_dates | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))",
+            containsString("NESTED_ANY cannot search [items.ts] with [MATCH]: only a field mapped as one type can be searched")
+        );
+    }
+
+    public void testOtherFormsOfADateAndDateNanosChildCanBeRead() {
+        NestedPredicate predicate = predicate(
+            nestedAnalyzer().query("FROM ne_dates | WHERE NESTED_ANY(MATCH(items.ts.raw, \"2020\") AND items.ts.alt IS NOT NULL)")
+        );
+        assertThat(predicate.relativePaths(), containsInAnyOrder("ts.raw", "ts.alt"));
+        assertThat(
+            predicate.inputs().stream().map(Attribute::dataType).toList(),
+            containsInAnyOrder(DataType.KEYWORD, DataType.DATE_NANOS)
+        );
+    }
+
+    public void testDateAndKeywordChildIsAmbiguousLikeAnOrdinaryColumn() {
+        nestedAnalyzer().error(
+            "FROM ne_dates_keyword | WHERE NESTED_ANY(items.ts IS NOT NULL)",
+            containsString(
+                "Cannot use field [items.ts] due to ambiguities being mapped as [2] incompatible types: "
+                    + "[datetime] in [ne_dates_keyword_a], [keyword] in [ne_dates_keyword_b]"
+            )
         );
     }
 

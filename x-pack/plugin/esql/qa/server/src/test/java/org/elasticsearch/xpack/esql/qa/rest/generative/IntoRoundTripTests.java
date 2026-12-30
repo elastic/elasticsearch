@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -307,5 +308,35 @@ public class IntoRoundTripTests extends ESTestCase {
 
     public void testAClosedGateStaysClosed() {
         assertThat(IntoRoundTrip.updateDeterminismGate(false, limit(500), result(30), result(30)), equalTo(false));
+    }
+
+    public void testAJoinOnASubqueryClosesTheGate() {
+        CommandGenerator.CommandDescription join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | LEFT JOIN (FROM employees | KEEP emp_no, salary | LIMIT 100) ON `emp_no`",
+            Map.of()
+        );
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, join, result(30), result(30)), equalTo(false));
+    }
+
+    public void testAJoinOnASubqueryThatSamplesClosesTheGate() {
+        CommandGenerator.CommandDescription join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | JOIN (FROM employees | SAMPLE 0.5 | KEEP emp_no) ON `emp_no`",
+            Map.of()
+        );
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, join, result(30), result(30)), equalTo(false));
+    }
+
+    public void testAJoinOnAnIndexKeepsTheGateOpen() {
+        CommandGenerator.CommandDescription join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | LEFT JOIN employees ON `emp_no`",
+            Map.of()
+        );
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, join, result(30), result(30)), equalTo(true));
     }
 }

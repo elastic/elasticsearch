@@ -304,10 +304,16 @@ public final class QueryPragmas implements Writeable {
      * pragma the cluster setting decides.
      * <p>
      * A query that fetches from a remote cluster reads all its indices through a snapshot, also if it runs once. Opening it takes
-     * one more round trip to each remote cluster. If a writable shard moves after that and before the query reads it, the query
+     * round trips to each remote cluster. If a writable shard moves after that and before the query reads it, the query
      * fails, or is partial if it allows partial results. Without the fetch it would read the new copy.
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
+
+    /**
+     * Evaluates the calls of functions like {@code V_COSINE} on the data nodes, below the cut they follow, so only their
+     * results cross the exchange.
+     */
+    public static final Setting<Boolean> EVALUATE_ON_DATA_NODES = Setting.boolSetting("evaluate_on_data_nodes", false);
 
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
@@ -345,6 +351,7 @@ public final class QueryPragmas implements Writeable {
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
         FETCH_PHASE,
+        EVALUATE_ON_DATA_NODES,
         TIME_SERIES_SPLIT_TARGET_MEMORY,
         TIME_SERIES_MAX_SPLITS
     ).map(Setting::getKey).toList();
@@ -718,6 +725,10 @@ public final class QueryPragmas implements Writeable {
     public int minDocsPerSlice(int defaultMinDocsPerSlice) {
         int override = MIN_DOCS_PER_SLICE.get(settings);
         return override > 0 ? override : defaultMinDocsPerSlice;
+    }
+
+    public boolean evaluateOnDataNodes() {
+        return EVALUATE_ON_DATA_NODES.get(settings);
     }
 
     /**

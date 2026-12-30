@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/first_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the FIRST_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+FIRST_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/first_over_time.md

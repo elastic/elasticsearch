@@ -11,7 +11,11 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -30,6 +34,11 @@ import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.hamcrest.Matcher;
@@ -221,7 +230,9 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         int rows = between(6, 12);
         long[] keys = uniqueKeys(rows);
         BytesRef[] values = randomValues(rows, 3 * TopNValueStore.CHUNK_BYTES, 4 * TopNValueStore.CHUNK_BYTES);
-        int topCount = between(3, 5);
+        // every row is kept: none is evicted, so no compaction takes the lane away from a row, each goes to it as it
+        // is admitted and each page of the output needs a read
+        int topCount = rows;
         MemorySpillStore store = new MemorySpillStore(
             MemorySpillStore.Completion.DEFERRED,
             threadPool.generic(),
@@ -259,8 +270,7 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             }
             output.add(first);
             assertThat(first.getPositionCount(), equalTo(1));
-            // the next pages until one's gather is issued and its read held by the store; a row admitted resident while
-            // the lane could not take it decodes without a read
+            // the next page's gather is issued and its read held by the store
             boolean gatherInFlight = false;
             while (op.isFinished() == false) {
                 Page next = op.getOutput();
@@ -273,7 +283,7 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
                     break;
                 }
             }
-            assumeTrue("a gather is held by the store", gatherInFlight);
+            assertTrue("a gather is held by the store", gatherInFlight);
             op.close();
             ctx.finish();
             PlainActionFuture<Void> quiet = new PlainActionFuture<>();
@@ -995,6 +1005,171 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             store.shutdown(shutdown);
             releaseUntilDone(store, shutdown);
         }
+    }
+
+    /**
+     * The third place a row can trip the breaker in the first regime: the heap is full and the row beats its top.
+     * 1,400 rows of 4 KB fill the heap and arm a run, 200 more each replace the top, then a row of 1.5 MB with the best
+     * key finds no room. The heap's values go to the lane and the wide row after them.
+     */
+    public void testABreakerTripOnARowThatEntersAFullHeap() throws Exception {
+        int narrowRows = 1_600;
+        int topCount = 1_400;
+        long[] keys = new long[narrowRows + 1];
+        for (int i = 0; i < keys.length; i++) {
+            // ascending sort, descending input: every row beats every row before it
+            keys[i] = 100_000 - i;
+        }
+        BytesRef[] values = randomValues(narrowRows + 1, 4 * 1024, 4 * 1024);
+        values[narrowRows] = new BytesRef(randomByteArrayOfLength(1536 * 1024));
+        List<Page> expected = runResident(keys, values, topCount, true, 100, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        List<Page> actual = new ArrayList<>();
+        // the input is built apart from the node breaker, which is to account the operator's own state alone
+        List<Page> input = input(blockFactory(), keys, values, 50);
+        try {
+            // armed past 6 MB, which the full heap of 6.4 MB is; the policy would switch only past 12 MB less the page,
+            // so it is the breaker, at 8.1 MB, that says no to the wide row
+            BlockFactory node = blockFactory(ByteSizeValue.ofKb(8 * 1024 + 100));
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofMb(12), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            try (TopNOperator op = factory(topCount, true, 100, null).get(ctx)) {
+                for (int p = 0; p < input.size(); p++) {
+                    assertTrue(op.needsInput());
+                    if (p == input.size() - 1) {
+                        assertThat("the heap is full before the wide row", op.inputQueue.size(), equalTo(topCount));
+                        assertThat("no trip before the wide row", node.breaker().getTrippedCount(), equalTo(0L));
+                        assertThat(((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+                        assertNotNull("a run is armed", op.valueStore());
+                    }
+                    Page page = input.get(p);
+                    input.set(p, null);
+                    op.addInput(page);
+                }
+                assertThat("the wide row tripped the breaker", node.breaker().getTrippedCount(), equalTo(1L));
+                assertThat(
+                    "the heap and the wide row went to the lane",
+                    ((TopNOperatorStatus) op.status()).rowsSpilled(),
+                    equalTo(topCount + 1L)
+                );
+                op.finish();
+                while (op.isFinished() == false) {
+                    Page page = op.getOutput();
+                    if (page != null) {
+                        actual.add(page);
+                    }
+                }
+            }
+            assertRows(expected, actual);
+        } finally {
+            Releasables.close(expected);
+            Releasables.close(actual);
+            for (Page page : input) {
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The node's side of the question whether to arm: the query is far from its budget, and it is other queries that
+     * hold half of the node's request breaker, a real one here, which reports its limit as a test's block factory's
+     * does not. The operator arms a run, which it does not on a node with room; nothing is spilled, the budget being
+     * far. A query that holds less than an operator has to hold to arm does not arm whatever the node's pressure.
+     */
+    public void testThePressureOfTheNodeArmsARun() throws Exception {
+        assertFalse("a node with room", runOnANode(false, 0));
+        assertTrue("a node half way to its limit", runOnANode(true, 0));
+        assertFalse("too small a query to hold a heap that arms", runOnANode(true, ByteSizeValue.ofMb(64).getBytes()));
+    }
+
+    /**
+     * Runs a Top-N over 1.2 MB of rows in a query that is a part of a scheduler over the node's request breaker, as a
+     * compute's is, and returns whether it armed a value run.
+     */
+    private boolean runOnANode(boolean othersHoldHalf, long minSpillBytes) throws Exception {
+        int rows = 1_000;
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 1024, 1024);
+        List<Page> expected = runResident(keys, values, rows, true, 100, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        long limit = ByteSizeValue.ofMb(64).getBytes();
+        Settings settings = Settings.builder()
+            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), ByteSizeValue.ofBytes(limit))
+            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
+            .build();
+        CircuitBreakerService service = new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            settings,
+            List.of(),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        CircuitBreaker request = service.getBreaker(CircuitBreaker.REQUEST);
+        BlockFactory node = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, service).withCircuitBreaking())
+            .breaker(request)
+            .build();
+        QueryScheduler.QueryPart part = new QueryScheduler(System::nanoTime, request).part(new TaskId("coordinator", 1), 1);
+        BlockFactory query = node.newQueryFactory(part.breaker(), part.bigArrays(node.bigArrays()));
+        QueryScope scope = QueryScope.create("node", query, new QueryScope.Memory() {
+            @Override
+            public long usedBytes() {
+                return part.memoryBytes();
+            }
+
+            @Override
+            public long peakBytes() {
+                return part.peakMemoryBytes();
+            }
+        }, ByteSizeValue.ofGb(1).getBytes(), minSpillBytes, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, ignored -> {});
+        QueryScope.Lease lease = scope.tryAcquire();
+        LocalCircuitBreaker.SizeSettings reserve = new LocalCircuitBreaker.SizeSettings(4 * 1024, 16 * 1024);
+        QueryScope.DriverAllocation allocation = scope.newDriverAllocation(reserve);
+        long others = othersHoldHalf ? limit / 2 : 0;
+        boolean armed;
+        try {
+            request.addEstimateBytesAndMaybeBreak(others, "other queries");
+            DriverContext ctx = new DriverContext(allocation.bigArrays(), allocation.blockFactory(), reserve, "top-n", scope);
+            TopNOperator op = factory(rows, true, 100, null).get(ctx);
+            List<Page> actual = new TestDriverRunner().builder(ctx).input(input(ctx.blockFactory(), keys, values, 50)).run(op);
+            try {
+                armed = op.valueStore() != null;
+                assertThat("the budget is far", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+                assertThat("a run that is armed asks for its writer", store.operationsAccepted(), armed ? greaterThan(0) : equalTo(0));
+                assertRows(expected, actual);
+            } finally {
+                Releasables.close(actual);
+            }
+        } finally {
+            Releasables.close(expected);
+            request.addWithoutBreaking(-others);
+            allocation.close();
+            PlainActionFuture<Void> closed = new PlainActionFuture<>();
+            scope.addCloseListener(closed);
+            lease.close();
+            closed.get(30, TimeUnit.SECONDS);
+            part.close();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+        assertThat("everything went back", request.getUsed(), equalTo(0L));
+        return armed;
     }
 
     /**

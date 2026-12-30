@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.encryption;
 import org.elasticsearch.cluster.coordination.JoinHelper;
 import org.elasticsearch.cluster.coordination.JoinValidationService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.gateway.GatewayMetaState;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -67,6 +68,8 @@ public class NodeWithoutPasswordJoinIT extends ESIntegTestCase {
         // the node retries joining
         reload(dataNode);
         ensureStableCluster(2);
+        // the teardown serializes the data node's cluster state for disk, which must not wrap the key alongside its pending write
+        assertBusy(() -> assertTrue(internalCluster().getInstance(GatewayMetaState.class, dataNode).allPendingAsyncStatesWritten()));
     }
 
     private static ProjectEncryptionKeyMetadata key(String node) {

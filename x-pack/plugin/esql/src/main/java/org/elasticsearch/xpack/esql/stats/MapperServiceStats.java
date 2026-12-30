@@ -87,7 +87,7 @@ public final class MapperServiceStats extends SearchStats.UnsupportedSearchStats
             if (SearchContextStats.supportsLoaderConfig(
                 lookup.nestedLookup(),
                 name.string(),
-                lookup.getFieldType(name.string()),
+                () -> lookup.getFieldType(name.string()),
                 config,
                 preference
             ) == false) {

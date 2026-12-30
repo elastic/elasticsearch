@@ -60,6 +60,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper.TimestampFieldType;
 import static org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
@@ -413,7 +414,7 @@ public class SearchContextStats implements SearchStats {
             if (supportsLoaderConfig(
                 context.nestedLookup(),
                 name.string(),
-                context.getFieldType(name.string()),
+                () -> context.getFieldType(name.string()),
                 config,
                 preference
             ) == false) {
@@ -428,19 +429,22 @@ public class SearchContextStats implements SearchStats {
      * (here) and the planning of the node-level reduction ({@link MapperServiceStats}), which must agree: the reduction only
      * defers a field that every shard of the node can push the function for.
      *
-     * @param fieldType the type of {@code field} in one index, or {@code null} if the index does not map it
+     * @param fieldType resolves the type of {@code field} in one index, or {@code null} if the index does not map it. It is a supplier
+     *                  because a field below a nested path cannot push, and that answer must not resolve the type first: resolving a
+     *                  field the index does not map throws when the index does not allow unmapped fields. It is called at most once.
      */
     static boolean supportsLoaderConfig(
         NestedLookup nestedLookup,
         String field,
-        @Nullable MappedFieldType fieldType,
+        Supplier<MappedFieldType> fieldType,
         BlockLoaderFunctionConfig config,
         MappedFieldType.FieldExtractPreference preference
     ) {
         if (isNestedSubfield(nestedLookup, field)) {
             return false;
         }
-        if (fieldType == null) {
+        MappedFieldType type = fieldType.get();
+        if (type == null) {
             /*
              * Missing fields are always null no matter what we try to push so they
              * should work, but we need this check here to prevent actually pushing
@@ -450,7 +454,7 @@ public class SearchContextStats implements SearchStats {
             return false;
         }
         // If any one field doesn't support the loader config we'll disable pushing the expression to the field
-        return fieldType.supportsBlockLoaderConfig(config, preference);
+        return type.supportsBlockLoaderConfig(config, preference);
     }
 
     @Override

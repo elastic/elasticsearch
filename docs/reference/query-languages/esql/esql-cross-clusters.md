@@ -27,7 +27,7 @@ This page covers remote clusters and {{ccs}}, which are not available in {{serve
     The destination cluster must be configured as a remote cluster on the local cluster, and the remote cluster connection must be correctly established. For setup instructions, refer to [Set up remote clusters](docs-content://deploy-manage/remote-clusters.md#setup).
 
 * The local node receiving the query must have the [`remote_cluster_client`](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#remote-node) node role to connect to the remote clusters.
-* {{esql}} across clusters requires the remote cluster connection to use the [API key-based security model](docs-content://deploy-manage/remote-clusters/security-models.md#api-key).
+* For {{esql}} across clusters, the [API key-based security model](docs-content://deploy-manage/remote-clusters/security-models.md#api-key) is recommended for the remote cluster connection. The TLS-based security model also works in 9.x, but it is deprecated.
 
     To verify which security model is active, run `GET _remote/info`. When API key authentication is in use, the response includes `"cluster_credentials"`.
 * For supported version pairings, see [Supported {{ccs}} configurations](docs-content://explore-analyze/cross-cluster-search.md#ccs-supported-configurations).

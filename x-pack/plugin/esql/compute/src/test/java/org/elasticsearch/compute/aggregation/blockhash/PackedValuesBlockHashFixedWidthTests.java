@@ -218,11 +218,13 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
         // [LONG, LONG]
         assertVectorMatchesMvAddWork(
             List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.LONG)),
+            false,
             false
         );
         // [BOOLEAN, INT]
         assertVectorMatchesMvAddWork(
             List.of(new BlockHash.GroupSpec(0, ElementType.BOOLEAN), new BlockHash.GroupSpec(1, ElementType.INT)),
+            false,
             false
         );
         // 10 columns (> 8) exercises long null mask on both paths.
@@ -239,11 +241,104 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
                 new BlockHash.GroupSpec(8, ElementType.INT),
                 new BlockHash.GroupSpec(9, ElementType.BOOLEAN)
             ),
+            true,
+            false
+        );
+    }
+
+    public void testNullableBatchMatchesMultivalueAddWorkForLongBooleanAndTenColumns() {
+        assumeTrue("Vector API required", SwissHashFactory.getInstance() != null);
+        // [LONG, LONG]
+        assertVectorMatchesMvAddWork(
+            List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.LONG)),
+            false,
+            true
+        );
+        // [BOOLEAN, INT]
+        assertVectorMatchesMvAddWork(
+            List.of(new BlockHash.GroupSpec(0, ElementType.BOOLEAN), new BlockHash.GroupSpec(1, ElementType.INT)),
+            false,
+            true
+        );
+        // 10 columns (> 8) exercises long null mask on both paths.
+        assertVectorMatchesMvAddWork(
+            List.of(
+                new BlockHash.GroupSpec(0, ElementType.LONG),
+                new BlockHash.GroupSpec(1, ElementType.INT),
+                new BlockHash.GroupSpec(2, ElementType.BOOLEAN),
+                new BlockHash.GroupSpec(3, ElementType.INT),
+                new BlockHash.GroupSpec(4, ElementType.BOOLEAN),
+                new BlockHash.GroupSpec(5, ElementType.LONG),
+                new BlockHash.GroupSpec(6, ElementType.INT),
+                new BlockHash.GroupSpec(7, ElementType.BOOLEAN),
+                new BlockHash.GroupSpec(8, ElementType.INT),
+                new BlockHash.GroupSpec(9, ElementType.BOOLEAN)
+            ),
+            true,
             true
         );
     }
 
-    private void assertVectorMatchesMvAddWork(List<BlockHash.GroupSpec> specs, boolean expectLongNullMask) {
+    public void testNullableThenNonNullVectorCrossesNullPageBoundary() {
+        assumeTrue("Vector API required", SwissHashFactory.getInstance() != null);
+        final List<BlockHash.GroupSpec> specs = List.of(
+            new BlockHash.GroupSpec(0, ElementType.LONG),
+            new BlockHash.GroupSpec(1, ElementType.LONG)
+        );
+        final LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(16));
+        final BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        final int nullRows = 16;
+        final int vecRows = 1_200; // crosses the 1,024-id key/null page boundary after seenNull is enabled
+        final Block[] nullBlocks = new Block[2];
+        final Block[] vecBlocks = new Block[2];
+        try (PackedValuesBlockHash hash = new PackedValuesBlockHash(specs, factory, 64)) {
+            assertThat(hash.fixedLongsHash, notNullValue());
+
+            // First batch introduces a null so FixedLongsSwissHash enables null-mask tracking.
+            try (
+                LongBlock.Builder b0 = factory.newLongBlockBuilder(nullRows);
+                LongBlock.Builder b1 = factory.newLongBlockBuilder(nullRows)
+            ) {
+                for (int i = 0; i < nullRows; i++) {
+                    if (i == 0) {
+                        b0.appendNull();
+                        b1.appendLong(0L);
+                    } else {
+                        b0.appendLong(i);
+                        b1.appendLong(i * 10L);
+                    }
+                }
+                nullBlocks[0] = b0.build();
+                nullBlocks[1] = b1.build();
+            }
+            addAndCapture(hash, new Page(nullBlocks), nullRows);
+
+            // Second batch is strictly non-null vectors, hitting bulkAdd2 while seenNull is true across page 1.
+            try (LongBlock.Builder b0 = factory.newLongBlockBuilder(vecRows); LongBlock.Builder b1 = factory.newLongBlockBuilder(vecRows)) {
+                for (int i = 0; i < vecRows; i++) {
+                    b0.appendLong(10_000L + i);
+                    b1.appendLong(20_000L + i);
+                }
+                vecBlocks[0] = b0.build();
+                vecBlocks[1] = b1.build();
+            }
+            assertThat("col 0 must be a non-null vector", vecBlocks[0].asVector(), notNullValue());
+            assertThat("col 1 must be a non-null vector", vecBlocks[1].asVector(), notNullValue());
+
+            final int[] ids = addAndCapture(hash, new Page(vecBlocks), vecRows);
+            final int[] repeatIds = addAndCapture(hash, new Page(vecBlocks), vecRows);
+            for (int i = 0; i < vecRows; i++) {
+                assertThat("repeat group id mismatch at row " + i, repeatIds[i], equalTo(ids[i]));
+            }
+            assertThat(hash.fixedLongsHash.size(), equalTo((long) (nullRows + vecRows)));
+        } finally {
+            Releasables.close(vecBlocks);
+            Releasables.close(nullBlocks);
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private void assertVectorMatchesMvAddWork(List<BlockHash.GroupSpec> specs, boolean expectLongNullMask, boolean withNulls) {
         final int n = 16;
         final int cols = specs.size();
         final LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(16));
@@ -268,7 +363,7 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
                             LongBlock.Builder mb = factory.newLongBlockBuilder(n + 1)
                         ) {
                             for (int i = 0; i < n; i++) {
-                                if ((i + col) % 5 == 0) {
+                                if (withNulls && (i + col) % 5 == 0) {
                                     vb.appendNull();
                                     mb.appendNull();
                                 } else {
@@ -289,7 +384,7 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
                     case INT -> {
                         try (IntBlock.Builder vb = factory.newIntBlockBuilder(n); IntBlock.Builder mb = factory.newIntBlockBuilder(n + 1)) {
                             for (int i = 0; i < n; i++) {
-                                if ((i + col) % 5 == 0) {
+                                if (withNulls && (i + col) % 5 == 0) {
                                     vb.appendNull();
                                     mb.appendNull();
                                 } else {
@@ -313,7 +408,7 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
                             BooleanBlock.Builder mb = factory.newBooleanBlockBuilder(n + 1)
                         ) {
                             for (int i = 0; i < n; i++) {
-                                if ((i + col) % 5 == 0) {
+                                if (withNulls && (i + col) % 5 == 0) {
                                     vb.appendNull();
                                     mb.appendNull();
                                 } else {
@@ -332,6 +427,9 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
                         }
                     }
                     default -> throw new AssertionError("unexpected type: " + specs.get(c).elementType());
+                }
+                if (withNulls == false) {
+                    assertThat("col " + col + " must take the non-null vector path", vecBlocks[c].asVector(), notNullValue());
                 }
             }
 

@@ -14,7 +14,6 @@ import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
@@ -29,7 +28,8 @@ import java.nio.ByteBuffer;
  * consumer can be nodes of different versions, so both read and write the value at {@link #VERSION}.
  * <p>
  * A {@link DataType#NESTED} child holds, for each object, its own collection stored the same way, so a value can hold
- * collections inside collections.
+ * collections inside collections. Decoding a value doesn't decode those: each is read, and checked against the child's schema,
+ * only when it is decoded itself.
  * </p>
  * <p>
  * The value travels as plain bytes, so nothing checks it against the version of the node that will read it. A producer must only
@@ -71,11 +71,11 @@ public final class CollectionContainerCodec {
 
     /**
      * Reads a value written by {@link #append} with {@code schema} back into a {@link CollectionContainer} whose blocks are
-     * allocated from {@code blockFactory}. The collections of a {@link DataType#NESTED} child are read too, to check them against
-     * the child's schema, and released. The caller owns the result and must close it.
+     * allocated from {@code blockFactory}. The collections a {@link DataType#NESTED} child holds stay bytes. The caller owns the
+     * result and must close it.
      *
-     * @throws IllegalArgumentException if the value, or a collection inside it, has an unknown format or doesn't match its schema
-     * @throws IOException if the value, or a collection inside it, is malformed
+     * @throws IllegalArgumentException if the value has an unknown format or doesn't match {@code schema}
+     * @throws IOException if the value is malformed
      */
     public static CollectionContainer decode(BlockFactory blockFactory, BytesRef bytes, CollectionSchema schema) throws IOException {
         Page page;
@@ -92,43 +92,15 @@ public final class CollectionContainerCodec {
             }
             page = new Page(in);
         }
-        boolean success = false;
+        CollectionContainer collection = null;
         try {
-            CollectionContainer collection = new CollectionContainer(schema, page);
-            checkNestedChildren(blockFactory, collection);
-            success = true;
+            collection = new CollectionContainer(schema, page);
             return collection;
         } finally {
-            if (success == false) {
+            if (collection == null) {
                 page.releaseBlocks();
             }
         }
     }
 
-    private static void checkNestedChildren(BlockFactory blockFactory, CollectionContainer collection) throws IOException {
-        for (int c = 0; c < collection.schema().children().size(); c++) {
-            CollectionSchema.Child child = collection.schema().children().get(c);
-            if (child.schema() == null || collection.page().getBlock(c).elementType() != ElementType.BYTES_REF) {
-                continue;
-            }
-            BytesRefBlock block = collection.page().getBlock(c);
-            BytesRef scratch = new BytesRef();
-            for (int p = 0; p < block.getPositionCount(); p++) {
-                int first = block.getFirstValueIndex(p);
-                for (int v = first; v < first + block.getValueCount(p); v++) {
-                    try (CollectionContainer ignored = decode(blockFactory, block.getBytesRef(v, scratch), child.schema())) {
-                        // decoding is the check
-                    } catch (IllegalArgumentException e) {
-                        throw new IllegalArgumentException(invalidChild(child, p) + e.getMessage(), e);
-                    } catch (IOException e) {
-                        throw new IOException(invalidChild(child, p) + e.getMessage(), e);
-                    }
-                }
-            }
-        }
-    }
-
-    private static String invalidChild(CollectionSchema.Child child, int position) {
-        return "the collection of child [" + child.name() + "] at [" + position + "] is invalid: ";
-    }
 }

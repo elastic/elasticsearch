@@ -31,7 +31,6 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 
 public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
@@ -368,41 +367,37 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testAnInnerValueOfOtherTypesIsRejectedAndReleasesEverything() {
+    public void testAnInnerCollectionOfOtherTypesIsRejectedWhenItIsDecoded() throws IOException {
         BlockFactory factory = blockFactory();
         CollectionSchema longs = CollectionSchema.of(Child.of("sku", DataType.LONG));
         BytesRef bytes = twoLevel(factory, longs, CollectionContainerCodecTests::innerLongs);
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)
-        );
-        assertThat(e.getMessage(), containsString("child [parts] at [0]"));
-        assertThat(e.getMessage(), containsString("child [sku] of type [keyword] can't be held in a block of [LONG]"));
-        assertThat(factory.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testAnInnerValueWithMoreBlocksThanItsSchemaIsRejectedAndReleasesEverything() {
-        BlockFactory factory = blockFactory();
-        CollectionSchema two = CollectionSchema.of(Child.of("sku", DataType.KEYWORD), Child.of("extra", DataType.KEYWORD));
-        BytesRef bytes = twoLevel(factory, two, CollectionContainerCodecTests::innerTwoSkus);
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)
-        );
-        assertThat(e.getMessage(), containsString("child [parts] at [0]"));
-        assertThat(e.getMessage(), containsString("a collection schema of [1] children for [2] blocks"));
-        assertThat(factory.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testAnInnerValueThatIsNoContainerIsRejectedAndReleasesEverything() {
-        BlockFactory factory = blockFactory();
-        LongBlock qty = factory.newLongBlockBuilder(1).appendLong(1).build();
-        BytesRefBlock parts = factory.newBytesRefBlockBuilder(1).appendBytesRef(new BytesRef(new byte[] { 1, 7 })).build();
-        BytesRef bytes;
-        try (CollectionContainer outer = new CollectionContainer(TWO_LEVEL_SCHEMA, new Page(qty, parts))) {
-            bytes = encode(factory, outer);
+        try (CollectionContainer outer = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
+            BytesRefBlock parts = outer.page().getBlock(1);
+            BytesRef inner = parts.getBytesRef(parts.getFirstValueIndex(0), new BytesRef());
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> CollectionContainerCodec.decode(factory, inner, INNER_SCHEMA)
+            );
+            assertThat(e.getMessage(), containsString("child [sku] of type [keyword] can't be held in a block of [LONG]"));
         }
-        expectThrows(IOException.class, () -> CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testDecodingDoesNotReadTheInnerCollections() throws IOException {
+        BlockFactory factory = blockFactory();
+        BytesRef notAContainer = new BytesRef(new byte[] { 1, 7 });
+        BytesRef bytes;
+        try (LongBlock.Builder qty = factory.newLongBlockBuilder(1); BytesRefBlock.Builder parts = factory.newBytesRefBlockBuilder(1)) {
+            qty.appendLong(1);
+            parts.appendBytesRef(notAContainer);
+            try (CollectionContainer outer = new CollectionContainer(TWO_LEVEL_SCHEMA, new Page(qty.build(), parts.build()))) {
+                bytes = encode(factory, outer);
+            }
+        }
+        try (CollectionContainer outer = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
+            BytesRefBlock parts = outer.page().getBlock(1);
+            assertThat(parts.getBytesRef(0, new BytesRef()), equalTo(notAContainer));
+        }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
@@ -415,23 +410,6 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
                 throw new AssertionError(e);
             }
         });
-    }
-
-    /** Every breaker limit below what the decode needs trips at some block, outer or inner, and leaves nothing allocated. */
-    public void testTwoLevelDecodeTripsTheBreakerAtEveryLimitWithoutLeaking() throws IOException {
-        BytesRef bytes = twoLevel(blockFactory(), INNER_SCHEMA, CollectionContainerCodecTests::innerSkus);
-        int trips = 0;
-        for (int limit = 0;; limit++) {
-            BlockFactory factory = blockFactory(ByteSizeValue.ofBytes(limit));
-            try (CollectionContainer ignored = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
-                break;
-            } catch (CircuitBreakingException e) {
-                trips++;
-            } finally {
-                assertThat("limit [" + limit + "]", factory.breaker().getUsed(), equalTo(0L));
-            }
-        }
-        assertThat(trips, greaterThan(0));
     }
 
     /** Builds the page of one inner collection from {@code values}. */
@@ -466,13 +444,6 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
             values.forEach(v -> sku.appendBytesRef(new BytesRef(v)));
             return new Page(sku.build());
         }
-    }
-
-    private static Page innerTwoSkus(BlockFactory factory, List<String> values) {
-        Page skus = innerSkus(factory, values);
-        Block sku = skus.getBlock(0);
-        sku.incRef();
-        return skus.appendBlock(sku);
     }
 
     private static Page innerLongs(BlockFactory factory, List<String> values) {

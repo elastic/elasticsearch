@@ -26,8 +26,8 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
  */
 public record CollectionContainer(CollectionSchema schema, Page page) implements Releasable {
     /**
-     * Checks the block of each child, but not the collections a {@link DataType#NESTED} child holds:
-     * {@link CollectionContainerCodec#decode} checks those as it reads them.
+     * Checks the block of each child, but not the collections a {@link DataType#NESTED} child holds: each is checked when it is
+     * decoded with the child's schema.
      *
      * @throws IllegalArgumentException if there isn't one child for each block, or if a block can't hold its child's type
      */

@@ -27,8 +27,13 @@ import org.elasticsearch.index.codec.tsdb.BinaryDVCompressionMode;
 import org.elasticsearch.index.codec.tsdb.pipeline.FieldContext;
 import org.elasticsearch.index.codec.tsdb.pipeline.FieldContextResolver;
 import org.elasticsearch.index.codec.tsdb.pipeline.MetricRole;
+import org.elasticsearch.index.codec.tsdb.pipeline.PipelineConfig;
+import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor.DataType;
+import org.elasticsearch.index.codec.tsdb.pipeline.StageSpec;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericCodecFactory;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericDecoder;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericEncoder;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -129,6 +134,82 @@ public class ES95StorageComparisonTests extends ESTestCase {
             }
             logger.info("STORAGE_SWEEP|{}|TOTAL|{}|{}", blockSize, total, Strings.format("%.3f", (double) total / numDocs));
         }
+    }
+
+    /**
+     * Compares terminal payloads on the large segment across block sizes. Every field keeps the transform stages the
+     * production resolver picks for it; only the payload changes:
+     * <ul>
+     *   <li>{@code bitPack}: the production payload, no general-purpose compression.</li>
+     *   <li>{@code bitPackZstd}: Zstandard over the bit-packed bytes, where values straddle byte boundaries.</li>
+     *   <li>{@code byteAlignedZstd}: Zstandard over values padded to whole bytes, one value after another.</li>
+     *   <li>{@code bytePlaneZstd}: Zstandard over the same bytes transposed into byte planes.</li>
+     * </ul>
+     * Comparing the second and third isolates the effect of byte alignment on Zstandard; the fourth shows what a
+     * layout with one byte distribution per stream adds. Every value is read back through the decoder.
+     * Results are logged as {@code STORAGE_PAYLOAD|blockSize|payload|field|bytes|bytesPerValue}.
+     */
+    public void testPayloadComparison() throws IOException {
+        final int seriesCount = 200;
+        final int samplesPerSeries = 360;
+        final int numDocs = seriesCount * samplesPerSeries;
+        final int level = StageSpec.ZstdPayload.DEFAULT_LEVEL;
+        final StageSpec.PayloadSpec[] payloads = {
+            new StageSpec.BitPackPayload(),
+            new StageSpec.BitPackZstdPayload(level),
+            new StageSpec.ZstdPayload(level),
+            new StageSpec.BytePlaneZstdPayload(level) };
+        for (int shift = 7; shift <= 12; shift++) {
+            final int blockSize = 1 << shift;
+            for (StageSpec.PayloadSpec payload : payloads) {
+                final DocValuesFormat format = new ES95TSDBDocValuesFormat(
+                    ES95TSDBDocValuesFormat.DEFAULT_SKIP_INDEX_INTERVAL_SIZE,
+                    ES95TSDBDocValuesFormat.ORDINAL_RANGE_ENCODING_MIN_DOC_PER_ORDINAL,
+                    true,
+                    BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_1,
+                    true,
+                    shift,
+                    false,
+                    ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_BYTES_THRESHOLD_DEFAULT,
+                    ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_COUNT_THRESHOLD_DEFAULT,
+                    withPayload(payload),
+                    ES95NumericFieldReader::defaultFallbackDecoder,
+                    RESOLVER
+                );
+                final String name = payload.stageId().displayName;
+                long total = 0;
+                for (Field field : Field.values()) {
+                    final long bytes = writeAndMeasure(format, field.fieldName, generate(field, seriesCount, samplesPerSeries));
+                    total += bytes;
+                    logger.info(
+                        "STORAGE_PAYLOAD|{}|{}|{}|{}|{}",
+                        blockSize,
+                        name,
+                        field.fieldName,
+                        bytes,
+                        Strings.format("%.3f", (double) bytes / numDocs)
+                    );
+                }
+                logger.info("STORAGE_PAYLOAD|{}|{}|TOTAL|{}|{}", blockSize, name, total, Strings.format("%.3f", (double) total / numDocs));
+            }
+        }
+    }
+
+    /** Keeps the transform stages the resolver picks for each field and swaps in the given terminal payload. */
+    private static NumericCodecFactory withPayload(final StageSpec.PayloadSpec payload) {
+        return new NumericCodecFactory() {
+            @Override
+            public NumericEncoder createEncoder(PipelineConfig config) {
+                return NumericCodecFactory.DEFAULT.createEncoder(
+                    new PipelineConfig(config.dataType(), config.blockSize(), config.transforms(), payload)
+                );
+            }
+
+            @Override
+            public NumericDecoder createDecoder(PipelineDescriptor descriptor) {
+                return NumericCodecFactory.DEFAULT.createDecoder(descriptor);
+            }
+        };
     }
 
     private void runScenario(final String scenario, int seriesCount, int samplesPerSeries) throws IOException {

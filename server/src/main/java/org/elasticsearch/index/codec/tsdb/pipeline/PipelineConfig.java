@@ -189,6 +189,20 @@ public record PipelineConfig(
         public PipelineConfig zstd(int level) {
             return new PipelineConfig(PipelineDescriptor.DataType.LONG, blockSize, transforms, new StageSpec.ZstdPayload(level));
         }
+
+        /**
+         * Adds a byte-plane Zstandard payload at {@link StageSpec.ZstdPayload#DEFAULT_LEVEL} and builds the configuration.
+         *
+         * @return the pipeline configuration
+         */
+        public PipelineConfig bytePlaneZstd() {
+            return new PipelineConfig(
+                PipelineDescriptor.DataType.LONG,
+                blockSize,
+                transforms,
+                new StageSpec.BytePlaneZstdPayload(StageSpec.ZstdPayload.DEFAULT_LEVEL)
+            );
+        }
     }
 
     /**
@@ -293,6 +307,20 @@ public record PipelineConfig(
          */
         public PipelineConfig zstd(int level) {
             return new PipelineConfig(PipelineDescriptor.DataType.DOUBLE, blockSize, transforms, new StageSpec.ZstdPayload(level));
+        }
+
+        /**
+         * Adds a byte-plane Zstandard payload at {@link StageSpec.ZstdPayload#DEFAULT_LEVEL} and builds the configuration.
+         *
+         * @return the pipeline configuration
+         */
+        public PipelineConfig bytePlaneZstd() {
+            return new PipelineConfig(
+                PipelineDescriptor.DataType.DOUBLE,
+                blockSize,
+                transforms,
+                new StageSpec.BytePlaneZstdPayload(StageSpec.ZstdPayload.DEFAULT_LEVEL)
+            );
         }
     }
 }

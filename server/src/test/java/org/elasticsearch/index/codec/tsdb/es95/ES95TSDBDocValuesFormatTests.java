@@ -637,14 +637,14 @@ public class ES95TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTes
 
     public void testDoubleGaugeRoundTripThroughFormat() throws IOException {
         final int blockShift = randomBlockShift();
-        assertResolvesTo("alpDouble>delta>offset>gcd>byteAlignedZstd", DOUBLE_GAUGE_FIELD, blockShift, DataType.DOUBLE, MetricRole.GAUGE);
+        assertResolvesTo("alpDouble>delta>offset>gcd>bytePlaneZstd", DOUBLE_GAUGE_FIELD, blockShift, DataType.DOUBLE, MetricRole.GAUGE);
         assertDoubleRoundTrip(DOUBLE_GAUGE_FIELD, blockShift, gaugeDoubles(blockShift));
     }
 
     public void testDoubleCounterRoundTripThroughFormat() throws IOException {
         final int blockShift = randomBlockShift();
         assertResolvesTo(
-            "alpDouble>splitDelta>delta>offset>gcd>byteAlignedZstd",
+            "alpDouble>splitDelta>delta>offset>gcd>bytePlaneZstd",
             DOUBLE_COUNTER_FIELD,
             blockShift,
             DataType.DOUBLE,
@@ -655,13 +655,13 @@ public class ES95TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTes
 
     public void testLongCounterSplitDeltaRoundTripThroughFormat() throws IOException {
         final int blockShift = randomBlockShift();
-        assertResolvesTo("splitDelta>delta>offset>gcd>byteAlignedZstd", LONG_COUNTER_FIELD, blockShift, DataType.LONG, MetricRole.COUNTER);
+        assertResolvesTo("splitDelta>delta>offset>gcd>bytePlaneZstd", LONG_COUNTER_FIELD, blockShift, DataType.LONG, MetricRole.COUNTER);
         assertLongRoundTrip(LONG_COUNTER_FIELD, blockShift, monotonicLongs(blockShift));
     }
 
     public void testTimestampSplitDeltaRoundTripThroughFormat() throws IOException {
         final int blockShift = randomBlockShift();
-        assertResolvesTo("splitDelta>delta>offset>gcd>byteAlignedZstd", TIMESTAMP_FIELD, blockShift, null, null);
+        assertResolvesTo("splitDelta>delta>offset>gcd>bytePlaneZstd", TIMESTAMP_FIELD, blockShift, null, null);
         assertLongRoundTrip(TIMESTAMP_FIELD, blockShift, monotonicLongs(blockShift));
     }
 

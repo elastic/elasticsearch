@@ -31,6 +31,13 @@ import java.util.Arrays;
  * smallest that holds the widest value in the block (0 to 8), so repeated values become repeated byte sequences that
  * Zstandard can match. Each block is compressed on its own; an all-zero block writes no frame at all.
  *
+ * <h2>Byte planes</h2>
+ * <p>By default the values are laid out one after another, so the noisy low bytes and the near-constant high bytes
+ * of consecutive values alternate. With {@code bytePlanes} the block is transposed first: the lowest byte of every
+ * value, then the second byte of every value, and so on. Repeated values still repeat within each plane, and each
+ * plane gets a stream with a single byte distribution, which Zstandard's entropy coder handles better. The two
+ * layouts have their own {@link StageId}, since the decoder must know which one it reads.
+ *
  * <h2>Payload layout</h2>
  * <p>Written directly to the data stream as the payload section of the block
  * (see {@link org.elasticsearch.index.codec.tsdb.pipeline.BlockFormat}):
@@ -42,7 +49,8 @@ import java.util.Arrays;
  * </pre>
  * <p>When {@code bytesPerValue} is 0 every value is zero and the last two fields are absent. Otherwise the frame
  * decompresses to {@code valueCount * bytesPerValue} bytes, each value stored little-endian in its low
- * {@code bytesPerValue} bytes. The compression level is an encode-time choice only and is not persisted.
+ * {@code bytesPerValue} bytes, or byte {@code b} of value {@code i} at {@code b * valueCount + i} with byte planes.
+ * The compression level is an encode-time choice only and is not persisted.
  *
  * <h2>Thread safety</h2>
  * <p>Not thread-safe: scratch buffers are allocated once in the constructor and reused across blocks. Each
@@ -51,6 +59,7 @@ import java.util.Arrays;
 public final class ZstdPayloadCodecStage implements PayloadCodecStage {
 
     private final int level;
+    private final boolean bytePlanes;
     private final byte[] raw;
     private final byte[] compressed;
 
@@ -59,17 +68,27 @@ public final class ZstdPayloadCodecStage implements PayloadCodecStage {
      * @param level     the Zstandard compression level used when encoding
      */
     public ZstdPayloadCodecStage(int blockSize, int level) {
+        this(blockSize, level, false);
+    }
+
+    /**
+     * @param blockSize  the number of values per block; must be at least one
+     * @param level      the Zstandard compression level used when encoding
+     * @param bytePlanes whether to transpose the block into byte planes before compressing
+     */
+    public ZstdPayloadCodecStage(int blockSize, int level, boolean bytePlanes) {
         if (blockSize < 1) {
             throw new IllegalArgumentException("blockSize must be at least 1, got: " + blockSize);
         }
         this.level = level;
+        this.bytePlanes = bytePlanes;
         this.raw = new byte[blockSize * Long.BYTES];
         this.compressed = new byte[Zstd.instance().compressBound(raw.length)];
     }
 
     @Override
     public byte id() {
-        return StageId.ZSTD_PAYLOAD.id;
+        return bytePlanes ? StageId.BYTE_PLANE_ZSTD_PAYLOAD.id : StageId.ZSTD_PAYLOAD.id;
     }
 
     @Override
@@ -84,15 +103,26 @@ public final class ZstdPayloadCodecStage implements PayloadCodecStage {
         if (bytesPerValue == 0) {
             return;
         }
-        int pos = 0;
-        for (int i = 0; i < valueCount; i++) {
-            long v = values[i];
+        final int rawLength = valueCount * bytesPerValue;
+        if (bytePlanes) {
             for (int b = 0; b < bytesPerValue; b++) {
-                raw[pos++] = (byte) v;
-                v >>>= Byte.SIZE;
+                final int shift = b * Byte.SIZE;
+                final int plane = b * valueCount;
+                for (int i = 0; i < valueCount; i++) {
+                    raw[plane + i] = (byte) (values[i] >>> shift);
+                }
+            }
+        } else {
+            int pos = 0;
+            for (int i = 0; i < valueCount; i++) {
+                long v = values[i];
+                for (int b = 0; b < bytesPerValue; b++) {
+                    raw[pos++] = (byte) v;
+                    v >>>= Byte.SIZE;
+                }
             }
         }
-        final int compressedLength = Zstd.instance().compress(compressed, 0, compressed.length, raw, 0, pos, level);
+        final int compressedLength = Zstd.instance().compress(compressed, 0, compressed.length, raw, 0, rawLength, level);
         out.writeVInt(valueCount);
         out.writeVInt(compressedLength);
         out.writeBytes(compressed, 0, compressedLength);
@@ -127,13 +157,24 @@ public final class ZstdPayloadCodecStage implements PayloadCodecStage {
                 in.toString()
             );
         }
-        int pos = 0;
-        for (int i = 0; i < valueCount; i++) {
-            long v = 0;
+        if (bytePlanes) {
+            Arrays.fill(values, 0, valueCount, 0L);
             for (int b = 0; b < bytesPerValue; b++) {
-                v |= (raw[pos++] & 0xFFL) << (b * Byte.SIZE);
+                final int shift = b * Byte.SIZE;
+                final int plane = b * valueCount;
+                for (int i = 0; i < valueCount; i++) {
+                    values[i] |= (raw[plane + i] & 0xFFL) << shift;
+                }
             }
-            values[i] = v;
+        } else {
+            int pos = 0;
+            for (int i = 0; i < valueCount; i++) {
+                long v = 0;
+                for (int b = 0; b < bytesPerValue; b++) {
+                    v |= (raw[pos++] & 0xFFL) << (b * Byte.SIZE);
+                }
+                values[i] = v;
+            }
         }
         Arrays.fill(values, valueCount, context.blockSize(), 0L);
         return context.blockSize();

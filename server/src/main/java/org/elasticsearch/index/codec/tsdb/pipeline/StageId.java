@@ -37,7 +37,11 @@ public enum StageId {
     /** Bit-packing terminal payload stage. */
     BITPACK_PAYLOAD((byte) 0xA1, "bitPack"),
     /** Zstandard terminal payload stage: byte-aligned little-endian values compressed per block. */
-    ZSTD_PAYLOAD((byte) 0xA3, "byteAlignedZstd");
+    ZSTD_PAYLOAD((byte) 0xA3, "byteAlignedZstd"),
+    /** Zstandard terminal payload stage: bit-packed block bytes compressed with Zstandard. */
+    BITPACK_ZSTD_PAYLOAD((byte) 0xA4, "bitPackZstd"),
+    /** Zstandard terminal payload stage: byte-aligned values transposed into byte planes, compressed per block. */
+    BYTE_PLANE_ZSTD_PAYLOAD((byte) 0xA5, "bytePlaneZstd");
 
     /** Persisted byte identifier. Must never change once assigned. */
     public final byte id;
@@ -70,6 +74,8 @@ public enum StageId {
             case (byte) 0x05 -> ALP_DOUBLE_STAGE;
             case (byte) 0xA1 -> BITPACK_PAYLOAD;
             case (byte) 0xA3 -> ZSTD_PAYLOAD;
+            case (byte) 0xA4 -> BITPACK_ZSTD_PAYLOAD;
+            case (byte) 0xA5 -> BYTE_PLANE_ZSTD_PAYLOAD;
             default -> throw new IllegalArgumentException("Unknown stage ID: 0x" + Integer.toHexString(id & 0xFF));
         };
     }

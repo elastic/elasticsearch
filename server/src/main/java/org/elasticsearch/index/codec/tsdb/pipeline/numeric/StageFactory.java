@@ -16,6 +16,7 @@ import org.elasticsearch.index.codec.tsdb.pipeline.StageId;
 import org.elasticsearch.index.codec.tsdb.pipeline.StageSpec;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.AlpDoubleTransformStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.BitPackCodecStage;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.BitPackZstdPayloadCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.DeltaCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.GcdCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.OffsetCodecStage;
@@ -66,6 +67,8 @@ public final class StageFactory {
         return switch (spec) {
             case StageSpec.BitPackPayload ignored -> new BitPackCodecStage(new DocValuesForUtil(blockSize));
             case StageSpec.ZstdPayload zstd -> new ZstdPayloadCodecStage(blockSize, zstd.level());
+            case StageSpec.BytePlaneZstdPayload zstd -> new ZstdPayloadCodecStage(blockSize, zstd.level(), true);
+            case StageSpec.BitPackZstdPayload zstd -> new BitPackZstdPayloadCodecStage(blockSize, zstd.level());
             default -> throw new IllegalArgumentException("Not a payload stage: " + spec);
         };
     }
@@ -88,6 +91,8 @@ public final class StageFactory {
             case ALP_DOUBLE_STAGE -> new StageSpec.AlpDoubleStage();
             case BITPACK_PAYLOAD -> new StageSpec.BitPackPayload();
             case ZSTD_PAYLOAD -> new StageSpec.ZstdPayload(StageSpec.ZstdPayload.DEFAULT_LEVEL);
+            case BITPACK_ZSTD_PAYLOAD -> new StageSpec.BitPackZstdPayload(StageSpec.ZstdPayload.DEFAULT_LEVEL);
+            case BYTE_PLANE_ZSTD_PAYLOAD -> new StageSpec.BytePlaneZstdPayload(StageSpec.ZstdPayload.DEFAULT_LEVEL);
         };
     }
 }

@@ -37,10 +37,10 @@ package org.elasticsearch.index.codec.tsdb.pipeline;
  *   <li>All other fields use the ES819 baseline {@code delta > offset > gcd > bitPack}.</li>
  * </ul>
  *
- * <p>EXPERIMENT: every pipeline ends in the {@code byteAlignedZstd} payload instead of {@code bitPack}: the
+ * <p>EXPERIMENT: every pipeline ends in the {@code bytePlaneZstd} payload instead of {@code bitPack}: the
  * transform stages below run as described, then each value is packed into the smallest whole number of bytes that
- * fits the block and the block is compressed with Zstandard. Where the stage lists below say {@code bitPack}, read
- * {@code byteAlignedZstd}.
+ * fits the block, the block is transposed into byte planes and compressed with Zstandard. Where the stage lists
+ * below say {@code bitPack}, read {@code bytePlaneZstd}.
  *
  * <p>The two production block sizes ({@code 128} and {@code 512}, see
  * {@code ES95TSDBDocValuesFormat.NUMERIC_BLOCK_SHIFT} and {@code NUMERIC_LARGE_BLOCK_SHIFT})
@@ -139,19 +139,25 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
     }
 
     private static PipelineConfig build(final int blockSize) {
-        return PipelineConfig.forLongs(blockSize).delta().offset().gcd().zstd();
+        return PipelineConfig.forLongs(blockSize).delta().offset().gcd().bytePlaneZstd();
     }
 
     private static PipelineConfig buildSplitDelta(final int blockSize) {
-        return PipelineConfig.forLongs(blockSize).splitDelta().delta().offset().gcd().zstd();
+        return PipelineConfig.forLongs(blockSize).splitDelta().delta().offset().gcd().bytePlaneZstd();
     }
 
     private static PipelineConfig buildAlpDoubleGauge(final int blockSize) {
-        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().delta().offset().gcd().zstd();
+        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().delta().offset().gcd().bytePlaneZstd();
     }
 
     private static PipelineConfig buildAlpDoubleCounter(final int blockSize) {
-        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().splitDelta(splitDeltaKMax(blockSize)).delta().offset().gcd().zstd();
+        return PipelineConfig.forDoubles(blockSize)
+            .alpDoubleStage()
+            .splitDelta(splitDeltaKMax(blockSize))
+            .delta()
+            .offset()
+            .gcd()
+            .bytePlaneZstd();
     }
 
     private static int splitDeltaKMax(final int blockSize) {

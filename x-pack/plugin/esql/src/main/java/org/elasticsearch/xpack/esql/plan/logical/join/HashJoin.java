@@ -268,15 +268,15 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     }
 
     /**
-     * Replaces the right child with the materialized result of the right-side subquery. An ES|QL {@code INNER JOIN} may also filter
-     * its left side on the keys in the result (see {@link InnerJoinKeyFilter}).
+     * Replaces the right child with the materialized result of the right-side subquery. An ES|QL {@code INNER JOIN} also replaces
+     * the {@link SubqueryJoinKeys} on its left side, by a filter on the keys in the result or by nothing (see
+     * {@link InnerJoinKeyFilter}).
      *
      * @param context {@code null} when nothing decides by the result, as in tests that only plan the join
      */
     @Override
     public LogicalPlan withSubPlanResult(LocalRelation result, @Nullable ResultContext context) {
-        HashJoin join = replaceChildren(left(), result);
-        return context == null ? join : InnerJoinKeyFilter.addTo(join, result, context);
+        return InnerJoinKeyFilter.bind(replaceChildren(left(), result), result, context);
     }
 
     @Override

@@ -11,6 +11,15 @@ ProjectExec[[emp_no{f}#0, language_name{r}#1]]
   "bool" : {
     "must" : [
       {
+        "terms" : {
+          "languages" : [
+            1,
+            3
+          ],
+          "boost" : 0.0
+        }
+      },
+      {
         "esql_single_value" : {
           "field" : "emp_no",
           "next" : {
@@ -22,15 +31,6 @@ ProjectExec[[emp_no{f}#0, language_name{r}#1]]
             }
           },
           "source" : "emp_no > 10010@4:9"
-        }
-      },
-      {
-        "terms" : {
-          "languages" : [
-            1,
-            3
-          ],
-          "boost" : 0.0
         }
       }
     ],

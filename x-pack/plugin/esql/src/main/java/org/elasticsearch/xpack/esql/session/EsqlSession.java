@@ -189,6 +189,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoinKeys;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -4038,12 +4039,18 @@ public class EsqlSession {
     }
 
     private PhysicalPlan logicalPlanToPhysicalPlan(
-        LogicalPlan optimizedPlan,
+        LogicalPlan plan,
         @Nullable String phase,
         EsqlQueryRequest request,
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile
     ) {
+        // Every join replaces its SubqueryJoinKeys with the result of its subquery. One that a rule carried into another subquery,
+        // which runs before that result is known, is still there, and keeps every row as nothing.
+        LogicalPlan optimizedPlan = SubqueryJoinKeys.dropAll(plan);
+        if (optimizedPlan != plan) {
+            optimizedPlan.setOptimized();
+        }
         // Capture the optimized plan before mapping so a failure in physical planning still
         // surfaces it in the failure log.
         planSnapshot = planSnapshot.withOptimized(optimizedPlan);

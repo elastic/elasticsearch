@@ -737,6 +737,70 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
+     * The filter goes below a {@code DISSECT} of another field, down to the index, as a {@code WHERE} on the key would.
+     */
+    public void testInnerJoinAfterDissectFiltersLeftIndex() {
+        builder("""
+            FROM employees
+            | DISSECT first_name "%{initial}"
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, initial, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * The filter goes below an {@code MV_EXPAND} of another field, down to the index.
+     */
+    public void testInnerJoinAfterMvExpandOfOtherFieldFiltersLeftIndex() {
+        builder("""
+            FROM employees
+            | MV_EXPAND job_positions
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, job_positions, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * An {@code MV_EXPAND} of the key keeps the filter above it, where the index can't answer it, so the index gets none.
+     */
+    public void testInnerJoinAfterMvExpandOfKeyDoesNotFilterLeftIndex() {
+        builder("""
+            FROM employees
+            | MV_EXPAND languages
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * The filter goes below a {@code LOOKUP JOIN} on the same key, down to the index.
+     */
+    public void testInnerJoinAfterLookupJoinFiltersLeftIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
      * A {@code STATS} grouped by an expression of a field, not by the field, gets no filter.
      */
     public void testInnerJoinAfterStatsByExpressionDoesNotFilterLeftIndex() {

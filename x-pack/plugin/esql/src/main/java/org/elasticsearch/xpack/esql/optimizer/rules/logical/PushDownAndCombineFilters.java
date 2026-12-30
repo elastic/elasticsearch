@@ -16,12 +16,15 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -40,11 +43,14 @@ import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoinKeys;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -179,9 +185,60 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         } else if (child instanceof AbstractNestedExpand expand) {
             AttributeSet expanded = AttributeSet.of(expand.expanded());
             return maybePushDownPastUnary(filter, expand, expanded::contains, NO_OP);
+        } else if (child.getClass() == Aggregate.class) {
+            // Not its subclasses: time series aggregations group by the time series too, and sampled ones count sampled rows.
+            plan = pushSubqueryJoinKeysPastAggregate(filter, (Aggregate) child);
         }
         // cannot push past a Limit, this could change the tailing result set returned
         return plan;
+    }
+
+    /**
+     * Pushes the {@link SubqueryJoinKeys} on what {@code aggregate} groups by below it. A filter on a group can't simply move below a
+     * {@code STATS}, since a row with a multivalued key counts in the group of each of its values (see the TODO in {@link #rule}).
+     * A {@link SubqueryJoinKeys} keeps a row if any value of its key matches, so below the {@code STATS} it keeps every row of every
+     * group it keeps above it. It may keep groups it would drop above it, groups that share a row with a kept one, but the join it
+     * stands in for drops those.
+     */
+    private static LogicalPlan pushSubqueryJoinKeysPastAggregate(Filter filter, Aggregate aggregate) {
+        Map<NameId, Expression> groupedBy = groupedBy(aggregate);
+        List<Expression> pushable = new ArrayList<>();
+        List<Expression> kept = new ArrayList<>();
+        for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
+            if (conjunct instanceof SubqueryJoinKeys keys && keys.references().stream().allMatch(a -> groupedBy.containsKey(a.id()))) {
+                pushable.add(keys.transformUp(Attribute.class, a -> groupedBy.getOrDefault(a.id(), a)));
+            } else {
+                kept.add(conjunct);
+            }
+        }
+        if (pushable.isEmpty()) {
+            return filter;
+        }
+        LogicalPlan pushed = aggregate.replaceChild(new Filter(filter.source(), aggregate.child(), Predicates.combineAnd(pushable)));
+        return kept.isEmpty() ? pushed : filter.with(pushed, Predicates.combineAnd(kept));
+    }
+
+    /**
+     * What each output column of {@code aggregate} that holds a group is grouped by, in terms of the aggregate's input.
+     */
+    private static Map<NameId, Expression> groupedBy(Aggregate aggregate) {
+        Map<NameId, Expression> groupings = new HashMap<>();
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof Alias alias) {
+                groupings.put(alias.id(), alias.child());
+            } else if (grouping instanceof Attribute attribute) {
+                groupings.put(attribute.id(), attribute);
+            }
+        }
+        Map<NameId, Expression> outputs = new HashMap<>();
+        for (NamedExpression output : aggregate.aggregates()) {
+            // The output may name a grouping differently: the optimizer turns BY k = field into BY field, output as field AS k.
+            Expression value = output instanceof Alias alias ? alias.child() : output;
+            if (value instanceof Attribute attribute && groupings.containsKey(attribute.id())) {
+                outputs.put(output.id(), groupings.get(attribute.id()));
+            }
+        }
+        return outputs;
     }
 
     private record ScopedFilter(List<Expression> commonFilters, List<Expression> leftFilters, List<Expression> rightFilters) {}

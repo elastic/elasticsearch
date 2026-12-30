@@ -199,6 +199,22 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testExpandedChildAfterAMergeIsOutsideTheScope() {
+        for (String query : List.of(
+            "FROM ne | NESTED_EXPAND items | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            "FROM ne, (FROM ne) | NESTED_EXPAND items | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(query, containsString("Field [items.qty] is outside the nested scope"));
+        }
+        for (String query : List.of(
+            "FROM ne | EVAL c = items | NESTED_EXPAND items | WHERE NESTED_ANY(c.qty > 1) | KEEP id",
+            "FROM ne, (FROM ne) | EVAL c = items | NESTED_EXPAND items | WHERE NESTED_ANY(c.qty > 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(query, containsString("Unknown column [c.qty]"));
+        }
+    }
+
     public void testPredicateAfterAMergeOfChildrenOfDifferentTypes() {
         nestedAnalyzer().error(
             "FROM ne, (FROM ne_qty_keyword) | WHERE NESTED_ANY(items.qty > 1) | KEEP id",

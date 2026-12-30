@@ -792,6 +792,17 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testSameCollectionTwiceAfterAMerge() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne) | NESTED_EXPAND items | NESTED_EXPAND items",
+            equalTo("1:58: NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | NESTED_EXPAND items",
+            equalTo("1:90: NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
+    }
+
     /** The lookup index's documents are not the rows being read, so the collection it brings has no children for them. */
     public void testCollectionOfALookupIndex() {
         nestedAnalyzer().error(

@@ -70,19 +70,29 @@ public final class MergedNestedReads {
             }
             return null;
         }
+
+        /** Whether {@code other} is this column of this very merge. */
+        boolean isTheSameAs(@Nullable MergedColumn other) {
+            return other != null && other.merge == merge && other.column.id().equals(column.id());
+        }
     }
 
     /**
      * The column of a merge below {@code input} that {@code column}, a column of {@code input}, holds: that column, or what a
-     * {@code RENAME} or an {@code EVAL} copies. {@code null} if the column comes from no merge, or a {@code STATS} is between.
+     * {@code RENAME} or an {@code EVAL} copies. {@code null} if the column comes from no merge, or a {@code STATS} or a
+     * {@code NESTED_EXPAND} of that merge column is between: the rows are then groups, or the objects of the collection.
      */
     @Nullable
     public static MergedColumn of(LogicalPlan input, Attribute column) {
         NameId id = column.id();
         LogicalPlan plan = input;
+        List<MergedNestedExpand> expansions = new ArrayList<>();
         while (plan instanceof MergePlan == false) {
             if (plan instanceof Aggregate || plan.children().isEmpty()) {
                 return null;
+            }
+            if (plan instanceof MergedNestedExpand expansion) {
+                expansions.add(expansion);
             }
             NamedExpression definition = definition(plan, id);
             if (definition instanceof Alias alias) {
@@ -96,7 +106,10 @@ public final class MergedNestedReads {
         }
         for (Attribute attribute : plan.output()) {
             if (attribute.id().equals(id)) {
-                return new MergedColumn((MergePlan) plan, attribute);
+                MergedColumn merged = new MergedColumn((MergePlan) plan, attribute);
+                return expansions.stream().anyMatch(expansion -> merged.isTheSameAs(of(expansion.child(), expansion.column())))
+                    ? null
+                    : merged;
             }
         }
         return null;

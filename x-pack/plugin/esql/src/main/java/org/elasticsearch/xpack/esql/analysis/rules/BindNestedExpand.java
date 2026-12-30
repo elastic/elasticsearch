@@ -28,8 +28,8 @@ import java.util.TreeSet;
 
 /**
  * Binds {@code NESTED_EXPAND} of an index's collection: one column per field of a nested object, named under the name the query
- * gives the collection. Analysis binds the command with it, and so does the optimizer where it moves the command into the branches
- * of a merge, so that both see the same columns.
+ * gives the collection. Analysis binds the command with it over an index's rows, and over the rows of each branch of a merge, see
+ * {@link MergedNestedReads#expand}, whose bindings the optimizer reads where it moves the command into the branches.
  */
 public final class BindNestedExpand {
     private BindNestedExpand() {}

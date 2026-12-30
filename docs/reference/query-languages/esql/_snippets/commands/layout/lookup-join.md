@@ -93,7 +93,7 @@ In this example, `orders` stores the key in `product_id` and the `products` look
 ```esql
 FROM orders
 | LOOKUP JOIN products ON product_id == id
-| KEEP order_id, product_id, product_name
+| KEEP order_id, product_id, id, product_name
 ```
 
 The order of the fields in the comparison doesn't matter.

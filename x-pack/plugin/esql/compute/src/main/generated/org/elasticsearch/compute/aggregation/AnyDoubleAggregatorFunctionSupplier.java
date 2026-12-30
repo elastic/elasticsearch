@@ -41,6 +41,11 @@ public final class AnyDoubleAggregatorFunctionSupplier implements AggregatorFunc
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return AnyDoubleAggregator.describe();
   }

@@ -47,6 +47,11 @@ public final class StdDevDoubleAggregatorFunctionSupplier implements AggregatorF
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "std_dev of doubles";
   }

@@ -41,6 +41,11 @@ public final class LastBooleanByTimestampAggregatorFunctionSupplier implements A
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return LastBooleanByTimestampAggregator.describe();
   }

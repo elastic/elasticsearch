@@ -40,6 +40,11 @@ public final class AnyLongAggregatorFunctionSupplier implements AggregatorFuncti
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return AnyLongAggregator.describe();
   }

@@ -10,6 +10,7 @@ package org.elasticsearch.compute.gen;
 import com.squareup.javapoet.ClassName;
 import com.squareup.javapoet.JavaFile;
 import com.squareup.javapoet.MethodSpec;
+import com.squareup.javapoet.TypeName;
 import com.squareup.javapoet.TypeSpec;
 
 import org.elasticsearch.compute.ann.Aggregator;
@@ -35,6 +36,7 @@ import static org.elasticsearch.compute.gen.Methods.requireArgs;
 import static org.elasticsearch.compute.gen.Methods.requireName;
 import static org.elasticsearch.compute.gen.Methods.requireType;
 import static org.elasticsearch.compute.gen.Types.AGGREGATOR_FUNCTION_SUPPLIER;
+import static org.elasticsearch.compute.gen.Types.AGGREGATOR_MODE;
 import static org.elasticsearch.compute.gen.Types.DRIVER_CONTEXT;
 import static org.elasticsearch.compute.gen.Types.LIST_AGG_FUNC_DESC;
 import static org.elasticsearch.compute.gen.Types.LIST_INTEGER;
@@ -106,8 +108,26 @@ public class AggregatorFunctionSupplierImplementer {
         builder.addMethod(groupingIntermediateStateDesc());
         builder.addMethod(aggregator());
         builder.addMethod(groupingAggregator());
+        if (groupingAggregatorImplementer != null && groupingAggregatorImplementer.boundedState()) {
+            builder.addMethod(groupingAnswer("groupingFreezeEligible").build());
+        }
+        if (groupingAggregatorImplementer != null && groupingAggregatorImplementer.supportsPartitioning()) {
+            builder.addMethod(groupingAnswer("groupingSupportsPartitioning").addParameter(AGGREGATOR_MODE, "mode").build());
+        }
         builder.addMethod(describe());
         return builder.build();
+    }
+
+    /**
+     * An answer the supplier gives for its grouping function without building one: emitted, as true, where the
+     * generated function answers true itself.
+     */
+    private static MethodSpec.Builder groupingAnswer(String name) {
+        return MethodSpec.methodBuilder(name)
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.BOOLEAN)
+            .addStatement("return true");
     }
 
     private MethodSpec ctor() {

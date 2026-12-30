@@ -47,6 +47,11 @@ public final class SumDenseVectorAggregatorFunctionSupplier implements Aggregato
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return SumDenseVectorAggregator.describe();
   }

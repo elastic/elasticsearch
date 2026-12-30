@@ -279,6 +279,14 @@ public class GroupingAggregatorImplementer {
         return createParameters;
     }
 
+    boolean boundedState() {
+        return boundedState;
+    }
+
+    boolean supportsPartitioning() {
+        return supportsPartitioning;
+    }
+
     boolean hasWarningsObject() {
         return warnExceptions.isEmpty() == false || init.getParameters().stream().anyMatch(p -> TypeName.get(p.asType()).equals(WARNINGS));
     }

@@ -41,6 +41,11 @@ public final class ValuesFloatAggregatorFunctionSupplier implements AggregatorFu
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "values of floats";
   }

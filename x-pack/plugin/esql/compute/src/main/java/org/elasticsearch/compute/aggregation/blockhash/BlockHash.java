@@ -257,6 +257,25 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
     }
 
     /**
+     * Whether {@link #build} makes a {@link PartitionedBlockHash} of {@code groups}, answered without building one:
+     * what a planned aggregation needs to know whether it would partition. Follows {@link #build} choice by choice.
+     */
+    public static boolean buildsPartitioned(List<GroupSpec> groups) {
+        if (groups.size() == 1) {
+            GroupSpec group = groups.get(0);
+            ElementType type = group.elementType();
+            // the hashes of a pushed top-N do not partition
+            return type == ElementType.INT || ((type == ElementType.LONG || type == ElementType.BYTES_REF) && group.topNDef() == null);
+        }
+        if (groups.stream().anyMatch(g -> g.topNDef() != null)) {
+            return false;
+        }
+        // two or three keys of bytes have a hash of their own, which does not partition; the rest are paired or packed
+        boolean bytesOnly = groups.stream().allMatch(g -> g.elementType() == ElementType.BYTES_REF);
+        return (bytesOnly && (groups.size() == 2 || groups.size() == 3)) == false;
+    }
+
+    /**
      * Temporary method to build a {@link PackedValuesBlockHash}.
      */
     public static PackedValuesBlockHash buildPackedValuesBlockHash(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize) {

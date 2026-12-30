@@ -41,6 +41,16 @@ public final class MinFloatAggregatorFunctionSupplier implements AggregatorFunct
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "min of floats";
   }

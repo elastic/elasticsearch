@@ -41,6 +41,11 @@ public final class SumFloatAggregatorFunctionSupplier implements AggregatorFunct
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "sum of floats";
   }

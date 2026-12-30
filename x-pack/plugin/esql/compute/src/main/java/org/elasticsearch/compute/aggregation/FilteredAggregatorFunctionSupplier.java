@@ -67,6 +67,11 @@ public record FilteredAggregatorFunctionSupplier(AggregatorFunctionSupplier next
     }
 
     @Override
+    public boolean groupingFreezeEligible() {
+        return next.groupingFreezeEligible();
+    }
+
+    @Override
     public String describe() {
         return "Filtered[next=" + next.describe() + ", filter=" + filter + "]";
     }

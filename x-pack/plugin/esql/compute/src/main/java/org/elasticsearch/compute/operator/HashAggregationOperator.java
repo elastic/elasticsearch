@@ -288,6 +288,8 @@ public class HashAggregationOperator implements Operator {
         private final TopAggregation topAggregation;
         private final ParallelConfig parallelConfig;
         private final boolean allowPartitionedOutput;
+        /** Whether an operator of this factory may freeze, as far as the plan says: {@link #reservesMemory}. */
+        private final boolean mayFreeze;
 
         protected Factory(Builder builder) {
             this.groups = requireNonNull(builder.groups, "groups");
@@ -301,6 +303,26 @@ public class HashAggregationOperator implements Operator {
             this.topAggregation = builder.topAggregation;
             this.parallelConfig = builder.parallelConfig;
             this.allowPartitionedOutput = builder.allowPartitionedOutput;
+            this.mayFreeze = planMayFreeze();
+        }
+
+        /**
+         * The conditions of {@link HashAggregationOperator#freezeEligible}, asked of the plan rather than of an
+         * operator: the hash through its group specs and the functions through their factories, none of them built.
+         * An aggregation over partial input, without a top-N, whose functions all keep a bounded state, and which does
+         * not partition: one that does leaves spilling to the parallel operator.
+         */
+        private boolean planMayFreeze() {
+            if (aggregatorMode.isInputPartial() == false
+                || topAggregation != null
+                || groups.stream().anyMatch(BlockHash.GroupSpec::isCategorize)) {
+                return false;
+            }
+            boolean partitions = parallelConfig != null
+                && PartitionedBlockHash.supportPartitioning()
+                && BlockHash.buildsPartitioned(groups)
+                && aggregators.stream().allMatch(GroupingAggregator.Factory::supportsPartitioning);
+            return partitions == false && aggregators.stream().allMatch(GroupingAggregator.Factory::freezeEligible);
         }
 
         public TopAggregation topAggregation() {
@@ -337,7 +359,8 @@ public class HashAggregationOperator implements Operator {
                 driverContext,
                 parallelConfig,
                 allowPartitionedOutput,
-                groups,
+                // the specs make the operator one that may freeze: only where its driver was given a credit to reserve on
+                mayFreeze ? groups : null,
                 0,
                 0
             );
@@ -348,14 +371,13 @@ public class HashAggregationOperator implements Operator {
         }
 
         /**
-         * True where the operator may be {@link HashAggregationOperator#freezeEligible}, as far as that shows before one
-         * is built: it reserves before each page then, and its driver needs the credit breaker to reserve on.
+         * True where the operator may freeze: once armed it keeps a page's growth reserved, and its driver needs the
+         * credit breaker to reserve on. An operator that cannot freeze reserves nothing, and its driver allocates as
+         * it does without a scope.
          */
         @Override
         public boolean reservesMemory() {
-            return aggregatorMode.isInputPartial()
-                && topAggregation == null
-                && groups.stream().noneMatch(BlockHash.GroupSpec::isCategorize);
+            return mayFreeze;
         }
 
         @Override

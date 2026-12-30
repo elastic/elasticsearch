@@ -40,6 +40,11 @@ public final class MinIpAggregatorFunctionSupplier implements AggregatorFunction
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "min of ips";
   }

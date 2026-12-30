@@ -40,6 +40,11 @@ public final class MaxIpAggregatorFunctionSupplier implements AggregatorFunction
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "max of ips";
   }

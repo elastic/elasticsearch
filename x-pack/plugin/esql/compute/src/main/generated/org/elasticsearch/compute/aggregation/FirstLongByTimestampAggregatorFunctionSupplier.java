@@ -41,6 +41,11 @@ public final class FirstLongByTimestampAggregatorFunctionSupplier implements Agg
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return FirstLongByTimestampAggregator.describe();
   }

@@ -41,6 +41,11 @@ public final class LastLongByTimestampAggregatorFunctionSupplier implements Aggr
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return LastLongByTimestampAggregator.describe();
   }

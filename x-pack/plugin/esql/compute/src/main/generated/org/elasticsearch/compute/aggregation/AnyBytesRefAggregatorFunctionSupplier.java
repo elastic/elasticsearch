@@ -41,6 +41,11 @@ public final class AnyBytesRefAggregatorFunctionSupplier implements AggregatorFu
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return AnyBytesRefAggregator.describe();
   }

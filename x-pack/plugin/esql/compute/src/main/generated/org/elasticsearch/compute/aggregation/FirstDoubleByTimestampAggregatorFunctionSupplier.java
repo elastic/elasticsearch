@@ -41,6 +41,11 @@ public final class FirstDoubleByTimestampAggregatorFunctionSupplier implements A
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return FirstDoubleByTimestampAggregator.describe();
   }

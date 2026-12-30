@@ -193,6 +193,16 @@ public class CountAggregatorFunction implements AggregatorFunction {
         }
 
         @Override
+        public boolean groupingFreezeEligible() {
+            return true;
+        }
+
+        @Override
+        public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+            return true;
+        }
+
+        @Override
         public String describe() {
             return "count";
         }

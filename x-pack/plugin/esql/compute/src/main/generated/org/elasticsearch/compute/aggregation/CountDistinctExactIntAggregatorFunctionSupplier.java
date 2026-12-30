@@ -41,6 +41,11 @@ public final class CountDistinctExactIntAggregatorFunctionSupplier implements Ag
   }
 
   @Override
+  public boolean groupingSupportsPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "count_distinct_exact of ints";
   }

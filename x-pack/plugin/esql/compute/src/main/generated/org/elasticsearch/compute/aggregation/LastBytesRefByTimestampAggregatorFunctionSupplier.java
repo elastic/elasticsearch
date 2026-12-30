@@ -41,6 +41,11 @@ public final class LastBytesRefByTimestampAggregatorFunctionSupplier implements 
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return LastBytesRefByTimestampAggregator.describe();
   }

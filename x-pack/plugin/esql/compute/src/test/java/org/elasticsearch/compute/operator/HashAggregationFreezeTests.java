@@ -12,10 +12,14 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.MaxIpAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumIntGroupingAggregatorFunction;
+import org.elasticsearch.compute.aggregation.ValuesIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ElementType;
@@ -36,6 +40,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -583,6 +588,68 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             assertThat(sums(results, stages.k()), equalTo(expected));
         } finally {
             Releasables.close(middleOut);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * What the factory says while planning, which decides whether the driver gets a credit breaker, is what the
+     * operator it builds finds for itself: over every hash, every stage, functions that are bounded or not and
+     * partition or not, with and without a parallel configuration. A driver must not be given a credit breaker nobody
+     * reserves on, and an operator that may freeze must have one. The hash is asked through its group specs, so that
+     * answer is checked against the hash those specs build.
+     */
+    public void testFactoryKnowsWhatFreezes() throws Exception {
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofMb(64), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            var parallel = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 2, 2, 1024);
+            // bounded and partitioning, bounded only, partitioning only
+            List<AggregatorFunctionSupplier> suppliers = List.of(
+                new SumIntAggregatorFunctionSupplier(),
+                new MaxIpAggregatorFunctionSupplier(),
+                new ValuesIntAggregatorFunctionSupplier()
+            );
+            List<List<ElementType>> shapes = new ArrayList<>(SINGLE_KEYS);
+            shapes.addAll(COMPOSITE_KEYS);
+            int freezing = 0;
+            for (List<ElementType> keys : shapes) {
+                int k = keys.size();
+                List<BlockHash.GroupSpec> groups = IntStream.range(0, k).mapToObj(i -> new BlockHash.GroupSpec(i, keys.get(i))).toList();
+                try (BlockHash hash = BlockHash.build(groups, ctx.blockFactory(), 1024, false)) {
+                    assertThat("keys " + keys, BlockHash.buildsPartitioned(groups), equalTo(hash instanceof PartitionedBlockHash));
+                }
+                for (AggregatorMode mode : AggregatorMode.values()) {
+                    for (AggregatorFunctionSupplier supplier : suppliers) {
+                        List<Integer> channels = mode.isInputPartial()
+                            ? IntStream.range(k, k + supplier.groupingIntermediateStateDesc().size()).boxed().toList()
+                            : List.of(k);
+                        for (HashAggregationOperator.ParallelConfig config : Arrays.asList(null, parallel)) {
+                            HashAggregationOperator.Factory factory = new HashAggregationOperator.Builder().groups(groups)
+                                .mode(mode)
+                                .aggregators(List.of(supplier.groupingAggregatorFactory(mode, channels)))
+                                .parallelConfig(config)
+                                .build();
+                            try (HashAggregationOperator op = factory.get(ctx)) {
+                                String shape = "keys " + keys + " " + mode + " " + supplier.describe() + " parallel " + (config != null);
+                                assertThat(shape, factory.reservesMemory(), equalTo(op.freezeEligible()));
+                                freezing += factory.reservesMemory() ? 1 : 0;
+                            }
+                        }
+                    }
+                }
+            }
+            assertThat("some shapes freeze", freezing, greaterThan(0));
+        } finally {
             closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);

@@ -41,6 +41,11 @@ public final class LastFloatByTimestampAggregatorFunctionSupplier implements Agg
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return LastFloatByTimestampAggregator.describe();
   }

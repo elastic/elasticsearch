@@ -47,6 +47,11 @@ public final class StdDevLongAggregatorFunctionSupplier implements AggregatorFun
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return "std_dev of longs";
   }

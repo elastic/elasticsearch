@@ -513,6 +513,23 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
         assertThat(results, hasSize(0));
     }
 
+    /**
+     * A planned aggregation asks the factories, before any function exists, whether it may freeze and whether it
+     * partitions: the factory of every stage must answer as the function it builds does.
+     */
+    public final void testFactoryAnswersAsItsFunction() {
+        AggregatorFunctionSupplier supplier = aggregatorFunction();
+        DriverContext driverContext = driverContext();
+        for (AggregatorMode mode : AggregatorMode.values()) {
+            GroupingAggregator.Factory factory = supplier.groupingAggregatorFactory(mode, channels(mode));
+            try (GroupingAggregator aggregator = factory.apply(driverContext)) {
+                GroupingAggregatorFunction function = aggregator.aggregatorFunction();
+                assertThat(mode + " freezes", factory.freezeEligible(), equalTo(function.freezeEligible()));
+                assertThat(mode + " partitions", factory.supportsPartitioning(), equalTo(function.supportPartitioning(mode)));
+            }
+        }
+    }
+
     public final void testAllFiltered() {
         Operator.OperatorFactory factory = simpleWithMode(
             SimpleOptions.DEFAULT,
@@ -802,6 +819,12 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
             @Override
             public List<IntermediateStateDesc> groupingIntermediateStateDesc() {
                 return supplier.groupingIntermediateStateDesc();
+            }
+
+            @Override
+            public boolean groupingFreezeEligible() {
+                // as the function this wraps the supplier's in answers
+                return supplier.groupingFreezeEligible();
             }
 
             @Override

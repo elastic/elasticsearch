@@ -224,6 +224,11 @@ public class ToPartial extends AggregateFunction implements ToAggregator {
                     }
 
                     @Override
+                    public boolean freezeEligible() {
+                        return supplier.groupingFreezeEligible();
+                    }
+
+                    @Override
                     public String describe() {
                         return "to_partial(" + supplier.describe() + ")";
                     }

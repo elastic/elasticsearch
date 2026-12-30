@@ -41,6 +41,11 @@ public final class FirstBooleanByTimestampAggregatorFunctionSupplier implements 
   }
 
   @Override
+  public boolean groupingFreezeEligible() {
+    return true;
+  }
+
+  @Override
   public String describe() {
     return FirstBooleanByTimestampAggregator.describe();
   }

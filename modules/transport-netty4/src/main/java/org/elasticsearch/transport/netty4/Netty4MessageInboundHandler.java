@@ -11,9 +11,11 @@ package org.elasticsearch.transport.netty4;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.util.ReferenceCountUtil;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.transport.InboundPipeline;
@@ -43,15 +45,28 @@ public class Netty4MessageInboundHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        assert Transports.assertDefaultThreadContext(transport.getThreadPool().getThreadContext());
-        assert Transports.assertTransportThread();
-        assert msg instanceof ByteBuf : "Expected message type ByteBuf, found: " + msg.getClass();
-
-        final ByteBuf buffer = (ByteBuf) msg;
-        Netty4TcpChannel channel = ctx.channel().attr(Netty4Transport.CHANNEL_KEY).get();
-        activityTracker.startActivity();
+        final ReleasableBytesReference reference;
         try {
-            pipeline.handleBytes(channel, Netty4Utils.toReleasableBytesReference(buffer));
+            assert Transports.assertDefaultThreadContext(transport.getThreadPool().getThreadContext());
+            assert Transports.assertTransportThread();
+            assert msg instanceof ByteBuf : "Expected message type ByteBuf, found: " + msg.getClass();
+            reference = Netty4Utils.toReleasableBytesReference((ByteBuf) msg);
+        } catch (Throwable t) {
+            // nobody owns the buffer until it has been wrapped, so release it instead of leaking it
+            ReferenceCountUtil.release(msg);
+            throw t;
+        }
+
+        final Netty4TcpChannel channel;
+        try {
+            channel = ctx.channel().attr(Netty4Transport.CHANNEL_KEY).get();
+            activityTracker.startActivity();
+        } catch (Throwable t) {
+            reference.close();
+            throw t;
+        }
+        try {
+            pipeline.handleBytes(channel, reference);
         } finally {
             activityTracker.stopActivity();
         }

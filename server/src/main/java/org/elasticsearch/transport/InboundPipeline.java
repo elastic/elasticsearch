@@ -58,18 +58,24 @@ public class InboundPipeline implements Releasable {
             reference.close();
             throw new IllegalStateException("Pipeline state corrupted by uncaught exception", uncaughtException);
         }
+        boolean queued = false;
         try {
             channel.getChannelStats().markAccessed(relativeTimeInMillis.getAsLong());
             statsTracker.markBytesRead(reference.length());
             if (isClosed) {
-                reference.close();
                 return;
             }
             pending.add(reference);
+            queued = true;
             doHandleBytes(channel);
         } catch (Exception e) {
             uncaughtException = e;
             throw e;
+        } finally {
+            if (queued == false) {
+                // never took ownership, so release it here instead of leaking it
+                reference.close();
+            }
         }
     }
 

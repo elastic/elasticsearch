@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_contains.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_CONTAINS function
 :class: text-center
 :::
+
+```esql
+ST_CONTAINS(geomA, geomB)
+```
 
 
 :::{include} ../parameters/st_contains.md

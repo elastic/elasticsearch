@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/last_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the LAST_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+LAST_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/last_over_time.md

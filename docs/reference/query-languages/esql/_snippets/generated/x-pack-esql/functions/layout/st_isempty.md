@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_isempty.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_ISEMPTY function
 :class: text-center
 :::
+
+```esql
+ST_ISEMPTY(geometry)
+```
 
 
 :::{include} ../parameters/st_isempty.md

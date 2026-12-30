@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/max_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the MAX_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+MAX_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/max_over_time.md

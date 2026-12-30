@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/variance.svg
-:alt: Embedded
+:alt: Syntax diagram for the VARIANCE function
 :class: text-center
 :::
+
+```esql
+VARIANCE(number)
+```
 
 
 :::{include} ../parameters/variance.md

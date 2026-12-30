@@ -17,8 +17,10 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.Page;
@@ -33,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.junit.After;
 import org.junit.Before;
 
 import java.io.ByteArrayOutputStream;
@@ -64,20 +67,33 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
         .required(INT32)
         .named("i")
         .named("m");
+    private static final LessThan N_BELOW_500 = new LessThan(
+        Source.EMPTY,
+        attribute("n", DataType.LONG),
+        new Literal(Source.EMPTY, 500L, DataType.LONG),
+        null
+    );
 
+    private LimitedBreaker breaker;
     private BlockFactory blockFactory;
 
     @Before
     public void initBlockFactory() {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+        breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(256));
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+    }
+
+    /** Nothing the reads allocated outlives the test, shared blocks included. */
+    @After
+    public void assertNoLeak() {
+        assertEquals(0L, breaker.getUsed());
     }
 
     public void testDuplicatedColumnsReadFull() throws IOException {
         byte[] data = write(SCHEMA, (row, r) -> row.append("c", "v" + r).append("n", (long) r).append("i", 2 * r));
-        LessThan onN = new LessThan(Source.EMPTY, attribute("n", DataType.LONG), new Literal(Source.EMPTY, 500L, DataType.LONG), null);
         LessThan onI = new LessThan(Source.EMPTY, attribute("i", DataType.INTEGER), new Literal(Source.EMPTY, 600, DataType.INTEGER), null);
         for (boolean optimized : new boolean[] { true, false }) {
-            for (LessThan filter : new LessThan[] { null, onN, onI }) {
+            for (LessThan filter : new LessThan[] { null, N_BELOW_500, onI }) {
                 ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
                 if (filter != null) {
                     reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
@@ -108,15 +124,31 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
         }
     }
 
-    /** Duplicates leave the optimized iterator unwrapped, so deferred extraction still finds its producer. */
-    public void testDuplicatedColumnsKeepColumnExtractorProducer() throws IOException {
+    /** Duplicates leave the optimized iterator unwrapped: its row positions extract the duplicated column's values. */
+    public void testDuplicatedColumnsFeedDeferredExtraction() throws IOException {
         byte[] data = write(SCHEMA, (row, r) -> row.append("c", "v" + r).append("n", (long) r).append("i", r));
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true);
+        if (randomBoolean()) {
+            reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(N_BELOW_500)));
+        }
         FormatReadContext ctx = FormatReadContext.builder()
             .projectedColumns(List.of("c", ColumnExtractor.ROW_POSITION_COLUMN, "c"))
             .batchSize(1024)
             .build();
-        try (CloseableIterator<Page> it = new ParquetFormatReader(blockFactory, true).read(ExpansionPlanTests.storageObject(data), ctx)) {
-            assertTrue(it instanceof ColumnExtractorProducer);
+        List<List<Object>> columns;
+        ColumnExtractor extractor;
+        try (CloseableIterator<Page> it = reader.read(ExpansionPlanTests.storageObject(data), ctx)) {
+            ColumnExtractorProducer producer = asInstanceOf(ColumnExtractorProducer.class, it);
+            producer.setExtractorId(0);
+            columns = drain(it);
+            extractor = producer.createColumnExtractor(null);
+        }
+        try (extractor) {
+            assertEquals(columns.get(0), columns.get(2));
+            long[] positions = columns.get(1).stream().mapToLong(Long.class::cast).toArray();
+            try (Block block = extractor.extract("c", positions, blockFactory)) {
+                assertEquals(columns.get(0), values(block));
+            }
         }
     }
 
@@ -251,7 +283,6 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
 
     /** The values of every block, by slot. */
     private static List<List<Object>> read(ParquetFormatReader reader, byte[] data, List<String> projection) throws IOException {
-        List<List<Object>> columns = new ArrayList<>();
         FormatReadContext ctx = FormatReadContext.builder().projectedColumns(projection).batchSize(1024).build();
         try (CloseableIterator<Page> it = reader.read(ExpansionPlanTests.storageObject(data), ctx)) {
             if (projection != null
@@ -259,22 +290,39 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
                 && it instanceof ColumnExtractorProducer producer) {
                 producer.setExtractorId(0);
             }
-            while (it.hasNext()) {
-                Page page = it.next();
-                try {
-                    for (int b = 0; b < page.getBlockCount(); b++) {
-                        if (columns.size() == b) {
-                            columns.add(new ArrayList<>());
-                        }
-                        for (int p = 0; p < page.getPositionCount(); p++) {
-                            columns.get(b).add(BlockUtils.toJavaObject(page.getBlock(b), p));
-                        }
+            return drain(it);
+        }
+    }
+
+    /** The values of every block, by slot; checks each block stays live until its page is released, and no longer. */
+    private static List<List<Object>> drain(CloseableIterator<Page> it) {
+        List<List<Object>> columns = new ArrayList<>();
+        while (it.hasNext()) {
+            Page page = it.next();
+            Block[] blocks = new Block[page.getBlockCount()];
+            try {
+                for (int b = 0; b < blocks.length; b++) {
+                    blocks[b] = page.getBlock(b); // refuses a released block
+                    if (columns.size() == b) {
+                        columns.add(new ArrayList<>());
                     }
-                } finally {
-                    page.releaseBlocks();
+                    columns.get(b).addAll(values(blocks[b]));
                 }
+            } finally {
+                page.releaseBlocks();
+            }
+            for (Block block : blocks) {
+                assertTrue(block.isReleased());
             }
         }
         return columns;
+    }
+
+    private static List<Object> values(Block block) {
+        List<Object> values = new ArrayList<>(block.getPositionCount());
+        for (int p = 0; p < block.getPositionCount(); p++) {
+            values.add(BlockUtils.toJavaObject(block, p));
+        }
+        return values;
     }
 }

@@ -9,6 +9,10 @@ package org.elasticsearch.xpack.ml.job.categorization;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.indices.analysis.AnalysisFactoryTestCase;
+import org.elasticsearch.xpack.core.ml.job.categorization.FirstLineWithLettersCharFilter;
+import org.elasticsearch.xpack.core.ml.job.categorization.FirstNonBlankLineCharFilter;
+import org.elasticsearch.xpack.core.ml.job.categorization.MlClassicTokenizer;
+import org.elasticsearch.xpack.core.ml.job.categorization.MlStandardTokenizer;
 import org.elasticsearch.xpack.ml.MachineLearning;
 
 import java.util.HashMap;

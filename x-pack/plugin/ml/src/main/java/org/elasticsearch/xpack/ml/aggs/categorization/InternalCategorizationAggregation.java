@@ -20,6 +20,9 @@ import org.elasticsearch.search.aggregations.bucket.MultiBucketsAggregation;
 import org.elasticsearch.search.aggregations.support.SamplingContext;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.core.ml.aggs.categorization.CategorizationBytesRefHash;
+import org.elasticsearch.xpack.core.ml.aggs.categorization.SerializableTokenListCategory;
+import org.elasticsearch.xpack.core.ml.aggs.categorization.TokenListCategorizer;
 import org.elasticsearch.xpack.core.ml.job.results.CategoryDefinition;
 
 import java.io.IOException;
@@ -82,6 +85,32 @@ public class InternalCategorizationAggregation extends InternalMultiBucketAggreg
         public int compareTo(BucketKey o) {
             return Arrays.compare(key, o.key);
         }
+    }
+
+    static Bucket[] toOrderedBuckets(TokenListCategorizer categorizer, int size) {
+        return categorizer.orderedCategories(size)
+            .map(category -> new Bucket(categorizer.toSerializable(category), category.getBucketOrd()))
+            .toArray(Bucket[]::new);
+    }
+
+    static Bucket[] toOrderedBuckets(
+        TokenListCategorizer categorizer,
+        int size,
+        long minNumMatches,
+        AggregationReduceContext reduceContext
+    ) {
+        return categorizer.orderedCategories(size)
+            .takeWhile(category -> category.getNumMatches() >= minNumMatches)
+            .map(
+                category -> new Bucket(
+                    categorizer.toSerializable(category),
+                    category.getBucketOrd(),
+                    category.getSubAggs().isEmpty()
+                        ? InternalAggregations.EMPTY
+                        : InternalAggregations.reduce(category.getSubAggs(), reduceContext)
+                )
+            )
+            .toArray(Bucket[]::new);
     }
 
     public static class Bucket extends InternalMultiBucketAggregation.InternalBucketWritable
@@ -291,7 +320,8 @@ public class InternalCategorizationAggregation extends InternalMultiBucketAggreg
                     final int size = reduceContext.isFinalReduce()
                         ? Math.min(requiredSize, categorizer.getCategoryCount())
                         : categorizer.getCategoryCount();
-                    Bucket[] mergedBuckets = categorizer.toOrderedBuckets(
+                    Bucket[] mergedBuckets = toOrderedBuckets(
+                        categorizer,
                         size,
                         reduceContext.isFinalReduce() ? minDocCount : 0,
                         reduceContext

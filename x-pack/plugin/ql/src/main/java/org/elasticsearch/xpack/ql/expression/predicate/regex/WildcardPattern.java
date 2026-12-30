@@ -38,7 +38,7 @@ public class WildcardPattern extends AbstractStringPattern {
     }
 
     @Override
-    public Automaton createAutomaton() {
+    protected Automaton doCreateAutomaton() {
         Automaton automaton = WildcardQuery.toAutomaton(new Term(null, wildcard));
         return MinimizationOperations.minimize(automaton, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
     }

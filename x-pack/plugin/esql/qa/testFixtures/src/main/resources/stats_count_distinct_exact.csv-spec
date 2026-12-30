@@ -310,3 +310,96 @@ ROW x = 1
 exact:long
 0
 ;
+
+countDistinctExactUngroupedSoleAggLong
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages.long);
+
+exact:long
+5
+;
+
+countDistinctExactUngroupedSoleAggWithNulls
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages);
+
+exact:long
+5
+;
+
+countDistinctExactUngroupedSoleAggMultivalue
+required_capability: fn_count_distinct_exact
+ROW k = [1, 2, 3]
+| MV_EXPAND k
+| EVAL s = CASE(k == 1, "a,b,b", k == 2, "b,c", null), x = SPLIT(s, ",")
+| STATS exact = COUNT_DISTINCT_EXACT(x);
+
+exact:long
+3
+;
+
+countDistinctExactUngroupedSoleAggAllNull
+required_capability: fn_count_distinct_exact
+FROM employees
+| EVAL x = CASE(emp_no > 0, null, 1)
+| STATS exact = COUNT_DISTINCT_EXACT(x);
+
+exact:long
+0
+;
+
+countDistinctExactUngroupedSoleAggEmptyInput
+required_capability: fn_count_distinct_exact
+FROM event_empty
+| STATS exact = COUNT_DISTINCT_EXACT(severity);
+
+exact:long
+0
+;
+
+countDistinctExactUngroupedSoleAggFiltered
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(height) WHERE languages == 1;
+
+exact:long
+13
+;
+
+countDistinctExactUngroupedSoleAggExpression
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages + 0);
+
+exact:long
+5
+;
+
+countDistinctExactUngroupedSoleAggDouble
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(height);
+
+exact:long
+54
+;
+
+countDistinctExactUngroupedSoleAggBoolean
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(still_hired);
+
+exact:long
+2
+;
+
+countDistinctExactUngroupedSoleAggKeyword
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(first_name);
+
+exact:long
+90
+;

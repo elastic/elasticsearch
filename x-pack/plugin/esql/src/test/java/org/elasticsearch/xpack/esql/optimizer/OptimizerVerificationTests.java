@@ -726,16 +726,33 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
         TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
         TransportVersion previous = TransportVersionUtils.getPreviousVersion(CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT);
-        var e = expectThrows(
-            VerificationException.class,
-            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long)")
+
+        // Ungrouped single-agg CDE on an allowed type is rewritten to GA operators before LogicalVerifier runs.
+        var ungroupedOnOld = optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long)");
+        assertNotNull(ungroupedOnOld);
+        assertFalse(
+            "expected ungrouped CDE to be rewritten before transport verification:\n" + ungroupedOnOld,
+            ungroupedOnOld.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(CountDistinctExact.class::isInstance)))
         );
-        assertThat(e.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
+
+        // Grouped CDE is not rewritten and remains rejected on nodes predating ESQL_COUNT_DISTINCT_EXACT.
+        var groupedError = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long) BY keyword")
+        );
+        assertThat(groupedError.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
+
+        // Ungrouped DOUBLE CDE is skipped by the rewrite and remains rejected on older nodes.
+        var doubleError = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(double)")
+        );
+        assertThat(doubleError.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
 
         var plan = optimizeWithMinimumVersion(
             analyzer,
             CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT,
-            "FROM test_all | STATS COUNT_DISTINCT_EXACT(long)"
+            "FROM test_all | STATS COUNT_DISTINCT_EXACT(long) BY keyword"
         );
         assertNotNull(plan);
     }

@@ -177,10 +177,6 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         terminate(executor);
     }
 
-    private List<TaskInfo> tasks(String action) {
-        return clusterAdmin().prepareListTasks().setActions(action).get().getTasks();
-    }
-
     public void testTaskManagerCancelStopsTheWriter() throws Exception {
         RunningStream stream = startRunningStream(null);
         cancelAndAwaitEnd(stream.task());
@@ -222,38 +218,6 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertThat(cancelWithService(stream), equalTo(true));
         assertWriterStoppedEarly(stream.streamId());
         assertEndedByTheCancellation(stream.outcome(), stream.streamId());
-    }
-
-    /**
-     * The acknowledgement of a cancel says that the final status is stored: the real writer completes only after that write, so the
-     * status is read here without waiting for it.
-     */
-    public void testCancelStreamAcknowledgesOnceTheWriterStoredTheFinalStatus() throws Exception {
-        RunningStream stream = startRunningStream(null);
-        CancelStreamTaskService service = new CancelStreamTaskService(
-            taskManagerOf(stream.streamId()),
-            client(),
-            internalCluster().getInstance(ProjectResolver.class)
-        );
-        // Security is off in this cluster: no caller is authenticated, and the stream has no owner.
-        StreamSearchSecurity security = new StreamSearchSecurity(
-            new SecurityContext(Settings.EMPTY, client().threadPool().getThreadContext()),
-            client()
-        );
-        PlainActionFuture<AcknowledgedResponse> result = new PlainActionFuture<>();
-        service.cancelStream(stream.streamId(), security, result);
-        // the service reads the stored status before it cancels, and the blocked query does not look at the cancellation
-        assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
-        assertFalse("not acknowledged while the stream task runs", result.isDone());
-        scriptPermits.release(numberOfDocs());
-        assertTrue(safeGet(result).isAcknowledged());
-        assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.CANCELED));
-        assertTaskEnded(stream.task());
-        assertEndedByTheCancellation(stream.outcome(), stream.streamId());
-        // without a stream task, a cancel acknowledges the final status that is stored
-        PlainActionFuture<AcknowledgedResponse> again = new PlainActionFuture<>();
-        service.cancelStream(stream.streamId(), security, again);
-        assertTrue(safeGet(again).isAcknowledged());
     }
 
     public void testServiceCancelStopsTheWriterAfterTheResponseEndedAtTheLimit() throws Exception {
@@ -741,7 +705,39 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         }
     }
 
+    /**
+     * The acknowledgement of a cancel says that the final status is stored: the real writer completes only after that write, so the
+     * status is read here without waiting for it.
+     */
+    public void testCancelStreamAcknowledgesOnceTheWriterStoredTheFinalStatus() throws Exception {
+        RunningStream stream = startRunningStream(null);
+        CancelStreamTaskService service = cancelService(stream.streamId());
+        // Security is off in this cluster: no caller is authenticated, and the stream has no owner.
+        StreamSearchSecurity security = new StreamSearchSecurity(
+            new SecurityContext(Settings.EMPTY, client().threadPool().getThreadContext()),
+            client()
+        );
+        PlainActionFuture<AcknowledgedResponse> result = new PlainActionFuture<>();
+        service.cancelStream(stream.streamId(), security, result);
+        // the service reads the stored status before it cancels, and the blocked query does not look at the cancellation
+        assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
+        assertFalse("not acknowledged while the stream task runs", result.isDone());
+        scriptPermits.release(numberOfDocs());
+        assertTrue(safeGet(result).isAcknowledged());
+        assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.CANCELED));
+        assertTaskEnded(stream.task());
+        assertEndedByTheCancellation(stream.outcome(), stream.streamId());
+        // without a stream task, a cancel acknowledges the final status that is stored
+        PlainActionFuture<AcknowledgedResponse> again = new PlainActionFuture<>();
+        service.cancelStream(stream.streamId(), security, again);
+        assertTrue(safeGet(again).isAcknowledged());
+    }
+
     // ---- helpers ----
+
+    private List<TaskInfo> tasks(String action) {
+        return clusterAdmin().prepareListTasks().setActions(action).get().getTasks();
+    }
 
     private static Request cancelRequest(StreamId id) {
         return new Request("POST", "/_query/stream/" + id.encoded() + "/cancel");
@@ -944,14 +940,13 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertTaskEnded(task);
     }
 
+    private CancelStreamTaskService cancelService(StreamId streamId) {
+        return new CancelStreamTaskService(taskManagerOf(streamId), client(), internalCluster().getInstance(ProjectResolver.class));
+    }
+
     private boolean cancelWithService(RunningStream stream) throws Exception {
-        CancelStreamTaskService service = new CancelStreamTaskService(
-            taskManagerOf(stream.streamId()),
-            client(),
-            internalCluster().getInstance(ProjectResolver.class)
-        );
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service.cancelTask(stream.streamId(), result);
+        cancelService(stream.streamId()).cancelTask(stream.streamId(), result);
         // the service reads the stored status before it cancels, and the blocked query does not look at the cancellation
         assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
         scriptPermits.release(numberOfDocs());

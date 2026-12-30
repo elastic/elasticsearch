@@ -361,15 +361,30 @@ public class FramedRunTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * The chunk that holds the first record's first byte, which follows its one-byte partition at logical byte 1: a read
+     * verifies only the chunks a record lies in, so a chunk of one byte, which holds the partition alone, is never read.
+     */
+    private long firstReadChunk() {
+        return 1 / chunkSize;
+    }
+
+    /** Where {@code chunk} starts in the object. */
+    private long chunkStart(long chunk) {
+        return FramedRunLayout.HEADER_BYTES + chunk * (chunkSize + FramedRunLayout.CHUNK_TRAILER_BYTES);
+    }
+
+    /** The payload bytes of {@code chunk}: a whole chunk but for the last. */
+    private int chunkPayload(FramedRun run, long chunk) {
+        return (int) Math.min(chunkSize, run.footer().logicalBytes() - chunk * chunkSize);
+    }
+
     public void testACorruptChunkPayloadIsCaughtByItsChecksum() {
         SpillScope scope = store.newScope("q", breaker);
         FramedRun run = writeRun(scope, someRecords());
-        // a byte of the first chunk's payload
-        store.corrupt(
-            run.object(),
-            FramedRunLayout.HEADER_BYTES + between(0, (int) Math.min(chunkSize, run.footer().logicalBytes()) - 1),
-            (byte) 0x5a
-        );
+        // a byte of the payload of the first chunk a read verifies
+        long chunk = firstReadChunk();
+        store.corrupt(run.object(), chunkStart(chunk) + between(0, chunkPayload(run, chunk) - 1), (byte) 0x5a);
         assertReadFails(run, "checksum");
         await(scope::close);
     }
@@ -377,9 +392,9 @@ public class FramedRunTests extends ComputeTestCase {
     public void testACorruptChunkTrailerIsCaught() {
         SpillScope scope = store.newScope("q", breaker);
         FramedRun run = writeRun(scope, someRecords());
-        int firstPayload = (int) Math.min(chunkSize, run.footer().logicalBytes());
-        // the length field of the first chunk's trailer
-        store.corrupt(run.object(), FramedRunLayout.HEADER_BYTES + firstPayload + between(0, 3), (byte) 0x7f);
+        // the length field of the trailer of the first chunk a read verifies
+        long chunk = firstReadChunk();
+        store.corrupt(run.object(), chunkStart(chunk) + chunkPayload(run, chunk) + between(0, 3), (byte) 0x7f);
         assertReadFails(run, "length");
         await(scope::close);
     }

@@ -2234,7 +2234,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String[] patterns = new String[] {
             CountingStorageProvider.location(root) + "/*/*.csv",
             CountingStorageProvider.location(root) + "/p=*/*.csv",
-            CountingStorageProvider.location(root) + "/**/*.csv" };
+            CountingStorageProvider.location(root) + "/**" + "/*.csv" };
         String[] detections = new String[] { "hive", "auto" };
         for (int pi = 0; pi < patterns.length; pi++) {
             for (String detection : detections) {

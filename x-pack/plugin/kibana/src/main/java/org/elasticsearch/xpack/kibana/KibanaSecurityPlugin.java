@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.kibana;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.core.security.SecurityExtension;
 import org.elasticsearch.xpack.core.security.authz.privilege.ImplicitPrivilegesProvider;
+import org.elasticsearch.xpack.core.security.authz.support.DlsPrincipalResolver;
 
 import java.util.List;
 
@@ -34,5 +35,10 @@ public class KibanaSecurityPlugin extends Plugin implements SecurityExtension {
     @Override
     public List<ImplicitPrivilegesProvider> getImplicitPrivilegesProviders(SecurityComponents components) {
         return PROVIDERS;
+    }
+
+    @Override
+    public DlsPrincipalResolver getDlsPrincipalResolver(SecurityComponents components) {
+        return new KibanaPrincipalResolver(components.profileUidLookup());
     }
 }

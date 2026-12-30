@@ -511,12 +511,17 @@ public class TopNOperator implements Operator, Accountable {
             }
 
             for (int i = 0; i < page.getPositionCount(); i++) {
-                if (spare == null) {
-                    spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
-                } else {
-                    spare.clear();
+                try {
+                    if (spare == null) {
+                        spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                    } else {
+                        spare.clear();
+                    }
+                    rowFiller.writeKey(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
                 }
-                rowFiller.writeKey(i, spare);
 
                 // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
                 // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
@@ -747,10 +752,11 @@ public class TopNOperator implements Operator, Accountable {
     }
 
     /**
-     * The backstop of the policy, which is read between pages only: a row's values tripped the breaker. With a value
-     * run armed and its headroom in hand the heap's values go to the lane now, whatever they free, and the page's rows
-     * from this one on after them; without, the failure is the query's, as it is for an operator that never spills.
-     * Returns whether the heap changed.
+     * The backstop of the policy, which is read between pages only: a row tripped the breaker before it entered the
+     * heap, at its shell, its keys or its values, the shell being allocated with room for values as wide as the last.
+     * With a value run armed and its headroom in hand the heap's values go to the lane now, whatever they free, and
+     * the page's rows from this one on after them; without, the failure is the query's, as it is for an operator that
+     * never spills. Returns whether the heap changed.
      */
     private boolean spillAfterTrip(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
         if (run == null || run.canSwitch() == false) {

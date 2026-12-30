@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -32,11 +33,12 @@ public final class NestedChildSearchVerifier {
 
     /**
      * The failure for a search of a child of an expanded nested field, or {@code null} when it can search the child documents the
-     * expansion read: a {@code MATCH} or {@code MATCH_PHRASE} of the field in a {@code WHERE}. Whether that {@code WHERE} sits over
-     * the expansion is checked after optimization, by {@link #verifyReachable}.
+     * expansion read: a {@code MATCH} or {@code MATCH_PHRASE} of the field in a {@code WHERE}, where the indices map {@code child},
+     * the field the search resolves to, as one type. Whether that {@code WHERE} sits over the expansion is checked after
+     * optimization, by {@link #verifyReachable}.
      */
     @Nullable
-    public static Failure failure(LogicalPlan plan, FullTextFunction function, Expression field) {
+    public static Failure failure(LogicalPlan plan, FullTextFunction function, Expression field, FieldAttribute child) {
         if (supportsChildSearch(function) == false) {
             return fail(
                 field,
@@ -55,6 +57,9 @@ public final class NestedChildSearchVerifier {
         }
         if (plan instanceof Filter == false) {
             return cannotSearch(function, field, "it is a field of an expanded nested field, searched outside a WHERE");
+        }
+        if (child.field() instanceof UnionTypeEsField) {
+            return cannotSearch(function, field, "only a field mapped as one type can be searched");
         }
         return null;
     }

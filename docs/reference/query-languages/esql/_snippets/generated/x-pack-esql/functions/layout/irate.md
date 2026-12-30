@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/irate.svg
-:alt: Embedded
+:alt: Syntax diagram for the IRATE function
 :class: text-center
 :::
+
+```esql
+IRATE(field[, window])
+```
 
 
 :::{include} ../parameters/irate.md

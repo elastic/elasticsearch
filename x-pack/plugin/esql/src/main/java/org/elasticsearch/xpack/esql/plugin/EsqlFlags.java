@@ -65,6 +65,9 @@ public class EsqlFlags {
      * <p>
      * On by default. Turning it off on a running cluster makes the queries planned after that load their columns eagerly,
      * so a cluster can stop the fetch phase without a restart.
+     * <p>
+     * A query that fetches from a remote cluster reads a snapshot, so it fails, or is partial if it allows partial results, when a
+     * writable shard moves while it runs. Without the fetch it would read the new copy.
      */
     public static final Setting<Boolean> ESQL_FETCH_PHASE = Setting.boolSetting(
         "esql.query.fetch_phase.enabled",

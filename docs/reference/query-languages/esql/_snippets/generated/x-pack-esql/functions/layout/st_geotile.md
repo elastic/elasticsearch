@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_geotile.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_GEOTILE function
 :class: text-center
 :::
+
+```esql
+ST_GEOTILE(geometry, precision[, bounds])
+```
 
 
 :::{include} ../parameters/st_geotile.md

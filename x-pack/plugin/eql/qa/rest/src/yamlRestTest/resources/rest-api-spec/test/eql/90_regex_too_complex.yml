@@ -1,0 +1,40 @@
+---
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /{index}/_eql/search
+          parameters: [ ]
+          capabilities: [ regex_too_complex_4xx ]
+      reason: "Regex patterns too complex to determinize are client errors"
+  - do:
+      indices.create:
+        index: regex_too_complex
+        body:
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              event.category:
+                type: keyword
+              process.name:
+                type: keyword
+  - do:
+      bulk:
+        index: regex_too_complex
+        refresh: true
+        body:
+          - { "index": { } }
+          - { "@timestamp": "2026-01-01T00:00:00Z", "event": { "category": "process" }, "process": { "name": "a" } }
+
+---
+"Regex too complex to determinize":
+  - do:
+      catch: bad_request
+      eql.search:
+        index: regex_too_complex
+        body:
+          query: 'process where process.name regex "(a|b)*a(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)"'
+  - match: { error.root_cause.0.type: "illegal_argument_exception" }
+  - match: { error.root_cause.0.reason: "Pattern was too complex to determinize" }

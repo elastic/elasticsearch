@@ -23,10 +23,37 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.store.Directory;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
+
+import java.io.IOException;
+import java.util.List;
+
+import static org.hamcrest.Matchers.containsString;
 
 public class SegmentsStatsTests extends ESTestCase {
+
+    public void testCodecMemory() throws IOException {
+        SegmentsStats first = new SegmentsStats();
+        first.addCodecMemoryInBytes(1024);
+        SegmentsStats second = new SegmentsStats();
+        second.add(2);
+        second.addCodecMemoryInBytes(2048);
+        first.add(second);
+        assertEquals(3072L, first.getCodecMemoryInBytes());
+        assertThat(Strings.toString(first, false, true), containsString("\"codec_memory_in_bytes\":3072"));
+        assertThat(Strings.toString(first, false, true), containsString("\"codec_memory\":\"3kb\""));
+
+        var registry = new NamedWriteableRegistry(List.of());
+        assertEquals(first, copyWriteable(first, registry, SegmentsStats::new));
+        var oldVersion = TransportVersionUtils.randomVersionNotSupporting(SegmentsStats.SEGMENTS_CODEC_MEMORY);
+        SegmentsStats legacy = copyWriteable(first, registry, SegmentsStats::new, oldVersion);
+        assertEquals(2L, legacy.getCount());
+        assertEquals(0L, legacy.getCodecMemoryInBytes());
+    }
 
     public void testFileExtensionDescriptions() throws Exception {
         try (Directory dir = newDirectory()) {

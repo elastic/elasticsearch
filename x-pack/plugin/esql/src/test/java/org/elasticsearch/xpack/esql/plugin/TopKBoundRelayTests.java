@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -167,6 +168,40 @@ public class TopKBoundRelayTests extends ESTestCase {
                 NextExternalSplitsResponse decoded = new NextExternalSplitsResponse(in);
                 assertNull(decoded.topKBound());
                 assertEquals(1, decoded.splits().size());
+            }
+        }
+    }
+
+    public void testDynamicSplitSourceRefBwcSerialization() throws Exception {
+        TransportVersion oldVer = TransportVersionUtils.getPreviousVersion(DynamicSplitSourceRef.ESQL_EXTERNAL_TOPK_BOUND_RELAY);
+        TransportVersion newVer = DynamicSplitSourceRef.ESQL_EXTERNAL_TOPK_BOUND_RELAY;
+
+        for (boolean enabled : List.of(false, true)) {
+            DynamicSplitSourceRef ref = new DynamicSplitSourceRef("s1", "coord-1", 4, enabled);
+            try (BytesStreamOutput out = new BytesStreamOutput()) {
+                out.setTransportVersion(newVer);
+                ref.writeTo(out);
+                try (StreamInput in = out.bytes().streamInput()) {
+                    in.setTransportVersion(newVer);
+                    DynamicSplitSourceRef decoded = DynamicSplitSourceRef.readFrom(in);
+                    assertEquals(ref, decoded);
+                    assertEquals(enabled, decoded.topKBoundRelayEnabled());
+                }
+            }
+        }
+
+        // Old version omits the relay opt-in flag and decodes false.
+        DynamicSplitSourceRef optedIn = new DynamicSplitSourceRef("s1", "coord-1", 4, true);
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setTransportVersion(oldVer);
+            optedIn.writeTo(out);
+            try (StreamInput in = out.bytes().streamInput()) {
+                in.setTransportVersion(oldVer);
+                DynamicSplitSourceRef decoded = DynamicSplitSourceRef.readFrom(in);
+                assertEquals("s1", decoded.sessionId());
+                assertEquals("coord-1", decoded.coordinatorNodeId());
+                assertEquals(4, decoded.batchSize());
+                assertFalse(decoded.topKBoundRelayEnabled());
             }
         }
     }

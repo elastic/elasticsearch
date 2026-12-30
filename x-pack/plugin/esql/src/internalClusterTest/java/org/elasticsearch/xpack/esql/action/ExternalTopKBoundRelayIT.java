@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
@@ -54,6 +55,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -424,6 +426,71 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse response = runProfiled(coordinator, "FROM " + dataset + " | SORT id DESC | LIMIT 5", false, singleWorker)) {
             assertThat(getValuesList(response), equalTo(expectedTop5Desc()));
             assertFalse("single-worker execution must not use broker relay", sawPull.get());
+        }
+        awaitAllBreakersZero();
+    }
+
+    public void testSoleRemoteWorkerOptOutDisablesRelay() throws Exception {
+        String dataset = registerSkewedParquetDataset("topk_relay_sole_remote", FILES, ROWS_PER_FILE, true);
+        internalCluster().stopRandomDataNode();
+        String coordinator = coordinatorNode();
+        assertBusy(
+            () -> assertThat(
+                client(coordinator).admin().cluster().prepareState(TEST_REQUEST_TIMEOUT).get().getState().nodes().getDataNodes().size(),
+                equalTo(1)
+            )
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+
+        AtomicInteger pullCount = new AtomicInteger();
+        AtomicBoolean sawRequestBound = new AtomicBoolean();
+        AtomicBoolean sawResponseBound = new AtomicBoolean();
+        MockTransportService.getInstance(coordinator)
+            .addRequestHandlingBehavior(ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME, (handler, request, channel, task) -> {
+                pullCount.incrementAndGet();
+                if (request instanceof NextExternalSplitsRequest req && req.topKBound() != null) {
+                    sawRequestBound.set(true);
+                }
+                TransportChannel wrapped = new TransportChannel() {
+                    @Override
+                    public void sendResponse(TransportResponse message) {
+                        if (message instanceof NextExternalSplitsResponse resp && resp.topKBound() != null) {
+                            sawResponseBound.set(true);
+                        }
+                        channel.sendResponse(message);
+                    }
+
+                    @Override
+                    public void sendResponse(Exception exception) {
+                        channel.sendResponse(exception);
+                    }
+
+                    @Override
+                    public String getProfileName() {
+                        return channel.getProfileName();
+                    }
+
+                    @Override
+                    public TransportVersion getVersion() {
+                        return channel.getVersion();
+                    }
+                };
+                dispatch(handler, request, wrapped, task);
+            });
+
+        try (
+            EsqlQueryResponse response = runProfiled(
+                coordinator,
+                "FROM " + dataset + " | SORT id DESC | LIMIT 5",
+                false,
+                QueryPragmas.EMPTY
+            )
+        ) {
+            assertThat(getValuesList(response), equalTo(expectedTop5Desc()));
+            assertThat("sole remote worker must pull multiple batches from the broker", pullCount.get(), greaterThanOrEqualTo(2));
+            assertFalse("sole remote worker must not send TopK bounds on pulls", sawRequestBound.get());
+            assertFalse("broker must not return TopK bounds for a sole remote worker", sawResponseBound.get());
         }
         awaitAllBreakersZero();
     }

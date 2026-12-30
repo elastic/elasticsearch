@@ -2969,7 +2969,10 @@ public class ComputeService {
             }
             throw t;
         }
-        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), dispatchedFirstPage);
+        return new SplitBrokerSetup(
+            new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize, topKBoundRelay != null),
+            dispatchedFirstPage
+        );
     }
 
     static void cleanupExternalDistribution(

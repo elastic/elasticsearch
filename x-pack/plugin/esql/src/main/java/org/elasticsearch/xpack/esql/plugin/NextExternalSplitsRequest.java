@@ -15,6 +15,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 
 import java.io.IOException;
 import java.util.Map;
@@ -25,7 +26,7 @@ import java.util.Map;
  */
 public class NextExternalSplitsRequest extends AbstractTransportRequest {
 
-    public static final TransportVersion ESQL_EXTERNAL_TOPK_BOUND_RELAY = TransportVersion.fromName("esql_external_topk_bound_relay");
+    public static final TransportVersion ESQL_EXTERNAL_TOPK_BOUND_RELAY = DynamicSplitSourceRef.ESQL_EXTERNAL_TOPK_BOUND_RELAY;
 
     private final String sessionId;
     private final String hopSessionId;

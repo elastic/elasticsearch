@@ -45,8 +45,9 @@ final class TopKBoundRelay {
     }
 
     /**
-     * Worker-side gating predicate. The coordinator enforces {@code workerCount > 1}
-     * authoritatively by attaching a split-source reference only for multi-worker brokers.
+     * Worker-side gating predicate. Requires explicit coordinator opt-in via
+     * {@link org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef#topKBoundRelayEnabled()}
+     * in addition to the local kill-switch setting and fail-fast delivery.
      */
     static boolean isWorkerEnabled(boolean killSwitchEnabled, boolean allowPartialResults) {
         return isEnabled(killSwitchEnabled, allowPartialResults, 2);

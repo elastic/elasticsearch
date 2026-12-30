@@ -3246,7 +3246,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 final DynamicSplitSourceRef splitSourceRef = request.dynamicSplitSourceRef();
                 LocalExecutionPlanner.RemoteSplitSource remoteSplitSource = null;
                 if (splitSourceRef != null) {
-                    if (TopKBoundRelay.isWorkerEnabled(plannerSettings.crossNodeTopKBoundEnabled(), configuration.allowPartialResults())) {
+                    if (splitSourceRef.topKBoundRelayEnabled()
+                        && TopKBoundRelay.isWorkerEnabled(
+                            plannerSettings.crossNodeTopKBoundEnabled(),
+                            configuration.allowPartialResults()
+                        )) {
                         topKWorkerRelay = new TopKWorkerRelay();
                     }
                     final TopKWorkerRelay relay = topKWorkerRelay;

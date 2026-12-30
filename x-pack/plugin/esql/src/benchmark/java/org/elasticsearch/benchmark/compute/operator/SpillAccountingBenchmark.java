@@ -28,6 +28,8 @@ import org.elasticsearch.xpack.esql.spill.SpillSettings;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Group;
+import org.openjdk.jmh.annotations.GroupThreads;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
@@ -53,9 +55,16 @@ import java.util.concurrent.TimeUnit;
  *     reserves charges with it. {@code credit}: through a credit breaker that holds no credit, as a driver with an
  *     operator that reserves does. {@code reserve}: a reservation taken and returned unconsumed, what a page adds once
  *     its operator reserves.</li>
- *     <li>{@code budgetCheck}, the question an operator asks at a page. {@code never}: of a query whose peak is under
- *     the budget, which is one read. {@code crossed}: of a query that was over the budget and is under it now, which
- *     reads the count the node keeps.</li>
+ *     <li>{@code budgetCheck} and {@code armCheck}, the two questions an operator asks at a page: whether the estimate
+ *     would take the query past its budget, and whether it may prepare to spill. The second is asked for an operator
+ *     at the own-state minimum on a node that is far from half its limit, so that the answer is the query's: whether
+ *     it holds half its budget. {@code never}: of a query that holds nothing and never did; both stop at its peak.
+ *     {@code halfWay}: of a query that holds six tenths of its budget for its whole life and never crosses it; the
+ *     first still stops at the peak, the second reads the count the node keeps and says yes. {@code crossed}: of a
+ *     query that was over the budget and holds nothing now: the peak can no longer say no, and both read that count
+ *     at every page for the rest of the query.</li>
+ *     <li>{@code underCharge}, the second question from three threads while a fourth, another driver of the query,
+ *     charges and releases without a pause: the count the question reads is then written all the time.</li>
  * </ul>
  */
 @Fork(1)
@@ -156,20 +165,32 @@ public class SpillAccountingBenchmark {
      */
     @State(Scope.Benchmark)
     public static class Check {
-        @Param({ "never", "crossed" })
+        @Param({ "never", "halfWay", "crossed" })
         public String peak;
 
         MemorySpillStore store;
         QueryScope.Lease lease;
         QueryScope scope;
+        CircuitBreaker query;
+        long held;
+        /** What the asking operator holds: the own-state minimum, so that it is big enough to prepare. */
+        long own;
 
         @Setup(Level.Trial)
         public void setup(SpillAccountingBenchmark b) {
-            if (peak.equals("crossed")) {
-                b.query.addWithoutBreaking(2 * BUDGET);
-                b.query.addWithoutBreaking(-2 * BUDGET);
-            } else if (peak.equals("never") == false) {
-                throw new IllegalArgumentException("unknown peak [" + peak + "]");
+            query = b.query;
+            switch (peak) {
+                case "never" -> held = 0;
+                case "halfWay" -> {
+                    held = BUDGET * 6 / 10;
+                    query.addWithoutBreaking(held);
+                }
+                case "crossed" -> {
+                    held = 0;
+                    query.addWithoutBreaking(2 * BUDGET);
+                    query.addWithoutBreaking(-2 * BUDGET);
+                }
+                default -> throw new IllegalArgumentException("unknown peak [" + peak + "]");
             }
             store = new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "benchmark", new Random(42));
             Settings enabled = Settings.builder().put(SpillSettings.ENABLED.getKey(), true).build();
@@ -188,6 +209,7 @@ public class SpillAccountingBenchmark {
                 new QueryPragmas(Settings.builder().put(QueryPragmas.SPILL_BUDGET.getKey(), BUDGET + "b").build())
             );
             scope = lease.scope();
+            own = scope.minSpillBytes();
         }
 
         @TearDown(Level.Trial)
@@ -199,12 +221,33 @@ public class SpillAccountingBenchmark {
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);
+            query.addWithoutBreaking(-held);
         }
     }
 
     @Benchmark
     public boolean budgetCheck(Check c) {
         return c.scope.wouldCrossBudget(bytes);
+    }
+
+    @Benchmark
+    public boolean armCheck(Check c) {
+        return c.scope.mayArm(c.own);
+    }
+
+    @Benchmark
+    @Group("underCharge")
+    @GroupThreads(3)
+    public boolean checking(Check c) {
+        return c.scope.mayArm(c.own);
+    }
+
+    @Benchmark
+    @Group("underCharge")
+    @GroupThreads(1)
+    public void charging(Check c) {
+        c.query.addEstimateBytesAndMaybeBreak(bytes, LABEL);
+        c.query.addWithoutBreaking(-bytes);
     }
 
     /**
@@ -226,19 +269,32 @@ public class SpillAccountingBenchmark {
                     throw new AssertionError("[" + path + "] left [" + benchmark.scheduler.memoryBytes(QUERY) + "] bytes charged");
                 }
             }
-            for (String peak : new String[] { "never", "crossed" }) {
+            for (String peak : new String[] { "never", "halfWay", "crossed" }) {
                 Check check = new Check();
                 check.peak = peak;
                 check.setup(benchmark);
                 try {
                     if (benchmark.budgetCheck(check)) {
-                        throw new AssertionError("[" + peak + "] a query that holds nothing is over its budget");
+                        throw new AssertionError("[" + peak + "] a query under its budget is over it");
                     }
                     if (check.scope.wouldCrossBudget(BUDGET + 1) == false) {
                         throw new AssertionError("[" + peak + "] an estimate over the budget does not cross it");
                     }
+                    if (benchmark.armCheck(check) != peak.equals("halfWay") || benchmark.checking(check) != peak.equals("halfWay")) {
+                        throw new AssertionError("[" + peak + "] may prepare to spill is [" + benchmark.armCheck(check) + "]");
+                    }
+                    if (check.scope.mayArm(check.own - 1)) {
+                        throw new AssertionError("[" + peak + "] an operator under the own-state minimum may prepare to spill");
+                    }
+                    benchmark.charging(check);
+                    if (check.scope.usedBytes() != check.held) {
+                        throw new AssertionError("[" + peak + "] holds [" + check.scope.usedBytes() + "], not [" + check.held + "]");
+                    }
                 } finally {
                     check.tearDown();
+                }
+                if (benchmark.scheduler.memoryBytes(QUERY) != 0) {
+                    throw new AssertionError("[" + peak + "] left [" + benchmark.scheduler.memoryBytes(QUERY) + "] bytes charged");
                 }
             }
         } finally {

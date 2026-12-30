@@ -24,6 +24,15 @@ public class NullDelayedDataDetector implements DelayedDataDetector {
         return Collections.emptyList();
     }
 
+    @Override
+    public List<DelayedDataDetectorFactory.BucketWithMissingData> detectMissingData(
+        long unusedTimeStamp,
+        long unusedReadStartMs,
+        long unusedReadEndMs
+    ) {
+        return Collections.emptyList();
+    }
+
     /**
      * Always returns 0
      * @return a 0

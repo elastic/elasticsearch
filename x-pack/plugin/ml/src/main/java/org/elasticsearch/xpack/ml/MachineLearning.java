@@ -774,13 +774,14 @@ public class MachineLearning extends Plugin
     );
 
     /**
-     * This is the global setting for how often datafeeds should check for delayed data.
+     * This is the global setting for the longest time between two delayed data checks of a datafeed. A datafeed checks more often
+     * when its check window minus its frequency is shorter.
      *
      * This is usually only modified by tests that require all datafeeds to check for delayed data more quickly
      */
     public static final Setting<TimeValue> DELAYED_DATA_CHECK_FREQ = Setting.timeSetting(
         "xpack.ml.delayed_data_check_freq",
-        TimeValue.timeValueMinutes(15),
+        TimeValue.timeValueMinutes(30),
         TimeValue.timeValueSeconds(1),
         Property.Dynamic,
         Setting.Property.NodeScope

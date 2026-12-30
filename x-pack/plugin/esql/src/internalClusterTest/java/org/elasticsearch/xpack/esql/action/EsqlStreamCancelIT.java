@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
@@ -35,6 +36,7 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskInfo;
@@ -412,6 +414,7 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
     }
 
     public void testCancelStreamAcknowledgesOnceTheWriterStoredTheFinalStatus() throws Exception {
+        holdBulksToTheStreamIndexAfterTheFirst();
         RunningStream stream = startRunningStream(null);
         CancelStreamTaskService service = cancelService(stream.streamId());
         // Security is off in this cluster: no caller is authenticated, and the stream has no owner.
@@ -425,6 +428,20 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
         assertFalse("not acknowledged while the stream task runs", result.isDone());
         scriptPermits.release(numberOfDocs());
+        // the task ends before its writer, whose bulks are held: the final status is not stored
+        assertBusy(() -> assertTaskEnded(stream.task()));
+        assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.RUNNING));
+        assertFalse("not acknowledged before the writer is done", result.isDone());
+        // without a stream task, a cancel does not acknowledge a stream that is still RUNNING
+        assertThat(
+            safeAwaitFailure(
+                ElasticsearchStatusException.class,
+                AcknowledgedResponse.class,
+                l -> service.cancelStream(stream.streamId(), security, l)
+            ).status(),
+            equalTo(RestStatus.CONFLICT)
+        );
+        releaseHeldBulks();
         assertTrue(safeGet(result).isAcknowledged());
         assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.CANCELED));
         assertTaskEnded(stream.task());

@@ -95,6 +95,9 @@ public class CancelStreamTaskService {
     /**
      * Runs on the coordinator, or locally if it has left. Acknowledges any terminal status, including natural completion. Expiry hides
      * stored results but does not prevent stopping a live query.
+     * <p>
+     * Without a stream task there is no writer to wait for, so the acknowledgement rests on one realtime read. Just after the task ends,
+     * that read can find the final status on the primary while a replica still has {@code RUNNING}.
      */
     public void cancelStream(StreamId streamId, StreamSearchSecurity security, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();

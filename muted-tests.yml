@@ -468,3 +468,8 @@ tests:
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/168431
+- class: org.elasticsearch.xpack.esql.qa.parquet.ParquetRsFormatSpecIT
+  tasks:
+  - :x-pack:plugin:esql-datasource-parquet-rs:qa:csvSpecTests
+  method: test {csv-spec:external-multifile.multiFileFilterAndSort [AZURE]}
+  issue: https://github.com/elastic/elasticsearch/issues/171856

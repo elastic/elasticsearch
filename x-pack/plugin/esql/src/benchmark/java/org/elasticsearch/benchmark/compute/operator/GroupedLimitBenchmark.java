@@ -8,33 +8,21 @@
 package org.elasticsearch.benchmark.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.benchmark.Utils;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
-import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
-import org.elasticsearch.common.util.PageCacheRecycler;
-import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
-import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.GroupedLimitOperator;
 import org.elasticsearch.compute.operator.Operator;
-import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.test.BlockTestUtils;
-import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Releasables;
-import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
-import org.elasticsearch.indices.breaker.CircuitBreakerService;
-import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -52,7 +40,6 @@ import org.openjdk.jmh.annotations.Warmup;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Random;
 import java.util.SplittableRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -80,8 +67,6 @@ public class GroupedLimitBenchmark {
     private static final int PAGES = 256;
     private static final int SELF_TEST_PAGES = 4;
     private static final long SEED = 42;
-    /** The own-state minimum spilling applies in production, below which an operator never spills. */
-    private static final long PRODUCTION_MIN_SPILL_BYTES = 16L * 1024 * 1024;
 
     private static final String LONG = "long";
     private static final String KEYWORD = "keyword";
@@ -90,10 +75,10 @@ public class GroupedLimitBenchmark {
     private static final String LONG_KEYWORD = "long_keyword";
     private static final String KEYWORD_X8 = "keyword_x8";
 
-    private static final String NONE = "none";
-    private static final String CONTEXT = "context";
-    private static final String SCOPE_MIN_16MB = "scope_min16mb";
-    private static final String SCOPE_MIN_0 = "scope_min0";
+    private static final String NONE = SpillRegimeHarness.NONE;
+    private static final String CONTEXT = SpillRegimeHarness.CONTEXT;
+    private static final String SCOPE_MIN_16MB = SpillRegimeHarness.SCOPE_MIN_16MB;
+    private static final String SCOPE_MIN_0 = SpillRegimeHarness.SCOPE_MIN_0;
 
     static {
         // Smoke test every key shape in every regime, and load the classes as production does
@@ -109,7 +94,7 @@ public class GroupedLimitBenchmark {
                 try {
                     long expected = -1;
                     for (String mode : Utils.possibleValues(GroupedLimitBenchmark.class, "mode")) {
-                        Harness harness = new Harness(mode);
+                        SpillRegimeHarness harness = new SpillRegimeHarness(mode, SEED);
                         try {
                             long positions = run(harness, keys, 3, pages);
                             if (expected >= 0 && positions != expected) {
@@ -148,13 +133,13 @@ public class GroupedLimitBenchmark {
     @Param({ NONE, CONTEXT, SCOPE_MIN_16MB, SCOPE_MIN_0 })
     public String mode;
 
-    private Harness harness;
+    private SpillRegimeHarness harness;
     private List<Page> pages;
     private long expected;
 
     @Setup(Level.Trial)
     public void setup() {
-        harness = new Harness(mode);
+        harness = new SpillRegimeHarness(mode, SEED);
         pages = pages(keys, groups, mvFraction, PAGES);
         expected = -1;
     }
@@ -177,7 +162,7 @@ public class GroupedLimitBenchmark {
         return positions;
     }
 
-    private static long run(Harness harness, String keys, int limitPerGroup, List<Page> pages) {
+    private static long run(SpillRegimeHarness harness, String keys, int limitPerGroup, List<Page> pages) {
         int keyColumns = keyColumns(keys);
         List<Integer> channels = new ArrayList<>(keyColumns);
         for (int c = 0; c < keyColumns; c++) {
@@ -185,7 +170,7 @@ public class GroupedLimitBenchmark {
         }
         List<ElementType> elementTypes = elementTypes(keys);
         long positions = 0;
-        try (Operator operator = harness.operator(limitPerGroup, channels, elementTypes)) {
+        try (Operator operator = operator(harness, limitPerGroup, channels, elementTypes)) {
             for (Page page : pages) {
                 while (operator.needsInput() == false) {
                     Page out = operator.getOutput();
@@ -208,95 +193,13 @@ public class GroupedLimitBenchmark {
         return positions;
     }
 
-    /**
-     * The driver context, the query scope and the breakers of one regime. The breakers are the node's, real-memory parent
-     * included, so a reservation costs what it costs in production.
-     */
-    private static final class Harness {
-        private final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        private final String mode;
-        private final BlockFactory nodeFactory;
-        private final LocalCircuitBreaker localBreaker;
-        private final DriverContext driverContext;
-        private final MemorySpillStore store;
-        private final QueryScope scope;
-        private final QueryScope.Lease lease;
-        private final QueryScope.DriverAllocation allocation;
-
-        Harness(String mode) {
-            this.mode = mode;
-            CircuitBreakerService breakerService = new HierarchyCircuitBreakerService(
-                CircuitBreakerMetrics.NOOP,
-                Settings.EMPTY,
-                List.of(),
-                clusterSettings
-            );
-            PageCacheRecycler recycler = new PageCacheRecycler(Settings.EMPTY);
-            BigArrays bigArrays = new BigArrays(recycler, breakerService, "request");
-            CircuitBreaker breaker = breakerService.getBreaker("request");
-            nodeFactory = BlockFactory.builder(bigArrays).breaker(breaker).build();
-            LocalCircuitBreaker.SizeSettings sizes = new LocalCircuitBreaker.SizeSettings(
-                BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_SIZE.getBytes(),
-                BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_MAX_SIZE.getBytes()
-            );
-            switch (mode) {
-                case NONE, CONTEXT -> {
-                    localBreaker = new LocalCircuitBreaker(breaker, sizes.overReservedBytes(), sizes.maxOverReservedBytes());
-                    driverContext = new DriverContext(bigArrays, nodeFactory.newChildFactory(localBreaker), null);
-                    store = null;
-                    scope = null;
-                    lease = null;
-                    allocation = null;
-                }
-                case SCOPE_MIN_16MB, SCOPE_MIN_0 -> {
-                    localBreaker = null;
-                    store = new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "benchmark", new Random(SEED));
-                    long minSpillBytes = mode.equals(SCOPE_MIN_16MB) ? PRODUCTION_MIN_SPILL_BYTES : 0;
-                    // a budget the operator never crosses: the regime of a query that fits
-                    scope = QueryScope.create(
-                        "benchmark",
-                        nodeFactory,
-                        Long.MAX_VALUE / 4,
-                        minSpillBytes,
-                        store,
-                        EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                        s -> {}
-                    );
-                    lease = scope.tryAcquire();
-                    allocation = scope.newDriverAllocation(sizes);
-                    driverContext = new DriverContext(allocation.bigArrays(), allocation.blockFactory(), sizes, "benchmark", scope);
-                }
-                default -> throw new IllegalArgumentException("unknown mode [" + mode + "]");
-            }
+    private static Operator operator(SpillRegimeHarness harness, int limitPerGroup, List<Integer> channels, List<ElementType> types) {
+        DriverContext driverContext = harness.driverContext();
+        if (harness.outsideContext()) {
+            int[] channelArray = channels.stream().mapToInt(Integer::intValue).toArray();
+            return new GroupedLimitOperator(limitPerGroup, channelArray, types, driverContext.blockFactory());
         }
-
-        Operator operator(int limitPerGroup, List<Integer> channels, List<ElementType> elementTypes) {
-            if (mode.equals(NONE)) {
-                int[] channelArray = channels.stream().mapToInt(Integer::intValue).toArray();
-                return new GroupedLimitOperator(limitPerGroup, channelArray, elementTypes, driverContext.blockFactory());
-            }
-            return new GroupedLimitOperator.Factory(limitPerGroup, channels, elementTypes).get(driverContext);
-        }
-
-        void close() {
-            if (scope == null) {
-                localBreaker.close();
-                return;
-            }
-            // the driver's allocation holds a reservation until it closes, so the account is checked once it is closed
-            allocation.close();
-            long used = scope.usedBytes();
-            if (used != 0) {
-                throw new IllegalStateException("the query's account holds [" + used + "] bytes after the invocations: a leak");
-            }
-            PlainActionFuture<Void> closed = new PlainActionFuture<>();
-            scope.addCloseListener(closed);
-            lease.close();
-            closed.actionGet(30, TimeUnit.SECONDS);
-            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
-            store.shutdown(shutdown);
-            shutdown.actionGet(30, TimeUnit.SECONDS);
-        }
+        return new GroupedLimitOperator.Factory(limitPerGroup, channels, types).get(driverContext);
     }
 
     private static int keyColumns(String keys) {

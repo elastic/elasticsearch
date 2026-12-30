@@ -50,14 +50,18 @@ public final class QueryScope {
     @FunctionalInterface
     public interface Memory {
         /**
-         * The bytes the query holds on this node now.
+         * The bytes the query holds on this node now. Operators ask at every page, so it must be a read and no more:
+         * no lock, no lookup. It may miss a charge or a release that is being made on another thread, which the next
+         * question sees; the answer only decides when an operator prepares to spill or spills.
          */
         long usedBytes();
 
         /**
          * The most the query has held on this node so far: a bound on {@link #usedBytes} that, where the node keeps
-         * one, is cheaper to read. A question about a line the query never came near stops at it. It may trail a charge
-         * that is being made on another thread, which the next question sees. By default the count itself.
+         * one, is written only when the query reaches a new peak, while the count is written by every charge. A
+         * question about a line the query never came near stops at it and so reads nothing the query's drivers keep
+         * writing. It may trail a charge that is being made on another thread, which the next question sees. By
+         * default the count itself.
          */
         default long peakBytes() {
             return usedBytes();
@@ -207,8 +211,8 @@ public final class QueryScope {
     }
 
     /**
-     * The bytes the query holds on this node now, reservations included. Not free where the node counts it under a
-     * lock: for a decision use {@link #wouldCrossBudget} or {@link #mayArm}, which read it only once the query's peak
+     * The bytes the query holds on this node now, reservations included: one read of a count every charge of the query
+     * writes. For a decision use {@link #wouldCrossBudget} or {@link #mayArm}, which read it only once the query's peak
      * says the answer may be yes.
      */
     public long usedBytes() {
@@ -218,7 +222,8 @@ public final class QueryScope {
     /**
      * The soft signal: true when charging {@code estimateBytes} more would take the query past its budget. Reading it
      * never changes any count; the caller decides what to do about it. Cheap enough to ask before working out anything
-     * else: for a query that never came within the estimate of its budget it is one read of the peak.
+     * else: for a query that never came within the estimate of its budget it is one read of the peak, and for one
+     * that did one more, of the count. Neither takes a lock.
      */
     public boolean wouldCrossBudget(long estimateBytes) {
         return memory.peakBytes() + estimateBytes > budgetBytes && memory.usedBytes() + estimateBytes > budgetBytes;
@@ -226,7 +231,8 @@ public final class QueryScope {
 
     /**
      * True while the query holds half its budget or more: the query's side of the pressure {@link #mayArm} asks about.
-     * An operator asks that, not this. One read of the peak for a query that never got there.
+     * An operator asks that, not this. One read of the peak for a query that never got there, and one more, of the
+     * count, for one that did: a query that stays past the half pays two reads a question and no lock.
      */
     public boolean halfWayToBudget() {
         return memory.peakBytes() * 2 >= budgetBytes && memory.usedBytes() * 2 >= budgetBytes;
@@ -260,9 +266,9 @@ public final class QueryScope {
      * neither mark reached, the node's real memory check or a jump past the limit between two questions, is therefore
      * not rescued.
      * <p>
-     * The cheapest question comes first and the count of the query, which may cost a lock, last: an operator under
-     * the minimum pays a comparison, and one past it two reads of the node's breaker and one of the query's peak for
-     * as long as the answer is no.
+     * The cheapest question comes first and the count of the query, which every charge of the query writes, last: an
+     * operator under the minimum pays a comparison, and one past it two reads of the node's breaker and one of the
+     * query's peak for as long as the peak says no. No question takes a lock.
      * <p>
      * For a test: the breaker of a test's block factory reports no limit, so the node's side never answers yes there.
      * A test that wants an operator to prepare gives the scope a budget the query is past half of when the operator

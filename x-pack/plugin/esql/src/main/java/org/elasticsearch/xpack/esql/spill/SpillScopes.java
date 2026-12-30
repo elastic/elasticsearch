@@ -64,20 +64,14 @@ public final class SpillScopes {
      * The scope of a compute that starts now, as the lease the compute holds until it completes, or null when spilling
      * is off for it. Off costs one read of the settings and allocates nothing.
      *
-     * @param queryId the query's id, its coordinator's task, which names the scope and finds the query's memory
+     * @param queryId the query's id, its coordinator's task, which names the scope
      * @param queryFactory the query's block factory on this node, which the scope allocates through
-     * @param scheduler where the query's memory on this node is counted
-     * @param part the compute's part of the query, open for as long as the compute runs, which reads the query's peak
+     * @param part the compute's part of the query, open for as long as the compute runs, which reads what the query
+     *             holds on this node and its peak
      * @param pragmas the query's pragmas: the test ones replace the setting's budget and the own-state minimum
      */
     @Nullable
-    public QueryScope.Lease open(
-        TaskId queryId,
-        BlockFactory queryFactory,
-        QueryScheduler scheduler,
-        QueryScheduler.QueryPart part,
-        QueryPragmas pragmas
-    ) {
+    public QueryScope.Lease open(TaskId queryId, BlockFactory queryFactory, QueryScheduler.QueryPart part, QueryPragmas pragmas) {
         if (store == null || settings == null) {
             return null;
         }
@@ -90,7 +84,7 @@ public final class SpillScopes {
         QueryScope scope = QueryScope.create(
             queryId.toString(),
             queryFactory,
-            new PartMemory(scheduler, queryId, part),
+            new PartMemory(part),
             pragmaBudget >= 0 ? pragmaBudget : current.budgetBytes(queryFactory.breaker()),
             pragmaMinimum >= 0 ? pragmaMinimum : SpillSettings.MIN_SPILL_BYTES,
             store,
@@ -104,13 +98,15 @@ public final class SpillScopes {
     }
 
     /**
-     * What the query holds, as the node's scheduler counts it. The count is found by the query's id, under the query's
-     * lock; the peak is one read through the part, which is why the scope asks it first.
+     * What the query holds, as the node's scheduler counts it, read through the compute's part: the count and the peak
+     * are one read each and neither takes a lock, so an operator may ask at every page. The count is written by every
+     * charge of the query and the peak only when the query reaches a new one, which is why the scope asks the peak
+     * first.
      */
-    private record PartMemory(QueryScheduler scheduler, TaskId queryId, QueryScheduler.QueryPart part) implements QueryScope.Memory {
+    private record PartMemory(QueryScheduler.QueryPart part) implements QueryScope.Memory {
         @Override
         public long usedBytes() {
-            return scheduler.memoryBytes(queryId);
+            return part.memoryBytes();
         }
 
         @Override

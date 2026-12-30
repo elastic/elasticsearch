@@ -61,11 +61,11 @@ public class SpillScopesTests extends ComputeTestCase {
         Executor codec = EsExecutors.DIRECT_EXECUTOR_SERVICE;
         try (QueryScheduler.QueryPart part = scheduler.part(Q, 1)) {
             SpillScopes off = new SpillScopes(holder, store(), codec);
-            assertNull("off", off.open(Q, node, scheduler, part, NO_PRAGMAS));
+            assertNull("off", off.open(Q, node, part, NO_PRAGMAS));
             assertThat(off.openScopes(), equalTo(0));
             clusterSettings.applySettings(Settings.builder().put(SpillSettings.ENABLED.getKey(), true).build());
-            assertNull("no store", new SpillScopes(holder, null, codec).open(Q, node, scheduler, part, NO_PRAGMAS));
-            assertNull("no feature", SpillScopes.disabled().open(Q, node, scheduler, part, NO_PRAGMAS));
+            assertNull("no store", new SpillScopes(holder, null, codec).open(Q, node, part, NO_PRAGMAS));
+            assertNull("no feature", SpillScopes.disabled().open(Q, node, part, NO_PRAGMAS));
         }
     }
 
@@ -80,7 +80,7 @@ public class SpillScopesTests extends ComputeTestCase {
         Executor codec = command -> { throw new AssertionError("nothing serializes here"); };
         SpillScopes scopes = new SpillScopes(holder, store(), codec);
         try (QueryScheduler.QueryPart part = scheduler.part(Q, 1)) {
-            QueryScope.Lease lease = scopes.open(Q, node, scheduler, part, NO_PRAGMAS);
+            QueryScope.Lease lease = scopes.open(Q, node, part, NO_PRAGMAS);
             assertNotNull(lease);
             QueryScope scope = lease.scope();
             assertTrue(scope.spillEnabled());
@@ -92,7 +92,7 @@ public class SpillScopesTests extends ComputeTestCase {
 
             clusterSettings.applySettings(Settings.EMPTY);
             assertTrue("a running compute keeps the settings of its start", scope.spillEnabled());
-            assertNull("a compute starting now gets none", scopes.open(Q, node, scheduler, part, NO_PRAGMAS));
+            assertNull("a compute starting now gets none", scopes.open(Q, node, part, NO_PRAGMAS));
 
             lease.close();
             assertTrue(scope.isClosing());
@@ -113,10 +113,7 @@ public class SpillScopesTests extends ComputeTestCase {
         QueryPragmas pragmas = new QueryPragmas(
             Settings.builder().put(QueryPragmas.SPILL_BUDGET.getKey(), "4mb").put(QueryPragmas.SPILL_MIN_BYTES.getKey(), "0b").build()
         );
-        try (
-            QueryScheduler.QueryPart part = scheduler.part(Q, 1);
-            QueryScope.Lease lease = scopes.open(Q, node, scheduler, part, pragmas)
-        ) {
+        try (QueryScheduler.QueryPart part = scheduler.part(Q, 1); QueryScope.Lease lease = scopes.open(Q, node, part, pragmas)) {
             assertThat(lease.scope().budgetBytes(), equalTo(4L * 1024 * 1024));
             assertThat(lease.scope().minSpillBytes(), equalTo(0L));
         }
@@ -138,8 +135,8 @@ public class SpillScopesTests extends ComputeTestCase {
         try (QueryScheduler.QueryPart data = scheduler.part(Q, 1); QueryScheduler.QueryPart reduce = scheduler.part(Q, 2)) {
             BlockFactory dataFactory = node.newQueryFactory(data.breaker(), data.bigArrays(node.bigArrays()));
             BlockFactory reduceFactory = node.newQueryFactory(reduce.breaker(), reduce.bigArrays(node.bigArrays()));
-            QueryScope.Lease dataLease = scopes.open(Q, dataFactory, scheduler, data, budget);
-            QueryScope.Lease reduceLease = scopes.open(Q, reduceFactory, scheduler, reduce, budget);
+            QueryScope.Lease dataLease = scopes.open(Q, dataFactory, data, budget);
+            QueryScope.Lease reduceLease = scopes.open(Q, reduceFactory, reduce, budget);
             assertThat(reduceLease.scope(), not(sameInstance(dataLease.scope())));
             assertThat(scopes.openScopes(), equalTo(2));
             assertFalse(reduceLease.scope().halfWayToBudget());

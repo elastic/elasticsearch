@@ -3325,7 +3325,6 @@ public class ComputeService {
             final QueryScope.Lease computeLease = spillScopes.open(
                 context.queryId(),
                 queryBlockFactory,
-                searchService.queryScheduler(),
                 computePart,
                 context.configuration().pragmas()
             );

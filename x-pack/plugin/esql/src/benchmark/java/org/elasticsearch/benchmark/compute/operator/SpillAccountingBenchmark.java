@@ -204,7 +204,6 @@ public class SpillAccountingBenchmark {
             lease = scopes.open(
                 QUERY,
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(b.query).build(),
-                b.scheduler,
                 b.part,
                 new QueryPragmas(Settings.builder().put(QueryPragmas.SPILL_BUDGET.getKey(), BUDGET + "b").build())
             );

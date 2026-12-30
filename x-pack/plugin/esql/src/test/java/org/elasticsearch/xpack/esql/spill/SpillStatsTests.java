@@ -60,7 +60,7 @@ public class SpillStatsTests extends ESTestCase {
         TaskId queryId = new TaskId("coordinator", 1);
         QueryScheduler scheduler = new QueryScheduler(System::nanoTime, node.breaker());
         QueryScheduler.QueryPart part = scheduler.part(queryId, 1);
-        QueryScope.Lease lease = scopes.open(queryId, node, scheduler, part, new QueryPragmas(Settings.EMPTY));
+        QueryScope.Lease lease = scopes.open(queryId, node, part, new QueryPragmas(Settings.EMPTY));
         Counters open = new Counters();
         stats.populate(open);
         assertThat(open.get(SpillStats.SCOPES), equalTo(1L));

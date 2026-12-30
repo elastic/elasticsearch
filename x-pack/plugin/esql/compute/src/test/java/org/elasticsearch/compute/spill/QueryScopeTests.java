@@ -102,8 +102,8 @@ public class QueryScopeTests extends ComputeTestCase {
     }
 
     /**
-     * A question about the budget stops at the query's peak for as long as the peak says no: the count, which the node
-     * keeps under a lock, is read only once the query has been near the line.
+     * A question about the budget stops at the query's peak for as long as the peak says no: the count, which every
+     * charge of the query writes, is read only once the query has been near the line.
      */
     public void testTheCountIsReadOnlyOnceThePeakAllowsAYes() {
         long budget = ByteSizeValue.ofKb(100).getBytes();
@@ -189,23 +189,20 @@ public class QueryScopeTests extends ComputeTestCase {
 
     /**
      * A query on a node as a compute builds it: a part of a scheduler over the node's request breaker and the query's
-     * factory over the part's breaker. What the query holds is read where the node counts it, and what the node holds
-     * through the query's breaker, which reports the request breaker's count and limit as its own.
+     * factory over the part's breaker. What the query holds is read through the part, where the node counts it, and
+     * what the node holds through the query's breaker, which reports the request breaker's count and limit as its own.
      */
-    private record PartQuery(QueryScheduler scheduler, TaskId id, QueryScheduler.QueryPart part, BlockFactory factory)
-        implements
-            QueryScope.Memory {
+    private record PartQuery(QueryScheduler.QueryPart part, BlockFactory factory) implements QueryScope.Memory {
 
         static PartQuery open(BlockFactory node) {
             QueryScheduler scheduler = new QueryScheduler(System::nanoTime, node.breaker());
-            TaskId id = new TaskId("coordinator", 1);
-            QueryScheduler.QueryPart part = scheduler.part(id, 1);
-            return new PartQuery(scheduler, id, part, node.newQueryFactory(part.breaker(), part.bigArrays(node.bigArrays())));
+            QueryScheduler.QueryPart part = scheduler.part(new TaskId("coordinator", 1), 1);
+            return new PartQuery(part, node.newQueryFactory(part.breaker(), part.bigArrays(node.bigArrays())));
         }
 
         @Override
         public long usedBytes() {
-            return scheduler.memoryBytes(id);
+            return part.memoryBytes();
         }
 
         @Override

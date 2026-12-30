@@ -1478,6 +1478,12 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         return telemetryPlugin.getLongCounterMeasurement(name).stream().mapToLong(Measurement::getLong).sum();
     }
 
+    protected static Measurement getSingleLongCounterMeasurement(String name, TestTelemetryPlugin telemetryPlugin) {
+        final List<Measurement> measurements = telemetryPlugin.getLongCounterMeasurement(name);
+        assertThat("Metric [" + name + "] should be recorded once", measurements, hasSize(1));
+        return measurements.getFirst();
+    }
+
     protected static long getTotalLongUpDownCounterValue(String name, TestTelemetryPlugin telemetryPlugin) {
         return telemetryPlugin.getLongUpDownCounterMeasurement(name).stream().mapToLong(Measurement::getLong).sum();
     }

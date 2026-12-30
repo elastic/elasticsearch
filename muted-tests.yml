@@ -148,18 +148,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUploadedCommitPrefetchNeverHitsIndexingNode
   issue: https://github.com/elastic/elasticsearch/issues/157813
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:generativeTests
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test {feature:SUBQUERIES}
-  issue: https://github.com/elastic/elasticsearch/issues/149681
-- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:generativeTests
-  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
-  method: test {feature:SUBQUERIES}
-  issue: https://github.com/elastic/elasticsearch/issues/149681
 - class: org.elasticsearch.xpack.transform.integration.continuous.TransformContinuousIT
   tasks:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
@@ -304,11 +292,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLookupDisconnect
   issue: https://github.com/elastic/elasticsearch/issues/165050
-- class: org.elasticsearch.xpack.sql.qa.single_node.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
-  method: testNestedFieldsHierarchy
-  issue: https://github.com/elastic/elasticsearch/issues/165099
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -476,11 +459,6 @@ tests:
   - :server:test
   method: testDuel
   issue: https://github.com/elastic/elasticsearch/issues/170981
-- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
-  tasks:
-  - :modules:reindex-management:internalClusterTest
-  method: testListReindexShowsOriginalIdentityAfterRelocation
-  issue: https://github.com/elastic/elasticsearch/issues/171199
 - class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
   tasks:
   - :server:internalClusterTest
@@ -541,3 +519,8 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testCloseDoesNotWaitWhenFlushNeverEnabled
   issue: https://github.com/elastic/elasticsearch/issues/170931
+- class: org.elasticsearch.xpack.ilm.actions.SearchableSnapshotActionIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testResumingSearchableSnapshotFromPartialToFull
+  issue: https://github.com/elastic/elasticsearch/issues/171853

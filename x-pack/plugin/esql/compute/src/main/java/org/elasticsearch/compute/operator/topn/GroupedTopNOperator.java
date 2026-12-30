@@ -1055,6 +1055,15 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
             @Override
             public Page next() {
+                try {
+                    return nextPage();
+                } catch (RuntimeException e) {
+                    // a run writer's or the merge's refusal by the breaker fails the driver as the breaker's own
+                    throw asDriverFailure(e);
+                }
+            }
+
+            private Page nextPage() {
                 if (heldWritten == false && writeHeld() == false) {
                     return null;
                 }

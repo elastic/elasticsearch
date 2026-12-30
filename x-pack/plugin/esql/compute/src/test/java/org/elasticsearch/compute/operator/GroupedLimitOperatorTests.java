@@ -8,8 +8,10 @@
 package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -31,6 +33,7 @@ import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.hamcrest.Matcher;
@@ -59,6 +62,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
@@ -742,6 +746,32 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             assertThat(op.status().rowsSpilled(), equalTo(0L));
         }
         assertThat(node.breaker().getTrippedCount(), equalTo(0L));
+    }
+
+    /**
+     * The breaker refuses a write of the run after the freeze, as the run writer's index past its allowance or a
+     * backend that charges the breaker would: the query fails with the breaker's exception as the driver's own, not
+     * with the writer's "failed earlier" wrapping it for the records queued after it, and releases everything.
+     */
+    public void testARefusedWriteAfterTheFreezeFailsWithTheBreakersException() throws Exception {
+        MemorySpillStore store = store(randomFrom(MemorySpillStore.Completion.INLINE, MemorySpillStore.Completion.EXECUTOR));
+        store.setFailureInjection(
+            op -> op.equals("append") ? new CircuitBreakingException("spill run refused", 16, 8, CircuitBreaker.Durability.TRANSIENT) : null
+        );
+        DriverContext inputContext = driverContext();
+        List<Page> input = new ArrayList<>();
+        for (int p = 0; p < 20; p++) {
+            input.add(longPage(inputContext.blockFactory(), LongStream.range(p * 2000L, (p + 1) * 2000L).toArray()));
+        }
+        // a budget of a byte: the operator freezes at its first page and every key goes to the run
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx);
+        Exception e = expectThrows(Exception.class, () -> new TestDriverRunner().builder(ctx).input(input).run(op));
+        assertThat(e.toString(), e, instanceOf(CircuitBreakingException.class));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertThat(op.status().rowsSpilled(), greaterThan(0L));
+        assertBusy(() -> assertThat(store.pendingOperations(), equalTo(0)));
+        assertThat(store.liveReaders(), equalTo(0));
     }
 
     /**

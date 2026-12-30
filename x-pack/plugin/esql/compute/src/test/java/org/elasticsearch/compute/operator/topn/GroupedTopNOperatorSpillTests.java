@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator.topn;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -25,10 +26,12 @@ import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
@@ -48,6 +51,7 @@ import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -582,6 +586,38 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             }
             fail("never armed");
         }
+    }
+
+    /**
+     * The breaker refuses a write of a run after the freeze, as the run writer's index past its allowance or a backend
+     * that charges the breaker would, the partition runs' or the sorted stage's: the query fails with the breaker's
+     * exception as the driver's own, not with the writer's "failed earlier" wrapping it for the records queued after
+     * it, and releases everything.
+     */
+    public void testARefusedWriteAfterTheFreezeFailsWithTheBreakersException() throws Exception {
+        MemorySpillStore store = store(randomFrom(MemorySpillStore.Completion.INLINE, MemorySpillStore.Completion.EXECUTOR));
+        store.setFailureInjection(
+            op -> op.equals("append") ? new CircuitBreakingException("spill run refused", 16, 8, CircuitBreaker.Durability.TRANSIENT) : null
+        );
+        List<Page> input = new ArrayList<>();
+        BlockFactory inputFactory = blockFactory();
+        for (int p = 0; p < 20; p++) {
+            long[] sorts = new long[2000];
+            long[] groups = new long[2000];
+            for (int i = 0; i < 2000; i++) {
+                sorts[i] = randomLong();
+                groups[i] = p * 2000L + i;
+            }
+            input.add(page(inputFactory, sorts, groups));
+        }
+        // a budget of a byte: the operator freezes at its first page and every group goes to the runs
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        GroupedTopNOperator op = factory(1, randomFrom(GroupedTopNOperator.OutputOrdering.values())).get(ctx);
+        Exception e = expectThrows(Exception.class, () -> new TestDriverRunner().builder(ctx).input(input).run(op));
+        assertThat(e.toString(), e, instanceOf(CircuitBreakingException.class));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertBusy(() -> assertThat(store.pendingOperations(), equalTo(0)));
+        assertThat(store.liveReaders(), equalTo(0));
     }
 
     /**

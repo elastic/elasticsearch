@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.PagedBytesBuilder;
@@ -206,7 +207,21 @@ public abstract class KeyedSpill implements Releasable {
 
     /** Throws the failure of an append, if one failed. */
     public final void checkSpillFailure() {
-        replay.checkSpillFailure();
+        try {
+            replay.checkSpillFailure();
+        } catch (RuntimeException e) {
+            throw asDriverFailure(e);
+        }
+    }
+
+    /**
+     * A spill failure as the driver's own: a breaker's refusal is thrown as itself, so that the query fails with the
+     * breaker's status, however the run writer wrapped it for the records queued after the one it refused. Any other
+     * failure is thrown as it came.
+     */
+    public static RuntimeException asDriverFailure(RuntimeException e) {
+        Throwable trip = ExceptionsHelper.unwrap(e, CircuitBreakingException.class);
+        return trip == null ? e : (CircuitBreakingException) trip;
     }
 
     /**
@@ -467,6 +482,8 @@ public abstract class KeyedSpill implements Releasable {
     private void append(int partition, Page record) {
         try {
             replay.append(partition, record);
+        } catch (RuntimeException e) {
+            throw asDriverFailure(e);
         } finally {
             record.releaseBlocks();
         }
@@ -550,15 +567,23 @@ public abstract class KeyedSpill implements Releasable {
 
     /** Starts finishing the run once the input has ended, after the last records. */
     public final void maybeStartFinishing(boolean inputFinished) {
-        if (inputFinished && replay.frozen()) {
-            writeAllRecords();
+        try {
+            if (inputFinished && replay.frozen()) {
+                writeAllRecords();
+            }
+            replay.maybeStartFinishing(inputFinished, false);
+        } catch (RuntimeException e) {
+            throw asDriverFailure(e);
         }
-        replay.maybeStartFinishing(inputFinished, false);
     }
 
     /** The next page of the replay, or {@code null} when waiting or done. Publishes the run first, if not yet done. */
     public final Page replayOutput() {
-        return replay.advanceReplay();
+        try {
+            return replay.advanceReplay();
+        } catch (RuntimeException e) {
+            throw asDriverFailure(e);
+        }
     }
 
     public final boolean replayDone() {

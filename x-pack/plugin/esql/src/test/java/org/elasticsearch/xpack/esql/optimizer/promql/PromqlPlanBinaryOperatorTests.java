@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
@@ -76,6 +77,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 
 public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -645,22 +647,26 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
      * outcome per operator, so the operators below are not asked twice in each of the two translations, and a chain of such
      * operators translates in a time polynomial in its length. Asked twice at every operator, the work doubled with each
      * operand: the first operand of the 40 here would be translated more than 2^38 times, which no run of this test would
-     * see the end of. That is why the test is a long chain and not a count of translations: the count would need a hook in
-     * the translation, the chain needs none.
+     * see the end of. The work also shows, with no hook in the translation, in the ids planning takes: with the memory they
+     * grow with the square of the chain's length, 4 times the ids for twice the operands, and without it they double with
+     * each operand, 64 times for 6 more. Compared over two short chains first, they fail the test at once where the memory
+     * is lost, rather than at the timeout of the long chains.
      */
     public void testChainOfJoinedOperandsDoesNotDoubleTheTranslation() {
         assumeTrue("the time series metadata functions are required", containerFunctions());
+        long shortChain = idsToPlan(groupedChain(6));
+        long longChain = idsToPlan(groupedChain(12));
+        assertThat("ids to plan 12 operands against 6: " + longChain + " against " + shortChain, longChain, lessThan(10 * shortChain));
         int operands = 40;
         String grouped = "sum by (cluster) (network.eth0.tx)";
         String unmapped = "scalar(nonexistent_metric)";
         String without = "sum without (pod) (network.eth0.tx)";
         // Aggregates whose groupings tell only once translated that they share none, and two that group by time series metadata.
-        String groupedLeft = "(" + grouped + " + " + unmapped + ")";
-        String groupedRight = groupedLeft;
+        String groupedLeft = groupedChain(operands);
+        String groupedRight = "(" + grouped + " + " + unmapped + ")";
         String withoutLeft = "(" + without + " + " + without + ")";
         String withoutRight = withoutLeft;
         for (int i = 2; i < operands; i++) {
-            groupedLeft = groupedLeft + " + " + unmapped;
             groupedRight = unmapped + " + (" + groupedRight + ")";
             withoutLeft = withoutLeft + " + " + without;
             withoutRight = without + " + (" + withoutRight + ")";
@@ -669,6 +675,25 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             var plan = planPromql("PROMQL index=k8s time=\"2024-05-10T00:26:00.000Z\" result=(" + query + ")", false);
             assertThat(plan.collect(HashJoin.class), hasSize(operands - 1));
         }
+    }
+
+    /**
+     * An aggregate followed by {@code operands - 1} scalars of a metric no index maps, each operator over the one before: every
+     * operator tells only from its translated operands that they share no aggregate, and joins them.
+     */
+    private static String groupedChain(int operands) {
+        StringBuilder chain = new StringBuilder("(sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric))");
+        for (int i = 2; i < operands; i++) {
+            chain.append(" + scalar(nonexistent_metric)");
+        }
+        return chain.toString();
+    }
+
+    /** The ids of attributes and aliases that planning {@code query} creates, which grow with the work of its translation. */
+    private long idsToPlan(String query) {
+        long before = Long.parseLong(new NameId().toString());
+        planPromql("PROMQL index=k8s time=\"2024-05-10T00:26:00.000Z\" result=(" + query + ")", false);
+        return Long.parseLong(new NameId().toString()) - before;
     }
 
     /**

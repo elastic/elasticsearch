@@ -2023,17 +2023,14 @@ public abstract class DocsV3Support {
             builder.append("\nNote: ").append(cleanedNote).append("\n");
         }
 
-        Example[] examples = info.examples();
-        for (int i = 0; i < examples.length; i++) {
-            Example example = examples[i];
-            if (i > 0) {
-                if (example.kibanaInline() == false) {
-                    continue;
-                }
-                if (example.description().isEmpty() == false) {
-                    String cleanedExampleDesc = removeAppliesToBlocks(replaceLinks(example.description().trim()));
-                    builder.append("\n").append(cleanedExampleDesc).append("\n");
-                }
+        if (info.examples().length > 0) {
+            List<Example> marked = Arrays.stream(info.examples()).filter(Example::kibanaInline).toList();
+            assert marked.size() <= 1 : "[" + name + "] marks more than one example as kibanaInline";
+            Example example = info.examples()[0];
+            if (marked.isEmpty() == false) {
+                example = marked.getFirst();
+                assert example.description().isEmpty() == false : "the kibanaInline example of [" + name + "] needs a description";
+                builder.append("\n").append(removeAppliesToBlocks(replaceLinks(example.description().trim()))).append("\n");
             }
             builder.append("\n```esql\n");
             builder.append(loadExample(example.file(), example.tag()));

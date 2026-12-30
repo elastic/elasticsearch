@@ -471,7 +471,7 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
             ),
             @Example(
                 description = """
-                    In Kibana, use the `?_tstart` and `?_tend` parameters as the range. Kibana sets them to the start
+                    In Kibana, you can use the `?_tstart` and `?_tend` parameters as the range. Kibana sets them to the start
                     and end of the time picker, so the bucket size follows the selected time range:""",
                 file = "bucket",
                 tag = "docsBucketTimePicker",

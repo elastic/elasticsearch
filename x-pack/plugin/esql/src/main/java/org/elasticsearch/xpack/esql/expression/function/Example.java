@@ -47,8 +47,8 @@ public @interface Example {
     String explanation() default "";
 
     /**
-     * Whether to also show this example, with its description, in Kibana's inline docs. Those show the first example
-     * of a function to stay short, so set this only on a later example that Kibana users are unlikely to guess.
+     * Whether Kibana's inline docs show this example, with its description, instead of the first one. They show a
+     * single example per function, so set this on at most one, and give it a description.
      */
     boolean kibanaInline() default false;
 }

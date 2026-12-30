@@ -1,0 +1,105 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.common.collection;
+
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * The fields of the objects of a {@link CollectionContainer}, in the order of the container's blocks. A packed collection holds
+ * only values, so whoever reads one passes the schema it was written with, which the plan knows.
+ * <p>
+ * A child is named as in {@link ChildTypes}: by its dotted path below one object, {@code qty} or {@code dims.w}. A child of the
+ * {@link DataType#NESTED} type is itself a collection, with a schema of its own, so a schema is a tree.
+ * </p>
+ */
+public record CollectionSchema(List<Child> children) implements ChildTypes {
+    /**
+     * @throws IllegalArgumentException if two children share a name
+     */
+    public CollectionSchema {
+        children = List.copyOf(children);
+        Set<String> seen = new HashSet<>();
+        for (Child child : children) {
+            if (seen.add(child.name()) == false) {
+                throw new IllegalArgumentException("a collection schema has more than one child [" + child.name() + "]");
+            }
+        }
+    }
+
+    public static CollectionSchema of(Child... children) {
+        return new CollectionSchema(List.of(children));
+    }
+
+    /**
+     * The schema of the value of {@code field}, the parent of nested objects: each of its child fields, of its type, in the order of
+     * {@link NestedEsField#childFields}. A nested object below it and a child of the unsupported type, as one the branches of a merge
+     * give different types, hold no values and are left out.
+     */
+    public static CollectionSchema ofValue(NestedEsField field) {
+        List<Child> children = new ArrayList<>();
+        for (Map.Entry<String, EsField> child : field.childFields().entrySet()) {
+            DataType type = child.getValue().getDataType();
+            if (type != DataType.NESTED && type != DataType.UNSUPPORTED) {
+                children.add(Child.of(child.getKey(), type));
+            }
+        }
+        return new CollectionSchema(children);
+    }
+
+    @Override
+    @Nullable
+    public DataType childType(String path) {
+        for (Child child : children) {
+            if (child.name().equals(path)) {
+                return child.type();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * One field of the objects.
+     *
+     * @param schema the schema of the objects of a {@link DataType#NESTED} child, {@code null} for any other child
+     */
+    public record Child(String name, DataType type, @Nullable CollectionSchema schema) {
+        /**
+         * @throws IllegalArgumentException if a {@link DataType#NESTED} child has no schema, or another child has one
+         */
+        public Child {
+            if (type == DataType.NESTED && schema == null) {
+                throw new IllegalArgumentException("the nested child [" + name + "] needs the schema of its elements");
+            }
+            if (type != DataType.NESTED && schema != null) {
+                throw new IllegalArgumentException(
+                    "the child [" + name + "] of type [" + type.typeName() + "] has no elements to describe"
+                );
+            }
+        }
+
+        /** A child that holds values of {@code type}. */
+        public static Child of(String name, DataType type) {
+            return new Child(name, type, null);
+        }
+
+        /** A child that holds a collection of objects of {@code schema}. */
+        public static Child nested(String name, CollectionSchema schema) {
+            return new Child(name, DataType.NESTED, schema);
+        }
+    }
+}

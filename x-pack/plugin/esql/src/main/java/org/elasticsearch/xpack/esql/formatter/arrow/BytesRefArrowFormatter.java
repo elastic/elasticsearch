@@ -16,13 +16,10 @@ import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
-import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
-import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -341,7 +338,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                             if (bytes.length == 0) {
                                 builder.appendNull();
                             } else {
-                                BytesRef converted = convertValue(block, bytes, scratch);
+                                BytesRef converted = valueConverter.apply(bytes, scratch);
                                 if (converted == null) {
                                     builder.appendNull();
                                 } else {
@@ -378,7 +375,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                 if (bytes.length == 0) {
                     continue;
                 }
-                BytesRef converted = convertValue(block, bytes, scratch);
+                BytesRef converted = valueConverter.apply(bytes, scratch);
                 if (converted == null) {
                     continue;
                 }
@@ -395,12 +392,6 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             }
         }
 
-        /** Converts one value of {@code block}, or returns {@code null} for a value with nothing to convert to, which is left out. */
-        @Nullable
-        protected BytesRef convertValue(BytesRefBlock block, BytesRef value, BytesRef scratch) {
-            return valueConverter.apply(value, scratch);
-        }
-
         /**
          * Whether zero-length values must be treated as null/absent rather than passed through unconverted. Needed when an
          * empty value isn't valid for the target type (e.g. {@code arrow.json}). Single empty values become null; in
@@ -413,7 +404,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         private void convertAndAppend(BytesRefBlock.Builder builder, BytesRefBlock block, int valueIndex, BytesRef scratch) {
             BytesRef bytes = block.getBytesRef(valueIndex, scratch);
             if (bytes.length != 0) {
-                bytes = convertValue(block, bytes, scratch);
+                bytes = valueConverter.apply(bytes, scratch);
             }
             builder.appendBytesRef(bytes);
         }
@@ -428,6 +419,13 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         static final String ARROW_JSON = "arrow.json";
 
         AsJson(ArrowResponseState state, DataType esqlType) {
+            this(state, esqlType, ValueConversions::sourceToJson);
+        }
+
+        /**
+         * @param valueConverter a function that takes (value, scratch) input parameters and returns the value as json
+         */
+        AsJson(ArrowResponseState state, DataType esqlType, BiFunction<BytesRef, BytesRef, BytesRef> valueConverter) {
             super(
                 state,
                 esqlType,
@@ -441,7 +439,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                     ExtensionType.EXTENSION_METADATA_KEY_METADATA,
                     ""
                 ),
-                ValueConversions::sourceToJson
+                valueConverter
             );
         }
 
@@ -449,21 +447,6 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         @Override
         protected boolean emptyAsNull() {
             return true;
-        }
-    }
-
-    /**
-     * Values of a column of the {@link DataType#NESTED} type, exposed as json arrays of their nested objects like {@link AsJson}.
-     * Each value is decoded with the {@link BytesRefBlock#blockFactory() block factory} of the block that holds it.
-     */
-    static class NestedAsJson extends AsJson {
-        NestedAsJson(ArrowResponseState state, DataType esqlType) {
-            super(state, esqlType);
-        }
-
-        @Override
-        protected BytesRef convertValue(BytesRefBlock block, BytesRef value, BytesRef scratch) {
-            return ResponseValueUtils.nestedToJson(block.blockFactory(), value, ZoneOffset.UTC);
         }
     }
 

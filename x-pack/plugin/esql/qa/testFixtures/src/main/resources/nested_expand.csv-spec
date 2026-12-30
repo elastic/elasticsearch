@@ -1056,7 +1056,27 @@ fork1         | 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b"
 fork2         | 1          | "[{""start"":10}]"
 ;
 
-subqueriesReturnTheChildOfEachBranchWhereItsTypeDiffers
+forkReturnsTheNestedObjectsOfAParentBesideAMergeOfIt
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_collection_value_across_merges
+
+FROM nested_orders
+| WHERE id == "1"
+| WHERE NESTED_ANY(items.qty > 0)
+| WHERE NESTED_ANY(events.start > 0)
+| FORK (EVAL o = items | KEEP id, items, o) (EVAL o = events | KEEP id, items, o)
+| KEEP _fork, id, items, o
+| SORT _fork
+;
+
+_fork:keyword | id:keyword | items:nested                                            | o:nested
+fork1         | 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]" | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+fork2         | 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]" | "[{""start"":10}]"
+;
+
+subqueriesLeaveOutAChildTheBranchesGiveDifferentTypes
 required_capability: nested_expand
 required_capability: fn_nested_any
 required_capability: subquery_in_from_command
@@ -1070,10 +1090,45 @@ FROM (FROM nested_orders | WHERE id == "1" | WHERE NESTED_ANY(items.qty > 0) | K
 ;
 
 id:keyword | o:nested
-1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
-b          | "[{""flag"":true,""note"":""say Hello there"",""qty"":2,""tag"":""x2""}]"
+1          | "[{""sku"":""a""},{""sku"":""b""}]"
+b          | "[{""flag"":true,""note"":""say Hello there"",""tag"":""x2""}]"
 ;
 
+
+childMappedAsDateAndDateNanosIsReadAsDateNanos
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: nested_mixed_date_types
+required_capability: nested_collection_value
+
+FROM nested_dates_millis, nested_dates_nanos
+| WHERE NESTED_ANY(items.ts > TO_DATE_NANOS("2000-01-01T00:00:00Z"))
+| KEEP id, items
+| SORT id
+;
+
+id:keyword | items:nested
+m1         | "[{""ts"":""2020-01-01T00:00:00.000Z"",""ts.raw"":""2020-01-01T00:00:00Z""},{""ts"":""2021-06-01T12:30:45.123Z"",""ts.raw"":""2021-06-01T12:30:45.123Z""}]"
+n1         | "[{""ts"":""2020-01-01T00:00:00.123456789Z"",""ts.raw"":""2020-01-01T00:00:00.123456789Z""}]"
+;
+
+subqueriesGiveAChildMappedAsDateAndDateNanosTheTypeDateNanos
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_collection_value_across_merges
+
+FROM (FROM nested_dates_millis | WHERE NESTED_ANY(items.ts > "2000-01-01T00:00:00Z") | KEEP id, items),
+     (FROM nested_dates_nanos | WHERE NESTED_ANY(items.ts > TO_DATE_NANOS("2000-01-01T00:00:00Z")) | KEEP id, items)
+| EVAL o = items
+| KEEP id, o
+| SORT id
+;
+
+id:keyword | o:nested
+m1         | "[{""ts"":""2020-01-01T00:00:00.000Z"",""ts.raw"":""2020-01-01T00:00:00Z""},{""ts"":""2021-06-01T12:30:45.123Z"",""ts.raw"":""2021-06-01T12:30:45.123Z""}]"
+n1         | "[{""ts"":""2020-01-01T00:00:00.123456789Z"",""ts.raw"":""2020-01-01T00:00:00.123456789Z""}]"
+;
 
 describeAfterNestedExpandShowsTheExpandedCollectionAsNested
 required_capability: nested_expand

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
@@ -19,12 +20,16 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDateNanos;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -47,6 +52,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.field;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -55,6 +61,7 @@ import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 
@@ -218,7 +225,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(carriedChildTypes(plan, "items"), hasEntry("attrs.label", DataType.KEYWORD));
     }
 
-    /** A child the branches give different types is unsupported in the merged column, while each row keeps the value of its branch. */
+    /** A child the branches give types with no common type is unsupported in the merged column, so no row holds it. */
     public void testAChildOfDifferentTypesInTheBranchesOfAMergeIsUnsupported() {
         for (String query : List.of(
             "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | KEEP id, items",
@@ -230,6 +237,81 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             assertThat(query, carriedChildTypes(plan, column), hasEntry("qty", DataType.UNSUPPORTED));
             assertThat(query, carriedChildTypes(plan, column), hasEntry("sku", DataType.KEYWORD));
         }
+    }
+
+    /**
+     * A child the branches map as {@code date} and {@code date_nanos} has their common type, as a column of subqueries has, and the
+     * branch that maps it as {@code date} reads it through the conversion.
+     */
+    public void testAChildOfDateAndDateNanosInTheBranchesOfSubqueriesIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM (FROM ne_ts_millis | KEEP id, items), (FROM ne_ts_nanos | KEEP id, items) | KEEP id, items"
+        );
+        assertThat(columnsOfNulls(plan), is(empty()));
+        assertThat(carriedChildTypes(plan, "items"), equalTo(Map.of("ts", DataType.DATE_NANOS)));
+        assertThat(readChild(plan, "ne_ts_millis", "ts"), instanceOf(CompactMultiTypeEsField.class));
+        CompactMultiTypeEsField conversion = (CompactMultiTypeEsField) readChild(plan, "ne_ts_millis", "ts");
+        assertThat(conversion.getConversionExpressionForType(DataType.DATETIME), instanceOf(ToDateNanos.class));
+        assertThat(readChild(plan, "ne_ts_nanos", "ts"), not(instanceOf(UnionTypeEsField.class)));
+        assertThat(readChild(plan, "ne_ts_nanos", "ts").getDataType(), is(DataType.DATE_NANOS));
+    }
+
+    /** The indices of one {@code FROM} that map a child as {@code date} and {@code date_nanos} read it through the conversion too. */
+    public void testAChildOfDateAndDateNanosInTheIndicesOfOneFromIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne_ts | KEEP id, items");
+        assertThat(carriedChildTypes(plan, "items"), equalTo(Map.of("ts", DataType.DATE_NANOS)));
+        assertThat(readChild(plan, "ne_ts", "ts"), instanceOf(UnionTypeEsField.class));
+        assertThat(readChild(plan, "ne_ts", "ts").getDataType(), is(DataType.DATE_NANOS));
+    }
+
+    /** A {@code FORK} gives a child no common type, as it gives a column none. */
+    public void testAChildOfDateAndDateNanosInTheBranchesOfAForkIsRejected() {
+        nestedAnalyzerWithValues().error(
+            "FROM ne_fork_dates | FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o",
+            containsString("Column [o.ts] has conflicting data types in FORK branches: [DATE_NANOS] and [DATETIME]")
+        );
+    }
+
+    /** Each branch writes the merged column's values with its schema, so the parent each branch reads carries the merged children. */
+    public void testTheParentReadInEachBranchCarriesTheChildrenOfTheMerge() {
+        for (String query : List.of(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items",
+            "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | EVAL o = items | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            Map<String, DataType> merged = carriedChildTypes(plan, names(plan).getLast());
+            List<EsRelation> relations = new ArrayList<>();
+            plan.forEachDown(EsRelation.class, relations::add);
+            assertThat(query, relations, hasSize(2));
+            for (EsRelation relation : relations) {
+                assertThat(query, childTypes(CollectionColumnBoundary.column(relation.output(), "items")), equalTo(merged));
+            }
+        }
+    }
+
+    /** A value has one schema, so a column whose value also reaches a merge with other children carries those children too. */
+    public void testAColumnThatFeedsAMergeCarriesTheChildrenOfTheMerge() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM ne | FORK (EVAL o = items | KEEP id, items, o) (EVAL o = events | KEEP id, items, o) | KEEP id, items, o"
+        );
+        assertThat(columnsOfNulls(plan), is(empty()));
+        assertThat(carriedChildTypes(plan, "o"), allOf(hasEntry("qty", DataType.LONG), hasEntry("start", DataType.LONG)));
+        assertThat(carriedChildTypes(plan, "items"), equalTo(carriedChildTypes(plan, "o")));
+    }
+
+    /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */
+    public void testAChildOfDifferentTypesInTheBranchesOfAForkIsRejected() {
+        nestedAnalyzerWithValues().error(
+            "FROM ne_fork_clash | FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o",
+            containsString("Column [o.qty] has conflicting data types in FORK branches: [KEYWORD] and [LONG]")
+        );
+    }
+
+    public void testTheChildrenOfTheBranchesOfAForkThatAgreeOnTheirTypesAreMerged() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM ne_fork_clash | FORK (EVAL o = events | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o"
+        );
+        assertThat(carriedChildTypes(plan, "o"), equalTo(Map.of("qty", DataType.KEYWORD, "start", DataType.LONG)));
     }
 
     public void testTheCollectionOfAMergeWithABranchThatHoldsNoValueIsAColumnOfNulls() {
@@ -1012,6 +1094,40 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 )
             )
             .addIndex(
+                "ne_fork_clash",
+                resolution(
+                    "ne_fork_clash",
+                    index(
+                        "ne_fork_clash",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("events", "nested"),
+                        field("events.qty", "keyword"),
+                        field("events.start", "long")
+                    )
+                )
+            )
+            .addIndex("ne_ts_millis", resolution("ne_ts_millis", tsIndex("ne_ts_millis", "date")))
+            .addIndex("ne_ts_nanos", resolution("ne_ts_nanos", tsIndex("ne_ts_nanos", "date_nanos")))
+            .addIndex("ne_ts", resolution("ne_ts", tsIndex("ne_ts_a", "date"), tsIndex("ne_ts_b", "date_nanos")))
+            .addIndex(
+                "ne_fork_dates",
+                resolution(
+                    "ne_fork_dates",
+                    index(
+                        "ne_fork_dates",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.ts", "date"),
+                        field("events", "nested"),
+                        field("events.ts", "date_nanos")
+                    )
+                )
+            )
+            .addIndex(
                 "ne_qty_keyword",
                 resolution(
                     "ne_qty_keyword",
@@ -1093,13 +1209,34 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
 
     /** The type of each child the output column {@code name} carries, by its path. */
     private static Map<String, DataType> carriedChildTypes(LogicalPlan plan, String name) {
-        Attribute column = plan.output().stream().filter(a -> a.name().equals(name)).findFirst().orElseThrow();
+        return childTypes(plan.output().stream().filter(a -> a.name().equals(name)).findFirst().orElseThrow());
+    }
+
+    private static Map<String, DataType> childTypes(Attribute column) {
         NestedEsField field = column instanceof IndexNestedAttribute nested
             ? nested.field()
             : (NestedEsField) ((FieldAttribute) column).field();
         Map<String, DataType> types = new HashMap<>();
         field.childFields().forEach((path, child) -> types.put(path, child.getDataType()));
         return types;
+    }
+
+    /** An index whose nested field {@code items} has the one child {@code ts}, mapped as {@code type}. */
+    private static FieldCapabilitiesIndexResponse tsIndex(String name, String type) {
+        return index(name, IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.ts", type));
+    }
+
+    /** The child {@code path} of the field {@code items} that the relation of {@code index} reads. */
+    private static EsField readChild(LogicalPlan plan, String index, String path) {
+        List<EsRelation> relations = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relation -> {
+            if (relation.indexPattern().equals(index)) {
+                relations.add(relation);
+            }
+        });
+        assertThat(relations, hasSize(1));
+        FieldAttribute items = (FieldAttribute) CollectionColumnBoundary.column(relations.getFirst().output(), "items");
+        return ((NestedEsField) items.field()).childFields().get(path);
     }
 
     private static boolean carriesChildren(Attribute attribute) {

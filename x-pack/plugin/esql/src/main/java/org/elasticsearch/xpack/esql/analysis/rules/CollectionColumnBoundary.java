@@ -21,21 +21,27 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDateNanos;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -87,7 +93,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         Map<NameId, IndexNestedAttribute> values = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_VALUE)
             ? valueColumns(plan)
             : Map.of();
-        LogicalPlan withChildren = withChildrenToRead(plan, values);
+        LogicalPlan withChildren = withChildrenToRead(plan, values, context.configuration());
         // DEDUP chose its keys while a collection column could not say yet whether it holds a value
         return withChildren.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
     }
@@ -100,10 +106,17 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * there; a collection that never reaches {@code INTO} keeps its value.
      * <p>
      * Each branch of a merge reads the value of its own rows, so a column of the merge holds one where every branch's column holds
-     * one, or is filled with nulls, see {@link #mergedValue}.
+     * one, or is filled with nulls, see {@link #holdsMergedValue}.
+     * <p>
+     * A value is written with the schema of its column's children and read back with it, so every column a value reaches through
+     * copies and merges has the same children: those of every column it is joined with, see {@link #unionOfChildren}. A child that
+     * columns joined this way give different types follows the rules of a column of different types: the branches of a {@code FORK}
+     * are rejected, see {@link #checkForkChildTypes}, and elsewhere it has their common type, which each branch reads it as, see
+     * {@link #childrenToRead}, or is unsupported where they have none, which no value holds, so it is null in every row.
      */
     private static Map<NameId, IndexNestedAttribute> valueColumns(LogicalPlan plan) {
         Map<NameId, IndexNestedAttribute> values = new HashMap<>();
+        Map<NameId, NameId> joined = new HashMap<>();
         Set<NameId> nullFills = new HashSet<>();
         plan.forEachUp(p -> {
             if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP) {
@@ -120,33 +133,36 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             }
             if (p instanceof MergePlan merge) {
                 for (Attribute column : merge.output()) {
-                    IndexNestedAttribute value = mergedValue(merge, column, values, nullFills);
-                    if (value != null) {
-                        values.put(column.id(), value);
-                    } else {
+                    List<Attribute> branchColumns = holdsMergedValue(merge, column, values, nullFills);
+                    if (branchColumns == null) {
                         values.remove(column.id());
+                        continue;
                     }
+                    if (merge instanceof Fork) {
+                        checkForkChildTypes(column, branchColumns, values);
+                    }
+                    values.put(column.id(), values.get(branchColumns.getFirst().id()));
+                    branchColumns.forEach(branchColumn -> join(joined, column.id(), branchColumn.id()));
                 }
             }
             p.forEachExpression(Alias.class, alias -> {
                 if (alias.child() instanceof Attribute source && values.containsKey(source.id())) {
                     values.put(alias.id(), values.get(source.id()));
+                    join(joined, alias.id(), source.id());
                 } else if (alias.child() instanceof Literal literal && literal.value() == null) {
                     nullFills.add(alias.id());
                 }
             });
         });
-        return values;
+        return withChildrenOfJoinedColumns(values, joined);
     }
 
     /**
-     * The nested object {@code column} of {@code merge} holds, or {@code null} where a branch's column holds none. A branch's column
-     * filled with nulls is left out. Where the branches hold the same nested object it is that one, else one whose children are those
-     * of every branch, see {@link #unionOfChildren}, at the path of the first branch's. Each row's value is the one its branch read,
-     * which names and types its own children, so the result returns it as it is.
+     * The columns of the branches of {@code merge} that hold the value of its {@code column}, or {@code null} where a branch's column
+     * holds none. A branch's column filled with nulls is left out.
      */
     @Nullable
-    private static IndexNestedAttribute mergedValue(
+    private static List<Attribute> holdsMergedValue(
         MergePlan merge,
         Attribute column,
         Map<NameId, IndexNestedAttribute> values,
@@ -155,53 +171,125 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         if (column.dataType() != DataType.NESTED) {
             return null;
         }
-        List<IndexNestedAttribute> branchValues = new ArrayList<>();
+        List<Attribute> branchColumns = new ArrayList<>();
         for (LogicalPlan branch : merge.children()) {
             Attribute branchColumn = column(branch.output(), column.name());
             if (branchColumn == null || nullFills.contains(branchColumn.id())) {
                 continue;
             }
-            IndexNestedAttribute value = values.get(branchColumn.id());
-            if (value == null) {
+            if (values.containsKey(branchColumn.id()) == false) {
                 return null;
             }
-            branchValues.add(value);
+            branchColumns.add(branchColumn);
         }
-        if (branchValues.isEmpty()) {
-            return null;
-        }
-        IndexNestedAttribute first = branchValues.getFirst();
-        if (branchValues.stream().allMatch(v -> v.field().equals(first.field()) && v.fieldPath().equals(first.fieldPath()))) {
-            return first;
-        }
-        NestedEsField field = new NestedEsField(first.field(), unionOfChildren(branchValues), first.field().parentRuntimeFields());
-        return new IndexNestedAttribute(
-            column.source(),
-            column.qualifier(),
-            column.name(),
-            field,
-            first.fieldPath(),
-            column.nullable(),
-            column.id(),
-            column.synthetic()
-        );
+        return branchColumns.isEmpty() ? null : branchColumns;
     }
 
     /**
-     * The children of the nested objects of {@code branchValues}, by their path. A child the branches give different types is
-     * unsupported, as it is for a read of the merged column's children.
+     * Rejects a child of {@code column} of a {@code FORK} that its branches give different types, as a {@code FORK} rejects a column
+     * of different types. Subqueries give such a child the common type of its types instead, as they give such a column, see
+     * {@link #unionOfChildren}.
      */
-    private static Map<String, EsField> unionOfChildren(List<IndexNestedAttribute> branchValues) {
+    private static void checkForkChildTypes(Attribute column, List<Attribute> branchColumns, Map<NameId, IndexNestedAttribute> values) {
+        Map<String, DataType> types = new HashMap<>();
+        for (Attribute branchColumn : branchColumns) {
+            for (Map.Entry<String, EsField> child : values.get(branchColumn.id()).field().childFields().entrySet()) {
+                DataType type = child.getValue().getDataType();
+                DataType merged = types.putIfAbsent(child.getKey(), type);
+                if (merged != null && merged != type) {
+                    throw new VerificationException(
+                        List.of(
+                            Failure.fail(
+                                column,
+                                "Column [{}] has conflicting data types in FORK branches: [{}] and [{}]",
+                                column.name() + "." + child.getKey(),
+                                type,
+                                merged
+                            )
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    /** Records that {@code a} and {@code b} hold the same values, see {@link #representative}. */
+    private static void join(Map<NameId, NameId> joined, NameId a, NameId b) {
+        NameId ra = representative(joined, a);
+        NameId rb = representative(joined, b);
+        if (ra.equals(rb) == false) {
+            joined.put(ra, rb);
+        }
+    }
+
+    /** The column that stands for all those {@code id} is joined with. */
+    private static NameId representative(Map<NameId, NameId> joined, NameId id) {
+        NameId current = id;
+        for (NameId next = joined.get(current); next != null; next = joined.get(current)) {
+            current = next;
+        }
+        return current;
+    }
+
+    /**
+     * {@code values} with each column holding, at its own path, a nested object with the children of every column it is joined with.
+     */
+    private static Map<NameId, IndexNestedAttribute> withChildrenOfJoinedColumns(
+        Map<NameId, IndexNestedAttribute> values,
+        Map<NameId, NameId> joined
+    ) {
+        Map<NameId, List<IndexNestedAttribute>> byRepresentative = new HashMap<>();
+        values.forEach((id, value) -> byRepresentative.computeIfAbsent(representative(joined, id), r -> new ArrayList<>()).add(value));
+        Map<NameId, NestedEsField> fields = new HashMap<>();
+        byRepresentative.forEach((representative, joinedValues) -> {
+            NestedEsField first = joinedValues.getFirst().field();
+            boolean same = joinedValues.stream().allMatch(v -> v.field().equals(first));
+            fields.put(representative, same ? first : new NestedEsField(first, unionOfChildren(joinedValues), first.parentRuntimeFields()));
+        });
+        Map<NameId, IndexNestedAttribute> result = new HashMap<>();
+        values.forEach((id, value) -> {
+            NestedEsField field = fields.get(representative(joined, id));
+            result.put(
+                id,
+                field == value.field()
+                    ? value
+                    : new IndexNestedAttribute(
+                        value.source(),
+                        value.qualifier(),
+                        value.name(),
+                        field,
+                        value.fieldPath(),
+                        value.nullable(),
+                        value.id(),
+                        value.synthetic()
+                    )
+            );
+        });
+        return result;
+    }
+
+    /**
+     * The children of the nested objects of {@code values}, by their path. A child they give different types has their common type,
+     * as a column of subqueries has, see {@link MergeBranchAlignment#commonType}, and is unsupported where they have none.
+     */
+    private static Map<String, EsField> unionOfChildren(List<IndexNestedAttribute> values) {
         Map<String, List<EsField>> byPath = new TreeMap<>();
-        for (IndexNestedAttribute value : branchValues) {
+        for (IndexNestedAttribute value : values) {
             value.field().childFields().forEach((path, child) -> byPath.computeIfAbsent(path, p -> new ArrayList<>()).add(child));
         }
         Map<String, EsField> children = new TreeMap<>();
         byPath.forEach((path, fields) -> {
-            boolean conflicting = fields.stream().map(EsField::getDataType).distinct().count() > 1;
+            if (fields.stream().map(EsField::getDataType).distinct().count() == 1) {
+                children.put(path, fields.getFirst());
+                return;
+            }
+            DataType type = fields.getFirst().getDataType();
+            for (EsField field : fields) {
+                type = MergeBranchAlignment.commonType(type, field.getDataType());
+            }
             children.put(
                 path,
-                conflicting ? new EsField(path, DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE) : fields.getFirst()
+                new EsField(path, type == null ? DataType.UNSUPPORTED : type, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
             );
         });
         return children;
@@ -269,10 +357,10 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * columns: the mapped parents without the fields of their nested objects, and their copies as plain references, which an
      * {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */
-    private static LogicalPlan withChildrenToRead(LogicalPlan plan, Map<NameId, IndexNestedAttribute> values) {
+    private static LogicalPlan withChildrenToRead(LogicalPlan plan, Map<NameId, IndexNestedAttribute> values, Configuration configuration) {
         return plan.transformUp(
             LogicalPlan.class,
-            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withChildrenToRead(attribute, values))
+            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withChildrenToRead(attribute, values, configuration))
         );
     }
 
@@ -280,11 +368,17 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * {@code attribute} carrying what the data node reads of it where it holds a value, also a column of a merge that is a plain
      * reference, and its copies, which carry the nested object of the branches.
      */
-    private static Attribute withChildrenToRead(Attribute attribute, Map<NameId, IndexNestedAttribute> values) {
+    private static Attribute withChildrenToRead(
+        Attribute attribute,
+        Map<NameId, IndexNestedAttribute> values,
+        Configuration configuration
+    ) {
         IndexNestedAttribute value = values.get(attribute.id());
         if (value != null) {
             if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
-                return field.withField(new NestedEsField(nested, childrenToRead(nested), nested.parentRuntimeFields()));
+                return field.withField(
+                    new NestedEsField(nested, childrenToRead(value.field(), field, nested, configuration), nested.parentRuntimeFields())
+                );
             }
             if (attribute instanceof IndexNestedAttribute || attribute.getClass() == ReferenceAttribute.class) {
                 return new IndexNestedAttribute(
@@ -335,13 +429,62 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
     private static Map<String, EsField> childrenToRead(NestedEsField nested) {
         Map<String, EsField> children = new TreeMap<>();
         for (Map.Entry<String, EsField> child : nested.childFields().entrySet()) {
-            EsField field = child.getValue();
-            children.put(
-                child.getKey(),
-                new EsField(child.getKey(), field.getDataType(), Map.of(), field.isAggregatable(), EsField.TimeSeriesFieldType.NONE)
-            );
+            children.put(child.getKey(), typeOnly(child.getKey(), child.getValue().getDataType(), child.getValue().isAggregatable()));
         }
         return children;
+    }
+
+    /**
+     * The child fields {@code parent} reads for the value of {@code nested}, as {@link #childrenToRead(NestedEsField)} does, each as
+     * the type {@code nested} gives it. A child that {@code mapped}, the field of {@code parent}, maps as {@code date} where
+     * {@code nested} gives it {@code date_nanos} carries the conversion to it, and a child the indices of {@code parent} map as both
+     * keeps the conversion the analysis gave it.
+     */
+    private static Map<String, EsField> childrenToRead(
+        NestedEsField nested,
+        FieldAttribute parent,
+        NestedEsField mapped,
+        Configuration configuration
+    ) {
+        Map<String, EsField> children = new TreeMap<>();
+        for (Map.Entry<String, EsField> child : nested.childFields().entrySet()) {
+            String path = child.getKey();
+            DataType type = child.getValue().getDataType();
+            EsField own = mapped.childFields().get(path);
+            if (own instanceof UnionTypeEsField union && union.getDataType() == type) {
+                children.put(path, union.withProperties(Map.of()));
+            } else if (own != null && type == DataType.DATE_NANOS && own.getDataType() == DataType.DATETIME) {
+                children.put(path, nanosFromMillis(parent, path, own, configuration));
+            } else {
+                children.put(path, typeOnly(path, type, child.getValue().isAggregatable()));
+            }
+        }
+        return children;
+    }
+
+    /** The child {@code path} of {@code parent}, mapped as {@code date}, read as {@code date_nanos}. */
+    private static EsField nanosFromMillis(FieldAttribute parent, String path, EsField millis, Configuration configuration) {
+        String parentPath = parent.fieldName().string();
+        FieldAttribute child = new FieldAttribute(
+            parent.source(),
+            parentPath,
+            null,
+            parentPath + "." + path,
+            millis.withProperties(Map.of()),
+            true
+        );
+        return new CompactMultiTypeEsField(
+            path,
+            DataType.DATE_NANOS,
+            false,
+            Map.of(DataType.DATETIME, new ToDateNanos(parent.source(), child, configuration)),
+            EsField.TimeSeriesFieldType.NONE,
+            null
+        );
+    }
+
+    private static EsField typeOnly(String path, DataType type, boolean aggregatable) {
+        return new EsField(path, type, Map.of(), aggregatable, EsField.TimeSeriesFieldType.NONE);
     }
 
     /**

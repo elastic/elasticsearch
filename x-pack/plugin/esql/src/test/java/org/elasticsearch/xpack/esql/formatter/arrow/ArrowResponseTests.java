@@ -39,7 +39,6 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.TriFunction;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
@@ -48,7 +47,6 @@ import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -94,8 +92,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
-import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
-import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
@@ -106,7 +102,6 @@ import org.junit.AfterClass;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -262,30 +257,12 @@ public class ArrowResponseTests extends ESTestCase {
         }
     );
 
-    private static final BlockFactory NESTED_BLOCK_FACTORY = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
-        .breaker(new NoopCircuitBreaker("nested"))
-        .build();
-
-    /** One nested object with a {@code long} field {@code n}, which Arrow gives as the json array of the object. */
+    /** The json array of one nested object with a {@code long} field {@code n}, as the coordinator writes it. */
     static final ValueType NESTED_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarCharVector>(
         "nested",
         factory -> factory.newBytesRefBlockBuilder(0),
-        block -> {
-            try (Page children = new Page(NESTED_BLOCK_FACTORY.newConstantLongBlockWith(randomIntBetween(-42, 42), 1))) {
-                CollectionContainerCodec.append(
-                    block,
-                    new CollectionContainer(List.of("n"), List.of(DataType.LONG), children),
-                    NESTED_BLOCK_FACTORY
-                );
-            }
-        },
-        (b, i, s) -> {
-            try (CollectionContainer children = CollectionContainerCodec.decode(NESTED_BLOCK_FACTORY, b.getBytesRef(i, s))) {
-                return "[{\"n\":" + children.page().<LongBlock>getBlock(0).getLong(0) + "}]";
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        },
+        block -> block.appendBytesRef(new BytesRef("[{\"n\":" + randomIntBetween(-42, 42) + "}]")),
+        (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
         (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
         metadata -> {
             assertEquals("arrow.json", metadata.get("ARROW:extension:name"));

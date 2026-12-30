@@ -29,13 +29,14 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
-import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
@@ -224,12 +225,7 @@ public final class ResponseValueUtils {
                 return TimeSeriesIdFieldMapper.encodeTsid(val);
             };
             case DENSE_VECTOR -> (block, offset, scratch) -> ((FloatBlock) block).getFloat(offset);
-            case FLATTENED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
-            case NESTED -> (block, offset, scratch) -> nestedToJson(
-                block.blockFactory(),
-                ((BytesRefBlock) block).getBytesRef(offset, scratch),
-                zoneId
-            ).utf8ToString();
+            case FLATTENED, NESTED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
             case NULL, UNSUPPORTED -> (block, offset, scratch) -> null;
             case SHORT, BYTE, FLOAT, HALF_FLOAT, SCALED_FLOAT, OBJECT, DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, PARTIAL_AGG,
                 TIME_SERIES_METADATA_DATA_TYPE -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
@@ -237,12 +233,13 @@ public final class ResponseValueUtils {
     }
 
     /**
-     * One value of a column of the {@link DataType#NESTED} type as a json array of its nested objects, written as
-     * {@link PositionToXContent} writes it. {@code blockFactory} decodes the objects; pass the one of the block that holds the value.
+     * One value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec} with {@code schema}, as
+     * the json array of its nested objects. Each child that has a value is written as a column of its type writes it. The objects
+     * are decoded with {@code blockFactory}, so its circuit breaker accounts for them while they are written.
      */
-    public static BytesRef nestedToJson(BlockFactory blockFactory, BytesRef value, ZoneId zoneId) {
+    public static BytesRef nestedToJson(BlockFactory blockFactory, BytesRef value, CollectionSchema schema, ZoneId zoneId) {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            PositionToXContent.nestedToXContent(builder, ToXContent.EMPTY_PARAMS, blockFactory, value, zoneId);
+            PositionToXContent.nestedToXContent(builder, blockFactory, value, schema, zoneId);
             return BytesReference.bytes(builder).toBytesRef();
         } catch (IOException e) {
             throw new UncheckedIOException(e);

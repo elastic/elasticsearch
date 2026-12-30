@@ -23,6 +23,7 @@ import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
@@ -43,24 +44,20 @@ import java.util.List;
  */
 public final class NestedContainerPackOperator extends AbstractPageMappingToIteratorOperator {
     /**
-     * Packs the child fields {@code names} of {@code types}, which {@code children} reads in that order. An output page ends
-     * with the container that brings it to {@code outputPageBytes}.
+     * Packs the children of {@code schema}, which {@code children} reads in that order. An output page ends with the container
+     * that brings it to {@code outputPageBytes}.
      */
-    public record Factory(
-        int docChannel,
-        @Nullable NestedChildren.Factory children,
-        List<String> names,
-        List<DataType> types,
-        long outputPageBytes
-    ) implements Operator.OperatorFactory {
+    public record Factory(int docChannel, @Nullable NestedChildren.Factory children, CollectionSchema schema, long outputPageBytes)
+        implements
+            Operator.OperatorFactory {
         public Factory {
             if (outputPageBytes <= 0) {
                 throw new IllegalArgumentException("outputPageBytes must be positive but was [" + outputPageBytes + "]");
             }
         }
 
-        public Factory(int docChannel, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
-            this(docChannel, children, names, types, Operator.TARGET_PAGE_SIZE);
+        public Factory(int docChannel, @Nullable NestedChildren.Factory children, CollectionSchema schema) {
+            this(docChannel, children, schema, Operator.TARGET_PAGE_SIZE);
         }
 
         @Override
@@ -70,7 +67,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
 
         @Override
         public String describe() {
-            return "NestedContainerPackOperator[columns=" + types.size() + "]";
+            return "NestedContainerPackOperator[columns=" + schema.children().size() + "]";
         }
     }
 
@@ -290,12 +287,13 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
         }
 
         private CollectionContainer readChildren(int parent) {
-            Block.Builder[] builders = new Block.Builder[factory.types().size()];
+            List<CollectionSchema.Child> schemaChildren = factory.schema().children();
+            Block.Builder[] builders = new Block.Builder[schemaChildren.size()];
             Block[] fields = new Block[builders.length];
             CollectionContainer objects = null;
             try {
                 for (int f = 0; f < builders.length; f++) {
-                    builders[f] = PlannerUtils.toElementType(factory.types().get(f)).newBlockBuilder(1, context.blockFactory());
+                    builders[f] = PlannerUtils.toElementType(schemaChildren.get(f).type()).newBlockBuilder(1, context.blockFactory());
                 }
                 int count = 0;
                 while (hasRowOf(parent)) {
@@ -309,7 +307,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
                 for (int f = 0; f < builders.length; f++) {
                     fields[f] = builders[f].build();
                 }
-                objects = new CollectionContainer(factory.names(), factory.types(), new Page(count, fields));
+                objects = new CollectionContainer(factory.schema(), new Page(count, fields));
                 return objects;
             } finally {
                 Releasables.closeExpectNoException(builders);

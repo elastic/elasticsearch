@@ -36,6 +36,7 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
@@ -98,37 +99,35 @@ public abstract class PositionToXContent {
     }
 
     /**
-     * Writes one value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec}, as an array of
-     * its nested objects. Each child field that has a value is written as a column of its type writes it. The objects are decoded
-     * with {@code blockFactory}, so its circuit breaker accounts for them while they are written.
+     * Writes one value of a column of the {@link DataType#NESTED} type, see {@link ResponseValueUtils#nestedToJson}.
      */
-    static XContentBuilder nestedToXContent(
-        XContentBuilder builder,
-        ToXContent.Params params,
-        BlockFactory blockFactory,
-        BytesRef value,
-        ZoneId zoneId
-    ) throws IOException {
-        try (CollectionContainer collection = CollectionContainerCodec.decode(blockFactory, value)) {
+    static void nestedToXContent(XContentBuilder builder, BlockFactory blockFactory, BytesRef value, CollectionSchema schema, ZoneId zoneId)
+        throws IOException {
+        try (CollectionContainer collection = CollectionContainerCodec.decode(blockFactory, value, schema)) {
             Page page = collection.page();
             BytesRef scratch = new BytesRef();
             PositionToXContent[] fields = new PositionToXContent[page.getBlockCount()];
             for (int field = 0; field < fields.length; field++) {
-                ColumnInfoImpl column = new ColumnInfoImpl(collection.names().get(field), collection.types().get(field), null);
-                fields[field] = positionToXContent(column, page.getBlock(field), zoneId, scratch);
+                CollectionSchema.Child child = schema.children().get(field);
+                fields[field] = positionToXContent(
+                    new ColumnInfoImpl(child.name(), child.type(), null),
+                    page.getBlock(field),
+                    zoneId,
+                    scratch
+                );
             }
             builder.startArray();
             for (int position = 0; position < page.getPositionCount(); position++) {
                 builder.startObject();
                 for (int field = 0; field < fields.length; field++) {
                     if (page.getBlock(field).isNull(position) == false) {
-                        builder.field(collection.names().get(field));
-                        fields[field].positionToXContent(builder, params, position);
+                        builder.field(schema.children().get(field).name());
+                        fields[field].positionToXContent(builder, ToXContent.EMPTY_PARAMS, position);
                     }
                 }
                 builder.endObject();
             }
-            return builder.endArray();
+            builder.endArray();
         }
     }
 
@@ -347,6 +346,15 @@ public abstract class PositionToXContent {
                     return copyStructure(builder, new BytesArray(((BytesRefBlock) block).getBytesRef(valueIndex, scratch)));
                 }
             };
+            // the json array of the nested objects, which the coordinator wrote
+            case NESTED -> new PositionToXContent(block) {
+                @Override
+                protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
+                    throws IOException {
+                    BytesRef json = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
+                    return builder.rawValue(new BytesArray(json).streamInput(), XContentType.JSON);
+                }
+            };
             case DENSE_VECTOR -> new PositionToXContent(block) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
@@ -360,14 +368,6 @@ public abstract class PositionToXContent {
                     throws IOException {
                     BytesRef bytesRef = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
                     return builder.value(TimeSeriesIdFieldMapper.encodeTsid(bytesRef));
-                }
-            };
-            case NESTED -> new PositionToXContent(block) {
-                @Override
-                protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
-                    throws IOException {
-                    BytesRef value = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
-                    return nestedToXContent(builder, params, block.blockFactory(), value, zoneId);
                 }
             };
             case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,

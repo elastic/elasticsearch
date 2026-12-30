@@ -23,6 +23,8 @@ import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
 import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema.Child;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -43,8 +45,7 @@ import static org.hamcrest.Matchers.notNullValue;
 
 public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     private static final String PATH = "items";
-    private static final List<String> NAMES = List.of("price", "note");
-    private static final List<DataType> TYPES = List.of(DataType.LONG, DataType.TEXT);
+    private static final CollectionSchema SCHEMA = CollectionSchema.of(Child.of("price", DataType.LONG), Child.of("note", DataType.TEXT));
 
     @Override
     protected boolean childrenHaveParts() {
@@ -53,27 +54,27 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
 
     @Override
     protected Operator.OperatorFactory simple(SimpleOptions options) {
-        return new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES);
+        return new NestedContainerPackOperator.Factory(0, children(), SCHEMA);
     }
 
     private NestedChildren.Factory children() {
-        return children(NAMES, TYPES, PlannerSettings.DEFAULTS);
+        return children(SCHEMA, PlannerSettings.DEFAULTS);
     }
 
-    private NestedChildren.Factory children(List<String> names, List<DataType> types, PlannerSettings settings) {
+    private NestedChildren.Factory children(CollectionSchema schema, PlannerSettings settings) {
         return NestedChildren.factory(
             shards(),
             PATH,
-            names,
-            types,
-            Collections.nCopies(names.size(), (UnionTypeEsField) null),
+            schema.children().stream().map(Child::name).toList(),
+            schema.children().stream().map(Child::type).toList(),
+            Collections.nCopies(schema.children().size(), (UnionTypeEsField) null),
             settings,
             EsqlTestUtils.TEST_CFG
         );
     }
 
     private Operator.OperatorFactory withOutputPageBytes(long outputPageBytes) {
-        return new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES, outputPageBytes);
+        return new NestedContainerPackOperator.Factory(0, children(), SCHEMA, outputPageBytes);
     }
 
     @Override
@@ -95,15 +96,13 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(hasChildren, equalTo(expected));
     }
 
-    public void testEachParentHoldsItsChildrenWithTheirNamesAndTypes() throws IOException {
+    public void testEachParentHoldsItsChildrenOfTheSchema() throws IOException {
         assertEachParentHoldsItsChildren(simple());
     }
 
     public void testChildrenTheReaderGivesInManyPagesArePackedTogether() throws IOException {
         PlannerSettings oneChildPerReadPage = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
-        assertEachParentHoldsItsChildren(
-            new NestedContainerPackOperator.Factory(0, children(NAMES, TYPES, oneChildPerReadPage), NAMES, TYPES)
-        );
+        assertEachParentHoldsItsChildren(new NestedContainerPackOperator.Factory(0, children(SCHEMA, oneChildPerReadPage), SCHEMA));
     }
 
     public void testOutputPagesOfBoundedBytesHoldEveryParent() throws IOException {
@@ -154,9 +153,8 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     /** A child whose fields are all null is an object, so its parent differs from one without children. */
     public void testAChildWithoutValuesIsStillAnObject() throws IOException {
         var context = driverContext();
-        List<String> names = List.of("score");
-        List<DataType> types = List.of(DataType.LONG);
-        var factory = new NestedContainerPackOperator.Factory(0, children(names, types, PlannerSettings.DEFAULTS), names, types);
+        CollectionSchema schema = CollectionSchema.of(Child.of("score", DataType.LONG));
+        var factory = new NestedContainerPackOperator.Factory(0, children(schema, PlannerSettings.DEFAULTS), schema);
         int parent = 9;
         assertThat(parent % 4, equalTo(1));
         assertNull(score(parent, 0));
@@ -167,7 +165,7 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
             int position = parent - start;
             BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(position), new BytesRef());
             assertThat(containers.isNull(position), equalTo(false));
-            try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
+            try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container, schema)) {
                 assertThat(children.page().getPositionCount(), equalTo(1));
                 assertTrue(children.page().getBlock(0).isNull(0));
             }
@@ -202,9 +200,8 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
                     continue;
                 }
                 BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef());
-                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
-                    assertThat(children.names(), equalTo(NAMES));
-                    assertThat(children.types(), equalTo(TYPES));
+                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container, SCHEMA)) {
+                    assertThat(children.schema(), equalTo(SCHEMA));
                     LongBlock prices = children.page().getBlock(0);
                     BytesRefBlock notes = children.page().getBlock(1);
                     for (int c = 0; c < children.page().getPositionCount(); c++) {
@@ -234,7 +231,6 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testMultivaluedChildFieldsKeepEveryValue() throws IOException {
-        List<String> names = List.of("price", "tags");
         List<List<Object>> expected = new ArrayList<>();
         for (int parent = 0; parent < PARENTS; parent++) {
             for (int j = 0; j < parent % 4; j++) {
@@ -247,35 +243,39 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
                 expected.add(Arrays.asList(parent, price(parent, j), tagsValue));
             }
         }
-        assertThat(packedObjects(names, List.of(DataType.LONG, DataType.KEYWORD)), equalTo(expected));
+        assertThat(
+            packedObjects(CollectionSchema.of(Child.of("price", DataType.LONG), Child.of("tags", DataType.KEYWORD))),
+            equalTo(expected)
+        );
     }
 
     public void testAChildOfAnUnsupportedTypeIsPackedAsNulls() throws IOException {
-        assertSecondFieldIsNull(List.of("price", "note"), List.of(DataType.LONG, DataType.UNSUPPORTED));
+        assertSecondFieldIsNull(CollectionSchema.of(Child.of("price", DataType.LONG), Child.of("note", DataType.UNSUPPORTED)));
     }
 
     /** The nested objects of a child are not packed yet: the child holds null in every object. */
     public void testANestedChildIsPackedAsNulls() throws IOException {
-        assertSecondFieldIsNull(List.of("price", "parts"), List.of(DataType.LONG, DataType.NESTED));
+        CollectionSchema parts = CollectionSchema.of(Child.of("sku", DataType.KEYWORD));
+        assertSecondFieldIsNull(CollectionSchema.of(Child.of("price", DataType.LONG), Child.nested("parts", parts)));
     }
 
-    private void assertSecondFieldIsNull(List<String> names, List<DataType> types) throws IOException {
+    private void assertSecondFieldIsNull(CollectionSchema schema) throws IOException {
         List<List<Object>> expected = new ArrayList<>();
         for (int parent = 0; parent < PARENTS; parent++) {
             for (int j = 0; j < parent % 4; j++) {
                 expected.add(Arrays.asList(parent, price(parent, j), null));
             }
         }
-        assertThat(packedObjects(names, types), equalTo(expected));
+        assertThat(packedObjects(schema), equalTo(expected));
     }
 
     /**
-     * Packs every parent with the child fields {@code names} of {@code types} and decodes each container: one list per object,
-     * its parent followed by the value of each field.
+     * Packs every parent with the child fields of {@code schema} and decodes each container: one list per object, its parent
+     * followed by the value of each field.
      */
-    private List<List<Object>> packedObjects(List<String> names, List<DataType> types) throws IOException {
+    private List<List<Object>> packedObjects(CollectionSchema schema) throws IOException {
         var context = driverContext();
-        var factory = new NestedContainerPackOperator.Factory(0, children(names, types, PlannerSettings.DEFAULTS), names, types);
+        var factory = new NestedContainerPackOperator.Factory(0, children(schema, PlannerSettings.DEFAULTS), schema);
         List<List<Object>> objects = new ArrayList<>();
         for (Page page : pack(context, factory, 0, PARENTS)) {
             BytesRefBlock containers = page.getBlock(1);
@@ -284,13 +284,12 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
                     continue;
                 }
                 BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef());
-                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
-                    assertThat(children.names(), equalTo(names));
-                    assertThat(children.types(), equalTo(types));
+                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container, schema)) {
+                    assertThat(children.schema(), equalTo(schema));
                     for (int c = 0; c < children.page().getPositionCount(); c++) {
                         List<Object> object = new ArrayList<>();
                         object.add(parent(page, p));
-                        for (int f = 0; f < names.size(); f++) {
+                        for (int f = 0; f < schema.children().size(); f++) {
                             object.add(BlockUtils.toJavaObject(children.page().getBlock(f), c));
                         }
                         objects.add(object);
@@ -307,7 +306,7 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         var context = driverContext();
         List<Page> packed = new TestDriverRunner().builder(context)
             .input(List.of(parents(context.blockFactory(), 0, 8)))
-            .run(new NestedContainerPackOperator.Factory(0, null, List.of(), List.of()).get(context));
+            .run(new NestedContainerPackOperator.Factory(0, null, CollectionSchema.of()).get(context));
         for (Page page : packed) {
             BytesRefBlock containers = page.getBlock(1);
             for (int p = 0; p < page.getPositionCount(); p++) {

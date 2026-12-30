@@ -20,22 +20,25 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
- * Stores a {@link CollectionContainer} as a single bytes value: the name and type of each field, then the page of objects. The
- * page uses the blocks' own wire format, so every type and multivalue a block holds survives, and the names and types let any
- * node turn the value into objects without the plan that wrote it. Producer and consumer can be nodes of different versions, so
- * both read and write the value at {@link #VERSION}.
+ * Stores a {@link CollectionContainer} as a single bytes value: a format byte, then the page of objects. The page uses the blocks'
+ * own wire format, so every type and multivalue a block holds survives. The value holds no schema: the reader passes the
+ * {@link CollectionSchema} the value was written with, which the plan knows, and the value is checked against it. Producer and
+ * consumer can be nodes of different versions, so both read and write the value at {@link #VERSION}.
+ * <p>
+ * A {@link DataType#NESTED} child holds, for each object, its own collection stored the same way, so a value can hold
+ * collections inside collections. Decoding a value doesn't decode those: each is read, and checked against the child's schema,
+ * only when it is decoded itself.
+ * </p>
  * <p>
  * The value travels as plain bytes, so nothing checks it against the version of the node that will read it. A producer must only
  * write what every node that may read the value supports:
  * </p>
  * <ul>
- *     <li>A field's type must be {@linkplain DataType#supportedVersion() supported} by the oldest of those nodes. An older node
- *     fails to {@link #decode} a type it does not know. Fields of an index are checked when they are resolved, and an unsupported
- *     one becomes {@link DataType#UNSUPPORTED}. A producer that takes its types from elsewhere has to check them itself.</li>
+ *     <li>A child's type must be {@linkplain DataType#supportedVersion() supported} by the oldest of those nodes. Fields of an
+ *     index are checked when they are resolved, and an unsupported one becomes {@link DataType#UNSUPPORTED}. A producer that
+ *     takes its types from elsewhere has to check them itself.</li>
  *     <li>A leading format byte names the layout of the rest, so a reader rejects a layout it does not know instead of misreading
  *     it. That does not make a new layout safe to write: it needs a transport version of its own, and the layout before it has to
  *     be written until every node supports that version.</li>
@@ -57,9 +60,6 @@ public final class CollectionContainerCodec {
         try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
             out.setTransportVersion(VERSION);
             out.writeByte(FORMAT);
-            out.writeStringCollection(collection.names());
-            // Not DataType#writeTo: it checks each type against the stream's version, which is pinned to VERSION.
-            out.writeCollection(collection.types(), (o, type) -> o.writeString(type.typeName()));
             collection.page().writeTo(out);
             int length = out.size();
             target.appendBytesReference(out.bytes());
@@ -70,13 +70,15 @@ public final class CollectionContainerCodec {
     }
 
     /**
-     * Reads a value written by {@link #append} back into a {@link CollectionContainer} whose blocks are allocated from
-     * {@code blockFactory}. The caller owns the result and must close it.
+     * Reads a value written by {@link #append} with {@code schema} back into a {@link CollectionContainer} whose blocks are
+     * allocated from {@code blockFactory}. The collections a {@link DataType#NESTED} child holds stay bytes. The caller owns the
+     * result and must close it.
      *
-     * @throws IllegalArgumentException if the value has an unknown format, or is not a valid {@link CollectionContainer}
-     * @throws IOException if the value is malformed or names a type this node does not know
+     * @throws IllegalArgumentException if the value has an unknown format or doesn't match {@code schema}
+     * @throws IOException if the value is malformed
      */
-    public static CollectionContainer decode(BlockFactory blockFactory, BytesRef bytes) throws IOException {
+    public static CollectionContainer decode(BlockFactory blockFactory, BytesRef bytes, CollectionSchema schema) throws IOException {
+        Page page;
         try (
             BlockStreamInput in = new BlockStreamInput(
                 new ByteBufferStreamInput(ByteBuffer.wrap(bytes.bytes, bytes.offset, bytes.length)),
@@ -88,21 +90,17 @@ public final class CollectionContainerCodec {
             if (format != FORMAT) {
                 throw new IllegalArgumentException("unknown collection container format [" + format + "]");
             }
-            List<String> names = in.readStringCollectionAsImmutableList();
-            List<DataType> types = new ArrayList<>(names.size());
-            for (int i = in.readVInt(); i > 0; i--) {
-                types.add(DataType.readFrom(in.readString()));
-            }
-            Page page = new Page(in);
-            CollectionContainer collection = null;
-            try {
-                collection = new CollectionContainer(names, types, page);
-                return collection;
-            } finally {
-                if (collection == null) {
-                    page.releaseBlocks();
-                }
+            page = new Page(in);
+        }
+        CollectionContainer collection = null;
+        try {
+            collection = new CollectionContainer(schema, page);
+            return collection;
+        } finally {
+            if (collection == null) {
+                page.releaseBlocks();
             }
         }
     }
+
 }

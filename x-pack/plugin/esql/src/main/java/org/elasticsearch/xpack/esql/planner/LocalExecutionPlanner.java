@@ -138,12 +138,14 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -155,6 +157,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
@@ -202,6 +205,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChil
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerPackOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedValueJsonOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
@@ -1164,27 +1168,25 @@ public class LocalExecutionPlanner {
         PhysicalOperation source,
         LocalExecutionPlannerContext context
     ) {
-        List<String> names = new ArrayList<>();
-        List<DataType> types = new ArrayList<>();
-        if (parent.field() instanceof NestedEsField field) {
-            for (Map.Entry<String, EsField> child : field.childFields().entrySet()) {
-                names.add(child.getKey());
-                types.add(child.getValue().getDataType());
-            }
-        }
+        NestedEsField field = parent.field() instanceof NestedEsField nested ? nested : null;
+        CollectionSchema schema = field == null ? CollectionSchema.of() : CollectionSchema.ofValue(field);
+        List<String> names = schema.children().stream().map(CollectionSchema.Child::name).toList();
+        List<UnionTypeEsField> unionTypes = names.stream()
+            .map(name -> field.childFields().get(name) instanceof UnionTypeEsField union ? union : null)
+            .toList();
         NestedChildren.Factory children = names.isEmpty()
             ? null
             : NestedChildren.factory(
                 context.shardContexts,
                 parent.fieldName().string(),
                 names,
-                types,
-                Collections.nCopies(names.size(), null),
+                schema.children().stream().map(CollectionSchema.Child::type).toList(),
+                unionTypes,
                 context.plannerSettings,
                 configuration
             );
         Layout layout = source.layout.builder().append(parent).build();
-        return source.with(new NestedContainerPackOperator.Factory(docChannel, children, names, types), layout);
+        return source.with(new NestedContainerPackOperator.Factory(docChannel, children, schema), layout);
     }
 
     private PhysicalOperation planReadDimsNode(ReadDimsExec readDimsExec, LocalExecutionPlannerContext context) {
@@ -1311,8 +1313,8 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planOutput(OutputExec outputExec, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(outputExec.child(), context);
         var output = outputExec.output();
+        PhysicalOperation source = withNestedValuesAsJson(plan(outputExec.child(), context), output);
 
         return source.withSink(
             new OutputOperatorFactory(
@@ -1322,6 +1324,44 @@ public class LocalExecutionPlanner {
             ),
             source.layout
         );
+    }
+
+    /**
+     * {@code source} with each column of {@code output} that holds nested objects given as their json, see
+     * {@link NestedValueJsonOperator}. The schema of a column's values is that of the field the column carries.
+     */
+    private PhysicalOperation withNestedValuesAsJson(PhysicalOperation source, List<Attribute> output) {
+        List<Integer> channels = new ArrayList<>();
+        List<CollectionSchema> schemas = new ArrayList<>();
+        for (Attribute attribute : output) {
+            NestedEsField field = valueField(attribute);
+            if (field != null) {
+                int channel = source.layout.get(attribute.id()).channel();
+                if (channels.contains(channel) == false) {
+                    channels.add(channel);
+                    schemas.add(CollectionSchema.ofValue(field));
+                }
+            }
+        }
+        if (channels.isEmpty()) {
+            return source;
+        }
+        int[] channelArray = channels.stream().mapToInt(Integer::intValue).toArray();
+        return source.with(
+            new NestedValueJsonOperator.Factory(channelArray, schemas, QuerySettings.TIME_ZONE.get(configuration.resolvedSettings())),
+            source.layout
+        );
+    }
+
+    /**
+     * The field of {@code attribute} where it holds nested objects, or {@code null} where it holds none.
+     */
+    @Nullable
+    private static NestedEsField valueField(Attribute attribute) {
+        if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
+            return nested;
+        }
+        return attribute instanceof IndexNestedAttribute copy ? copy.field() : null;
     }
 
     private static Function<Page, Page> alignPageToAttributes(List<Attribute> attrs, Layout layout) {
@@ -1383,8 +1423,8 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planStreamingOutput(StreamingOutputExec exec, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(exec.child(), context);
         var output = exec.output();
+        PhysicalOperation source = withNestedValuesAsJson(plan(exec.child(), context), output);
         Function<Page, Page> alignment = alignPageToAttributes(output, source.layout);
         return source.withSink(new StreamingPageOperator.Factory(exec.pageStream(), alignment), source.layout);
     }

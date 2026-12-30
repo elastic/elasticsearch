@@ -5307,8 +5307,10 @@ public class EsqlCapabilities {
 
         /**
          * The nested parent of a {@code FORK} or of subqueries in {@code FROM} holds the nested objects of its row, as the row's branch
-         * read them, where every branch gives it nested objects or fills it with nulls. Its children are those of every branch, and a
-         * child the branches give different types is unsupported.
+         * read them, where every branch gives it nested objects or fills it with nulls. Its children are those of every branch. A child
+         * the branches give different types follows the rules of a column of different types: {@code FORK} rejects it, and subqueries
+         * give it the common type of its types, such as {@code date_nanos} for {@code date} and {@code date_nanos}, or leave it
+         * unsupported, out of every row, where there is none.
          */
         NESTED_COLLECTION_VALUE_ACROSS_MERGES(NESTED_EXPAND.isEnabled()),
 

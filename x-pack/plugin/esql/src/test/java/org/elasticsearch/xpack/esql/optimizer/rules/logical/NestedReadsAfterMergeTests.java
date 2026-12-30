@@ -16,6 +16,8 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNest
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -24,6 +26,7 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasSize;
 
 /**
  * Which reads of a nested collection after a merge, a {@code FORK} or a subquery, work and which do not yet. The goal is that a nested
@@ -62,6 +65,8 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         "LIMIT 1 BY id | " + VALUE,
         "SAMPLE 0.5 | " + FILTER,
         "SAMPLE 0.5 | " + VALUE,
+        "SAMPLE 0.5 | " + EXPAND,
+        "EVAL x = CONCAT(id, \"-\") | SAMPLE 0.5 | WHERE x != \"9-\" | " + EXPAND,
         "LOOKUP JOIN ne_lookup_note ON id | " + FILTER,
         "INLINE STATS c = COUNT(*) BY id | " + FILTER,
         "INLINE STATS c = COUNT(*) BY id | " + VALUE,
@@ -115,7 +120,13 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         String inlineStats = "INLINE STATS c = COUNT(*) BY id | ";
         List<Gap> gaps = new ArrayList<>();
         for (String merge : List.of(FORK, SUBQUERY)) {
-            for (String command : List.of("LIMIT 10 | ", "SORT id | LIMIT 10 | ", "LIMIT 1 BY id | ", "SAMPLE 0.5 | ", join)) {
+            for (String command : List.of(
+                "LIMIT 10 | ",
+                "SORT id | LIMIT 10 | ",
+                "LIMIT 1 BY id | ",
+                "MV_EXPAND id | SAMPLE 0.5 | ",
+                join
+            )) {
                 gaps.add(new Gap(merge + command + EXPAND, "NESTED_EXPAND " + follow, merge + command + "MV_EXPAND id | KEEP id"));
             }
             gaps.add(new Gap(merge + join + VALUE, "NESTED_ANY " + follow, merge + join + "EVAL h = id > \"1\" | KEEP id, h"));
@@ -192,22 +203,42 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /** Each branch samples its rows before it expands them: above the merge, the sample would be one of the nested objects. */
+    public void testEachBranchSamplesBeforeItExpands() {
+        for (String merge : List.of(FORK, SUBQUERY)) {
+            LogicalPlan plan = optimized(merge + "SAMPLE 0.5 | " + EXPAND);
+            List<NestedExpand> expansions = new ArrayList<>();
+            plan.forEachDown(NestedExpand.class, expansions::add);
+            assertThat(merge, expansions, hasSize(2));
+            for (NestedExpand expansion : expansions) {
+                assertTrue(merge, expansion.child().anyMatch(Sample.class::isInstance));
+            }
+            List<Sample> samples = new ArrayList<>();
+            plan.forEachDown(Sample.class, samples::add);
+            assertThat(merge, samples, hasSize(2));
+        }
+    }
+
     /** The error {@code query} is refused with, or {@code null} if each of its reads is moved into the branches. */
     private String error(String query) {
-        TransportVersion required = DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE;
         LogicalPlan plan;
         try {
-            plan = optimize(
-                nestedAnalyzer(minimumVersion.supports(required) ? minimumVersion : required).addAnalysisTestsEnrichResolution()
-                    .addEmployees()
-                    .addIndex("employees_incompatible", "mapping-default-incompatible.json")
-                    .query(query)
-            );
+            plan = optimized(query);
         } catch (VerificationException e) {
             return e.getMessage();
         }
         assertFalse(query, plan.anyMatch(MergedNestedExpand.class::isInstance));
         plan.forEachExpressionDown(MergedNestedPredicate.class, predicate -> fail(query + " leaves " + predicate + " above the merge"));
         return null;
+    }
+
+    private LogicalPlan optimized(String query) {
+        TransportVersion required = DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE;
+        return optimize(
+            nestedAnalyzer(minimumVersion.supports(required) ? minimumVersion : required).addAnalysisTestsEnrichResolution()
+                .addEmployees()
+                .addIndex("employees_incompatible", "mapping-default-incompatible.json")
+                .query(query)
+        );
     }
 }

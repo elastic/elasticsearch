@@ -31,7 +31,9 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 
@@ -76,7 +78,11 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
     }
 
     private static LogicalPlan pushExpansion(MergedNestedExpand read) {
-        Chain chain = Chain.below(read.child(), MergedNestedReads::movesPast);
+        Chain chain = Chain.below(read.child(), plan -> MergedNestedReads.movesPast(plan) || plan instanceof Sample);
+        List<Sample> samples = chain == null ? List.of() : chain.samples();
+        if (samples.isEmpty() == false) {
+            chain = chain.withoutSamples();
+        }
         MergedColumn merged = MergedNestedReads.of(read.child(), read.column());
         if (chain == null
             || merged == null
@@ -90,7 +96,7 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
         List<Attribute> carried = hidden ? read.expanded().stream().map(PushCollectionReadsIntoMerges::renamed).toList() : read.expanded();
         List<LogicalPlan> branches = new ArrayList<>();
         for (int i = 0; i < chain.merge().children().size(); i++) {
-            LogicalPlan branch = chain.merge().children().get(i);
+            LogicalPlan branch = sampled(chain.merge().children().get(i), samples);
             AbstractNestedExpand own = read.branches().get(i).expansion(read.source(), branch, merged.in(branch));
             branches.add(withChildren(read, carried, branch, own));
         }
@@ -103,6 +109,18 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
             }
         }
         return new Project(read.source(), chain.over(merge, carried), output);
+    }
+
+    /**
+     * {@code branch} with the samples taken of the merge's rows. A sample keeps each row on its own, so sampling the rows of each
+     * branch is the same, and the branch can then expand the rows it kept.
+     */
+    private static LogicalPlan sampled(LogicalPlan branch, List<Sample> samples) {
+        LogicalPlan plan = branch;
+        for (Sample sample : samples.reversed()) {
+            plan = sample.replaceChild(plan);
+        }
+        return plan;
     }
 
     private static Attribute renamed(Attribute child) {
@@ -292,6 +310,27 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
                 plan = MergedNestedReads.input(plan);
             }
             return plan instanceof MergePlan merge ? new Chain(plans, merge) : null;
+        }
+
+        /** The samples of the chain, top first. */
+        List<Sample> samples() {
+            return plans.stream().filter(Sample.class::isInstance).map(Sample.class::cast).toList();
+        }
+
+        /**
+         * This chain with its samples taken of the merge's rows instead, or {@code null} where that is another sample: a
+         * {@code MV_EXPAND} below one gives it several rows for a row of the merge, each kept on its own.
+         */
+        @Nullable
+        Chain withoutSamples() {
+            boolean sampled = false;
+            for (LogicalPlan plan : plans) {
+                sampled |= plan instanceof Sample;
+                if (sampled && plan instanceof MvExpand) {
+                    return null;
+                }
+            }
+            return new Chain(plans.stream().filter(plan -> plan instanceof Sample == false).toList(), merge);
         }
 
         /** The same plans over {@code newMerge}, each projection keeping {@code columns} too. */

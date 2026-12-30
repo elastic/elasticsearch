@@ -5617,6 +5617,9 @@ public class EsqlCapabilities {
          */
         NESTED_READS_PUSHED_PAST_IN_ENRICH_AND_INLINE_STATS(NESTED_READS_PUSHED_INTO_MERGES.isEnabled()),
 
+        /** {@code NESTED_EXPAND} after a {@code SAMPLE} of a merge's rows: each branch samples its own rows and then expands them. */
+        NESTED_EXPAND_PUSHED_PAST_SAMPLE(NESTED_READS_PUSHED_INTO_MERGES.isEnabled()),
+
         /**
          * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
          * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".

@@ -2006,3 +2006,22 @@ id:keyword | y:keyword | items.sku:keyword
 1          | z         | b
 3          | z         | c
 ;
+
+// Order 1 has two items and order 3 has one. A sampled order keeps all its items, so no order has another number of them.
+expandAfterForkAndSample
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: sample_v3
+required_capability: nested_expand_pushed_past_sample
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| SAMPLE 0.5
+| NESTED_EXPAND items
+| STATS n = COUNT(*) BY id
+| WHERE n != CASE(id == "1", 2, 1)
+| KEEP id
+;
+
+id:keyword
+;

@@ -76,6 +76,7 @@ import static org.elasticsearch.xpack.inference.services.ServiceUtils.createInva
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUnsupportedTaskTypeStatusException;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.EMBEDDING_MAX_BATCH_SIZE;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.HEADERS;
+import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.MAX_TOKENS;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.ORGANIZATION;
 import static org.elasticsearch.xpack.inference.services.openai.action.OpenAiActionCreator.COMPLETION_ERROR_PREFIX;
 
@@ -504,6 +505,20 @@ public class OpenAiService extends SenderService<OpenAiModel> {
                         .setRequired(false)
                         .setSensitive(false)
                         .setUpdatable(false)
+                        .setType(SettingsConfigurationFieldType.INTEGER)
+                        .build()
+                );
+
+                configurationMap.put(
+                    MAX_TOKENS,
+                    new SettingsConfiguration.Builder(EnumSet.of(TaskType.COMPLETION, TaskType.CHAT_COMPLETION)).setDescription(
+                        "The default maximum number of tokens to generate. It is sent to the model as max_completion_tokens and "
+                            + "can be overridden in the request."
+                    )
+                        .setLabel("Max Tokens")
+                        .setRequired(false)
+                        .setSensitive(false)
+                        .setUpdatable(true)
                         .setType(SettingsConfigurationFieldType.INTEGER)
                         .build()
                 );

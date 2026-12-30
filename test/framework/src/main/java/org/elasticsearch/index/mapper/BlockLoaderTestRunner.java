@@ -16,7 +16,6 @@ import org.apache.lucene.search.Sort;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
-import org.apache.lucene.tests.store.BaseDirectoryWrapper;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -236,15 +235,6 @@ public class BlockLoaderTestRunner {
             throw new IllegalStateException("need to set fieldName");
         }
         try (Directory directory = newDirectory()) {
-            // disable index checks on directory close, this is needed
-            // for time_series which use synthetic ids. The synthetic ids doesn't
-            // have postings and CheckIndex would fail because docfreq is 0.
-            if (mapperService.getIndexSettings().useTimeSeriesSyntheticId()) {
-                if (directory instanceof BaseDirectoryWrapper directoryWrapper) {
-                    directoryWrapper.setCheckIndexOnClose(false);
-                }
-            }
-
             final Random rg = random();
             final RandomIndexWriter iw;
             if (mapperService.getIndexSettings().useTimeSeriesSyntheticId()) {

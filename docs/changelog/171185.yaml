@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171185
+summary: Guard string TopN stats against malformed UTF-8
+type: bug

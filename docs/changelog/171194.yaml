@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171194
+summary: Enforce template folder depth when rebinding partitions
+type: bug

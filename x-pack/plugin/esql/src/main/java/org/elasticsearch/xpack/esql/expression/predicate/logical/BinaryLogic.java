@@ -131,7 +131,19 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
         // factory of a pushed-down one caches the query it builds for each shard.
         ExpressionEvaluator.Factory leftScorer = toScorer.toScorer(left());
         ExpressionEvaluator.Factory rightScorer = toScorer.toScorer(right());
-        return context -> new BinaryLogicScorer(context, leftScorer.get(context), rightScorer.get(context));
+        return context -> {
+            ExpressionEvaluator left = leftScorer.get(context);
+            boolean success = false;
+            try {
+                BinaryLogicScorer scorer = new BinaryLogicScorer(context, left, rightScorer.get(context));
+                success = true;
+                return scorer;
+            } finally {
+                if (success == false) {
+                    Releasables.closeExpectNoException(left);
+                }
+            }
+        };
     }
 
     @Override

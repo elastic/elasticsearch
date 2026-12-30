@@ -13,8 +13,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -24,16 +22,11 @@ import org.elasticsearch.xpack.esql.plan.logical.SortPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-import static java.util.function.Predicate.not;
-import static java.util.stream.Stream.concat;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BYTE;
@@ -72,7 +65,6 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.TSID_DATA_TYPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
-import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
  * A hash join whose build (right) side runs first, as a sub-plan, and is then replaced by its result (maps to {@code HashJoinExec}).
@@ -129,7 +121,6 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
 
     private final List<Attribute> addedFields;
     private final Kind kind;
-    private volatile List<Attribute> lazyOutput;
 
     /**
      * A join that runs on the coordinator.
@@ -252,51 +243,6 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         };
     }
 
-    /**
-     * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
-     * whose command checks it.
-     */
-    private String esqlCommand() {
-        return switch (kind) {
-            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> null;
-            case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";
-            case ESQL_INNER_JOIN -> "INNER JOIN";
-        };
-    }
-
-    @Override
-    public List<Attribute> output() {
-        if (lazyOutput == null) {
-            lazyOutput = mergeOutputAttributes(
-                concat(right().output().stream().filter(not(rightFields()::contains)), leftFields().stream()).toList(),
-                left().output().stream().filter(not(leftFields()::contains)).toList()
-            );
-        }
-        return lazyOutput;
-    }
-
-    /**
-     * The join's output, in its own order, with each column taken from {@code left} or {@code right} when they define it. A rule
-     * that replaces the join with its left side and nulls for the right columns (see {@code PruneLeftJoinOnNullMatchingField}) passes
-     * aliases for the right columns, which must stay aliases: the second and later right columns of a type point at the first one's
-     * null.
-     */
-    @Override
-    public List<NamedExpression> computeOutputExpressions(List<? extends NamedExpression> left, List<? extends NamedExpression> right) {
-        Map<NameId, NamedExpression> byId = new HashMap<>(left.size() + right.size());
-        for (NamedExpression column : left) {
-            byId.put(column.id(), column);
-        }
-        for (NamedExpression column : right) {
-            byId.put(column.id(), column);
-        }
-        List<NamedExpression> output = new ArrayList<>(output().size());
-        for (Attribute attribute : output()) {
-            output.add(byId.getOrDefault(attribute.id(), attribute));
-        }
-        return output;
-    }
-
     @Override
     public boolean expressionsResolved() {
         return true;
@@ -366,17 +312,18 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     @Override
     public void postOptimizationVerification(Failures failures) {
         super.postOptimizationVerification(failures);
-        String command = esqlCommand();
-        if (command == null) {
+        if (buildSideIsSeparateQuery() == false) {
+            // PromQL checks its own vector matches.
             return;
         }
         for (Attribute field : addedFields) {
             if (SUPPORTED_PAYLOAD_TYPES.contains(field.dataType()) == false) {
+                // The optimizer can turn a LEFT OUTER JOIN into an inner join, so name the command from its source, not its kind.
                 failures.add(
                     fail(
                         field,
-                        "{} cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
-                        command,
+                        "[{}] cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
+                        sourceText(),
                         field.name(),
                         field.dataType()
                     )
@@ -428,4 +375,11 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         DENSE_VECTOR,
         FLATTENED
     );
+
+    /**
+     * Whether the join can return a right-side column of this type. Keys have their own, narrower, rules.
+     */
+    public static boolean isSupportedPayloadType(DataType type) {
+        return SUPPORTED_PAYLOAD_TYPES.contains(type);
+    }
 }

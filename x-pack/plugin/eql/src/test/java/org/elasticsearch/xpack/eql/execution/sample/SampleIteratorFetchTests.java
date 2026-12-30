@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.eql.execution.sample;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.DocValueFormat;
@@ -47,6 +48,25 @@ public class SampleIteratorFetchTests extends ESTestCase {
         assertEquals("remote1", payload.shardFailures().get(0).shard().getClusterAlias());
         assertFalse(keptA.hasReferences());
         assertFalse(dropped.hasReferences());
+    }
+
+    public void testFetchedSamplesTakeTheChargeOfTheFetchedHits() {
+        Releasable charge = () -> {};
+        FetchStepQueryClient client = new FetchStepQueryClient() {
+            @Override
+            public Releasable takeFetchCharge() {
+                return charge;
+            }
+        };
+        SampleIterator iterator = new SampleIterator(client, List.of(), 10, null, NoopCircuitBreaker.INSTANCE, 1, true);
+
+        Payload payload = iterator.samplesFromFetch(
+            List.of(sample("keep", null)),
+            List.of(List.of(new SearchHit(1, "a"), new SearchHit(2, "b")))
+        );
+
+        assertEquals(1, payload.values().size());
+        assertSame(charge, payload.takeFetchCharge());
     }
 
     public void testAFetchFailureNextToADroppedSampleCountsAsOneFailedShard() {

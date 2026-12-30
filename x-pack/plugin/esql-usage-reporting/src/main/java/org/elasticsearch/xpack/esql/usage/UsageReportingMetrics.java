@@ -69,7 +69,7 @@ public final class UsageReportingMetrics implements Releasable {
     public static final String RECORDS_DROPPED_TOTAL = PREFIX + "records.dropped.total";
     /** Records built and not yet accepted. */
     public static final String RECORDS_PENDING = PREFIX + "records.pending.current";
-    /** Age of the window start of the oldest pending record, in milliseconds; 0 when nothing is pending. */
+    /** Age of the drain time (the usage timestamp) of the oldest pending record, in milliseconds; 0 when nothing is pending. */
     public static final String RECORDS_PENDING_OLDEST_AGE = PREFIX + "records.pending.oldest_age_millis.current";
     /** CPU time recorded by this node's queries since it started, in nanoseconds, by {@link #OUTCOME_ATTRIBUTE}. */
     public static final String CPU_NANOS_TOTAL = PREFIX + "usage.cpu.nanos.total";
@@ -294,7 +294,7 @@ public final class UsageReportingMetrics implements Releasable {
         register(registry.registerLongAsyncGauge(RECORDS_PENDING, "Usage records built and not yet accepted", "unit", () -> store.size()));
         register(registry.registerLongAsyncGauge(RECORDS_PENDING_OLDEST_AGE, "Age of the oldest pending usage record", "ms", () -> {
             Optional<Instant> oldest = store.oldestUsageTimestamp();
-            // usage_timestamp is the start of the window of a record, so even a record built at once is one period old.
+            // usage_timestamp is the drain time of a record, so a record that is built and published at once is about 0 old.
             return oldest.map(start -> Math.max(0L, Duration.between(start, clock.instant()).toMillis())).orElse(0L);
         }));
     }

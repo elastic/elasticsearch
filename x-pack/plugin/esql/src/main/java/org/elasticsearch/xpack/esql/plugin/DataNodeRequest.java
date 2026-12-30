@@ -32,6 +32,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
@@ -102,6 +103,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     private final long requiredClusterStateVersion;
     @Nullable
     private final TimeValue readerContextKeepAlive;
+    @Nullable
+    private final DynamicSplitSourceRef dynamicSplitSourceRef;
 
     /**
      * Constructor with all parameters.
@@ -125,7 +128,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         boolean singleNodeOptimizations,
         List<ExternalSplit> externalSplits,
         long requiredClusterStateVersion,
-        @Nullable TimeValue readerContextKeepAlive
+        @Nullable TimeValue readerContextKeepAlive,
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
     ) {
         this.sessionId = sessionId;
         this.queryId = queryId;
@@ -142,6 +146,7 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         this.externalSplits = externalSplits != null ? List.copyOf(externalSplits) : List.of();
         this.requiredClusterStateVersion = requiredClusterStateVersion;
         this.readerContextKeepAlive = readerContextKeepAlive;
+        this.dynamicSplitSourceRef = dynamicSplitSourceRef;
     }
 
     /**
@@ -178,6 +183,7 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             singleNodeOptimizations,
             externalSplits,
             0L,
+            null,
             null
         );
     }
@@ -279,6 +285,9 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             this.queryId = TaskId.EMPTY_TASK_ID;
         }
         this.readerContextKeepAlive = in.getTransportVersion().supports(ESQL_FETCH_CONTEXTS) ? in.readOptionalTimeValue() : null;
+        this.dynamicSplitSourceRef = in.getTransportVersion().supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)
+            ? in.readOptionalWriteable(DynamicSplitSourceRef::readFrom)
+            : null;
     }
 
     @Override
@@ -323,6 +332,11 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         } else if (readerContextKeepAlive != null) {
             // the plan sends documents off the node, which only fetch contexts can serve
             throw new IllegalStateException("can't ask a node on [" + out.getTransportVersion() + "] for fetch contexts");
+        }
+        if (out.getTransportVersion().supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)) {
+            out.writeOptionalWriteable(dynamicSplitSourceRef);
+        } else if (dynamicSplitSourceRef != null) {
+            throw new IllegalStateException("can't ask a node on [" + out.getTransportVersion() + "] for dynamic external split pull");
         }
     }
 
@@ -436,11 +450,25 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     }
 
     /**
+     * Whether the data node reads every shard from the reader of the query's snapshot. The snapshot keeps those readers
+     * open until the query ends, so the fetch phase can read them again without contexts of its own. The coordinator
+     * names a reader for every shard of a request or for none.
+     */
+    boolean readsSnapshot() {
+        return shards.isEmpty() == false && shards.stream().allMatch(shard -> shard.readerId() != null);
+    }
+
+    /**
      * The keep-alive of each fetch context once the data node responded. Set only when the data node keeps them.
      */
     @Nullable
     TimeValue readerContextKeepAlive() {
         return readerContextKeepAlive;
+    }
+
+    @Nullable
+    DynamicSplitSourceRef dynamicSplitSourceRef() {
+        return dynamicSplitSourceRef;
     }
 
     @Override
@@ -455,6 +483,9 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         }
         if (readerContextKeepAlive != null) {
             desc += " readerContextKeepAlive=" + readerContextKeepAlive;
+        }
+        if (dynamicSplitSourceRef != null) {
+            desc += " dynamicSplitSourceRef=" + dynamicSplitSourceRef;
         }
         return desc;
     }
@@ -484,7 +515,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             && singleNodeOptimizations == request.singleNodeOptimizations
             && externalSplits.equals(request.externalSplits)
             && requiredClusterStateVersion == request.requiredClusterStateVersion
-            && Objects.equals(readerContextKeepAlive, request.readerContextKeepAlive);
+            && Objects.equals(readerContextKeepAlive, request.readerContextKeepAlive)
+            && Objects.equals(dynamicSplitSourceRef, request.dynamicSplitSourceRef);
     }
 
     @Override
@@ -504,7 +536,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             singleNodeOptimizations,
             externalSplits,
             requiredClusterStateVersion,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            dynamicSplitSourceRef
         );
     }
 
@@ -524,7 +557,8 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
             singleNodeOptimizations,
             externalSplits,
             requiredClusterStateVersion,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            dynamicSplitSourceRef
         );
     }
 

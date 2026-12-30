@@ -1115,4 +1115,21 @@ public class ParsedFooterCacheTests extends ESTestCase {
             throw err;
         }
     }
+
+    public void testWeightBytesAndMaxWeightBytes() {
+        assertEquals(8 * ENTRY_WEIGHT, cache.maxWeightBytes());
+        assertEquals(0L, cache.weightBytes());
+
+        cache.put(key("a.parquet", 1000), "f1");
+        cache.put(key("b.parquet", 2000), "f2");
+        assertEquals(2 * ENTRY_WEIGHT, cache.weightBytes());
+
+        for (int i = 0; i < 10; i++) {
+            cache.put(key("evict-" + i + ".parquet", 1000 + i), "v" + i);
+        }
+        assertEquals(8 * ENTRY_WEIGHT, cache.weightBytes());
+
+        cache.invalidateAll();
+        assertEquals(0L, cache.weightBytes());
+    }
 }

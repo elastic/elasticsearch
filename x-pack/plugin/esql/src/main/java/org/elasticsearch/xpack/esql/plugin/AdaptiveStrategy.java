@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.xpack.esql.datasources.RendezvousSplitAssigner;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -24,22 +25,40 @@ import java.util.List;
  * set, including an index-only cluster, returns {@code LOCAL} so the coordinator runs the scan
  * itself.
  * <p>
- * Assignment is offset by {@link SiblingPlacement#stride(int, int)} so concurrent UNION leaves
- * (and concurrent FORK branches) do not all start at eligible node 0.
+ * When soft affinity is enabled, uses {@link RendezvousSplitAssigner} for coordinator-independent
+ * bounded-load placement while retaining {@link SiblingPlacement#stride(int, int)} rotation when
+ * {@code splits.size() < nodes.size() && placement.count() > 1} so sibling branches do not
+ * stack on the same winners. When disabled, offsets assignment by
+ * {@link SiblingPlacement#stride(int, int)} so concurrent UNION leaves (and concurrent FORK
+ * branches) do not all start at eligible node 0.
  */
 public final class AdaptiveStrategy implements ExternalDistributionStrategy {
 
     private final NodeEligibilityStrategy eligibility;
+    private final boolean softAffinity;
 
     public AdaptiveStrategy(NodeEligibilityStrategy eligibility) {
+        this(eligibility, false);
+    }
+
+    public AdaptiveStrategy(NodeEligibilityStrategy eligibility, boolean softAffinity) {
         if (eligibility == null) {
             throw new IllegalArgumentException("eligibility must not be null");
         }
         this.eligibility = eligibility;
+        this.softAffinity = softAffinity;
     }
 
     public AdaptiveStrategy() {
-        this(NodeEligibilityStrategy.EXTERNAL_WORKER_NODES);
+        this(NodeEligibilityStrategy.EXTERNAL_WORKER_NODES, false);
+    }
+
+    public AdaptiveStrategy(boolean softAffinity) {
+        this(NodeEligibilityStrategy.EXTERNAL_WORKER_NODES, softAffinity);
+    }
+
+    boolean softAffinity() {
+        return softAffinity;
     }
 
     @Override
@@ -67,7 +86,6 @@ public final class AdaptiveStrategy implements ExternalDistributionStrategy {
         boolean manySplits = splits.size() > nodes.size();
 
         if (hasPipelineBreaker || manySplits || context.placement().hasSourceSiblings()) {
-            int stride = context.placement().stride(splits.size(), nodes.size());
             boolean allHaveSize = true;
             for (ExternalSplit split : splits) {
                 // Unknown size is negative. Zero is an empty file; it still has open cost.
@@ -76,6 +94,11 @@ public final class AdaptiveStrategy implements ExternalDistributionStrategy {
                     break;
                 }
             }
+            boolean keepSiblingStride = splits.size() < nodes.size() && context.placement().count() > 1;
+            if (softAffinity && keepSiblingStride == false) {
+                return new ExternalDistributionPlan(RendezvousSplitAssigner.assign(splits, nodes, allHaveSize), true);
+            }
+            int stride = context.placement().stride(splits.size(), nodes.size());
             if (allHaveSize) {
                 return WeightedRoundRobinStrategy.assignByWeight(splits, nodes, stride);
             }

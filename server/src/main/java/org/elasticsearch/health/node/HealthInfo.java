@@ -22,6 +22,7 @@ import java.util.Map;
 import static java.util.Objects.requireNonNull;
 import static org.elasticsearch.health.node.DataStreamLifecycleHealthInfo.NO_DSL_ERRORS;
 import static org.elasticsearch.health.node.FileSettingsHealthInfo.INDETERMINATE;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 
 /**
  * This class wraps all the data returned by the health node.
@@ -32,7 +33,6 @@ import static org.elasticsearch.health.node.FileSettingsHealthInfo.INDETERMINATE
  * @param fileSettingsHealthInfo               The file-based settings health information
  * @param dlmFrozenTransitionsHealthInfo       The DLM frozen-tier transition health information
  * @param dataRecoveryHealthInfo               The data recovery protection health information
- * @param localRecoveryRetriesHealthInfoByNode A map of node id to LocalRecoveryRetriesHealthInfo for that node
  */
 public record HealthInfo(
     Map<String, DiskHealthInfo> diskInfoByNode,
@@ -40,8 +40,7 @@ public record HealthInfo(
     Map<String, RepositoriesHealthInfo> repositoriesInfoByNode,
     FileSettingsHealthInfo fileSettingsHealthInfo,
     @Nullable DlmFrozenTransitionsHealthInfo dlmFrozenTransitionsHealthInfo,
-    @Nullable DataRecoveryHealthInfo dataRecoveryHealthInfo,
-    Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode
+    @Nullable DataRecoveryHealthInfo dataRecoveryHealthInfo
 ) implements Writeable {
 
     public static final HealthInfo EMPTY_HEALTH_INFO = new HealthInfo(Map.of(), NO_DSL_ERRORS, Map.of(), INDETERMINATE);
@@ -49,11 +48,19 @@ public record HealthInfo(
     static final TransportVersion FILE_SETTINGS_HEALTH_INFO = TransportVersion.fromName("file_settings_health_info");
     static final TransportVersion DLM_FROZEN_TRANSITIONS_HEALTH_INFO = TransportVersion.fromName("dlm_frozen_transitions_health_info");
     static final TransportVersion DATA_RECOVERY_HEALTH_INFO = TransportVersion.fromName("data_recovery_health_info");
+    // Local recovery retries are no longer tracked (the feature was removed). Safe to remove once no supported upgrade
+    // path still goes through a node older than RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION.
     static final TransportVersion LOCAL_RECOVERY_RETRIES_HEALTH_INFO = TransportVersion.fromName("local_recovery_retries_health_info");
+
+    /// the `local_retries` field existed on the wire only between these two versions;
+    /// local recovery retries are no longer tracked, so send/receive nothing
+    static boolean transportHasLegacyLocalRetries(TransportVersion transportVersion) {
+        return transportVersion.supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
+            && transportVersion.supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false;
+    }
 
     public HealthInfo {
         requireNonNull(fileSettingsHealthInfo);
-        requireNonNull(localRecoveryRetriesHealthInfoByNode);
     }
 
     public HealthInfo(
@@ -63,7 +70,7 @@ public record HealthInfo(
         FileSettingsHealthInfo fileSettingsHealthInfo,
         @Nullable DlmFrozenTransitionsHealthInfo dlmFrozenTransitionsHealthInfo
     ) {
-        this(diskInfoByNode, dslHealthInfo, repositoriesInfoByNode, fileSettingsHealthInfo, dlmFrozenTransitionsHealthInfo, null, Map.of());
+        this(diskInfoByNode, dslHealthInfo, repositoriesInfoByNode, fileSettingsHealthInfo, dlmFrozenTransitionsHealthInfo, null);
     }
 
     public HealthInfo(
@@ -72,7 +79,7 @@ public record HealthInfo(
         Map<String, RepositoriesHealthInfo> repositoriesInfoByNode,
         FileSettingsHealthInfo fileSettingsHealthInfo
     ) {
-        this(diskInfoByNode, dslHealthInfo, repositoriesInfoByNode, fileSettingsHealthInfo, null, null, Map.of());
+        this(diskInfoByNode, dslHealthInfo, repositoriesInfoByNode, fileSettingsHealthInfo, null, null);
     }
 
     public HealthInfo(StreamInput input) throws IOException {
@@ -88,11 +95,11 @@ public record HealthInfo(
                 : null,
             input.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)
                 ? input.readOptionalWriteable(DataRecoveryHealthInfo::new)
-                : null,
-            input.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
-                ? input.readMap(LocalRecoveryRetriesHealthInfo::new)
-                : Map.of()
+                : null
         );
+        if (transportHasLegacyLocalRetries(input.getTransportVersion())) {
+            input.readMap(LocalRecoveryRetriesHealthInfo::new);
+        }
     }
 
     @Override
@@ -109,8 +116,8 @@ public record HealthInfo(
         if (output.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
             output.writeOptionalWriteable(dataRecoveryHealthInfo);
         }
-        if (output.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
-            output.writeMap(localRecoveryRetriesHealthInfoByNode, StreamOutput::writeWriteable);
+        if (transportHasLegacyLocalRetries(output.getTransportVersion())) {
+            output.writeMap(Map.of(), StreamOutput::writeWriteable);
         }
     }
 }

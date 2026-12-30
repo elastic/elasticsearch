@@ -14,10 +14,14 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Random;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -27,6 +31,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.hamcrest.Matchers.equalTo;
@@ -164,6 +169,26 @@ public class SameQueryTests extends ESTestCase {
         assertThat(SameQuery.exceptIds(two, one), is(false));
     }
 
+    public void testSameDatasetWithDifferentAttributeIds() {
+        var first = dataset("employees", getFieldAttribute("emp_no", DataType.INTEGER));
+        var second = dataset("employees", getFieldAttribute("emp_no", DataType.INTEGER));
+        assertThat(SameQuery.key(first), equalTo(SameQuery.key(second)));
+        assertThat(SameQuery.exceptIds(first, second), is(true));
+    }
+
+    public void testAnotherDatasetNameOnTheSameFileIsRejected() {
+        FieldAttribute empNo = getFieldAttribute("emp_no", DataType.INTEGER);
+        assertThat(SameQuery.exceptIds(dataset("employees", empNo), dataset("staff", empNo)), is(false));
+    }
+
+    public void testSameDatasetWithDifferentPruningConditionsIsRejected() {
+        FieldAttribute empNo = getFieldAttribute("emp_no", DataType.INTEGER);
+        var employees = dataset("employees", empNo);
+        var first = employees.withPruningConditions(List.of(new Equals(Source.EMPTY, empNo, Literal.integer(Source.EMPTY, 1))));
+        var second = employees.withPruningConditions(List.of(new Equals(Source.EMPTY, empNo, Literal.integer(Source.EMPTY, 2))));
+        assertThat(SameQuery.exceptIds(first, second), is(false));
+    }
+
     /**
      * Plans with the same ids in the same order, which differ in a node or in something that is not an id.
      */
@@ -237,6 +262,13 @@ public class SameQueryTests extends ESTestCase {
             Literal.integer(Source.EMPTY, 10),
             new Sample(Source.EMPTY, Literal.fromDouble(Source.EMPTY, 0.5), relation(getFieldAttribute("a", DataType.INTEGER)))
         );
+    }
+
+    private static ExternalRelation dataset(String name, Attribute empNo) {
+        String path = "file:///employees.csv";
+        List<Attribute> output = List.of(empNo);
+        var metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "csv", path);
+        return new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), name);
     }
 
     private static LocalRelation relation(Attribute... output) {

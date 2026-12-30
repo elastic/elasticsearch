@@ -13,16 +13,12 @@ import com.carrotsearch.randomizedtesting.RandomizedContext;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.TestMethodProviders;
 
-import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
-import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockLoaderStoredFieldsFromLeafLoader;
-import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperService;
@@ -31,16 +27,12 @@ import org.elasticsearch.index.mapper.SourceFieldMetrics;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.index.mapper.coveringarray.CoveringArrayDocuments.Input;
-import org.elasticsearch.index.mapper.coveringarray.CoveringArrayDocuments.Outcome;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.test.coveringarray.CoveringArray.Row;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 
-import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.FIELD;
-import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.flatten;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -58,14 +50,12 @@ public class BlockLoaderCoveringArrayTests extends MapperServiceTestCase {
 
     private final Row row;
     private final CoveringArrayField field;
-    private final String type;
     private final CoveringArrayIndex index;
     private final CoveringArrayDocuments documents;
 
     public BlockLoaderCoveringArrayTests(Row row) {
         this.row = row;
         this.field = new CoveringArrayField(row);
-        this.type = field.type();
         this.index = new CoveringArrayIndex(field);
         this.documents = new CoveringArrayDocuments(field);
     }
@@ -141,48 +131,12 @@ public class BlockLoaderCoveringArrayTests extends MapperServiceTestCase {
         );
     }
 
-    /** Values in document order with nulls, malformed and ignored values dropped, folded to a scalar or null like a block position. */
+    /** The field's doc values in document order (CoveringArrayDocuments#docValues), folded to a scalar or null like a block position. */
     private Object expectedBlock(Input input) {
-        if (input.shape().equals("malformed") || input.source().containsKey(FIELD) == false) {
+        List<Object> values = documents.docValues(input);
+        if (values.isEmpty()) {
             return null;
         }
-        Object value = input.source().get(FIELD);
-        List<Object> flat = new ArrayList<>();
-        if (value instanceof List<?> list) {
-            flatten(list, flat);
-        } else {
-            flat.add(value);
-        }
-        if (input.outcome() == Outcome.FIELD_IGNORED && field.multiValueAllowed() == false && flat.size() > 1) {
-            // the values after the first go to the failure column. A null that broke the nullability rule needs nothing here: such a
-            // field has no null_value, so blockScalar drops it
-            flat = flat.subList(0, 1);
-        }
-        List<Object> out = new ArrayList<>();
-        for (Object o : flat) {
-            Object b = blockScalar(o);
-            if (b != null) {
-                out.add(b);
-            }
-        }
-        if (out.isEmpty()) {
-            return null;
-        }
-        return out.size() == 1 ? out.get(0) : out;
-    }
-
-    private Object blockScalar(Object value) {
-        Object c = field.canonical(value);
-        if (c == null) {
-            return null;
-        }
-        return switch (type) {
-            case "keyword", "text" -> new BytesRef((String) c);
-            case "long", "integer", "short", "byte", "double", "float", "half_float", "boolean" -> c;
-            case "date" -> DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.parseMillis((String) c);
-            case "date_nanos" -> DateFieldMapper.DEFAULT_DATE_TIME_NANOS_FORMATTER.parseNanos((String) c);
-            case "ip" -> new BytesRef(InetAddressPoint.encode(InetAddresses.forString((String) c)));
-            default -> throw new AssertionError(type);
-        };
+        return values.size() == 1 ? values.get(0) : values;
     }
 }

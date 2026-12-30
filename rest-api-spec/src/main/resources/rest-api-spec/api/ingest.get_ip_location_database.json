@@ -1,7 +1,7 @@
 {
   "ingest.get_ip_location_database": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-get-ip-location-database",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-get-ip-location-database",
       "description": "Get IP geolocation database configurations"
     },
     "stability": "stable",

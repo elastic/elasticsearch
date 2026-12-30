@@ -335,7 +335,7 @@ public class SampleIterator implements Executable {
             mergeShardFailures(shardFailures, client.fetchedShardFailures()),
             drops
         );
-        return new SamplePayload(
+        SamplePayload payload = new SamplePayload(
             kept,
             keptHits,
             false,
@@ -343,6 +343,8 @@ public class SampleIterator implements Executable {
             failures,
             EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
         );
+        payload.adoptFetchCharge(client.takeFetchCharge());
+        return payload;
     }
 
     Iterable<List<HitReference>> hits(List<Sample> samples) {

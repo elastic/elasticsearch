@@ -28,6 +28,11 @@ final class MaterializedUtf8Value implements Utf8Value {
     }
 
     @Override
+    public boolean needsDestinationPadding() {
+        return false;
+    }
+
+    @Override
     public int copyTo(byte[] dst, int dstOffset) {
         System.arraycopy(bytes, offset, dst, dstOffset, length);
         return length;

@@ -66,6 +66,7 @@ import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -697,6 +698,13 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
+    public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
+        FormatReader gz = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> gz.withExpansion(List.of(items)));
+        assertThat(e.getMessage(), Matchers.containsString("[items]"));
+    }
+
     public void testSchemaSampleSizeIsForwardedByTheWrapper() {
         FormatReader configured = new CsvFormatReader(blockFactory).withConfig(Map.of("schema_sample_size", 800));
         FormatReader compressed = new CompressionDelegatingFormatReader(configured, new GzipDecompressionCodec());
@@ -852,6 +860,70 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * The wrapper forwards withExpansion to the reader it wraps. Without that, the interface default would answer and refuse
+     * every compressed file of a scan that expands.
+     */
+    public void testWithExpansionReachesTheInnerReader() {
+        ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new GzipDecompressionCodec());
+        DatasetField items = itemsWithQty(DataType.LONG);
+
+        FormatReader configured = delegating.withExpansion(List.of(items));
+
+        assertThat(
+            "the result must stay wrapped, or the decompression is lost",
+            configured,
+            instanceOf(CompressionDelegatingFormatReader.class)
+        );
+        FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
+        assertEquals(List.of(items), ((ExpansionRecordingFormatReader) unwrapped).columns);
+        assertSame("no expansion keeps the wrapper", delegating, delegating.withExpansion(List.of()));
+    }
+
+    /** Records the columns to expand on a new instance, so the wrapper has to wrap that instance again. */
+    private static class ExpansionRecordingFormatReader implements NoConfigFormatReader {
+        List<DatasetField> columns = List.of();
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public FormatReader withExpansion(List<DatasetField> newColumns) {
+            if (newColumns.isEmpty()) {
+                return this;
+            }
+            ExpansionRecordingFormatReader configured = new ExpansionRecordingFormatReader();
+            configured.columns = newColumns;
+            return configured;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return new SimpleSourceMetadata(List.of(), "csv", object.path().toString());
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException("not used by this test");
+        }
+
+        @Override
+        public String formatName() {
+            return "csv";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".csv");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /**
      * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, and this
      * wrapper must override each one to hand the call down and re-wrap — otherwise the inner reader is never
      * configured and only warmth quietly disappears for compressed files. That has happened once already, for the
@@ -881,7 +953,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
         assertEquals(
             "the compression wrapper must forward every SPI wither and re-wrap the result; an unforwarded one is "
-                + "silent — the inner reader is never configured and warmth disappears for compressed files only",
+                + "not configured for compressed files only, mostly without an error",
             List.of(),
             unforwarded
         );

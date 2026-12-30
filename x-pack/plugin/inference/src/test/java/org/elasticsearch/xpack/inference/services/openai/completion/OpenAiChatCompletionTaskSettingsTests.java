@@ -104,13 +104,13 @@ public class OpenAiChatCompletionTaskSettingsTests extends OpenAiTaskSettingsTes
         assertThat(updated, is(new OpenAiChatCompletionTaskSettings("other", null, 10)));
     }
 
-    public void testMinimalSupportedVersion_OnlyRequiresNewVersionWhenMaxTokensIsSet() {
+    public void testRequiredTransportVersion_OnlyRequiresNewVersionWhenMaxTokensIsSet() {
         assertThat(
-            new OpenAiChatCompletionTaskSettings("user", null, null).getMinimalSupportedVersion(),
+            new OpenAiChatCompletionTaskSettings("user", null, null).requiredTransportVersion(),
             is(TransportVersion.minimumCompatible())
         );
         assertThat(
-            new OpenAiChatCompletionTaskSettings("user", null, 5).getMinimalSupportedVersion(),
+            new OpenAiChatCompletionTaskSettings("user", null, 5).requiredTransportVersion(),
             is(OpenAiChatCompletionTaskSettings.INFERENCE_API_OPENAI_MAX_TOKENS)
         );
     }

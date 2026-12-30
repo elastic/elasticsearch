@@ -24,6 +24,7 @@ import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.util.BigArrays;
@@ -35,9 +36,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.index.store.CacheMissWaitMetrics;
 import org.elasticsearch.index.store.DirectoryMetrics;
-import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchPhaseResult;
@@ -48,6 +47,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.transport.Transport;
 
@@ -184,6 +184,8 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         this.executor = executor;
         this.request = request;
         this.task = task;
+        task.setDirectoryMetricsSoFar(mergedDirectoryMetrics::get);
+        task.setFailedShardLoad(this::addFailedShardLoad);
         this.listener = ActionListener.runBefore(listener, () -> doneFuture.onResponse(null));
         this.nodeIdToConnection = nodeIdToConnection;
         this.concreteIndexBoosts = concreteIndexBoosts;
@@ -488,6 +490,14 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         if (failedOnCoordinatorTrip()) {
             return;
         }
+        if (ShardResponseReservation.sendTrip(e) instanceof CircuitBreakingException breakerTrip) {
+            // This node had no room for a request it was sending, such as for the copies of lookup values it writes, and the requests for
+            // the other shards would trip the same way. Like a response this node cannot hold, that fails the whole search. The handler
+            // of a request with a reservation reports such a trip first, see ShardResponseReservation#reportTrip, but a request through a
+            // gateway node has none, see SearchTransportService#unlessProxied.
+            failOnCoordinatorTrip(getName(), breakerTrip);
+            return;
+        }
         // we always add the shard failure for a specific shard instance
         // we do make sure to clean it on a successful response from a shard
         onShardFailure(shardIndex, shard, e);
@@ -651,6 +661,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         DirectoryMetrics.accumulate(mergedDirectoryMetrics, metrics);
     }
 
+    private void addFailedShardLoad(SearchLoadMetrics load) {
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, load);
+        accumulateDirectoryMetrics(builder.build());
+    }
+
     // package private for testing
     DirectoryMetrics getMergedDirectoryMetrics() {
         return mergedDirectoryMetrics.get();
@@ -730,7 +746,6 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         );
         DirectoryMetrics directoryMetrics = mergedDirectoryMetrics.get();
         searchResponse.setDirectoryMetrics(directoryMetrics);
-        recordStoreMetrics(directoryMetrics);
         return searchResponse;
     }
 
@@ -777,20 +792,6 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
      */
     SearchPhaseResults<?> queryPhaseResults() {
         return results;
-    }
-
-    void recordStoreMetrics(DirectoryMetrics directoryMetrics) {
-        if (directoryMetrics.isEmpty()) {
-            return;
-        }
-        var storeMetrics = directoryMetrics.metrics(StoreMetrics.NAME);
-        if (storeMetrics != null) {
-            searchResponseMetrics.recordStoreBytesRead(storeMetrics.cast(StoreMetrics.class).getBytesRead(), searchRequestAttributes);
-        }
-        if (directoryMetrics.metrics(DirectoryMetrics.BLOB_STORE_CACHE_METRICS_NAME) instanceof CacheMissWaitMetrics cacheMissWait
-            && cacheMissWait.getWaits() > 0) {
-            searchResponseMetrics.recordCacheMissWait(cacheMissWait.getWaitTime(), searchRequestAttributes);
-        }
     }
 
     protected BytesReference buildSearchContextId(List<ShardSearchFailure> failures) {
@@ -1009,10 +1010,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     }
 
     /**
-     * Returns search request attributes used to record attributes for search phase timings in an immutable map.
+     * Returns search request attributes used to record attributes for search phase timings in an immutable map, or {@code null} if
+     * they are not recorded.
      */
+    @Nullable
     public Map<String, Object> getSearchRequestAttributes() {
-        return Collections.unmodifiableMap(searchRequestAttributes);
+        return searchRequestAttributes == null ? null : Collections.unmodifiableMap(searchRequestAttributes);
     }
 
     public final void execute(Runnable command) {

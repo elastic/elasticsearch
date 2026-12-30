@@ -1,0 +1,6 @@
+area: Columnar
+issues:
+ - 168072
+pr: 170202
+summary: Keep range array order in strict columnar modes
+type: enhancement

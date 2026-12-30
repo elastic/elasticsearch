@@ -10,6 +10,10 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 /**
@@ -24,12 +28,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  * {@link ChildRead} asks the type and knows no type itself. A type never resolves a name, so that two map-like types cannot
  * resolve names differently.
  */
-public interface MapLike {
+public interface MapLike extends ChildTypes {
 
     /**
      * The type of the child at {@code path}, or {@code null} when the type has no child of that name. A type with an open set of
      * children, like {@code flattened}, has one for every name that can be a child.
      */
+    @Override
     @Nullable
     DataType childType(String path);
 
@@ -70,6 +75,20 @@ public interface MapLike {
          * Adds a value after the ones that the row already has. The bytes are copied, so {@code value} can be reused.
          */
         void add(BytesRef value);
+    }
+
+    /**
+     * What knows the children of the value of {@code expression}, or {@code null} when it has none: the schema it carries when
+     * it is a column whose children a schema defines, and otherwise its type when that is map-like. This is the one place to
+     * ask which children there are and of what type, whatever the expression is.
+     * <p>
+     * It says nothing of how a child is read. A child of a schema has no read from a value, so {@link ChildRead} asks
+     * {@link #of} and takes a {@link MapLike} only, and a nested column's children are read by its own commands.
+     */
+    @Nullable
+    static ChildTypes childTypesOf(Expression expression) {
+        NestedAttribute<?> nested = expression instanceof Attribute attribute ? NestedAttribute.of(attribute) : null;
+        return nested != null ? nested.childTypes() : find(expression.dataType());
     }
 
     /**

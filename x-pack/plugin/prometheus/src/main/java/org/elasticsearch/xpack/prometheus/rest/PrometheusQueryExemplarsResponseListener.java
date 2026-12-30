@@ -16,7 +16,6 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
-import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestChannel;
@@ -30,6 +29,7 @@ import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
+import org.elasticsearch.xpack.esql.session.ExemplarsRewriter;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -377,7 +377,7 @@ class PrometheusQueryExemplarsResponseListener implements ActionListener<EsqlQue
             };
         }
 
-        /** The value of a column holding an object, such as {@code _source}. */
+        /** The value of a column holding an object, such as {@code exemplar_source}. */
         @Nullable
         Map<?, ?> readMap(Page page, int position) {
             return switch (read(page, position)) {
@@ -443,7 +443,7 @@ class PrometheusQueryExemplarsResponseListener implements ActionListener<EsqlQue
                 Column.of(indices.get(TRACE_ID_COLUMN), columns, zoneId),
                 Column.of(indices.get(SPAN_ID_COLUMN), columns, zoneId),
                 Column.of(indices.get(MetadataAttribute.TIMESERIES), columns, zoneId),
-                Column.of(indices.get(SourceFieldMapper.NAME), columns, zoneId)
+                Column.of(indices.get(ExemplarsRewriter.EXEMPLAR_SOURCE_COLUMN), columns, zoneId)
             );
         }
     }

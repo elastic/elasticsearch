@@ -112,6 +112,15 @@ final class ReplaceCaptureUntilDelimiter {
     private static final int MAX_OPTIONAL_PREFIX_PARTS = 4;
 
     /**
+     * The only inline flag group modeled: it makes {@code .} match line terminators, like {@link Pattern#DOTALL}.
+     * It is recognized only at the very start of the regex, before the anchor; a flag anywhere else bails.
+     */
+    private static final String INLINE_DOTALL = "(?s)";
+    // Tail wildcards equivalent to ".*" under DOTALL regardless of flags: a class and its complement match any code point.
+    private static final String ANY_CHAR_STAR = "[\\s\\S]*";
+    private static final String ANY_CHAR_STAR_REVERSED = "[\\S\\s]*";
+
+    /**
      * Detects the {@link Idiom} shape in a constant {@code regex}/{@code newStr} pair, or returns
      * {@code null} if it doesn't fit. Conservative by design, mirroring {@link Replace#extractLiteralPrefix}:
      * bails on anything that would make the byte-scan's behavior diverge from the actual regex engine,
@@ -124,7 +133,8 @@ final class ReplaceCaptureUntilDelimiter {
         if ((flags & disqualifying) != 0) {
             return null;
         }
-        final boolean dotAll = (flags & Pattern.DOTALL) != 0;
+        // Pattern#flags() reflects an inline (?s) only on newer JDKs, so also look for it in the source below.
+        boolean dotAll = (flags & Pattern.DOTALL) != 0;
 
         final String regex = pattern.pattern();
         final int n = regex.length();
@@ -133,7 +143,11 @@ final class ReplaceCaptureUntilDelimiter {
         }
 
         int i = 0;
-        if (regex.charAt(i) == '^') {
+        if (regex.startsWith(INLINE_DOTALL, i)) {
+            dotAll = true; // "(?s)^..." -- an unscoped leading flag applies to the whole pattern.
+            i += INLINE_DOTALL.length();
+        }
+        if (i < n && regex.charAt(i) == '^') {
             i++;
         } else if (regex.startsWith("\\A", i)) {
             i += 2;
@@ -327,9 +341,10 @@ final class ReplaceCaptureUntilDelimiter {
         int i,
         int n,
         List<Idiom.PrefixPart> parts,
-        boolean dotAll,
+        boolean dotAllSoFar,
         BytesRef newStrRef
     ) {
+        boolean dotAll = dotAllSoFar;
         // Must be the pattern's ONLY capturing group, so `$1` in the replacement is unambiguous and no
         // other group affects matching.
         if (pattern.matcher("").groupCount() != 1) {
@@ -401,10 +416,14 @@ final class ReplaceCaptureUntilDelimiter {
         }
         i = afterLit;
 
-        if (i + 1 >= n || regex.charAt(i) != '.' || regex.charAt(i + 1) != '*') {
+        if (regex.startsWith(".*", i)) {
+            i += 2;
+        } else if (regex.startsWith(ANY_CHAR_STAR, i) || regex.startsWith(ANY_CHAR_STAR_REVERSED, i)) {
+            dotAll = true; // [\s\S]* crosses line terminators exactly like .* under DOTALL.
+            i += ANY_CHAR_STAR.length();
+        } else {
             return null;
         }
-        i += 2;
 
         if (i < n && regex.charAt(i) == '$') {
             // Tail anchoring doesn't otherwise affect process() -- see the identical hasLineTerminator

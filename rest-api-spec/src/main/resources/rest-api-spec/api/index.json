@@ -1,7 +1,7 @@
 {
   "index": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-create",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-create",
       "description": "Create or update a document in an index"
     },
     "stability": "stable",

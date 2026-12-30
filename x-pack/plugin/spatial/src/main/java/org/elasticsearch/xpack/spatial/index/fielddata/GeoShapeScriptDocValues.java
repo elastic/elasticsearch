@@ -39,7 +39,8 @@ public final class GeoShapeScriptDocValues extends GeoShapeValues {
     @Override
     public boolean advanceExact(int docId) {
         script.runForDoc(docId);
-        return script.count() != 0;
+        // a geometry with nothing to index has no triangles to encode, so like an empty indexed value it has no value
+        return script.count() != 0 && GeoShapeIndexer.hasNothingToIndex(script.geometry()) == false;
     }
 
     @Override

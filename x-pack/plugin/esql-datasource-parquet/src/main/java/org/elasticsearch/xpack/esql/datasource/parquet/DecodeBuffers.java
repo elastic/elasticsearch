@@ -28,6 +28,7 @@ import org.elasticsearch.compute.data.UninitializedArrays;
 final class DecodeBuffers {
 
     private int[] intBuf;
+    private int[] endsBuf;
 
     DecodeBuffers() {}
 
@@ -39,6 +40,18 @@ final class DecodeBuffers {
             intBuf = UninitializedArrays.newIntArray(minSize);
         }
         return intBuf;
+    }
+
+    /**
+     * Returns an uninitialized scratch {@code int[]} for packed payload exclusive ends. Kept
+     * separate from {@link #ints(int)} because optional column reads keep {@code intBuf} live
+     * during definition-level decoding.
+     */
+    int[] ends(int minSize) {
+        if (endsBuf == null || endsBuf.length < minSize) {
+            endsBuf = UninitializedArrays.newIntArray(minSize);
+        }
+        return endsBuf;
     }
 
     private WordMask nullsMask;

@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.inference.services.TaskSettingsRequiringTransportVersion;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiTaskSettings;
 
 import java.io.IOException;
@@ -29,7 +30,9 @@ import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFie
  * In addition to {@code user} and {@code headers}, an endpoint can define a default {@code max_tokens} that is sent to the
  * (OpenAI compatible) model. A {@code max_tokens} passed in the unified completion request itself takes precedence.
  */
-public class OpenAiChatCompletionTaskSettings extends OpenAiTaskSettings<OpenAiChatCompletionTaskSettings> {
+public class OpenAiChatCompletionTaskSettings extends OpenAiTaskSettings<OpenAiChatCompletionTaskSettings>
+    implements
+        TaskSettingsRequiringTransportVersion {
 
     public static final String NAME = "openai_completion_task_settings";
 
@@ -98,13 +101,17 @@ public class OpenAiChatCompletionTaskSettings extends OpenAiTaskSettings<OpenAiC
         return NAME;
     }
 
-    /**
-     * Nodes that do not know about {@code max_tokens} would silently drop it when reading this object, so an endpoint that
-     * sets it must only be created or updated once every node in the cluster supports it. The put and update endpoint actions compare
-     * this value against the minimum transport version of the cluster.
-     */
     @Override
     public TransportVersion getMinimalSupportedVersion() {
+        return TransportVersion.minimumCompatible();
+    }
+
+    /**
+     * Nodes that do not know about {@code max_tokens} would silently drop it when reading this object, so an endpoint that sets it must
+     * only be created or updated once every node in the cluster supports it.
+     */
+    @Override
+    public TransportVersion requiredTransportVersion() {
         return maxTokens == null ? TransportVersion.minimumCompatible() : INFERENCE_API_OPENAI_MAX_TOKENS;
     }
 

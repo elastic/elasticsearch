@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: ga
-```
-
 The `LIMIT` processing command limits the number of rows returned.
 
 ## Syntax

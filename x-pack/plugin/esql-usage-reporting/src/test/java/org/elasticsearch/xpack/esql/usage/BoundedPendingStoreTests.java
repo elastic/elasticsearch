@@ -58,11 +58,11 @@ public class BoundedPendingStoreTests extends ESTestCase {
 
     /** The exact text of the loss line that alerts match; {@code detail} may hold a glob. */
     private static String lossLine(String reason, int records, long quantityMillis, String ids, String detail) {
-        // The ids of the records of this test end in their number, which is how many seconds after BASE their window starts.
+        // The ids of the records of this test end in their number, which is how many seconds after BASE their window ends.
         List<Integer> numbers = Arrays.stream(ids.split(",")).map(id -> Integer.parseInt(id.substring("id-".length()))).toList();
         String window = UsageReportingLogs.window(
-            BASE.plusSeconds(Collections.min(numbers)),
-            BASE.plusSeconds(Collections.max(numbers) + 300)
+            BASE.plusSeconds(Collections.min(numbers) - 300),
+            BASE.plusSeconds(Collections.max(numbers))
         );
         return lossLine(reason, records, quantityMillis, window, ids, detail);
     }
@@ -185,7 +185,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
                     "conflict",
                     1,
                     42,
-                    UsageReportingLogs.window(BASE, BASE.plusSeconds(300)),
+                    UsageReportingLogs.window(BASE.minusSeconds(300), BASE),
                     "id-1",
                     "a different record with the same id is pending; ids must identify one record"
                 )
@@ -378,7 +378,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
                 "usage-reporting records-dropped: deployment=\"unknown\" type=\""
                     + UsageTypes.EXTERNAL_SOURCES_CPU
                     + "\" reason=\"bound\" records=\"1\" quantity_ms=\"1\" "
-                    + "window=\"2026-11-20T10:00:00Z/2026-11-20T10:05:00Z\" ids=\"a\" detail=\"*"
+                    + "window=\"2026-11-20T09:55:00Z/2026-11-20T10:00:00Z\" ids=\"a\" detail=\"*"
             )
         );
     }

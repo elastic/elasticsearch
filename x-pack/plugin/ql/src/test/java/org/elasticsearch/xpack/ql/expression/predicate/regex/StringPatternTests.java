@@ -7,8 +7,11 @@
 
 package org.elasticsearch.xpack.ql.expression.predicate.regex;
 
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.ql.util.StringUtils;
+
+import static org.hamcrest.Matchers.instanceOf;
 
 public class StringPatternTests extends ESTestCase {
 
@@ -85,5 +88,20 @@ public class StringPatternTests extends ESTestCase {
 
         assertTrue(exactMatch("abc"));
         assertTrue(exactMatch("12345"));
+    }
+
+    /**
+     * A pattern whose automaton exceeds Lucene's determinize work limit is a client error and must surface as
+     * an {@link IllegalArgumentException} (HTTP 400), not a {@link TooComplexToDeterminizeException} (HTTP 500).
+     */
+    public void testRegexTooComplexToDeterminize() {
+        String pattern = "(a|b)*a" + "(a|b)".repeat(14);
+        assertTooComplex(expectThrows(IllegalArgumentException.class, () -> rlike(pattern).matchesAll()));
+        assertTooComplex(expectThrows(IllegalArgumentException.class, () -> rlike(pattern).exactMatch()));
+    }
+
+    private static void assertTooComplex(IllegalArgumentException e) {
+        assertEquals("Pattern was too complex to determinize", e.getMessage());
+        assertThat(e.getCause(), instanceOf(TooComplexToDeterminizeException.class));
     }
 }

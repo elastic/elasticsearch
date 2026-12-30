@@ -123,6 +123,11 @@ final class KnownLengthAsyncResponseTransformer<R extends SdkResponse> implement
         return response;
     }
 
+    int bytesReceived() {
+        ChunkCopyingSubscriber sub = subscriber;
+        return sub != null ? sub.bytesReceived() : 0;
+    }
+
     @Override
     public CompletableFuture<DirectReadBuffer> prepare() {
         // A second prepare() means the SDK is retrying with this transformer, which would resurrect
@@ -307,6 +312,12 @@ final class KnownLengthAsyncResponseTransformer<R extends SdkResponse> implement
         private boolean destinationUnavailable() {
             assert Thread.holdsLock(destinationLock);
             return failed || successClaimed || resultFuture.isDone();
+        }
+
+        int bytesReceived() {
+            synchronized (destinationLock) {
+                return fill.offset();
+            }
         }
 
         @Override

@@ -131,10 +131,20 @@ public final class PartitionFilterHintExtractor {
         }
     }
 
-    public record PartitionFilterHint(String columnName, Operator operator, List<Object> values, boolean identityBind) {
-        /** A filter written on the named column. {@code identityBind} is false. */
+    public record PartitionFilterHint(
+        String columnName,
+        Operator operator,
+        List<Object> values,
+        boolean identityBind,
+        boolean specProjected
+    ) {
+        /** A filter written on the named column. {@code identityBind} and {@code specProjected} are false. */
         public PartitionFilterHint(String columnName, Operator operator, List<Object> values) {
-            this(columnName, operator, values, false);
+            this(columnName, operator, values, false, false);
+        }
+
+        public PartitionFilterHint(String columnName, Operator operator, List<Object> values, boolean identityBind) {
+            this(columnName, operator, values, identityBind, false);
         }
 
         public PartitionFilterHint {
@@ -153,7 +163,15 @@ public final class PartitionFilterHintExtractor {
          * column's value, not the file column's.
          */
         public static PartitionFilterHint identityBind(String columnName, Operator operator, List<Object> values) {
-            return new PartitionFilterHint(columnName, operator, values, true);
+            return new PartitionFilterHint(columnName, operator, values, true, true);
+        }
+
+        /**
+         * A hint projected from a physical file column via {@code partition_spec} (e.g. a temporal grain {@code IN}).
+         * Unlike a direct filter on the partition column, it does not prove the partition column itself is non-null.
+         */
+        public static PartitionFilterHint specProjected(String columnName, Operator operator, List<Object> values) {
+            return new PartitionFilterHint(columnName, operator, values, false, true);
         }
 
         public boolean isSingleValue() {

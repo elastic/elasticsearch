@@ -10,6 +10,11 @@ package org.elasticsearch.xpack.inference.action;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.inference.EmptyTaskSettings;
+import org.elasticsearch.inference.Model;
+import org.elasticsearch.inference.ModelConfigurations;
+import org.elasticsearch.inference.ServiceSettings;
+import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
@@ -48,6 +53,19 @@ public class TaskSettingsClusterSupportTests extends ESTestCase {
     public void testAllowsModelsWithoutNewSettings_WhenClusterContainsOldNode() {
         TaskSettingsClusterSupport.ensureAllNodesSupportTaskSettings(
             createCompletionModel("url", "org", "api_key", "model", "user"),
+            stateWithMinTransportVersion(TransportVersion.minimumCompatible())
+        );
+    }
+
+    /**
+     * Task settings that don't opt in must never be asked for a version: some implementations throw from getMinimalSupportedVersion.
+     */
+    public void testIgnoresTaskSettingsThatDoNotRequireATransportVersion() {
+        var model = new Model(
+            new ModelConfigurations("id", TaskType.TEXT_EMBEDDING, "service", mock(ServiceSettings.class), EmptyTaskSettings.INSTANCE)
+        );
+        TaskSettingsClusterSupport.ensureAllNodesSupportTaskSettings(
+            model,
             stateWithMinTransportVersion(TransportVersion.minimumCompatible())
         );
     }

@@ -85,7 +85,7 @@ public class SearchOfflineWarmingMetrics {
 
     /// Records that the first `requestedBytes` of a blob of `blobSize` bytes were warmed.
     void recordBlobWarmed(long requestedBytes, long blobSize, Map<String, Object> bccSizeAttributes) {
-        assert blobSize > 0 ;
+        assert blobSize > 0;
         warmingRatioHistogram.record((double) requestedBytes / blobSize, bccSizeAttributes);
         requestedBytesCounter.incrementBy(requestedBytes, bccSizeAttributes);
     }

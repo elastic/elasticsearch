@@ -2918,6 +2918,9 @@ public class EsqlSession {
                 }
             }
             case Row row -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            // An external dataset is read by the coordinating cluster and has no index resolution, so without this an empty scope
+            // would be reported as "lookup index not found" even though it exists.
+            case UnresolvedExternalRelation external -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             // The EQL engine returns its matches to the coordinator, so its rows are local even when its pattern targets a remote.
             case UnresolvedEqlRelation eql -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             case IndependentSubqueryJoin subqueryJoin -> collectSourceClusterScope(subqueryJoin.left(), scope, indexResolution);

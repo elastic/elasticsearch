@@ -657,6 +657,21 @@ public class EsqlSessionTests extends ESTestCase {
             );
         }
         {
+            // joining to an external dataset: it has no index resolution but is read by the coordinator, so the lookup index must
+            // be resolved on the local cluster
+            var plan = TEST_PARSER.parseQuery("FROM index | LOOKUP JOIN lookup ON key")
+                .transformUp(
+                    UnresolvedRelation.class,
+                    ur -> ur.indexPattern().indexPattern().equals("index")
+                        ? new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, "s3://bucket/data.parquet"), Map.of())
+                        : ur
+                );
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(plan, "lookup", createIndexResolution()),
+                equalTo(Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY))
+            );
+        }
+        {
             // main-query join over a union of a remote index and a ROW: both local and remote cluster are in scope
             var plan = TEST_PARSER.parseQuery("FROM remote:index, (ROW key=1) | LOOKUP JOIN lookup ON key");
             var resolution = createIndexResolution("remote:index");

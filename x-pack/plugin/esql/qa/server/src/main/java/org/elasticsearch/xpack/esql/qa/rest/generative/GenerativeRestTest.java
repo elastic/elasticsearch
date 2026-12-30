@@ -1700,12 +1700,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     private static final Pattern DATASET_ONLY_WILDCARD_PATTERN = Pattern.compile("(?i)^parq[a-z0-9_]*\\*$");
 
     /**
-     * {@code GenerativeIT} randomizes {@code esql.query.settings.wildcards_match_datasets}. With it off, a wildcard
-     * whose only possible matches are the {@code parquet_*} external datasets resolves to no index at all, which the
-     * generator cannot predict. A {@code LOOKUP JOIN} after such a source then reports {@code Unknown index} for its
-     * lookup index, although that index exists: the lookup index is only resolved once the source resolved to
-     * something. Scoped to every top-level {@code FROM} source being such a wildcard, so a genuine
-     * {@code Unknown index} from a {@code LOOKUP JOIN} after an ordinary index source still fails the test.
+     * A {@code LOOKUP JOIN} after a {@code FROM} wildcard that matches no dataset (when
+     * {@code wildcards_match_datasets} is off) reports {@code Unknown index} for the lookup index.
+     * See <a href="https://github.com/elastic/elasticsearch/issues/171851">#171851</a>.
      */
     static boolean isWildcardMatchesNoParquetDatasetLookupJoinBug(String errorMessage, String query) {
         if (errorMessage == null || query == null || UNKNOWN_LOOKUP_INDEX_PATTERN.matcher(errorMessage).find() == false) {

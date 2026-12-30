@@ -524,4 +524,98 @@ public class FixedLongsSwissHashTests extends ESTestCase {
             assertThat(tightN.getUsed(), equalTo(0L));
         }
     }
+
+    public void testBulkAddSmallCoreDefersTransitionOnHits() {
+        final int smallThreshold = (int) (FixedLongsSwissHash.INITIAL_CAPACITY * FixedLongsSwissHash.SmallCore.FILL_FACTOR);
+        final int batch = 32;
+
+        // 1. bulkAdd2 hits right at SmallCore nextGrowSize must not transition to BigCore or trip the breaker.
+        final FailingLabelBreaker breaker2 = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+        try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker2, 2, false)) {
+            for (int i = 0; i < smallThreshold; i++) {
+                assertThat(hash.add2(i, i * 11L, 0L), equalTo(i));
+            }
+            final long beforeUsed = breaker2.getUsed();
+            final int beforeCapacity = hash.status().capacity();
+            assertThat(beforeCapacity, equalTo(FixedLongsSwissHash.INITIAL_CAPACITY));
+            breaker2.customLimit = beforeUsed;
+
+            final long[] w0s = new long[batch];
+            final long[] w1s = new long[batch];
+            final int[] ids = new int[batch];
+            for (int i = 0; i < batch; i++) {
+                w0s[i] = i;
+                w1s[i] = i * 11L;
+            }
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.size(), equalTo((long) smallThreshold));
+            assertThat(hash.status().capacity(), equalTo(beforeCapacity));
+            assertThat(breaker2.getUsed(), equalTo(beforeUsed));
+            for (int i = 0; i < batch; i++) {
+                assertThat(ids[i], equalTo(i));
+            }
+
+            // A single genuinely new key after hits transitions cleanly to BigCore.
+            breaker2.customLimit = Long.MAX_VALUE;
+            w0s[batch - 1] = 10_000L;
+            w1s[batch - 1] = 20_000L;
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.status().capacity(), equalTo(FixedLongsSwissHash.INITIAL_CAPACITY * 2));
+            assertThat(hash.size(), equalTo((long) (smallThreshold + 1)));
+            assertThat(hash.find2(10_000L, 20_000L, 0L), equalTo(ids[batch - 1]));
+        }
+        assertThat(breaker2.getUsed(), equalTo(0L));
+
+        // 2. bulkAdd hits (both without and with seeded nulls) right at SmallCore nextGrowSize must not transition.
+        for (boolean seedNulls : new boolean[] { false, true }) {
+            final FailingLabelBreaker breakerN = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+            try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breakerN, 3, false)) {
+                final long[] key = new long[3];
+                for (int i = 0; i < smallThreshold; i++) {
+                    key[0] = i;
+                    key[1] = i * 7L;
+                    key[2] = i * 13L;
+                    final long nm = (seedNulls && i % 4 == 0) ? 1L : 0L;
+                    assertThat(hash.add(key, 0, nm), equalTo(i));
+                }
+                final long beforeUsed = breakerN.getUsed();
+                final int beforeCapacity = hash.status().capacity();
+                final int beforeNullPages = hash.allocatedNullPages();
+                assertThat(beforeCapacity, equalTo(FixedLongsSwissHash.INITIAL_CAPACITY));
+                breakerN.customLimit = beforeUsed;
+
+                final long[] keys = new long[batch * 3];
+                final long[] nullMasks = new long[batch];
+                final int[] ids = new int[batch];
+                for (int i = 0; i < batch; i++) {
+                    keys[i * 3] = i;
+                    keys[i * 3 + 1] = i * 7L;
+                    keys[i * 3 + 2] = i * 13L;
+                    nullMasks[i] = (seedNulls && i % 4 == 0) ? 1L : 0L;
+                }
+                hash.bulkAdd(keys, nullMasks, ids, batch);
+                assertThat(hash.size(), equalTo((long) smallThreshold));
+                assertThat(hash.status().capacity(), equalTo(beforeCapacity));
+                assertThat(hash.allocatedNullPages(), equalTo(beforeNullPages));
+                assertThat(hash.seenNull(), is(seedNulls));
+                assertThat(breakerN.getUsed(), equalTo(beforeUsed));
+                for (int i = 0; i < batch; i++) {
+                    assertThat(ids[i], equalTo(i));
+                }
+
+                // A new key with a non-zero null mask transitions cleanly and enables null tracking if not yet enabled.
+                breakerN.customLimit = Long.MAX_VALUE;
+                keys[(batch - 1) * 3] = 50_000L;
+                keys[(batch - 1) * 3 + 1] = 60_000L;
+                keys[(batch - 1) * 3 + 2] = 70_000L;
+                nullMasks[batch - 1] = 2L;
+                hash.bulkAdd(keys, nullMasks, ids, batch);
+                assertThat(hash.status().capacity(), equalTo(FixedLongsSwissHash.INITIAL_CAPACITY * 2));
+                assertThat(hash.size(), equalTo((long) (smallThreshold + 1)));
+                assertThat(hash.seenNull(), is(true));
+                assertThat(hash.find(new long[] { 50_000L, 60_000L, 70_000L }, 0, 2L), equalTo(ids[batch - 1]));
+            }
+            assertThat(breakerN.getUsed(), equalTo(0L));
+        }
+    }
 }

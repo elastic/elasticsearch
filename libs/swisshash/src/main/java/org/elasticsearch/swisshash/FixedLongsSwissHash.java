@@ -317,8 +317,23 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         int offset = 0;
         if (smallCore != null) {
             while (offset < length && smallCore != null) {
-                final int id = add2(w0s[offset], w1s[offset], 0L);
-                ids[offset] = id >= 0 ? id : -1 - id;
+                final long w0 = w0s[offset];
+                final long w1 = w1s[offset];
+                final long hash = hash64(w0, w1, 0L);
+                if (size < nextGrowSize) {
+                    final int id = smallCore.add2(w0, w1, 0L, hash);
+                    ids[offset] = id >= 0 ? id : -1 - id;
+                } else {
+                    final int existing = smallCore.find2(w0, w1, 0L, hash);
+                    if (existing >= 0) {
+                        ids[offset] = existing;
+                    } else {
+                        smallCore.transitionToBigCore(nextGrowSize);
+                        assert size < nextGrowSize;
+                        final int id = bigCore.addImpl2(w0, w1, 0L, hash);
+                        ids[offset] = id >= 0 ? id : -1 - id;
+                    }
+                }
                 offset++;
             }
         }
@@ -339,9 +354,35 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         int offset = 0;
         if (smallCore != null) {
             while (offset < length && smallCore != null) {
+                final int keyOff = offset * wordCount;
                 final long nm = nullMasks == null ? 0L : nullMasks[offset];
-                final int id = add(keys, offset * wordCount, nm);
-                ids[offset] = id >= 0 ? id : -1 - id;
+                final long hash = hash64(keys, keyOff, wordCount, nm);
+                if (nm != 0L && seenNull == false) {
+                    if (size >= nextGrowSize) {
+                        smallCore.transitionToBigCore(nextGrowSize);
+                        assert size < nextGrowSize;
+                        enableNullTracking(size);
+                        final int id = bigCore.addImpl(keys, keyOff, nm, hash);
+                        ids[offset] = id >= 0 ? id : -1 - id;
+                    } else {
+                        enableNullTracking(size);
+                        final int id = smallCore.add(keys, keyOff, nm, hash);
+                        ids[offset] = id >= 0 ? id : -1 - id;
+                    }
+                } else if (size < nextGrowSize) {
+                    final int id = smallCore.add(keys, keyOff, nm, hash);
+                    ids[offset] = id >= 0 ? id : -1 - id;
+                } else {
+                    final int existing = smallCore.find(keys, keyOff, nm, hash);
+                    if (existing >= 0) {
+                        ids[offset] = existing;
+                    } else {
+                        smallCore.transitionToBigCore(nextGrowSize);
+                        assert size < nextGrowSize;
+                        final int id = bigCore.addImpl(keys, keyOff, nm, hash);
+                        ids[offset] = id >= 0 ? id : -1 - id;
+                    }
+                }
                 offset++;
             }
         }

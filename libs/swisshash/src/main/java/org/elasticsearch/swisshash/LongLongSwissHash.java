@@ -253,6 +253,34 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     }
 
     /**
+     * Builds a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the capacity at least once.
+     * If building it fails, for example because the breaker trips, the capacity, the grow threshold and the key pages are
+     * as they were and the current core is untouched, so the table keeps working.
+     */
+    private BigCore newBigCore(int minSize) {
+        final int oldCapacity = capacity;
+        final int oldMask = mask;
+        final int oldNextGrowSize = nextGrowSize;
+        final int oldGrowCount = growCount;
+        boolean success = false;
+        try {
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            BigCore core = new BigCore();
+            success = true;
+            return core;
+        } finally {
+            if (success == false) {
+                capacity = oldCapacity;
+                mask = oldMask;
+                nextGrowSize = oldNextGrowSize;
+                growCount = oldGrowCount;
+            }
+        }
+    }
+
+    /**
      * Open addressed hash table with linear probing. Empty {@code id}s are
      * encoded as {@code -1}. This hash table can't grow, and is instead
      * replaced by a {@link LongLongSwissHash.BigCore}.
@@ -347,16 +375,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
 
         void transitionToBigCore(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            try {
-                bigCore = new BigCore();
-                rehash();
-            } finally {
-                close();
-                smallCore = null;
-            }
+            // the small core is released only once the big core exists, so a failure leaves the table as it was
+            bigCore = newBigCore(minSize);
+            rehash();
+            close();
+            smallCore = null;
         }
 
         @Override
@@ -462,10 +485,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             controlData = new byte[controlLength];
             Arrays.fill(controlData, EMPTY);
 
+            final byte[][] initialKeyPages = keyPages;
+            final int keyPagesToCloseMark = LongLongSwissHash.this.toClose.size();
             boolean success = false;
             try {
                 final int keyPagesNeeded = pagesNeeded(nextGrowSize, KEY_SIZE);
-                var initialKeyPages = keyPages;
                 keyPages = new byte[keyPagesNeeded][];
                 for (int i = 0; i < keyPagesNeeded; i++) {
                     keyPages[i] = (i < initialKeyPages.length) ? initialKeyPages[i] : grabKeyPage();
@@ -480,6 +504,17 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             } finally {
                 if (false == success) {
                     close();
+                    // the table keeps the key pages it had and gives back the ones taken for this core
+                    keyPages = initialKeyPages;
+                    List<Releasable> taken = LongLongSwissHash.this.toClose.subList(
+                        keyPagesToCloseMark,
+                        LongLongSwissHash.this.toClose.size()
+                    );
+                    long takenBytes = (long) taken.size() * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
+                    Releasables.close(taken);
+                    taken.clear();
+                    usedBytesByKeyPages -= takenBytes;
+                    breaker.addWithoutBreaking(-takenBytes);
                 }
             }
         }
@@ -644,16 +679,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
 
         private void grow(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            try {
-                var newBigCore = new BigCore();
-                rehash(newBigCore);
-                bigCore = newBigCore;
-            } finally {
-                close();
-            }
+            // this core is released only once the new one exists, so a failure leaves the table as it was
+            var newBigCore = newBigCore(minSize);
+            rehash(newBigCore);
+            bigCore = newBigCore;
+            close();
         }
 
         private void rehash(BigCore newBigCore) {

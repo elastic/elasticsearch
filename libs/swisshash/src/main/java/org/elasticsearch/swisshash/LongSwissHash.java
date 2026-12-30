@@ -326,6 +326,34 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
     }
 
     /**
+     * Builds a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the capacity at least once.
+     * If building it fails, for example because the breaker trips, the capacity, the grow threshold and the key pages are
+     * as they were and the current core is untouched, so the table keeps working.
+     */
+    private BigCore newBigCore(int minSize) {
+        final int oldCapacity = capacity;
+        final int oldMask = mask;
+        final int oldNextGrowSize = nextGrowSize;
+        final int oldGrowCount = growCount;
+        boolean success = false;
+        try {
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            BigCore core = new BigCore();
+            success = true;
+            return core;
+        } finally {
+            if (success == false) {
+                capacity = oldCapacity;
+                mask = oldMask;
+                nextGrowSize = oldNextGrowSize;
+                growCount = oldGrowCount;
+            }
+        }
+    }
+
+    /**
      * Open addressed hash table with linear probing. Empty {@code id}s are
      * encoded as {@code -1}. This hash table can't grow, and is instead
      * replaced by a {@link BigCore}.
@@ -403,27 +431,15 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         }
 
         void transitionToBigCore() {
-            growTracking();
-            try {
-                bigCore = new BigCore();
-                rehash();
-            } finally {
-                close();
-                smallCore = null;
-            }
+            transitionToBigCore(0);
         }
 
         void transitionToBigCore(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            try {
-                bigCore = new BigCore();
-                rehash();
-            } finally {
-                close();
-                smallCore = null;
-            }
+            // the small core is released only once the big core exists, so a failure leaves the table as it was
+            bigCore = newBigCore(minSize);
+            rehash();
+            close();
+            smallCore = null;
         }
 
         @Override
@@ -540,13 +556,14 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             controlData = new byte[controlLength];
             Arrays.fill(controlData, EMPTY);
 
+            final byte[][] initialKeyPages = keyPages;
+            final int keyPagesToCloseMark = LongSwissHash.this.toClose.size();
             boolean success = false;
             try {
                 // keyPages are indexed by id, which never exceeds nextGrowSize - 1 before this core
                 // is replaced, so size them to nextGrowSize rather than the (up to 1/FILL_FACTOR
                 // larger) capacity used for the slot-indexed control/id arrays.
                 int keyPagesNeeded = pagesNeeded(nextGrowSize, KEY_SIZE);
-                var initialKeyPages = keyPages;
                 keyPages = new byte[keyPagesNeeded][];
                 for (int i = 0; i < keyPagesNeeded; i++) {
                     keyPages[i] = (i < initialKeyPages.length) ? initialKeyPages[i] : grabKeyPage();
@@ -565,6 +582,11 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             } finally {
                 if (false == success) {
                     close();
+                    // the table keeps the key pages it had and gives back the ones taken for this core
+                    keyPages = initialKeyPages;
+                    List<Releasable> taken = LongSwissHash.this.toClose.subList(keyPagesToCloseMark, LongSwissHash.this.toClose.size());
+                    Releasables.close(taken);
+                    taken.clear();
                 }
             }
         }
@@ -755,27 +777,15 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         }
 
         private void grow() {
-            growTracking();
-            try {
-                var newBigCore = new BigCore();
-                rehash(newBigCore);
-                bigCore = newBigCore;
-            } finally {
-                close();
-            }
+            grow(0);
         }
 
         private void grow(int minSize) {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            try {
-                var newBigCore = new BigCore();
-                rehash(newBigCore);
-                bigCore = newBigCore;
-            } finally {
-                close();
-            }
+            // this core is released only once the new one exists, so a failure leaves the table as it was
+            var newBigCore = newBigCore(minSize);
+            rehash(newBigCore);
+            bigCore = newBigCore;
+            close();
         }
 
         void clear() {

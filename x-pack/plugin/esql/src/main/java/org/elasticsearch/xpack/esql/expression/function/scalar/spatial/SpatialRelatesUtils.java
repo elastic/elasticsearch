@@ -131,10 +131,13 @@ public class SpatialRelatesUtils {
 
     }
 
-    /** Converts a {@link Geometry} into a {@link GeometryDocValueReader} */
+    /**
+     * Converts a {@link Geometry} into a {@link GeometryDocValueReader}. Returns null for a null geometry, and for an empty one,
+     * which like in shape fields is a null value with nothing to index, so there are no triangles to write.
+     */
     static GeometryDocValueReader asGeometryDocValueReader(CoordinateEncoder encoder, ShapeIndexer shapeIndexer, Geometry geometry)
         throws IOException {
-        if (geometry == null) {
+        if (geometry == null || (geometry instanceof Circle == false && GeoShapeIndexer.hasNothingToIndex(geometry))) {
             return null;
         }
         GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.LEGACY);

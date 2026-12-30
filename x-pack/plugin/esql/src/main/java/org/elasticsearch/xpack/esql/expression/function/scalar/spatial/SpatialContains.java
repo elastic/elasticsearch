@@ -139,7 +139,11 @@ public class SpatialContains extends SpatialRelatesFunction {
                 builder.appendNull();
             } else {
                 final GeometryDocValueReader reader = asGeometryDocValueReader(coordinateEncoder, shapeIndexer, left, position);
-                builder.appendBoolean(geometryRelatesGeometries(reader, right));
+                if (reader == null) {
+                    builder.appendNull();
+                } else {
+                    builder.appendBoolean(geometryRelatesGeometries(reader, right));
+                }
             }
         }
 

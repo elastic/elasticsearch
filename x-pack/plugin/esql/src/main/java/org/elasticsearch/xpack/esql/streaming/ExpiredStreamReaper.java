@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
@@ -23,21 +22,16 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchHit;
-import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregation;
-import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
-import org.elasticsearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
-import org.elasticsearch.search.aggregations.metrics.Min;
-import org.elasticsearch.search.aggregations.metrics.MinAggregationBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -63,37 +57,40 @@ final class ExpiredStreamReaper {
 
     private static final Logger logger = LogManager.getLogger(ExpiredStreamReaper.class);
 
-    private static final String STREAMS_AGGREGATION = "streams";
-    private static final String LOWEST_SEQ_AGGREGATION = "lowest_seq";
-
     /** The streams one search returns. */
     static final int SEARCH_PAGE_SIZE = 100;
-    /** The most streams one search of the sweep looks at. */
-    static final int SWEEP_PAGE_SIZE = 1000;
+
+    /**
+     * The streams that have pages and no metadata. The page number of the metadata is below that of every page, so a stream whose lowest
+     * number is that of a page has none. One run sweeps at most as many streams as the limit, later runs sweep the others.
+     */
+    private static final String STREAMS_WITHOUT_METADATA = Strings.format(
+        "FROM %s | STATS lowest_seq = MIN(%s) BY %s | WHERE lowest_seq > %d | KEEP %s | LIMIT 10000",
+        INDEX,
+        PAGE_SEQ_FIELD,
+        STREAM_ID_FIELD,
+        METADATA_SEQ,
+        STREAM_ID_FIELD
+    );
 
     private final Client storeClient;
     private final SystemIndexStreamDeleter deleter;
     private final LongSupplier currentTimeMillis;
-    private final IntSupplier maxBuckets;
     private final int searchPageSize;
-    private final int sweepPageSize;
 
     /**
      * @param storeClient       scoped to the project and the ESQL origin
      * @param currentTimeMillis the wall clock, for expirations
-     * @param maxBuckets        the current value of {@code search.max_buckets}
      */
-    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis, IntSupplier maxBuckets) {
-        this(storeClient, currentTimeMillis, maxBuckets, SEARCH_PAGE_SIZE, SWEEP_PAGE_SIZE);
+    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis) {
+        this(storeClient, currentTimeMillis, SEARCH_PAGE_SIZE);
     }
 
-    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis, IntSupplier maxBuckets, int searchPageSize, int sweepPageSize) {
+    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis, int searchPageSize) {
         this.storeClient = Objects.requireNonNull(storeClient);
         this.deleter = new SystemIndexStreamDeleter(storeClient);
         this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis);
-        this.maxBuckets = Objects.requireNonNull(maxBuckets);
         this.searchPageSize = searchPageSize;
-        this.sweepPageSize = sweepPageSize;
     }
 
     /**
@@ -136,7 +133,7 @@ final class ExpiredStreamReaper {
                 // the search can be behind if a shard was not refreshed: the deleter reads the metadata again before it deletes anything
                 searchAndReap(run, null, l);
             })
-            .<Void>andThen((l, ignored) -> sweep(run, null, l))
+            .<Void>andThen((l, ignored) -> sweep(run, l))
             .addListener(ActionListener.wrap(ignored -> listener.onResponse(run.result()), e -> {
                 if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                     // no stream was stored yet
@@ -214,45 +211,17 @@ final class ExpiredStreamReaper {
     }
 
     /**
-     * Looks for streams without metadata among the streams after {@code after}, sweeps them, and repeats. The page number of the metadata
-     * is below that of every page, so a stream whose lowest number is that of a page has none. That is never a stream whose first pages are
-     * being stored: a shard stores the metadata before them, so whoever sees a page sees the metadata too.
+     * Looks for streams without metadata and sweeps them. That is never a stream whose first pages are being stored: a shard stores the
+     * metadata before them, and the query reads each shard from one copy at one point in time, so if it sees a page it sees the metadata.
      */
-    private void sweep(Run run, @Nullable Map<String, Object> after, ActionListener<Void> listener) {
-        // a search that asks for more buckets than the limit fails. With a limit of 0 this one fails too, and its error names the setting
-        int size = Math.clamp(maxBuckets.getAsInt(), 1, sweepPageSize);
-        CompositeAggregationBuilder streams = new CompositeAggregationBuilder(
-            STREAMS_AGGREGATION,
-            List.of(new TermsValuesSourceBuilder(STREAM_ID_FIELD).field(STREAM_ID_FIELD))
-        ).size(size).subAggregation(new MinAggregationBuilder(LOWEST_SEQ_AGGREGATION).field(PAGE_SEQ_FIELD));
-        if (after != null) {
-            streams.aggregateAfter(after);
-        }
-        SearchRequest request = new SearchRequest(INDEX).source(
-            new SearchSourceBuilder().size(0).trackTotalHits(false).aggregation(streams)
-        ).requestCache(false);
-        storeClient.search(request, listener.delegateFailureAndWrap((l, response) -> {
-            if (response.isTimedOut()) {
-                // it may have seen a page of a stream and not its metadata yet
-                throw new ElasticsearchTimeoutException("the search for pages without metadata timed out");
-            }
-            CompositeAggregation result = response.getAggregations().get(STREAMS_AGGREGATION);
-            List<String> withoutMetadata = new ArrayList<>();
-            for (CompositeAggregation.Bucket stream : result.getBuckets()) {
-                Min lowestSeq = stream.getAggregations().get(LOWEST_SEQ_AGGREGATION);
-                if (lowestSeq.value() > METADATA_SEQ) {
-                    withoutMetadata.add((String) stream.getKey().get(STREAM_ID_FIELD));
-                }
-            }
-            Map<String, Object> last = result.afterKey();
-            boolean more = result.getBuckets().size() == size;
-            sweepEach(run, withoutMetadata.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
-                if (more) {
-                    sweep(run, last, next);
-                } else {
-                    next.onResponse(null);
-                }
-            }));
+    private void sweep(Run run, ActionListener<Void> listener) {
+        // a partial result could have the pages of a stream and not its metadata
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(STREAMS_WITHOUT_METADATA).allowPartialResults(false);
+        storeClient.execute(EsqlQueryAction.INSTANCE, request, listener.delegateFailureAndWrap((l, response) -> {
+            // the rows are released when this returns
+            List<String> streamIds = new ArrayList<>();
+            response.values().forEachRemaining(row -> streamIds.add((String) row.next()));
+            sweepEach(run, streamIds.iterator(), l);
         }));
     }
 

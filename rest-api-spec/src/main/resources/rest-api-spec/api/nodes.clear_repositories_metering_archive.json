@@ -1,7 +1,7 @@
 {
   "nodes.clear_repositories_metering_archive": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-clear-repositories-metering-archive",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-clear-repositories-metering-archive",
       "description": "Clear the archived repositories metering"
     },
     "stability": "experimental",

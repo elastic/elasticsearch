@@ -418,7 +418,8 @@ public class PostponeInjectiveConversionAboveAggregateTests extends AbstractLogi
             baseAgg.groupings(),
             baseAgg.aggregates(),
             baseAgg.aggregates(),
-            new Literal(Source.EMPTY, 0.5, DOUBLE)
+            new Literal(Source.EMPTY, 0.5, DOUBLE),
+            0L
         );
         assertThat(rule.apply(sampled), sameInstance(sampled));
 

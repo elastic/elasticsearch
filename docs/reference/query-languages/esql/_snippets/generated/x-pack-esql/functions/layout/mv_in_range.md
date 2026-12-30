@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_in_range.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_IN_RANGE function
 :class: text-center
 :::
+
+```esql
+MV_IN_RANGE(field, lower, upper[, options])
+```
 
 
 :::{include} ../parameters/mv_in_range.md

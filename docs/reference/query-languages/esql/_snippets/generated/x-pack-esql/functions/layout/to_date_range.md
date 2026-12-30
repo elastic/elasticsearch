@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_date_range.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DATE_RANGE function
 :class: text-center
 :::
+
+```esql
+TO_DATE_RANGE(field)
+```
 
 
 :::{include} ../parameters/to_date_range.md

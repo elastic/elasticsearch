@@ -14,6 +14,7 @@ import org.apache.parquet.format.ColumnIndex;
 import org.apache.parquet.format.OffsetIndex;
 import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -68,6 +69,26 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
         assertTrue("Page [800,900) should be included", result.overlaps(800, 900));
         assertTrue("Page [900,1000) should be included", result.overlaps(900, 1000));
         assertFalse("Page [0,100) should be excluded (max=99, not > 700)", result.overlaps(0, 100));
+    }
+
+    public void testGtIntOnDottedLeafUnderStruct() {
+        // attributes -> "http.status": keyed by exact ColumnPath, not by its dotted string.
+        PreloadedRowGroupMetadata flat = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
+        String key = PreloadedRowGroupMetadata.key(0, ColumnPath.get("attributes", "http.status"));
+        PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+            Map.of(key, flat.getColumnIndex(0, "id")),
+            Map.of(key, flat.getOffsetIndex(0, "id")),
+            new MessageType(
+                "test",
+                Types.requiredGroup().required(PrimitiveType.PrimitiveTypeName.INT32).named("http.status").named("attributes")
+            )
+        );
+        FilterPredicate pred = FilterApi.gt(ParquetFilterColumns.intColumn("attributes", "http.status"), 700);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, ROW_GROUP_ROW_COUNT);
+
+        assertTrue(result.overlaps(900, 1000));
+        assertFalse(result.overlaps(0, 100));
     }
 
     public void testGtEqIntIncludesMatchingPages() {

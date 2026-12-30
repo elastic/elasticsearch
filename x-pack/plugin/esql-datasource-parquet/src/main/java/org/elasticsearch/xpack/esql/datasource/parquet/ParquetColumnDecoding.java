@@ -1422,7 +1422,7 @@ final class ParquetColumnDecoding {
      * leaf, so the level reads "the repeated list entry is there, the value in it is null" — the element this decode
      * cannot represent and therefore drops. When the leaf is {@code REQUIRED} (a 3-level LIST of required elements)
      * or {@code REPEATED} (a legacy 2-level list, or a bare top-level {@code repeated} primitive, which
-     * {@code buildColumnInfos} binds by {@code path[0]} and the iterators route here on {@code maxRepLevel > 0}) no
+     * {@code buildColumnInfos} binds by its name and the iterators route here on {@code maxRepLevel > 0}) no
      * null element is representable at all, and {@code maxDefLevel - 1} instead means "the list is empty" — matching
      * it there would report a lossless read of every empty list.
      *

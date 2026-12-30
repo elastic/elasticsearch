@@ -143,6 +143,26 @@ public class AutoPartitionDetectorTests extends ESTestCase {
         assertEquals(1, value(result, files, "s3://bucket/snapshot=2024.05/2024/01/f1.csv", "month"));
     }
 
+    public void testAutoKeepsLegacyBehaviorForPureCompositeAndMixedTemplates() {
+        List<StorageEntry> pureCompositeFiles = List.of(
+            entry("s3://bucket/data/dt=2026-08-29/f1.parquet"),
+            entry("s3://bucket/data/dt=2026-08-30/f2.parquet")
+        );
+        PartitionMetadata pureAuto = AutoPartitionDetector.fromConfig(
+            new PartitionConfig(PartitionConfig.Strategy.AUTO, "dt={year}-{month}-{day}")
+        ).detect(pureCompositeFiles, WarningSinks.FAILING);
+        assertEquals(Set.of("dt"), pureAuto.partitionColumns().keySet());
+
+        List<StorageEntry> mixedFiles = List.of(
+            entry("s3://bucket/data/us-east-1/dt=2026-08/f1.parquet"),
+            entry("s3://bucket/data/eu-west-1/dt=2026-09/f2.parquet")
+        );
+        PartitionMetadata mixedAuto = AutoPartitionDetector.fromConfig(
+            new PartitionConfig(PartitionConfig.Strategy.AUTO, "{region}/dt={year}-{month}")
+        ).detect(mixedFiles, WarningSinks.FAILING);
+        assertEquals(Set.of("dt"), mixedAuto.partitionColumns().keySet());
+    }
+
     private static StorageEntry entry(String path) {
         return new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH);
     }

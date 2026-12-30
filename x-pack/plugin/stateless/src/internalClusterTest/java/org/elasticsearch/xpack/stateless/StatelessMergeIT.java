@@ -11,6 +11,7 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.node.stats.NodeStats;
 import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsResponse;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -155,6 +156,16 @@ public class StatelessMergeIT extends AbstractStatelessPluginIntegTestCase {
                 expectedTotalDocs
             )
         );
+
+        if (forceRefresh) {
+            // note that the search above sees the docs after the merge's flush commit but before the refresh has taken place, so
+            // getting the `expectedTotalDocs` does not mean that the refresh has taken place, so we wait here for the refresh to complete
+            // to guarantee that the refreshes `assertThat` at the end of this test passes
+            final var indexShard = findIndexShard(indexName);
+            final var refreshed = new PlainActionFuture<Void>();
+            indexShard.addRefreshListener(indexShard.seqNoStats().getMaxSeqNo(), false, refreshed);
+            safeGet(refreshed);
+        }
 
         IndicesStatsResponse indicesStats = client().admin().indices().prepareStats(indexName).setMerge(true).get();
         var actualRefreshes = indicesStats.getIndices().get(indexName).getPrimaries().getRefresh().getExternalTotal();

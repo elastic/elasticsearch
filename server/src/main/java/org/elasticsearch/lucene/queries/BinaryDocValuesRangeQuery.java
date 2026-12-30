@@ -18,6 +18,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
@@ -71,11 +72,6 @@ public final class BinaryDocValuesRangeQuery extends Query {
                 if (values == null) {
                     return null;
                 }
-                charger.charge(
-                    context,
-                    values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
-                    TrackingBinaryDocValues.DECODE_BREAKER_LABEL
-                );
 
                 final TwoPhaseIterator iterator = new TwoPhaseIterator(values) {
 
@@ -117,7 +113,24 @@ public final class BinaryDocValuesRangeQuery extends Query {
                     }
                 };
 
-                return new DefaultScorerSupplier(new ConstantScoreScorer(score(), scoreMode, iterator));
+                return new ScorerSupplier() {
+                    @Override
+                    public Scorer get(long leadCost) {
+                        // Charged when the supplier is used, not when it is made: an IndexOrDocValuesQuery makes the suppliers of
+                        // both its sides and uses one.
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
+                        return new ConstantScoreScorer(score(), scoreMode, iterator);
+                    }
+
+                    @Override
+                    public long cost() {
+                        return values.cost();
+                    }
+                };
             }
 
             @Override

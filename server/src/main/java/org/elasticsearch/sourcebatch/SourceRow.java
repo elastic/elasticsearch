@@ -19,6 +19,9 @@ import org.elasticsearch.xcontent.Text;
  * <p>Column indices match the leaf indices of the batch's {@link SourceSchema}: column {@code i}
  * is the leaf at position {@code i}. Columns not present in this row report type
  * {@link org.elasticsearch.sourcebatch.SourceValueType#ABSENT}.
+ *
+ * <p>The columns of a row can be read in any order and any number of times, but only while the {@link SourceRowCursor} that
+ * handed the row out stays on it. Reading a column after the cursor moved to another row throws an {@link IllegalStateException}.
  */
 public interface SourceRow {
 

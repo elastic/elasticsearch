@@ -27,6 +27,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
@@ -93,6 +94,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContextBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
+import org.elasticsearch.xpack.esql.querylog.EsqlQueryMetricsSink;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
@@ -163,6 +165,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         UserAgentParserRegistry userAgentParserRegistry,
         IpLocationService ipLocationService,
         QuerySinkRegistry querySinkRegistry,
+        QueryMetrics queryMetrics,
         ActionLoggingFieldsProvider fieldProvider,
         ActivityLogWriterProvider logWriterProvider,
         CrossProjectModeDecider crossProjectModeDecider,
@@ -292,7 +295,16 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             fieldProvider,
             indexNameExpressionResolver.getSystemNamePredicate()
         );
-        this.queryInterceptor = querySinkRegistry.createInterceptor(queryLogger);
+        this.queryInterceptor = querySinkRegistry.createInterceptor(
+            List.of(
+                queryLogger,
+                new EsqlQueryMetricsSink(
+                    planExecutor.planTelemetryManager(),
+                    queryMetrics,
+                    indexNameExpressionResolver.getSystemNamePredicate()
+                )
+            )
+        );
 
         defaultAllowPartialResults = EsqlPlugin.QUERY_ALLOW_PARTIAL_RESULTS.get(clusterService.getSettings());
         clusterService.getClusterSettings()
@@ -451,7 +463,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         AtomicBoolean metricsCollected = new AtomicBoolean();
         // the completion info of the final compute, once it completed
         AtomicReference<DriverCompletionInfo> finalWork = new AtomicReference<>();
-        PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, maxResultSize, resultListener) -> computeService
+        PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, resultLimit, resultListener) -> computeService
             .execute(
                 sessionId,
                 (CancellableTask) task,
@@ -461,7 +473,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 foldCtx,
                 executionInfo,
                 planTimeProfile,
-                maxResultSize,
+                resultLimit,
                 resultListener
             );
         planExecutor.esql(

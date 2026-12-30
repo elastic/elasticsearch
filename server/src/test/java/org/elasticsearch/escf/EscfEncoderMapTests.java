@@ -978,7 +978,7 @@ public class EscfEncoderMapTests extends ESTestCase {
 
     private static Map<String, Object> reconstruct(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
         }
     }
@@ -989,7 +989,7 @@ public class EscfEncoderMapTests extends ESTestCase {
             encoder.encodeToScratch(map);
             encoder.commitScratchTo(0);
             try (EscfBatch batch = encoder.buildPartition(0); XContentBuilder builder = JsonXContent.contentBuilder()) {
-                SourceRowToXContent.writeRow(batch.row(0), batch.schema(), builder);
+                SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(0), batch.schema(), builder);
                 return BytesReference.bytes(builder).utf8ToString();
             }
         }

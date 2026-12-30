@@ -86,6 +86,9 @@ class ExpandSearchPhase extends SearchPhase {
         if (collapseBuilder.getMaxConcurrentGroupRequests() > 0) {
             multiRequest.maxConcurrentSearchRequests(collapseBuilder.getMaxConcurrentGroupRequests());
         }
+        // The group searches carry the query of this search, and so the values that its lookups resolved. They charge their requests
+        // while they are sent if this search does.
+        final boolean chargeQueryRequestsWhileSent = context.getTask().chargeQueryRequestsWhileSent();
         for (SearchHit hit : searchHits.getHits()) {
             BoolQueryBuilder groupQuery = new BoolQueryBuilder();
             Object collapseValue = hit.field(collapseBuilder.getField()).getValue();
@@ -105,6 +108,9 @@ class ExpandSearchPhase extends SearchPhase {
                     .runtimeMappings(searchRequest.source().runtimeMappings())
                     .pointInTimeBuilder(searchRequest.source().pointInTimeBuilder());
                 SearchRequest groupRequest = new SearchRequest(searchRequest);
+                if (chargeQueryRequestsWhileSent) {
+                    groupRequest.setChargeQueryRequestsWhileSent();
+                }
                 if (searchRequest.pointInTimeBuilder() != null) {
                     // if the original request has a point in time, we propagate it to the inner search request
                     // and clear the indices and preference from the inner search request

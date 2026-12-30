@@ -232,6 +232,26 @@ public class TimeSeriesBareAggregationsTests extends AbstractLogicalPlanOptimize
         );
     }
 
+    /**
+     * The grouping would replace the implicit {@code _timeseries} grouping and merge all time series into one group.
+     */
+    public void testGroupingNamedLikeImplicitTimeSeriesGroupingThrowsError() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL.isEnabled());
+
+        var error = expectThrows(IllegalArgumentException.class, () -> planK8s("""
+            TS k8s
+            | STATS rate(network.total_bytes_out) BY _timeseries = TBUCKET(1hour)
+            """));
+
+        assertThat(
+            error.getMessage(),
+            equalTo(
+                "Cannot name grouping [_timeseries = TBUCKET(1hour)] [_timeseries] when the time series aggregation function "
+                    + "[rate(network.total_bytes_out)] is not wrapped with another aggregation function."
+            )
+        );
+    }
+
     public void testBucketWithRenamedTimestampThrowsError() {
         assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL.isEnabled());
 

@@ -1,0 +1,6 @@
+area: Ingest Node
+issues:
+ - 169929
+pr: 169930
+summary: Trim trailing whitespace from the last unquoted CSV field when `trim` is enabled
+type: bug

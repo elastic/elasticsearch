@@ -157,7 +157,6 @@ import static org.elasticsearch.action.search.AbstractSearchAsyncAction.ALL_SHAR
 import static org.elasticsearch.action.search.SearchType.DFS_QUERY_THEN_FETCH;
 import static org.elasticsearch.action.search.SearchType.QUERY_THEN_FETCH;
 import static org.elasticsearch.action.search.TransportSearchHelper.checkCCSVersionCompatibility;
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
 import static org.elasticsearch.search.sort.FieldSortBuilder.hasPrimaryFieldSort;
 import static org.elasticsearch.threadpool.ThreadPool.Names.SYSTEM_CRITICAL_READ;
@@ -532,9 +531,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 namedWriteableRegistry
             );
         } else {
-            var groups = resolvesCrossProject
-                ? groupIndicesForCrossProjectFanout(remoteClusterService, original, resolutionIdxOpts, true)
-                : remoteClusterService.groupIndices(resolutionIdxOpts, original.indices());
+            // With CPS resolution metadata, defer empty-selection validation so the validator can see recorded failures.
+            var validationIdxOpts = original.getResolvedIndexExpressions() == null ? original.indicesOptions() : resolutionIdxOpts;
+            var groups = remoteClusterService.groupIndices(resolutionIdxOpts, original.indices(), true, validationIdxOpts);
             resolvedIndices = ResolvedIndices.resolveWithClusterGroups(
                 groups,
                 projectState.metadata(),

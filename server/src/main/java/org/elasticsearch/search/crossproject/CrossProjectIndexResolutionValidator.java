@@ -348,30 +348,15 @@ public class CrossProjectIndexResolutionValidator {
         IndicesRequest.Replaceable request,
         boolean returnLocalAll
     ) {
-        return groupIndicesForCrossProjectFanout(
-            remoteClusterService,
-            request,
-            indicesOptionsForCrossProjectFanout(request.indicesOptions()),
-            returnLocalAll
-        );
-    }
-
-    /**
-     * Groups indices for CPS fan-out using already relaxed resolution options.
-     */
-    public static Map<String, OriginalIndices> groupIndicesForCrossProjectFanout(
-        RemoteClusterService remoteClusterService,
-        IndicesRequest.Replaceable request,
-        IndicesOptions resolutionOptions,
-        boolean returnLocalAll
-    ) {
+        var originalOptions = request.indicesOptions();
+        var resolutionOptions = indicesOptionsForCrossProjectFanout(originalOptions);
         // Grouping sees only the rewritten targets, not failures recorded during security resolution.
         // Let the CPS validator give those failures precedence over an empty selection.
         return remoteClusterService.groupIndices(
             resolutionOptions,
             request.indices(),
             returnLocalAll,
-            request.getResolvedIndexExpressions() == null ? request.indicesOptions() : resolutionOptions
+            request.getResolvedIndexExpressions() == null ? originalOptions : resolutionOptions
         );
     }
 

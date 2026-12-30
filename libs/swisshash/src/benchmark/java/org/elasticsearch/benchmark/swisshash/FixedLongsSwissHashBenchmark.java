@@ -13,9 +13,9 @@ import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
-import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.swisshash.BytesRefSwissHash;
@@ -40,6 +40,7 @@ import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Benchmarks {@link FixedLongsSwissHash} against the previous {@code PackedValuesBlockHash}
@@ -99,7 +100,7 @@ public class FixedLongsSwissHashBenchmark {
 
     BigArrays bigArrays;
     PageCacheRecycler recycler;
-    LimitedBreaker breaker;
+    TrackingBreaker breaker;
 
     BytesRefSwissHash prebuiltBytes;
     FixedLongsSwissHash prebuiltFixed;
@@ -108,7 +109,7 @@ public class FixedLongsSwissHashBenchmark {
     public void setup() {
         bigArrays = BigArrays.NON_RECYCLING_INSTANCE;
         recycler = PageCacheRecycler.NON_RECYCLING_INSTANCE;
-        breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofGb(4));
+        breaker = new TrackingBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofGb(4).getBytes());
         hasNulls = false;
         mvScalar = false;
         nulls = null;
@@ -504,5 +505,73 @@ public class FixedLongsSwissHashBenchmark {
             }
             return acc;
         }
+    }
+
+    private static final class TrackingBreaker implements CircuitBreaker {
+        private final String name;
+        private final long limit;
+        private final AtomicLong used = new AtomicLong();
+
+        TrackingBreaker(String name, long limit) {
+            this.name = name;
+            this.limit = limit;
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            throw new CircuitBreakingException(
+                "[" + name + "] Data too large, data for [" + fieldName + "] would be [" + bytesNeeded + "]",
+                bytesNeeded,
+                limit,
+                Durability.PERMANENT
+            );
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            final long next = used.addAndGet(bytes);
+            if (next > limit) {
+                used.addAndGet(-bytes);
+                circuitBreak(label, next);
+            }
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            used.addAndGet(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return used.get();
+        }
+
+        @Override
+        public long getLimit() {
+            return limit;
+        }
+
+        @Override
+        public double getOverhead() {
+            return 1.0;
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return 0;
+        }
+
+        @Override
+        public String getName() {
+            return name;
+        }
+
+        @Override
+        public Durability getDurability() {
+            return Durability.PERMANENT;
+        }
+
+        @Override
+        public void setLimitAndOverhead(long limit, double overhead) {}
     }
 }

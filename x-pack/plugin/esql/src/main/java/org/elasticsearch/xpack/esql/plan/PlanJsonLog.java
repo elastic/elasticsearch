@@ -33,7 +33,11 @@ public final class PlanJsonLog {
      */
     public static final class Stage {
         public static final String PARSED = "parsed";
-        /** A view's body after the views nested in it were resolved. */
+        /**
+         * With a view name as qualifier, that view's body after the views nested in it were resolved. Without one, the whole query
+         * after view resolution, with every view expanded and every IN subquery rewritten into a join. The whole query is not logged
+         * when view resolution is skipped, which is when the cluster has no views and the query has no IN subquery.
+         */
         public static final String RESOLVED = "resolved";
         public static final String ANALYZED = "analyzed";
         public static final String OPTIMIZED_LOGICAL = "optimized_logical";

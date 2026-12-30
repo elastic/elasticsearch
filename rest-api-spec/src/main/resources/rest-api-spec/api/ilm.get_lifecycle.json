@@ -1,7 +1,7 @@
 {
   "ilm.get_lifecycle": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-get-lifecycle",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-get-lifecycle",
       "description": "Get lifecycle policies"
     },
     "stability": "stable",

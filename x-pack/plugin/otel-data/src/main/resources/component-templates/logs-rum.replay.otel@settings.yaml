@@ -1,0 +1,15 @@
+---
+version: ${xpack.oteldata.template.version}
+_meta:
+  description: Default settings for OpenTelemetry RUM session replay logs
+  managed: true
+template:
+  settings:
+    index:
+      mode: logsdb_columnar
+      lifecycle:
+        # logs@settings assigns the logs ILM policy, which would otherwise take
+        # precedence over the data stream retention below.
+        prefer_ilm: false
+  lifecycle:
+    data_retention: 7d

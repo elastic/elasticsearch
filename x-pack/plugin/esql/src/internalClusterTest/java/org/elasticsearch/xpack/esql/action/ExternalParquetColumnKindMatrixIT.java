@@ -48,6 +48,10 @@ import static org.hamcrest.Matchers.equalTo;
 public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourceIT {
 
     private static final int ROWS_PER_FILE = 6;
+    /** The type of a list of structs: the result shows it as an unsupported column of nulls, and nothing reads it as a value. */
+    private static final String NESTED = "nested";
+    /** Without the nested type, a list of structs is an unsupported column like any other. */
+    private static final String LIST_OF_STRUCTS_TYPE = EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled() ? NESTED : "unsupported";
 
     /** How a file holds {@code x}, and the type a query sees when every file holds it so. */
     private enum Column {
@@ -58,7 +62,10 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         STRING("optional binary %s (STRING);", "keyword"),
         BSON("optional binary %s (BSON);", "unsupported"),
         LIST_OF_VALUES("optional group %s (LIST) { repeated group list { optional int64 element; } }", "long"),
-        LIST_OF_STRUCTS("optional group %s (LIST) { repeated group list { optional group element { optional int64 v; } } }", "unsupported"),
+        LIST_OF_STRUCTS(
+            "optional group %s (LIST) { repeated group list { optional group element { optional int64 v; } } }",
+            LIST_OF_STRUCTS_TYPE
+        ),
         MAP("optional group %s (MAP) { repeated group key_value { required binary key (STRING); optional int64 value; } }", "unsupported");
 
         private final String schema;
@@ -70,7 +77,7 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         }
 
         private boolean isReadable() {
-            return type != null && type.equals("unsupported") == false;
+            return type != null && type.equals("unsupported") == false && type.equals(NESTED) == false;
         }
 
         /** Writes row {@code i} and returns what was written, or {@code null} for what a query cannot see. */
@@ -155,8 +162,10 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
                 List<Row> alone = written.stream().filter(r -> r.id >= 100).map(r -> new Row(r.id, as(second.type, r.x), r.s)).toList();
                 long values = alone.stream().mapToLong(r -> values(r).size()).sum();
                 assertQuery(second.type, from + " | SORT id | KEEP id, " + NAME, alone.stream().map(r -> row(r.id, r.x)).toList());
-                assertQuery(second.type, from + " | STATS c = COUNT(" + NAME + ")", List.of(row(values)));
-                assertQuery(second.type, from + " AND " + NAME + " IS NULL | SORT id | KEEP id", ids(alone, r -> r.x == null));
+                if (second.type.equals(NESTED) == false) {
+                    assertQuery(second.type, from + " | STATS c = COUNT(" + NAME + ")", List.of(row(values)));
+                    assertQuery(second.type, from + " AND " + NAME + " IS NULL | SORT id | KEEP id", ids(alone, r -> r.x == null));
+                }
             }
             if (count(rows, r -> r.s != null) > 0) {
                 assertQuery(
@@ -304,7 +313,8 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
             return first.type;
         }
         List<String> types = List.of(first.type, second.type);
-        if (types.contains("unsupported")) {
+        // A list of structs beside anything else is a column the files disagree on
+        if (types.contains("unsupported") || types.contains(NESTED)) {
             return "unsupported";
         }
         if (types.contains("keyword")) {
@@ -314,7 +324,7 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
     }
 
     private static Object as(String type, Object written) {
-        if (written == null || type.equals("unsupported")) {
+        if (written == null || type.equals("unsupported") || type.equals(NESTED)) {
             return null;
         }
         if (written instanceof List<?> list) {
@@ -336,6 +346,10 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
     private void assertQueries(String name, String type, List<Row> rows, Map<String, Object> settings) {
         assertThat(name, rows.size(), equalTo(2 * ROWS_PER_FILE));
         String from = "FROM " + name + " | ";
+        if (type.equals(NESTED)) {
+            assertNestedQueries(from, rows);
+            return;
+        }
         String sortedIds = " | SORT id | KEEP id";
         long notNull = count(rows, r -> r.x != null);
         long nulls = rows.size() - notNull;
@@ -449,6 +463,17 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         // Again, on what the queries above left in the caches.
         for (String query : randomSubsetOf(5, expected.keySet())) {
             assertQuery(type, from + query.replace("{x}", NAME), expected.get(query));
+        }
+    }
+
+    /** A list of structs is a column of nulls in the result, and reading it as a value is refused, as for an index's nested parent. */
+    private void assertNestedQueries(String from, List<Row> rows) {
+        assertQuery(NESTED, from + "SORT id | KEEP id, " + NAME, rows.stream().map(r -> row(r.id, null)).toList());
+        assertQuery(NESTED, from + "KEEP " + NAME + " | STATS n = COUNT(*)", List.of(row((long) rows.size())));
+        for (String read : List.of("STATS c = COUNT({x})", "WHERE {x} IS NULL | KEEP id", "MV_EXPAND {x} | KEEP id")) {
+            String query = from + read.replace("{x}", NAME);
+            Exception e = expectThrows(Exception.class, () -> run(query).close());
+            assertThat(query, e.getMessage(), containsString("[" + NAME + "] is a nested collection [" + NAME + "]"));
         }
     }
 

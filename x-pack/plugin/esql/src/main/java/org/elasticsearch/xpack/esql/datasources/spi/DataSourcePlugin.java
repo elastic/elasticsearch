@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 
 import java.util.List;
 import java.util.Map;
@@ -192,5 +194,15 @@ public interface DataSourcePlugin {
      */
     default Set<String> datasourceSecretSettingNames() {
         return Set.of();
+    }
+
+    /**
+     * Optional node-wide raw-byte cache (e.g. disk/SSD cache) replacing the default JVM-heap
+     * {@link org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache} across columnar format
+     * readers. At most one plugin on a node may return a non-null instance.
+     */
+    @Nullable
+    default ExternalByteCache externalByteCache(Settings settings) {
+        return null;
     }
 }

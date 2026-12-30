@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171678
+summary: Default split affinity on with disk cache
+type: enhancement

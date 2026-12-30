@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/split.svg
-:alt: Embedded
+:alt: Syntax diagram for the SPLIT function
 :class: text-center
 :::
+
+```esql
+SPLIT(string, delim)
+```
 
 
 :::{include} ../parameters/split.md

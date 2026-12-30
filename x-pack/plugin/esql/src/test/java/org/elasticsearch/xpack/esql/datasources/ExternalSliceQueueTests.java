@@ -1370,6 +1370,60 @@ public class ExternalSliceQueueTests extends ESTestCase {
 
         assertEquals(new ExternalPlanningIo.RefillScanStats(2, 3, 768L), io.snapshotAndResetRefillScanStats());
         assertEquals(new ExternalPlanningIo.RefillScanStats(0, 0, 0L), io.snapshotAndResetRefillScanStats());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(2, 0), io.snapshotAndResetRefillPagingStats());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), io.snapshotAndResetRefillPagingStats());
+    }
+
+    public void testEmptyWaitCountedOnlyAtParkSiteNotLowWaterOrReadyPrefetch() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), io);
+        // lowWater = 1 so claiming the single initial split triggers a fire-and-forget low-water kick.
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/p1.csv")), cont, 1, 0);
+
+        AtomicInteger refillCalls = new AtomicInteger();
+        AtomicReference<ActionListener<SplitDiscoveryResult>> pendingRefill = new AtomicReference<>();
+        FileSplit p2 = fileSplit("s3://bucket/p2.csv");
+        FileSplit p3 = fileSplit("s3://bucket/p3.csv");
+        queue.setRefill((c, cancelled, listener) -> {
+            if (refillCalls.getAndIncrement() == 0) {
+                // First refill (low-water kick) stays in flight.
+                pendingRefill.set(listener);
+            } else {
+                // Second refill completes synchronously (ready/prefetched path).
+                listener.onResponse(new SplitDiscoveryResult(List.of(p3), 1, false, 0L, null, null, List.of()));
+            }
+        });
+
+        // Claiming p1 triggers a low-water kick; no consumer parked yet.
+        assertNotNull(queue.nextSplit());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), io.snapshotAndResetRefillPagingStats());
+
+        // Consumer calls refill while empty and the first refill is still in flight: genuinely parks.
+        SubscribableListener<Void> parked = queue.refill(() -> false);
+        assertFalse(parked.isDone());
+        queue.recordEmptyWait();
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 1), io.snapshotAndResetRefillPagingStats());
+
+        // Complete page 2 (still has tok-2); refill page increments, no extra empty wait.
+        pendingRefill.get()
+            .onResponse(
+                new SplitDiscoveryResult(List.of(p2), 1, false, 0L, null, null, List.of()).withResume(new ListingResume("tok-2", 1, 1))
+            );
+        assertTrue(parked.isDone());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
+
+        // Claiming p2 with lowWater=1 triggers a synchronous low-water refill for p3: 1 refill page, 0 empty waits.
+        assertSame(p2, queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertSame(p3, queue.nextSplit());
+        assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
     }
 
     public void testAppendPageComputesRefillStatsOutsideQueueLock() throws Exception {
@@ -1900,6 +1954,63 @@ public class ExternalSliceQueueTests extends ESTestCase {
         );
         pending.get().onFailure(new TaskCancelledException("closed"));
         refillFuture.actionGet(5, TimeUnit.SECONDS);
+    }
+
+    public void testForRemotePullReorderRanksAndMergesRemoteBatches() throws Exception {
+        FileSplit initLow = splitWithLongRange("s3://bucket/init_low.parquet", "value", 1, 5);
+        FileSplit initHigh = splitWithLongRange("s3://bucket/init_high.parquet", "value", 10, 20);
+        FileSplit b1Low = splitWithLongRange("s3://bucket/b1_low.parquet", "value", 2, 6);
+        FileSplit b1High = splitWithLongRange("s3://bucket/b1_high.parquet", "value", 30, 40);
+        FileSplit b2Mid = splitWithLongRange("s3://bucket/b2_mid.parquet", "value", 12, 18);
+        FileSplit b2Highest = splitWithLongRange("s3://bucket/b2_highest.parquet", "value", 50, 60);
+        BlockingQueue<ActionListener<ExternalSliceQueue.RemoteBatch>> refills = new LinkedBlockingQueue<>();
+        ExternalSliceQueue queue = ExternalSliceQueue.forRemotePull(
+            List.of(initLow, initHigh),
+            (cancelled, listener) -> refills.add(listener),
+            2
+        );
+        queue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+
+        // Claim initHigh; initLow remains (<= lowWater=2) and triggers low-water refill of batch 1.
+        assertSame(initHigh, queue.nextSplit());
+        ActionListener<ExternalSliceQueue.RemoteBatch> l1 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l1);
+        l1.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b1Low, b1High), false, List.of()));
+
+        // b1High (30..40) must rank ahead of pending initLow (1..5) and b1Low (2..6); claiming it
+        // leaves 2 pending (<= lowWater=2), triggering low-water refill of batch 2 while non-empty.
+        assertSame(b1High, queue.nextSplit());
+        ActionListener<ExternalSliceQueue.RemoteBatch> l2 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l2);
+        l2.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b2Mid, b2Highest), true, List.of()));
+
+        assertSame(b2Highest, queue.nextSplit());
+        assertSame(b2Mid, queue.nextSplit());
+        assertSame(b1Low, queue.nextSplit());
+        assertSame(initLow, queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertFalse(queue.needsRefill());
+        assertEquals(6, queue.totalSlices());
+        queue.close();
+
+        // Empty initial splits + reorder still ranks later remote batches.
+        BlockingQueue<ActionListener<ExternalSliceQueue.RemoteBatch>> emptyRefills = new LinkedBlockingQueue<>();
+        ExternalSliceQueue emptyInitQueue = ExternalSliceQueue.forRemotePull(
+            List.of(),
+            (cancelled, listener) -> emptyRefills.add(listener),
+            0
+        );
+        emptyInitQueue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, true, false));
+        PlainActionFuture<Void> fEmpty = new PlainActionFuture<>();
+        emptyInitQueue.refill(() -> false).addListener(fEmpty);
+        ActionListener<ExternalSliceQueue.RemoteBatch> lEmpty = emptyRefills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(lEmpty);
+        lEmpty.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b1High, b1Low), true, List.of()));
+        fEmpty.actionGet(5, TimeUnit.SECONDS);
+        assertSame(b1Low, emptyInitQueue.nextSplit());
+        assertSame(b1High, emptyInitQueue.nextSplit());
+        assertNull(emptyInitQueue.nextSplit());
+        emptyInitQueue.close();
     }
 
     public void testNextSplitsForBrokerDoesNotRegisterLocalClaims() {
@@ -3501,5 +3612,59 @@ public class ExternalSliceQueueTests extends ESTestCase {
             allowCleanupExit.countDown();
             worker.join(5000);
         }
+    }
+
+    public void testNextSplitsForBrokerPreferringWindowAndWorkStealing() {
+        FileSplit s1 = fileSplit("s3://bucket/w1.parquet");
+        FileSplit s2 = fileSplit("s3://bucket/w2.parquet");
+        FileSplit s3 = fileSplit("s3://bucket/w3.parquet");
+        FileSplit s4 = fileSplit("s3://bucket/w4.parquet");
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(s1, s2, s3, s4), continuation("tok-w"));
+
+        // Prefer s3 only within window=3; fills remaining slot FIFO from head (s1).
+        List<ExternalSplit> first = queue.nextSplitsForBrokerPreferring(2, s -> s == s3, 3, 2);
+        assertEquals(List.of(s3, s1), first);
+
+        // Next pull prefers s4 (beyond window=1), so work-steals head (s2).
+        List<ExternalSplit> second = queue.nextSplitsForBrokerPreferring(1, s -> s == s4, 1, 2);
+        assertEquals(List.of(s2), second);
+        assertEquals(List.of(s4), queue.nextSplitsForBrokerPreferring(2, s -> false, 2, 2));
+    }
+
+    public void testNextSplitsForBrokerPreferringHeadSkipBudgetReleasesLease() {
+        FileSplit head = fileSplit("s3://bucket/head.parquet");
+        FileSplit pref1 = fileSplit("s3://bucket/pref1.parquet");
+        FileSplit pref2 = fileSplit("s3://bucket/pref2.parquet");
+        FileSplit pref3 = fileSplit("s3://bucket/pref3.parquet");
+        AtomicInteger page1Released = new AtomicInteger();
+        ListingContinuation cont = continuation("tok-h", null, page1Released::incrementAndGet);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(head, pref1, pref2, pref3), cont, 0, 0);
+
+        // Skip budget = 2: first two pulls may bypass head for preferred splits.
+        assertEquals(List.of(pref1), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(0, page1Released.get());
+        assertEquals(List.of(pref2), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(0, page1Released.get());
+
+        // Third pull hits head skip budget -> MUST take head unconditionally.
+        assertEquals(List.of(head), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(0, page1Released.get());
+
+        // Draining the last split immediately releases the page lease and zeroes residentFiles.
+        assertEquals(List.of(pref3), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(1, page1Released.get());
+        assertEquals(0, queue.residentFiles());
+    }
+
+    public void testNextSplitsForBrokerPreferringIgnoresRankedTopNOrder() {
+        FileSplit low = splitWithLongRange("s3://bucket/low.parquet", "value", 1, 10);
+        FileSplit mid = splitWithLongRange("s3://bucket/mid.parquet", "value", 20, 30);
+        FileSplit high = splitWithLongRange("s3://bucket/high.parquet", "value", 100, 200);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(low, mid, high), continuation("tok-topn"));
+        queue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+
+        // Even though predicate prefers `low`, ranked TopN queue must preserve best-first [high, mid, low].
+        List<ExternalSplit> taken = queue.nextSplitsForBrokerPreferring(3, s -> s == low, 3, 2);
+        assertEquals(List.of(high, mid, low), taken);
     }
 }

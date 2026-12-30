@@ -33,9 +33,8 @@ public class EsqlStreamActionsIT extends AbstractEsqlIntegTestCase {
     }
 
     private static GetStreamResultRequest get(String id) {
-        return new GetStreamResultRequest(id, 0, GetStreamResultRequest.NO_LIMIT, GetStreamResultRequest.NO_LIMIT, null).withStreamListener(
-            new StreamQueryTestUtils.CountingStreamSubscriber()
-        );
+        return new GetStreamResultRequest(id, 0, GetStreamResultRequest.NO_LIMIT, GetStreamResultRequest.NO_LIMIT, null, null)
+            .withStreamListener(new StreamQueryTestUtils.CountingStreamSubscriber());
     }
 
     public void testGetIsNotFound() {

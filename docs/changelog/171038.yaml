@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171038
+summary: "ESQL:DS: Overlap the first-file-wins anchor read with the Phase 1 listing"
+type: enhancement

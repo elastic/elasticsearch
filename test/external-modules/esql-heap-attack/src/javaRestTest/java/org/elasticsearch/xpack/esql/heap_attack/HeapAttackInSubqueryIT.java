@@ -74,7 +74,10 @@ public class HeapAttackInSubqueryIT extends HeapAttackTestCase {
                         "error",
                         matchesMap().extraOk()
                             .entry("type", "illegal_argument_exception")
-                            .entry("reason", containsString("sub-plan execution results too large"))
+                            .entry(
+                                "reason",
+                                containsString("The intermediate results for [f IN (FROM bigtext | KEEP f)] do not fit in memory")
+                            )
                     )
             );
         }

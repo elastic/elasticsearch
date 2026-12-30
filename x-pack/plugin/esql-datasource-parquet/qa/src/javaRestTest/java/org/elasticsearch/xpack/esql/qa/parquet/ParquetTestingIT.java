@@ -396,8 +396,8 @@ public class ParquetTestingIT extends ESRestTestCase {
     }
 
     /**
-     * Footer min/max on this file are shortened. An inexact side must scan and match {@code SORT ... LIMIT 1}.
-     * An exact side, and {@code COUNT}, stay folded.
+     * Footer min/max on this file are shortened. An inexact or malformed UTF-8 side must scan and
+     * match {@code SORT ... LIMIT 1}. An exact valid UTF-8 side, and {@code COUNT}, stay folded.
      */
     @SuppressWarnings("unchecked")
     private void assertTruncatedMinMaxNotServed(String dataset) throws Exception {
@@ -408,11 +408,17 @@ public class ParquetTestingIT extends ESRestTestCase {
             "binary_partial_truncation",
             "utf8_no_truncation",
             "binary_no_truncation" };
-        boolean[] minInexact = { true, true, true, true, false, false };
-        boolean[] maxInexact = { true, true, false, false, false, false };
+        boolean[] minMustScan = { true, true, true, true, false, false };
+        // utf8_partial_truncation has exact max bytes F0 9F 9A 80 "Kevin Bacon" (non-ASCII), so the
+        // raw range ["Al", "🚀Kevin Bacon"] admits interior F0 9F 9A 80 80 -> "🚀\uFFFD" > max.
+        // binary_partial_truncation has exact max bytes 0xFFFF0102 (malformed UTF-8). Because ESQL
+        // sanitizes invalid UTF-8 to U+FFFD (EF BF BD), which sorts below 4-byte UTF-8 (F0..), that
+        // raw max cannot soundly prove the decoded MAX or be merged into macro-split stats.
+        // Pure-ASCII exact bounds (utf8_no_truncation, binary_no_truncation) stay folded.
+        boolean[] maxMustScan = { true, true, true, true, false, false };
         for (int i = 0; i < columns.length; i++) {
-            assertExtremum(dataset, columns[i], "MIN", "ASC", minInexact[i]);
-            assertExtremum(dataset, columns[i], "MAX", "DESC", maxInexact[i]);
+            assertExtremum(dataset, columns[i], "MIN", "ASC", minMustScan[i]);
+            assertExtremum(dataset, columns[i], "MAX", "DESC", maxMustScan[i]);
         }
         Map<String, Object> count = runEsqlSync(
             requestObjectBuilder().query("FROM " + dataset + " | STATS COUNT(utf8_full_truncation)").profile(true),

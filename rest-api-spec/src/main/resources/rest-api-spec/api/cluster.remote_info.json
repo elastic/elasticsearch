@@ -1,7 +1,7 @@
 {
   "cluster.remote_info": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-remote-info",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-remote-info",
       "description": "Get remote cluster information"
     },
     "stability": "stable",

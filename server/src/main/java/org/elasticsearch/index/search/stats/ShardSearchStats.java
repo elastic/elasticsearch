@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.IntToLongFunction;
 
 import static java.util.Collections.emptyMap;
 
@@ -231,29 +232,61 @@ public final class ShardSearchStats implements SearchOperationListener {
      * {@code shards.size()} {@code weights}, or equally when they are all 0.
      */
     public static void charge(List<ShardSearchStats> shards, long[] weights, long nanos, long cpuNanos, long finishNanos) {
+        assert weights.length >= shards.size() : weights.length + " < " + shards.size();
+        split(
+            shards.size(),
+            i -> weights[i],
+            nanos,
+            cpuNanos,
+            (i, shareNanos, shareCpuNanos) -> shards.get(i).accumulateSearchLoad(shareNanos, shareCpuNanos, finishNanos)
+        );
+    }
+
+    /**
+     * The part of a {@link #split} for the {@code i}th weight.
+     */
+    @FunctionalInterface
+    public interface Share {
+        void accept(int i, long nanos, long cpuNanos);
+    }
+
+    /**
+     * Splits {@code nanos}, and the {@code cpuNanos} in it, between {@code parts} in proportion to their weights, or equally when they
+     * are all 0. The parts add up to {@code nanos} and {@code cpuNanos}, and none has more CPU time than time.
+     */
+    public static void split(int parts, IntToLongFunction weights, long nanos, long cpuNanos, Share share) {
         assert nanos >= 0 : nanos;
         assert cpuNanos >= 0 && cpuNanos <= nanos : cpuNanos + " of " + nanos;
-        assert weights.length >= shards.size() : weights.length + " < " + shards.size();
-        double totalWeight = 0.0;
-        for (int i = 0; i < shards.size(); i++) {
-            assert weights[i] >= 0 : weights[i];
-            totalWeight += weights[i];
-        }
-        if (totalWeight == 0.0) {
-            charge(shards, nanos, cpuNanos, finishNanos);
+        if (parts == 0) {
             return;
         }
-        // rounds the cumulative shares, so the shares add up to nanos and cpuNanos, but no shard gets more CPU time than time
+        double totalWeight = 0.0;
+        for (int i = 0; i < parts; i++) {
+            long weight = weights.applyAsLong(i);
+            assert weight >= 0 : weight;
+            totalWeight += weight;
+        }
+        if (totalWeight == 0.0) {
+            long each = nanos / parts;
+            long remainder = nanos % parts;
+            long cpuEach = cpuNanos / parts;
+            long cpuRemainder = cpuNanos % parts;
+            for (int i = 0; i < parts; i++) {
+                share.accept(i, remainder-- > 0 ? each + 1 : each, cpuRemainder-- > 0 ? cpuEach + 1 : cpuEach);
+            }
+            return;
+        }
+        // rounds the cumulative shares, so the shares add up to nanos and cpuNanos, but no part gets more CPU time than time
         double weightSoFar = 0.0;
         long charged = 0;
         long cpuCharged = 0;
-        for (int i = 0; i < shards.size(); i++) {
-            weightSoFar += weights[i];
+        for (int i = 0; i < parts; i++) {
+            weightSoFar += weights.applyAsLong(i);
             double fraction = weightSoFar / totalWeight;
             long upTo = Math.min(nanos, Math.round(nanos * fraction));
             if (upTo > charged) {
                 long cpu = Math.min(Math.min(cpuNanos, Math.round(cpuNanos * fraction)) - cpuCharged, upTo - charged);
-                shards.get(i).accumulateSearchLoad(upTo - charged, cpu, finishNanos);
+                share.accept(i, upTo - charged, cpu);
                 charged = upTo;
                 cpuCharged += cpu;
             }

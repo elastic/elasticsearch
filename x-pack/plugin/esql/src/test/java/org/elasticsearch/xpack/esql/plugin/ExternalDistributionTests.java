@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -72,14 +71,17 @@ import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -312,7 +314,14 @@ public class ExternalDistributionTests extends ESTestCase {
             List.of(),
             null
         );
-        assertFalse(ComputeService.requestPagedListing(pinnedStats, pinned));
+        assertTrue("coordinator_only reducing plan pages by default", ComputeService.requestPagedListing(pinnedStats, pinned));
+        QueryPragmas pinnedOff = new QueryPragmas(
+            Settings.builder()
+                .put("external_distribution", "coordinator_only")
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false)
+                .build()
+        );
+        assertFalse(ComputeService.requestPagedListing(pinnedStats, pinnedOff));
     }
 
     public void testRequestPagedListingStatsIsEager() {
@@ -358,22 +367,18 @@ public class ExternalDistributionTests extends ESTestCase {
         QueryPragmas pagedAdaptive = pagedReducers(null);
         QueryPragmas pagedPinned = pagedReducers("coordinator_only");
         QueryPragmas pagedRoundRobin = pagedReducers("round_robin");
-        // The pragma is snapshot-only; a release build must stay eager even when the setting is present.
-        boolean snapshot = Build.current().isSnapshot();
+        QueryPragmas pagedOff = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
 
-        assertEquals(
+        assertTrue(
             "pinned reducing plan pages",
-            snapshot,
             ComputeService.requestPagedListing(stats, pagedPinned, multi, local, null, TransportVersion.current())
         );
-        assertEquals(
+        assertTrue(
             "single-node reducing plan pages",
-            snapshot,
             ComputeService.requestPagedListing(stats, pagedAdaptive, single, local, null, TransportVersion.current())
         );
-        assertEquals(
+        assertTrue(
             "index-only reducing plan pages",
-            snapshot,
             ComputeService.requestPagedListing(stats, pagedAdaptive, indexOnly, index, null, TransportVersion.current())
         );
         PhysicalPlan distributedStats = new AggregateExec(
@@ -385,9 +390,8 @@ public class ExternalDistributionTests extends ESTestCase {
             List.of(),
             null
         );
-        assertEquals(
+        assertTrue(
             "multi-node broker-capable STATS pages when TransportVersion supports split broker",
-            snapshot,
             ComputeService.requestPagedListing(
                 distributedStats,
                 pagedAdaptive,
@@ -401,9 +405,13 @@ public class ExternalDistributionTests extends ESTestCase {
             "multi-node mixed version below ESQL_EXTERNAL_SPLIT_BROKER stays eager",
             ComputeService.requestPagedListing(distributedStats, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
         );
+        assertTrue(
+            "default QueryPragmas.EMPTY enables paged reducers",
+            ComputeService.requestPagedListing(stats, QueryPragmas.EMPTY, single, local, null, TransportVersion.current())
+        );
         assertFalse(
             "pragma off stays eager",
-            ComputeService.requestPagedListing(stats, QueryPragmas.EMPTY, single, local, null, TransportVersion.current())
+            ComputeService.requestPagedListing(stats, pagedOff, single, local, null, TransportVersion.current())
         );
         assertFalse(
             "round_robin stays eager",
@@ -422,7 +430,6 @@ public class ExternalDistributionTests extends ESTestCase {
         DiscoveryNode remote = DiscoveryNodeUtils.builder("search-2").roles(Set.of(SEARCH_ROLE)).build();
         DiscoveryNodes multi = DiscoveryNodes.builder().add(local).add(remote).build();
         QueryPragmas pagedAdaptive = pagedReducers(null);
-        boolean snapshot = Build.current().isSnapshot();
 
         PhysicalPlan stats = new AggregateExec(
             SRC,
@@ -453,6 +460,24 @@ public class ExternalDistributionTests extends ESTestCase {
             new Literal(SRC, 5, DataType.INTEGER),
             null
         );
+        PhysicalPlan topNBy = new TopNByExec(
+            SRC,
+            new ExchangeExec(
+                SRC,
+                new FragmentExec(new TopNBy(SRC, createExternalRelation(), List.of(), new Literal(SRC, 5, DataType.INTEGER), List.of()))
+            ),
+            List.of(),
+            new Literal(SRC, 5, DataType.INTEGER),
+            List.of(),
+            null
+        );
+        PhysicalPlan topNNoFragmentReduction = new TopNExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(createExternalRelation())),
+            List.of(),
+            new Literal(SRC, 5, DataType.INTEGER),
+            null
+        );
         PhysicalPlan twoSources = new AggregateExec(
             SRC,
             new HashJoinExec(
@@ -471,12 +496,10 @@ public class ExternalDistributionTests extends ESTestCase {
             null
         );
 
-        assertEquals(
-            snapshot,
+        assertTrue(
             ComputeService.multiNodePagedReducer(stats, pagedAdaptive, multi, local, null, DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)
         );
-        assertEquals(
-            snapshot,
+        assertTrue(
             ComputeService.multiNodePagedReducer(
                 limitBy,
                 pagedAdaptive,
@@ -486,9 +509,137 @@ public class ExternalDistributionTests extends ESTestCase {
                 DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
             )
         );
+        assertTrue(
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
+        assertTrue(
+            ComputeService.multiNodePagedReducer(
+                topNBy,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
         assertFalse(
-            "TopN stays eager on multi-node",
+            "broker-capable older worker without ranked-pull support keeps TopN eager",
             ComputeService.multiNodePagedReducer(topN, pagedAdaptive, multi, local, null, DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)
+        );
+        assertFalse(
+            "broker-capable older worker without ranked-pull support keeps TopNBy eager",
+            ComputeService.multiNodePagedReducer(
+                topNBy,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        PhysicalPlan statsThenSort = new TopNExec(SRC, stats, List.of(), new Literal(SRC, 5, DataType.INTEGER), null);
+        assertTrue(
+            "coordinator-side TopN above STATS still uses ESQL_EXTERNAL_SPLIT_BROKER",
+            ComputeService.multiNodePagedReducer(
+                statsThenSort,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        // Preserves pre-existing STATS and LIMIT BY eligibility when reduction sits above the exchange
+        // (e.g., LIMIT 5 | STATS c = COUNT(*)).
+        PhysicalPlan statsAboveExchange = new AggregateExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(createExternalRelation())),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+        assertTrue(
+            "STATS above exchange preserves paged eligibility on ESQL_EXTERNAL_SPLIT_BROKER",
+            ComputeService.multiNodePagedReducer(
+                statsAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        PhysicalPlan limitByAboveExchange = new LimitByExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(createExternalRelation())),
+            new Literal(SRC, 5, DataType.INTEGER),
+            List.of(),
+            null
+        );
+        assertTrue(
+            "LIMIT BY above exchange preserves paged eligibility on ESQL_EXTERNAL_SPLIT_BROKER",
+            ComputeService.multiNodePagedReducer(
+                limitByAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        PhysicalPlan topNUnderStatsAboveExchange = new AggregateExec(
+            SRC,
+            new ExchangeExec(
+                SRC,
+                new FragmentExec(new TopN(SRC, createExternalRelation(), List.of(), new Literal(SRC, 5, DataType.INTEGER), false))
+            ),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+        assertTrue(
+            "LIMIT 5 | STATS with TopN under exchange stays paged-eligible with ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topNUnderStatsAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
+        assertFalse(
+            "LIMIT 5 | STATS with TopN under exchange requires ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topNUnderStatsAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "TopN without reduction in data-node fragment stays eager on multi-node",
+            ComputeService.multiNodePagedReducer(
+                topNNoFragmentReduction,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
         );
         assertFalse(
             "multi-source stays eager",
@@ -498,12 +649,77 @@ public class ExternalDistributionTests extends ESTestCase {
                 multi,
                 local,
                 null,
-                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
             )
         );
         assertFalse(
             "mixed version stays eager",
             ComputeService.multiNodePagedReducer(stats, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
+        );
+        assertFalse(
+            "mixed version TopN stays eager",
+            ComputeService.multiNodePagedReducer(topN, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
+        );
+
+        QueryPragmas pagedAdaptiveAffinity = pagedReducers(ComputeService.ADAPTIVE_AFFINITY_DISTRIBUTION);
+        assertTrue(
+            "adaptive_affinity STATS is eligible for multi-node paged reducer",
+            ComputeService.multiNodePagedReducer(
+                stats,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity LIMIT BY is eligible for multi-node paged reducer",
+            ComputeService.multiNodePagedReducer(
+                limitBy,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity TopN is eligible with ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
+        assertFalse(
+            "adaptive_affinity TopN requires ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity requestPagedListing delegates to multiNodePagedReducer",
+            ComputeService.requestPagedListing(
+                stats,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "adaptive_affinity stays eager below ESQL_EXTERNAL_SPLIT_BROKER",
+            ComputeService.multiNodePagedReducer(stats, pagedAdaptiveAffinity, multi, local, null, TransportVersion.minimumCompatible())
         );
     }
 
@@ -514,14 +730,14 @@ public class ExternalDistributionTests extends ESTestCase {
         UnaryOperator<DiscoveryNodes> allJoiningReady = nodes -> DiscoveryNodes.builder().add(local).build();
         QueryPragmas pagedAdaptive = pagedReducers(null);
         TransportVersion minVer = DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER;
+        TransportVersion rankedVer = DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL;
 
         PhysicalPlan statsWithCont = statsPlanWithContinuation();
         boolean statsWithContPaged = ComputeService.multiNodePagedReducer(statsWithCont, pagedAdaptive, cluster, local, null, minVer);
-        assertEquals(Build.current().isSnapshot(), statsWithContPaged);
+        assertTrue(statsWithContPaged);
         var statsCollected = new ComputeService.CollectedSplits(statsWithCont, List.of(), minVer);
-        assertEquals(
+        assertTrue(
             "eligible multi-node paged STATS with continuation waits for joining worker even with 0 page-1 splits",
-            Build.current().isSnapshot(),
             ComputeService.shouldAwaitExternalWorker(
                 statsCollected,
                 pagedAdaptive,
@@ -530,6 +746,23 @@ public class ExternalDistributionTests extends ESTestCase {
                 null,
                 allJoiningReady,
                 statsWithContPaged
+            )
+        );
+
+        PhysicalPlan topNWithCont = topNPlanWithContinuation();
+        boolean topNWithContPaged = ComputeService.multiNodePagedReducer(topNWithCont, pagedAdaptive, cluster, local, null, rankedVer);
+        assertTrue(topNWithContPaged);
+        var topNWithContCollected = new ComputeService.CollectedSplits(topNWithCont, List.of(), rankedVer);
+        assertTrue(
+            "eligible multi-node paged TopN with continuation waits for joining worker even with 0 page-1 splits",
+            ComputeService.shouldAwaitExternalWorker(
+                topNWithContCollected,
+                pagedAdaptive,
+                cluster,
+                local,
+                null,
+                allJoiningReady,
+                topNWithContPaged
             )
         );
 
@@ -562,7 +795,7 @@ public class ExternalDistributionTests extends ESTestCase {
         assertFalse(topNPaged);
         var topNEmpty = new ComputeService.CollectedSplits(topN, List.of(), minVer);
         assertFalse(
-            "non-eligible 0-split TopN must not await joining workers",
+            "non-eligible 0-split TopN without fragment reduction must not await joining workers",
             ComputeService.shouldAwaitExternalWorker(topNEmpty, pagedAdaptive, cluster, local, null, allJoiningReady, topNPaged)
         );
     }
@@ -772,7 +1005,7 @@ public class ExternalDistributionTests extends ESTestCase {
                 null,
                 minVer
             ) == false;
-            assertEquals(Build.current().isSnapshot() == false, allowSpeculative2Node);
+            assertFalse(allowSpeculative2Node);
             SplitDiscoveryContext nonSpecCtx = specCtx.withSpeculativeLookAhead(allowSpeculative2Node);
             PlainActionFuture<SplitDiscoveryResult> nonSpecFuture = new PlainActionFuture<>();
             fsp.discoverSplitsAsync(nonSpecCtx, EsExecutors.DIRECT_EXECUTOR_SERVICE, nonSpecFuture);
@@ -789,22 +1022,20 @@ public class ExternalDistributionTests extends ESTestCase {
             );
             PhysicalPlan nonSpecPlan = statsPlan(nonSpecCont);
             try {
-                if (Build.current().isSnapshot()) {
-                    assertFalse(FileSplitProvider.hasSpeculativeLookAhead(nonSpecResult.resume().fanOut()));
-                    assertFalse(ComputeService.hasSpeculativeContinuation(nonSpecPlan));
-                    assertTrue(ComputeService.multiNodePagedReducer(nonSpecPlan, pagedAdaptive, twoNodes, local, null, minVer));
-                    ComputeService.ExternalDistributionResult accepted = ComputeService.applyExternalDistributionStrategy(
-                        new ComputeService.CollectedSplits(nonSpecPlan, nonSpecResult.splits(), minVer),
-                        config,
-                        SiblingPlacement.SINGLE,
-                        true,
-                        local.getId(),
-                        List.of(local, remote),
-                        twoNodes
-                    );
-                    assertTrue("non-speculative continuation must be accepted for broker dispatch", accepted.isDistributed());
-                    assertEquals(Set.of(local.getId(), remote.getId()), accepted.distributionPlan().nodeAssignments().keySet());
-                }
+                assertFalse(FileSplitProvider.hasSpeculativeLookAhead(nonSpecResult.resume().fanOut()));
+                assertFalse(ComputeService.hasSpeculativeContinuation(nonSpecPlan));
+                assertTrue(ComputeService.multiNodePagedReducer(nonSpecPlan, pagedAdaptive, twoNodes, local, null, minVer));
+                ComputeService.ExternalDistributionResult accepted = ComputeService.applyExternalDistributionStrategy(
+                    new ComputeService.CollectedSplits(nonSpecPlan, nonSpecResult.splits(), minVer),
+                    config,
+                    SiblingPlacement.SINGLE,
+                    true,
+                    local.getId(),
+                    List.of(local, remote),
+                    twoNodes
+                );
+                assertTrue("non-speculative continuation must be accepted for broker dispatch", accepted.isDistributed());
+                assertEquals(Set.of(local.getId(), remote.getId()), accepted.distributionPlan().nodeAssignments().keySet());
             } finally {
                 SplitDiscoveryPhase.closeContinuation(nonSpecCont);
             }
@@ -1174,6 +1405,26 @@ public class ExternalDistributionTests extends ESTestCase {
             ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new TopNBy(SRC, external, List.of(), limitExpr, List.of())))
         );
         assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new LimitBy(SRC, limitExpr, external, List.of()))));
+    }
+
+    /** An INTO needs a gather, but it does not reduce rows, so it leaves the distribution decisions of its source as they are. */
+    public void testIntoNeedsGatherBoundaryWithoutBeingReducing() {
+        ExternalRelation external = createExternalRelation();
+        LogicalPlan source = randomBoolean() ? external : new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external);
+        Into into = new Into(SRC, source, "dst", IntoOptions.DEFAULT);
+
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(mapped));
+        assertFalse(ExternalDistributionStrategy.hasReducingOperator(mapped));
+    }
+
+    /** A LIMIT before an INTO keeps the limit-only path: no reducer, so the listing stays paged by the limit. */
+    public void testLimitBeforeIntoStaysLimitOnly() {
+        Limit limit = new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), createExternalRelation());
+        Into into = new Into(SRC, limit, "dst", IntoOptions.DEFAULT);
+
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
+        assertTrue(AdaptiveStrategy.isLimitOnly(mapped));
     }
 
     public void testHasCollapsibleExternalExchangeFalseWithoutExchange() {
@@ -1798,6 +2049,12 @@ public class ExternalDistributionTests extends ESTestCase {
         }
         Aggregate aggregate = new Aggregate(SRC, external, List.of(), List.of());
         return new Mapper().map(new Versioned<>(aggregate, TransportVersion.current()));
+    }
+
+    private static PhysicalPlan topNPlanWithContinuation() {
+        ExternalRelation external = createExternalRelation().withListingContinuation(listingContinuation());
+        TopN topN = new TopN(SRC, external, List.of(), new Literal(SRC, 5, DataType.INTEGER), false);
+        return new Mapper().map(new Versioned<>(topN, TransportVersion.current()));
     }
 
     private static ListingContinuation listingContinuation() {

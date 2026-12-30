@@ -40,4 +40,21 @@ public interface FetchOperatorProvider {
     FetchOperatorProvider UNSUPPORTED = (exec, docChannel) -> {
         throw new IllegalStateException("this planner can't plan the fetch phase");
     };
+
+    /**
+     * For a plan whose documents a fetch in another execution loads: a branch of a {@code FORK}, whose fetch runs after the
+     * merge, and the reduction of a remote cluster, whose fetch runs on the querying cluster. Its cuts keep documents that
+     * left their nodes, and it fetches nothing itself.
+     */
+    FetchOperatorProvider DETACHED_DOCUMENTS = new FetchOperatorProvider() {
+        @Override
+        public Operator.OperatorFactory fetchOperator(FetchExec exec, int docChannel) {
+            throw new IllegalStateException("another execution fetches the documents of this plan");
+        }
+
+        @Override
+        public boolean receivesDetachedDocuments() {
+            return true;
+        }
+    };
 }

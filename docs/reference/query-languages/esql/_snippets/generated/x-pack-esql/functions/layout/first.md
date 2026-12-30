@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/first.svg
-:alt: Embedded
+:alt: Syntax diagram for the FIRST function
 :class: text-center
 :::
+
+```esql
+FIRST(field, sortField)
+```
 
 
 :::{include} ../parameters/first.md

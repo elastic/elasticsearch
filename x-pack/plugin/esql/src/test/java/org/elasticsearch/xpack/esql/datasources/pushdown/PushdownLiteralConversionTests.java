@@ -177,6 +177,39 @@ public class PushdownLiteralConversionTests extends ESTestCase {
         assertThat(((Number) ((Literal) eq.right()).value()).intValue(), equalTo(5));
     }
 
+    public void testMixedNumericInPreservesCommonDoubleDomain() {
+        // i IN (-0.0, 2.0) promotes i to +0.0 under InDoubleEvaluator where Double.compare(+0.0, -0.0) != 0.
+        In intNegZeroIn = new In(
+            SRC,
+            field("i", DataType.INTEGER),
+            List.of(new Literal(SRC, -0.0d, DataType.DOUBLE), new Literal(SRC, 2.0d, DataType.DOUBLE))
+        );
+        assertSame(intNegZeroIn, PushdownLiteralConversion.rewrite(intNegZeroIn));
+
+        // l IN (9007199254740992L, 0.5) promotes the entire IN to DOUBLE where 9007199254740993L rounds
+        // to 9007199254740992.0 and matches; rewriting to l == 9007199254740992L would drop 9007199254740993L.
+        In longNonInjectiveIn = new In(
+            SRC,
+            field("l", DataType.LONG),
+            List.of(new Literal(SRC, 9007199254740992L, DataType.LONG), new Literal(SRC, 0.5d, DataType.DOUBLE))
+        );
+        assertSame(longNonInjectiveIn, PushdownLiteralConversion.rewrite(longNonInjectiveIn));
+
+        In longNegBoundaryIn = new In(
+            SRC,
+            field("l", DataType.LONG),
+            List.of(new Literal(SRC, -9007199254740992L, DataType.LONG), new Literal(SRC, 0.5d, DataType.DOUBLE))
+        );
+        assertSame(longNegBoundaryIn, PushdownLiteralConversion.rewrite(longNegBoundaryIn));
+
+        // Injective LONG item (< 2^53) with non-integral DOUBLE still safely narrows.
+        Expression safeLongMixedIn = PushdownLiteralConversion.rewrite(
+            new In(SRC, field("l", DataType.LONG), List.of(new Literal(SRC, 1L, DataType.LONG), new Literal(SRC, 0.5d, DataType.DOUBLE)))
+        );
+        Equals eq = asInstanceOf(Equals.class, safeLongMixedIn);
+        assertThat(((Number) ((Literal) eq.right()).value()).longValue(), equalTo(1L));
+    }
+
     public void testSwappedLiteralOpFieldConverts() {
         Expression rewritten = PushdownLiteralConversion.rewrite(
             new GreaterThan(SRC, new Literal(SRC, 5.5, DataType.DOUBLE), field("id", DataType.INTEGER), null)
@@ -302,6 +335,38 @@ public class PushdownLiteralConversionTests extends ESTestCase {
             ZoneOffset.UTC
         );
         assertSame(original, PushdownLiteralConversion.rewrite(original));
+    }
+
+    public void testMixedNumericInDeclinesLargeDoubleForLongColumn() {
+        FieldAttribute l = field("l", DataType.LONG);
+        double threshold = (double) (1L << 53);
+
+        // Single integral DOUBLE at +2^53 must decline so l == 9007199254740993L is not lost.
+        In singleLarge = new In(SRC, l, List.of(new Literal(SRC, threshold, DataType.DOUBLE)));
+        assertSame(singleLarge, PushdownLiteralConversion.rewrite(singleLarge));
+
+        // Mixed list containing a large DOUBLE alongside a small DOUBLE must also decline.
+        In mixedLarge = new In(SRC, l, List.of(new Literal(SRC, 1.0, DataType.DOUBLE), new Literal(SRC, threshold, DataType.DOUBLE)));
+        assertSame(mixedLarge, PushdownLiteralConversion.rewrite(mixedLarge));
+
+        // Negative boundary -2^53 and non-finite DOUBLE items must decline as well.
+        In negLarge = new In(SRC, l, List.of(new Literal(SRC, -threshold, DataType.DOUBLE)));
+        assertSame(negLarge, PushdownLiteralConversion.rewrite(negLarge));
+        In posInf = new In(SRC, l, List.of(new Literal(SRC, Double.POSITIVE_INFINITY, DataType.DOUBLE)));
+        assertSame(posInf, PushdownLiteralConversion.rewrite(posInf));
+        In nan = new In(SRC, l, List.of(new Literal(SRC, Double.NaN, DataType.DOUBLE)));
+        assertSame(nan, PushdownLiteralConversion.rewrite(nan));
+    }
+
+    public void testSingletonDoubleInPreservesSignedZero() {
+        FieldAttribute d = field("d", DataType.DOUBLE);
+        In inZero = new In(SRC, d, List.of(new Literal(SRC, 0, DataType.INTEGER)));
+        Expression rewritten = PushdownLiteralConversion.rewrite(inZero);
+        assertTrue("singleton DOUBLE IN must remain In to distinguish -0.0 from +0.0, got " + rewritten, rewritten instanceof In);
+
+        Not notInZero = new Not(SRC, inZero);
+        Expression rewrittenNot = PushdownLiteralConversion.rewrite(notInZero);
+        assertTrue(rewrittenNot instanceof Not not && not.field() instanceof In);
     }
 
     private static FieldAttribute field(String name, DataType type) {

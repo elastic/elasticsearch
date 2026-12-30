@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/trange.svg
-:alt: Embedded
+:alt: Syntax diagram for the TRANGE function
 :class: text-center
 :::
+
+```esql
+TRANGE(start_time_or_offset[, end_time])
+```
 
 
 :::{include} ../parameters/trange.md

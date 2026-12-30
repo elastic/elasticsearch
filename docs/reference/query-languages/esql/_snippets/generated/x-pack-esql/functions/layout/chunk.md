@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/chunk.svg
-:alt: Embedded
+:alt: Syntax diagram for the CHUNK function
 :class: text-center
 :::
+
+```esql
+CHUNK(field[, chunking_settings])
+```
 
 
 :::{include} ../parameters/chunk.md

@@ -141,6 +141,31 @@ public class DocumentExtractionRequestTests extends AbstractBWCSerializationTest
     }
 
     /**
+     * An entry that is not an object, such as a string, must be rejected wherever it is in the array. In particular it must not be
+     * skipped when it is followed by an object, as that would return fewer results than there are inputs.
+     */
+    public void testParser_WithNonObjectEntryInInput_Throws() throws IOException {
+        var nonObjectEntry = randomFrom("\"some text\"", "1", "true", "null");
+        var object = Strings.format("{\"content\": {\"type\": \"pdf\", \"value\": \"%s\"}}", TEST_DATA_URI);
+        var input = randomFrom(
+            List.of(nonObjectEntry),
+            List.of(nonObjectEntry, object),
+            List.of(object, nonObjectEntry),
+            List.of(object, nonObjectEntry, object)
+        );
+        var requestJson = Strings.format("""
+            {
+                "input": [%s]
+            }
+            """, String.join(", ", input));
+        try (var parser = createParser(JsonXContent.jsonXContent, requestJson)) {
+            var exception = expectThrows(XContentParseException.class, () -> DocumentExtractionRequest.PARSER.apply(parser, null));
+            assertThat(exception.getMessage(), containsString("[DocumentExtractionRequest] failed to parse field [input]"));
+            assertThat(exception.getCause().getMessage(), containsString("Expected an object with [content] but found"));
+        }
+    }
+
+    /**
      * Versions before {@link InferenceString#EMBEDDING_AUDIO_VIDEO_PDF_INPUT_SUPPORT_ADDED} throw an exception when serializing pdf
      * inputs, which every document extraction request may carry, and versions before
      * {@link InferenceString#URL_INPUT_FORMAT_SUPPORT_ADDED} throw an exception when serializing URL-format inputs, and versions before

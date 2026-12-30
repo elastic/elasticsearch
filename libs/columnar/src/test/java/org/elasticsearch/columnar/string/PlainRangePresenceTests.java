@@ -18,6 +18,7 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 
@@ -39,6 +40,85 @@ public class PlainRangePresenceTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testChunkRangesKeepTheDocumentsOfTheEntriesNotExcluded() throws IOException {
+        for (int round = 0; round < 25; round++) {
+            final BytesRef[] pool = PlainSkipTestValues.randomPool(between(2, 25));
+            final BytesRef[][] docSlots = clusteredDocSlots(between(50, 600), pool, randomBoolean());
+            try (
+                Directory dir = newDirectory();
+                PlainSkipFixture fixture = PlainSkipFixture.buildChunkRanges(
+                    dir,
+                    docSlots,
+                    PlainSkipFixture.evenOwners(docSlots, between(1, 20))
+                )
+            ) {
+                if (fixture.skipper == null) {
+                    continue;
+                }
+                for (int i = 0; i < 10; i++) {
+                    final PlainSkipQuery query = PlainBlockOracle.randomQuery(pool);
+                    final List<Integer> kept = keptDocs(fixture, query);
+                    assertEquals(kept, collect(fixture.presence(query)));
+                    final PlainRangePresence presence = fixture.presence(query);
+                    int target = -1;
+                    while (true) {
+                        target += between(1, 40);
+                        final int requested = target;
+                        final int doc = presence.advance(requested);
+                        final Integer expected = kept.stream()
+                            .filter(d -> d >= requested)
+                            .findFirst()
+                            .orElse(DocIdSetIterator.NO_MORE_DOCS);
+                        assertEquals(expected.intValue(), doc);
+                        if (doc == DocIdSetIterator.NO_MORE_DOCS) {
+                            break;
+                        }
+                        target = doc;
+                    }
+                    assertEquals(DocIdSetIterator.NO_MORE_DOCS, presence.nextDoc());
+                }
+            }
+        }
+    }
+
+    /** The documents with a slot in an entry the region does not exclude, taking the verdict of each entry from the reader. */
+    private static List<Integer> keptDocs(PlainSkipFixture fixture, PlainSkipQuery query) throws IOException {
+        final PlainSkipKind.Reader reader = fixture.reader();
+        final boolean[] excluded = new boolean[fixture.entryCount()];
+        for (int entry = 0; entry < excluded.length; entry++) {
+            excluded[entry] = reader.excludes(entry, query);
+        }
+        final List<Integer> kept = new ArrayList<>();
+        int last = -1;
+        for (int address = 0; address < fixture.slotValues.length; address++) {
+            final int doc = fixture.slotDocs[address];
+            if (doc != last && excluded[fixture.entryOfSlot[address]] == false) {
+                kept.add(doc);
+                last = doc;
+            }
+        }
+        return kept;
+    }
+
+    /** Groups of documents that each take their values from one member of the pool, the groups in a random order. */
+    private static BytesRef[][] clusteredDocSlots(int docs, BytesRef[] pool, boolean multiValued) {
+        final List<Integer> groups = new ArrayList<>();
+        for (int group = 0; group < pool.length; group++) {
+            groups.add(group);
+        }
+        java.util.Collections.shuffle(groups, random());
+        final BytesRef[][] docSlots = new BytesRef[docs][];
+        for (int doc = 0; doc < docs; doc++) {
+            if (rarely()) {
+                continue;
+            }
+            final BytesRef value = pool[groups.get((doc / 30) % groups.size())];
+            docSlots[doc] = new BytesRef[multiValued ? between(0, 3) : 1];
+            Arrays.fill(docSlots[doc], value);
+        }
+        return docSlots;
     }
 
     public void testAnAdvanceReturnsExactlyTheFirstKeptDocumentFromItsTarget() throws IOException {

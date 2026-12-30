@@ -1,6 +1,0 @@
-area: Security
-issues:
- - 168473
-pr: 169505
-summary: Audit X-Forwarded-For when audit is enabled at runtime
-type: bug

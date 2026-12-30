@@ -138,6 +138,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -404,6 +405,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory blobStoreCacheDirectory,
             boolean preWarmForIdLookup,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> listener
         ) {
             listener.onResponse(null);
@@ -416,6 +418,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             BlobStoreCacheDirectory blobStoreCacheDirectory,
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> listener
         ) {
             listener.onResponse(null);

@@ -1,0 +1,290 @@
+@timestamp:date,level:keyword,msg:keyword,service:keyword
+2026-06-01T01:23:42.000Z,INFO,Logout,auth-api
+2026-06-01T09:30:31.000Z,INFO,Order created,orders-api
+2026-06-01T12:58:27.000Z,INFO,Logout,auth-api
+2026-06-01T17:17:39.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-01T18:11:39.000Z,ERROR,Payment processing failed,billing-api
+2026-06-01T18:48:15.000Z,INFO,Order shipped,orders-api
+2026-06-01T21:31:43.000Z,WARN,Session token expired,auth-api
+2026-06-01T21:33:46.000Z,INFO,Order updated,orders-api
+2026-06-01T21:38:42.000Z,INFO,Order shipped,orders-api
+2026-06-01T22:33:29.000Z,INFO,Order updated,orders-api
+2026-06-01T22:40:02.000Z,INFO,Tax computed,billing-api
+2026-06-02T00:45:23.000Z,INFO,Tax computed,billing-api
+2026-06-02T05:25:49.000Z,INFO,User login succeeded,auth-api
+2026-06-02T05:28:22.000Z,INFO,Order delivered,orders-api
+2026-06-02T08:17:20.000Z,INFO,User login succeeded,auth-api
+2026-06-02T09:05:54.000Z,INFO,Tax computed,billing-api
+2026-06-02T11:20:57.000Z,INFO,Tax computed,billing-api
+2026-06-02T11:23:03.000Z,INFO,Logout,auth-api
+2026-06-02T11:52:34.000Z,WARN,Stock low,orders-api
+2026-06-02T13:47:26.000Z,ERROR,Refund failed,billing-api
+2026-06-02T14:15:47.000Z,INFO,Order shipped,orders-api
+2026-06-02T15:15:16.000Z,WARN,Stock low,orders-api
+2026-06-02T16:16:59.000Z,INFO,Order updated,orders-api
+2026-06-02T16:33:16.000Z,INFO,Order cancelled,orders-api
+2026-06-02T18:29:27.000Z,INFO,Logout,auth-api
+2026-06-03T02:03:43.000Z,WARN,Session token expired,auth-api
+2026-06-03T03:51:05.000Z,ERROR,Refund failed,billing-api
+2026-06-03T04:16:20.000Z,INFO,Order cancelled,orders-api
+2026-06-03T06:28:48.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-03T07:13:17.000Z,ERROR,Login failed,auth-api
+2026-06-03T09:04:49.000Z,INFO,User login succeeded,auth-api
+2026-06-03T10:30:01.000Z,INFO,User login succeeded,auth-api
+2026-06-03T10:51:58.000Z,INFO,User login succeeded,auth-api
+2026-06-03T12:27:01.000Z,INFO,OAuth token refresh,auth-api
+2026-06-03T15:59:01.000Z,INFO,OAuth token refresh,auth-api
+2026-06-03T18:56:29.000Z,INFO,Invoice sent,billing-api
+2026-06-03T19:56:32.000Z,ERROR,Login failed,auth-api
+2026-06-04T04:55:14.000Z,WARN,Stock low,orders-api
+2026-06-04T06:55:37.000Z,INFO,Invoice sent,billing-api
+2026-06-05T00:32:15.000Z,INFO,Order updated,orders-api
+2026-06-05T01:11:46.000Z,ERROR,Refund failed,billing-api
+2026-06-05T02:36:46.000Z,INFO,Order cancelled,orders-api
+2026-06-05T06:45:08.000Z,INFO,Logout,auth-api
+2026-06-05T09:28:05.000Z,WARN,Card expiring,billing-api
+2026-06-05T12:06:15.000Z,ERROR,Login failed,auth-api
+2026-06-05T16:17:52.000Z,INFO,Logout,auth-api
+2026-06-05T17:01:48.000Z,INFO,OAuth token refresh,auth-api
+2026-06-06T01:13:42.000Z,INFO,OAuth token refresh,auth-api
+2026-06-06T04:40:04.000Z,INFO,Order updated,orders-api
+2026-06-06T05:31:11.000Z,INFO,Order created,orders-api
+2026-06-06T05:49:26.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-06T08:45:37.000Z,INFO,Order delivered,orders-api
+2026-06-06T11:08:11.000Z,INFO,Order updated,orders-api
+2026-06-06T12:21:57.000Z,INFO,Order updated,orders-api
+2026-06-06T12:48:55.000Z,INFO,Order created,orders-api
+2026-06-06T13:35:36.000Z,WARN,Card expiring,billing-api
+2026-06-06T16:50:07.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-06T18:25:41.000Z,WARN,Card expiring,billing-api
+2026-06-06T18:57:50.000Z,INFO,Logout,auth-api
+2026-06-06T21:15:11.000Z,INFO,Invoice sent,billing-api
+2026-06-06T21:24:21.000Z,INFO,Order created,orders-api
+2026-06-06T23:00:42.000Z,INFO,Invoice sent,billing-api
+2026-06-07T08:51:21.000Z,INFO,Invoice sent,billing-api
+2026-06-07T12:37:38.000Z,INFO,OAuth token refresh,auth-api
+2026-06-07T16:13:54.000Z,INFO,Tax computed,billing-api
+2026-06-07T21:56:22.000Z,ERROR,Refund failed,billing-api
+2026-06-08T01:10:23.000Z,INFO,OAuth token refresh,auth-api
+2026-06-08T02:23:40.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-08T03:22:20.000Z,INFO,Order created,orders-api
+2026-06-08T07:59:48.000Z,INFO,Order delivered,orders-api
+2026-06-08T13:31:12.000Z,ERROR,Login failed,auth-api
+2026-06-08T14:03:12.000Z,INFO,Logout,auth-api
+2026-06-08T20:47:37.000Z,INFO,User login succeeded,auth-api
+2026-06-09T00:22:51.000Z,WARN,Card expiring,billing-api
+2026-06-09T07:28:05.000Z,INFO,Order delivered,orders-api
+2026-06-10T00:42:50.000Z,INFO,Order cancelled,orders-api
+2026-06-10T04:13:08.000Z,WARN,Card expiring,billing-api
+2026-06-10T08:10:47.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-10T08:48:43.000Z,INFO,Logout,auth-api
+2026-06-10T09:28:01.000Z,INFO,Order delivered,orders-api
+2026-06-10T09:28:30.000Z,WARN,Stock low,orders-api
+2026-06-10T13:58:44.000Z,ERROR,Refund failed,billing-api
+2026-06-10T14:19:47.000Z,INFO,Order updated,orders-api
+2026-06-10T14:38:05.000Z,INFO,OAuth token refresh,auth-api
+2026-06-10T15:10:57.000Z,INFO,Invoice sent,billing-api
+2026-06-10T15:18:59.000Z,INFO,Order shipped,orders-api
+2026-06-10T15:49:54.000Z,INFO,Tax computed,billing-api
+2026-06-10T18:28:37.000Z,INFO,Order cancelled,orders-api
+2026-06-10T22:58:00.000Z,INFO,OAuth token refresh,auth-api
+2026-06-10T23:15:03.000Z,INFO,Statement generated,billing-api
+2026-06-11T10:21:49.000Z,INFO,Order shipped,orders-api
+2026-06-11T21:36:20.000Z,ERROR,Refund failed,billing-api
+2026-06-11T23:12:23.000Z,INFO,Order cancelled,orders-api
+2026-06-12T03:44:09.000Z,INFO,Logout,auth-api
+2026-06-12T04:33:52.000Z,INFO,Order updated,orders-api
+2026-06-12T06:49:01.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-12T10:55:39.000Z,INFO,User login succeeded,auth-api
+2026-06-12T14:12:13.000Z,INFO,OAuth token refresh,auth-api
+2026-06-12T14:45:09.000Z,INFO,Statement generated,billing-api
+2026-06-12T21:38:32.000Z,INFO,Order shipped,orders-api
+2026-06-12T22:13:43.000Z,INFO,Invoice sent,billing-api
+2026-06-13T03:57:00.000Z,INFO,OAuth token refresh,auth-api
+2026-06-13T04:55:36.000Z,INFO,Order created,orders-api
+2026-06-13T06:58:33.000Z,INFO,Logout,auth-api
+2026-06-13T07:20:42.000Z,INFO,Order updated,orders-api
+2026-06-13T09:51:10.000Z,INFO,Order updated,orders-api
+2026-06-13T12:53:47.000Z,WARN,Card expiring,billing-api
+2026-06-13T16:53:08.000Z,INFO,Statement generated,billing-api
+2026-06-13T19:10:32.000Z,WARN,Stock low,orders-api
+2026-06-13T20:57:45.000Z,INFO,Invoice sent,billing-api
+2026-06-14T02:48:54.000Z,INFO,Order shipped,orders-api
+2026-06-14T07:04:16.000Z,INFO,Order created,orders-api
+2026-06-14T08:08:26.000Z,INFO,User login succeeded,auth-api
+2026-06-14T10:36:04.000Z,INFO,Invoice sent,billing-api
+2026-06-14T12:45:00.000Z,INFO,Order delivered,orders-api
+2026-06-14T15:16:45.000Z,INFO,OAuth token refresh,auth-api
+2026-06-14T15:40:10.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-14T16:48:54.000Z,INFO,Logout,auth-api
+2026-06-14T21:16:20.000Z,INFO,Invoice sent,billing-api
+2026-06-14T21:34:59.000Z,INFO,Logout,auth-api
+2026-06-15T03:38:45.000Z,INFO,Logout,auth-api
+2026-06-15T04:11:35.000Z,INFO,Tax computed,billing-api
+2026-06-15T04:42:08.000Z,ERROR,Login failed,auth-api
+2026-06-15T06:55:18.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-15T11:23:58.000Z,INFO,Logout,auth-api
+2026-06-15T11:50:32.000Z,INFO,Order delivered,orders-api
+2026-06-15T13:51:04.000Z,WARN,Stock low,orders-api
+2026-06-15T14:42:27.000Z,ERROR,Payment processing failed,billing-api
+2026-06-15T16:36:21.000Z,WARN,Stock low,orders-api
+2026-06-15T18:15:41.000Z,INFO,Invoice sent,billing-api
+2026-06-15T18:22:39.000Z,WARN,Stock low,orders-api
+2026-06-15T22:14:23.000Z,INFO,Tax computed,billing-api
+2026-06-16T08:45:42.000Z,WARN,Session token expired,auth-api
+2026-06-16T10:01:29.000Z,INFO,OAuth token refresh,auth-api
+2026-06-16T11:29:00.000Z,ERROR,Payment processing failed,billing-api
+2026-06-16T14:01:45.000Z,INFO,OAuth token refresh,auth-api
+2026-06-16T14:49:14.000Z,INFO,Order shipped,orders-api
+2026-06-16T19:45:10.000Z,INFO,Order shipped,orders-api
+2026-06-16T20:34:48.000Z,INFO,User login succeeded,auth-api
+2026-06-16T20:40:15.000Z,WARN,Card expiring,billing-api
+2026-06-16T21:50:56.000Z,INFO,Invoice sent,billing-api
+2026-06-16T22:15:48.000Z,INFO,Statement generated,billing-api
+2026-06-17T01:38:36.000Z,WARN,Card expiring,billing-api
+2026-06-17T09:20:04.000Z,INFO,Order delivered,orders-api
+2026-06-17T13:47:01.000Z,INFO,Logout,auth-api
+2026-06-17T13:59:50.000Z,INFO,Logout,auth-api
+2026-06-17T16:58:42.000Z,INFO,Statement generated,billing-api
+2026-06-17T20:36:42.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-18T02:39:42.000Z,INFO,OAuth token refresh,auth-api
+2026-06-18T03:34:17.000Z,WARN,Session token expired,auth-api
+2026-06-18T07:56:41.000Z,INFO,Logout,auth-api
+2026-06-18T08:11:19.000Z,INFO,Invoice sent,billing-api
+2026-06-18T08:53:21.000Z,INFO,Statement generated,billing-api
+2026-06-18T10:36:48.000Z,INFO,Invoice sent,billing-api
+2026-06-18T12:10:30.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-18T12:21:36.000Z,INFO,Invoice sent,billing-api
+2026-06-18T14:34:15.000Z,INFO,Statement generated,billing-api
+2026-06-18T15:11:35.000Z,INFO,Statement generated,billing-api
+2026-06-18T17:34:10.000Z,INFO,OAuth token refresh,auth-api
+2026-06-18T18:00:54.000Z,INFO,User login succeeded,auth-api
+2026-06-18T19:56:41.000Z,INFO,Statement generated,billing-api
+2026-06-18T23:29:53.000Z,INFO,Order updated,orders-api
+2026-06-19T01:16:31.000Z,WARN,Stock low,orders-api
+2026-06-19T03:18:48.000Z,INFO,Order shipped,orders-api
+2026-06-19T03:53:03.000Z,INFO,Invoice sent,billing-api
+2026-06-19T05:11:33.000Z,INFO,Order created,orders-api
+2026-06-19T09:50:08.000Z,INFO,Order created,orders-api
+2026-06-19T10:30:48.000Z,WARN,Card expiring,billing-api
+2026-06-19T10:54:38.000Z,INFO,Statement generated,billing-api
+2026-06-19T12:40:52.000Z,INFO,Logout,auth-api
+2026-06-19T12:59:16.000Z,INFO,Statement generated,billing-api
+2026-06-19T21:22:31.000Z,INFO,Statement generated,billing-api
+2026-06-19T21:45:10.000Z,ERROR,Refund failed,billing-api
+2026-06-20T02:50:07.000Z,WARN,Card expiring,billing-api
+2026-06-20T09:04:50.000Z,INFO,OAuth token refresh,auth-api
+2026-06-20T14:00:09.000Z,INFO,Order cancelled,orders-api
+2026-06-20T15:31:23.000Z,INFO,Invoice sent,billing-api
+2026-06-20T16:44:43.000Z,INFO,OAuth token refresh,auth-api
+2026-06-20T20:00:43.000Z,INFO,Invoice sent,billing-api
+2026-06-20T20:54:13.000Z,INFO,Order created,orders-api
+2026-06-20T21:03:44.000Z,INFO,Order shipped,orders-api
+2026-06-21T01:00:43.000Z,INFO,Order updated,orders-api
+2026-06-21T01:33:51.000Z,INFO,Tax computed,billing-api
+2026-06-21T02:18:01.000Z,INFO,Order delivered,orders-api
+2026-06-21T02:29:52.000Z,ERROR,Login failed,auth-api
+2026-06-21T05:24:30.000Z,INFO,Logout,auth-api
+2026-06-21T06:46:59.000Z,INFO,Order delivered,orders-api
+2026-06-21T07:58:19.000Z,INFO,Order shipped,orders-api
+2026-06-21T08:26:55.000Z,INFO,Order cancelled,orders-api
+2026-06-21T10:42:02.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-21T17:52:51.000Z,INFO,OAuth token refresh,auth-api
+2026-06-21T22:00:13.000Z,INFO,User login succeeded,auth-api
+2026-06-21T23:01:19.000Z,INFO,User login succeeded,auth-api
+2026-06-22T00:50:06.000Z,ERROR,Login failed,auth-api
+2026-06-22T04:57:55.000Z,INFO,Order cancelled,orders-api
+2026-06-22T04:59:38.000Z,INFO,Tax computed,billing-api
+2026-06-22T06:01:01.000Z,INFO,Invoice sent,billing-api
+2026-06-22T07:33:27.000Z,INFO,User login succeeded,auth-api
+2026-06-22T08:22:23.000Z,ERROR,Refund failed,billing-api
+2026-06-22T09:54:27.000Z,INFO,Order updated,orders-api
+2026-06-22T13:43:51.000Z,INFO,Order updated,orders-api
+2026-06-22T15:45:23.000Z,INFO,Order cancelled,orders-api
+2026-06-22T17:25:50.000Z,INFO,Order shipped,orders-api
+2026-06-22T22:23:50.000Z,INFO,Order cancelled,orders-api
+2026-06-23T03:01:05.000Z,INFO,User login succeeded,auth-api
+2026-06-23T08:06:38.000Z,INFO,Order cancelled,orders-api
+2026-06-23T10:18:05.000Z,INFO,Statement generated,billing-api
+2026-06-23T11:07:23.000Z,INFO,Statement generated,billing-api
+2026-06-23T13:03:52.000Z,INFO,Order created,orders-api
+2026-06-23T13:24:07.000Z,INFO,Order shipped,orders-api
+2026-06-23T21:07:10.000Z,INFO,User login succeeded,auth-api
+2026-06-24T01:21:23.000Z,INFO,Invoice sent,billing-api
+2026-06-24T05:55:00.000Z,INFO,Order created,orders-api
+2026-06-24T09:06:46.000Z,INFO,Statement generated,billing-api
+2026-06-24T09:25:47.000Z,WARN,Stock low,orders-api
+2026-06-24T11:15:43.000Z,WARN,Session token expired,auth-api
+2026-06-24T12:47:39.000Z,WARN,Card expiring,billing-api
+2026-06-24T12:59:05.000Z,INFO,Tax computed,billing-api
+2026-06-24T14:10:34.000Z,INFO,OAuth token refresh,auth-api
+2026-06-24T16:01:53.000Z,WARN,Card expiring,billing-api
+2026-06-24T17:08:07.000Z,INFO,Order delivered,orders-api
+2026-06-24T18:07:13.000Z,ERROR,Payment processing failed,billing-api
+2026-06-24T19:38:59.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-24T22:24:37.000Z,INFO,Order delivered,orders-api
+2026-06-24T23:28:36.000Z,INFO,User login succeeded,auth-api
+2026-06-25T04:59:16.000Z,INFO,Logout,auth-api
+2026-06-25T07:03:03.000Z,INFO,Invoice sent,billing-api
+2026-06-25T09:08:39.000Z,INFO,Statement generated,billing-api
+2026-06-25T09:09:46.000Z,INFO,Tax computed,billing-api
+2026-06-25T11:00:00.000Z,INFO,Order cancelled,orders-api
+2026-06-25T12:36:45.000Z,INFO,Order delivered,orders-api
+2026-06-25T13:38:07.000Z,INFO,User login succeeded,auth-api
+2026-06-25T16:11:28.000Z,INFO,Order cancelled,orders-api
+2026-06-26T00:32:55.000Z,INFO,Order cancelled,orders-api
+2026-06-26T01:16:26.000Z,INFO,Invoice sent,billing-api
+2026-06-26T02:00:52.000Z,INFO,Invoice sent,billing-api
+2026-06-26T02:18:52.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-26T02:43:13.000Z,INFO,Order updated,orders-api
+2026-06-26T04:25:06.000Z,ERROR,Login failed,auth-api
+2026-06-26T06:07:41.000Z,INFO,Logout,auth-api
+2026-06-26T08:00:02.000Z,INFO,Order cancelled,orders-api
+2026-06-26T08:15:44.000Z,ERROR,Login failed,auth-api
+2026-06-26T09:31:32.000Z,INFO,Tax computed,billing-api
+2026-06-26T10:37:12.000Z,INFO,Statement generated,billing-api
+2026-06-26T15:28:27.000Z,INFO,Order updated,orders-api
+2026-06-26T20:15:53.000Z,INFO,Order delivered,orders-api
+2026-06-26T22:34:21.000Z,INFO,Tax computed,billing-api
+2026-06-27T01:17:03.000Z,WARN,Stock low,orders-api
+2026-06-27T03:27:08.000Z,INFO,Order updated,orders-api
+2026-06-27T05:53:50.000Z,INFO,Order cancelled,orders-api
+2026-06-27T07:08:07.000Z,INFO,Order shipped,orders-api
+2026-06-27T11:30:58.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-27T13:46:35.000Z,WARN,Session token expired,auth-api
+2026-06-27T14:54:34.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-27T16:21:58.000Z,INFO,User login succeeded,auth-api
+2026-06-27T19:40:28.000Z,WARN,Card expiring,billing-api
+2026-06-27T21:57:44.000Z,WARN,Card expiring,billing-api
+2026-06-27T23:13:09.000Z,INFO,Tax computed,billing-api
+2026-06-27T23:49:55.000Z,INFO,User login succeeded,auth-api
+2026-06-27T23:51:01.000Z,INFO,OAuth token refresh,auth-api
+2026-06-28T04:18:09.000Z,INFO,Order cancelled,orders-api
+2026-06-28T04:58:00.000Z,ERROR,Refund failed,billing-api
+2026-06-28T10:17:07.000Z,WARN,Session token expired,auth-api
+2026-06-28T12:51:55.000Z,INFO,OAuth token refresh,auth-api
+2026-06-28T13:07:01.000Z,INFO,Invoice sent,billing-api
+2026-06-28T13:07:10.000Z,INFO,Order cancelled,orders-api
+2026-06-28T14:37:55.000Z,INFO,Statement generated,billing-api
+2026-06-28T15:02:02.000Z,INFO,Invoice sent,billing-api
+2026-06-28T16:43:24.000Z,INFO,Tax computed,billing-api
+2026-06-28T17:02:12.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-28T17:28:08.000Z,WARN,Card expiring,billing-api
+2026-06-28T20:27:11.000Z,INFO,Order updated,orders-api
+2026-06-28T21:23:13.000Z,INFO,Statement generated,billing-api
+2026-06-28T21:36:52.000Z,INFO,Order cancelled,orders-api
+2026-06-28T23:26:05.000Z,INFO,Order delivered,orders-api
+2026-06-29T03:43:50.000Z,WARN,Card expiring,billing-api
+2026-06-29T11:10:13.000Z,INFO,Invoice sent,billing-api
+2026-06-29T18:12:55.000Z,WARN,Session token expired,auth-api
+2026-06-29T18:46:26.000Z,INFO,Order updated,orders-api
+2026-06-29T23:04:41.000Z,WARN,Card expiring,billing-api
+2026-06-29T23:51:58.000Z,INFO,Logout,auth-api
+2026-06-29T23:55:48.000Z,ERROR,Order fulfillment failed,orders-api
+2026-06-30T00:28:29.000Z,INFO,User login succeeded,auth-api
+2026-06-30T04:14:47.000Z,INFO,Logout,auth-api
+2026-06-30T09:19:52.000Z,INFO,Tax computed,billing-api
+2026-06-30T11:45:01.000Z,INFO,Statement generated,billing-api
+2026-06-30T16:10:29.000Z,INFO,Order shipped,orders-api
+2026-06-30T16:53:24.000Z,INFO,Invoice sent,billing-api
+2026-06-30T17:37:44.000Z,INFO,Order shipped,orders-api

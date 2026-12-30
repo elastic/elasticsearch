@@ -1,0 +1,2 @@
+FROM all_logs
+| WHERE service IN (FROM error_summary | WHERE errors > 200 | KEEP service)

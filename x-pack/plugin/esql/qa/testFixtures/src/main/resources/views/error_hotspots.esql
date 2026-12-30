@@ -1,0 +1,4 @@
+FROM all_logs
+| WHERE level == "ERROR"
+| FORK (STATS errors = COUNT() BY day = BUCKET(@timestamp, 1 day) | SORT errors DESC | LIMIT 3)
+       (STATS errors = COUNT() BY service | SORT errors DESC | LIMIT 3)

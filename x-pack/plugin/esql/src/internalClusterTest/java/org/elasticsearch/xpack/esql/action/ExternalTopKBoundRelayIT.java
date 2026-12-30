@@ -135,7 +135,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         long coldRowsEmitted;
         long coldBudget;
         boolean sawRelayedToCold;
-        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() >= HOT_BASE)) {
+        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() >= HOT_BASE, expectRelay == false)) {
             try (EsqlQueryResponse response = runProfiled(coordinator, query, allowPartialResults, pagedReducers())) {
                 rows = getValuesList(response);
                 scanNodes = externalScanNodeNames(response);
@@ -180,7 +180,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         long coldRowsEmitted;
         long coldBudget;
         boolean sawRelayedToCold;
-        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() == 0L)) {
+        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() == 0L, false)) {
             try (EsqlQueryResponse response = runProfiled(coordinator, query, false, pagedReducers())) {
                 rows = getValuesList(response);
                 scanNodes = externalScanNodeNames(response);
@@ -237,7 +237,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         long coldRowsEmitted;
         long coldBudget;
         boolean sawRelayedToCold;
-        try (GateState gate = gateColdWorker(coordinator, b -> b.bytesValue().utf8ToString().equals("zzz"))) {
+        try (GateState gate = gateColdWorker(coordinator, b -> b.bytesValue().utf8ToString().equals("zzz"), false)) {
             try (EsqlQueryResponse response = runProfiled(coordinator, query, false, pagedReducers())) {
                 rows = getValuesList(response);
                 scanNodes = externalScanNodeNames(response);
@@ -296,7 +296,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         List<List<Object>> pagedRows;
         Set<String> scanNodes;
         boolean sawRelayedToCold;
-        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() == 999L)) {
+        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() == 999L, false)) {
             try (EsqlQueryResponse response = runProfiled(coordinator, query, false, pagedReducers())) {
                 pagedRows = getValuesList(response);
                 scanNodes = externalScanNodeNames(response);
@@ -356,7 +356,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         boolean sawRelayedFirst;
-        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() >= HOT_BASE)) {
+        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() >= HOT_BASE, false)) {
             try (
                 EsqlQueryResponse first = runProfiled(
                     coordinator,
@@ -380,7 +380,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         boolean sawRelayedLast;
-        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() >= HOT_BASE)) {
+        try (GateState gate = gateColdWorker(coordinator, b -> b.longValue() >= HOT_BASE, false)) {
             try (
                 EsqlQueryResponse last = runProfiled(
                     coordinator,
@@ -522,7 +522,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         String query = "FROM " + dataset + " | SORT ts DESC | LIMIT 5";
         List<List<Object>> pagedRows;
         boolean sawRelayedToCold;
-        try (GateState gate = gateColdWorker(coordinator, null)) {
+        try (GateState gate = gateColdWorker(coordinator, null, true)) {
             try (EsqlQueryResponse response = runProfiled(coordinator, query, false, pagedReducers())) {
                 pagedRows = getValuesList(response);
                 assertThat(externalScanNodeNames(response).size(), equalTo(2));
@@ -594,7 +594,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
         }
     }
 
-    private GateState gateColdWorker(String coordinator, @Nullable Predicate<TopKRelayBound> isHotBound) {
+    private GateState gateColdWorker(String coordinator, @Nullable Predicate<TopKRelayBound> isHotBound, boolean allowPullCountFallback) {
         MockTransportService coordTransport = MockTransportService.getInstance(coordinator);
         Object lock = new Object();
         AtomicReference<String> hotHop = new AtomicReference<>();
@@ -645,8 +645,8 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
             }
         };
 
-        // Bounded release rule shared by positive and control runs: release deferred cold pulls
-        // on hot bound, after MAX_HOT_PULLS hot pulls, or after GATE_TIMEOUT, whichever comes first.
+        // Release deferred cold pulls once the hot bound is published (or, for disabled-relay controls
+        // only, after MAX_HOT_PULLS hot pulls), bounded by GATE_TIMEOUT to prevent hangs on test failure.
         timeoutRef.set(
             coordTransport.getThreadPool()
                 .schedule(releaseAll, GATE_TIMEOUT, coordTransport.getThreadPool().executor(ThreadPool.Names.SEARCH))
@@ -684,7 +684,7 @@ public class ExternalTopKBoundRelayIT extends AbstractExternalDataSourceIT {
                 int count = pullCounts.merge(hop, 1, Integer::sum);
                 TopKRelayBound bound = pull.topKBound();
                 boolean hotBoundReady = isHotBound != null ? (bound != null && isHotBound.test(bound)) : bound != null;
-                boolean shouldRelease = hotBoundReady || count >= MAX_HOT_PULLS;
+                boolean shouldRelease = hotBoundReady || (allowPullCountFallback && count >= MAX_HOT_PULLS);
                 // Dispatch hot worker first so broker records any offered bound before releasing cold pulls.
                 dispatch(handler, request, wrapped, task);
                 if (shouldRelease) {

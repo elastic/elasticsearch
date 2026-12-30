@@ -11,7 +11,6 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
@@ -43,7 +42,6 @@ import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -419,8 +417,6 @@ public class TopKBoundRelayTests extends ESTestCase {
                 ch.close();
             }
         }
-        // Confirming unused utf8 import not needed.
-        assertEquals(3, "abc".getBytes(StandardCharsets.UTF_8).length);
     }
 
     public void testDoubleNaNSuppressedInNumericRelayAndSharedMinCompetitive() {
@@ -464,16 +460,5 @@ public class TopKBoundRelayTests extends ESTestCase {
         assertTrue(TopKBoundRelay.isWorkerEnabled(true, false));
         assertFalse(TopKBoundRelay.isWorkerEnabled(false, false));
         assertFalse(TopKBoundRelay.isWorkerEnabled(true, true));
-    }
-
-    public void testCircuitBreakingExceptionHelperType() {
-        // Explicit assertion that CircuitBreakingException is a RuntimeException handled by TopKWorkerRelay.
-        CircuitBreakingException cbe = new CircuitBreakingException(
-            "boom",
-            10,
-            5,
-            org.elasticsearch.common.breaker.CircuitBreaker.Durability.TRANSIENT
-        );
-        assertEquals(10, cbe.getBytesWanted());
     }
 }

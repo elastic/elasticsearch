@@ -197,6 +197,45 @@ public class LastDocIdByLongGroupingAggregatorFunctionTests extends ComputeTestC
         }
     }
 
+    public void testEmittedDocsOutliveTheAggregator() {
+        AbstractRefCounted shardRef = AbstractRefCounted.of(() -> {});
+        BlockFactory blockFactory = blockFactory();
+        DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        Block[] out = new Block[LastDocIdByLongGroupingAggregatorFunction.INTERMEDIATE_STATE_DESC.size()];
+        try (
+            GroupingAggregatorFunction lastDoc = new LastDocIdByLongGroupingAggregatorFunction.FunctionSupplier().groupingAggregator(
+                driverContext,
+                List.of(0, 1)
+            )
+        ) {
+            int rows = between(2, 16);
+            Page page = new Page(
+                new DocVector(
+                    new IndexedByShardIdFromList<>(List.of(shardRef)),
+                    blockFactory.newConstantIntVector(0, rows),
+                    blockFactory.newConstantIntVector(0, rows),
+                    blockFactory.newIntRangeVector(0, rows),
+                    DocVector.config()
+                ).asBlock(),
+                blockFactory.newConstantLongBlockWith(1, rows)
+            );
+            try (IntVector groups = blockFactory.newIntRangeVector(0, rows)) {
+                addRaw(lastDoc, page, groups, rows);
+            } finally {
+                page.releaseBlocks();
+            }
+            try (
+                IntVector selected = blockFactory.newIntRangeVector(0, rows);
+                var ctx = new GroupingAggregatorEvaluationContext(driverContext)
+            ) {
+                lastDoc.prepareEvaluateIntermediate(selected, ctx).evaluate(out, 0, selected);
+            }
+        }
+        Releasables.close(out);
+        shardRef.decRef();
+        assertThat(shardRef.hasReferences(), equalTo(false));
+    }
+
     public void testEvaluateIntermediateCircuitBreakerDoesNotLeak() throws Exception {
         AbstractRefCounted shardRef = AbstractRefCounted.of(() -> {});
         try {

@@ -75,6 +75,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
@@ -346,6 +347,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return footerBytes;
     }
 
+    @Override
+    public double maxCacheFillRatio() {
+        double max = fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes());
+        max = Math.max(max, fillRatio(parsedFooters.weightBytes(), parsedFooters.maxWeightBytes()));
+        max = Math.max(max, fillRatio(splitRanges.weightBytes(), splitRanges.maxWeightBytes()));
+        return max;
+    }
+
+    private static double fillRatio(long weightBytes, long maxWeightBytes) {
+        return maxWeightBytes > 0L ? (double) weightBytes / maxWeightBytes : 0.0;
+    }
+
     /**
      * Estimated heap footprint of a parsed {@link ParquetMetadata}, used as the
      * {@link ParsedFooterCache} weigher. A structural estimate: a fixed base for the metadata
@@ -535,6 +548,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * share one node cap.
      */
     public ParquetFormatReader(Settings settings, BlockFactory blockFactory, @Nullable NodeByteBudget nodeByteBudget) {
+        this(settings, blockFactory, nodeByteBudget, null);
+    }
+
+    /**
+     * Production root with an optional {@link ExternalByteCache} (e.g., an SSD/disk cache); when
+     * non-null, {@link FooterByteCache} delegates raw footer bytes directly and admits zero bytes
+     * into JVM heap while {@link ParsedFooterCache} stays active.
+     */
+    public ParquetFormatReader(
+        Settings settings,
+        BlockFactory blockFactory,
+        @Nullable NodeByteBudget nodeByteBudget,
+        @Nullable ExternalByteCache externalByteCache
+    ) {
         this(
             blockFactory,
             FilterCompat.NOOP,
@@ -546,9 +573,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             Map.of(),
             Set.of(),
             null,
-            FooterByteCache.fromSettings(settings),
+            FooterByteCache.fromSettings(settings, externalByteCache),
             ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
             nodeByteBudget == null ? ParquetIoWatermark.forHeap() : new ParquetIoWatermark(nodeByteBudget),
             PoolingHeapByteBufferAllocator.forHeap(),
             MAX_FOOTER_READ_BYTES,
@@ -577,7 +604,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             FooterByteCache.fromSettings(Settings.EMPTY),
             ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
             ParquetIoWatermark.forHeap(),
             PoolingHeapByteBufferAllocator.forHeap(),
             MAX_FOOTER_READ_BYTES,
@@ -604,7 +631,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             FooterByteCache.fromSettings(Settings.EMPTY),
             ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
             ParquetIoWatermark.forHeap(),
             PoolingHeapByteBufferAllocator.forHeap(),
             maxFooterReadBytes,
@@ -1540,6 +1567,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             footerBytes.put(cacheKey, availableTail);
         } else if (exactLen <= maxEntry) {
             footerBytes.put(cacheKey, Arrays.copyOfRange(availableTail, availableTail.length - exactLen, availableTail.length));
+        } else {
+            footerBytes.recordBytesFromSource(cacheKey, exactLen);
         }
     }
 
@@ -6508,10 +6537,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (hasNext() == false) {
                 throw new NoSuchElementException();
             }
-            int effectiveBatch = batchSize;
-            if (rowBudget != FormatReader.NO_LIMIT) {
-                effectiveBatch = Math.min(effectiveBatch, rowBudget);
-            }
+            // Cap input to remaining rowBudget on the baseline path so rows past LIMIT are neither
+            // decoded nor charged to skip_row error budgets (dropped rows only shrink output).
+            int effectiveBatch = rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
             int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
             // Pre-decrement snapshot of the in-block index of this batch's first row. Used to
             // synthesise the {@code _rowPosition} block when present in the projection. The
@@ -6616,7 +6644,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     throw e;
                 }
             }
+            Page page = new Page(blocks);
             if (rowBudget != FormatReader.NO_LIMIT) {
+                assert producedRows <= rowBudget : "baseline input cap must bound producedRows by rowBudget";
                 rowBudget -= producedRows;
             }
             if (counters != null) {
@@ -6625,7 +6655,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Emit only after the page is fully built: if any column read above threw, we
             // should not warn about absent columns — no data was produced for this batch.
             emitAbsentColumnWarningsOnce();
-            return new Page(blocks);
+            return page;
         }
 
         private void validateListColumnsExhausted() {

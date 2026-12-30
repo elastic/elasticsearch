@@ -229,6 +229,11 @@ final class CompressionDelegatingFormatReader implements FormatReader {
         return inner.newReadCounters();
     }
 
+    @Override
+    public double maxCacheFillRatio() {
+        return inner.maxCacheFillRatio();
+    }
+
     FormatReader unwrap() {
         return inner;
     }

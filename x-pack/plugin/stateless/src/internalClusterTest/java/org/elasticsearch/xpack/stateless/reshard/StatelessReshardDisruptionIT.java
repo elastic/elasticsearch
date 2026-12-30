@@ -130,7 +130,7 @@ public class StatelessReshardDisruptionIT extends StatelessReshardDisruptionBase
     public static class AddSettingPlugin extends Plugin {
         @Override
         public List<Setting<?>> getSettings() {
-            return List.of(SplitTargetService.START_SPLIT_RETRY_TIMEOUT);
+            return List.of(SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT, SplitTargetService.START_SPLIT_RETRY_TIMEOUT);
         }
     }
 
@@ -139,7 +139,8 @@ public class StatelessReshardDisruptionIT extends StatelessReshardDisruptionBase
         return super.nodeSettings()
             // These tests are not performing writes and do not need the grace period.
             .put(RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD.getKey(), TimeValue.ZERO)
-            // If the source moves, retry recovery with its new location before the test's cluster health wait times out.
+            // If the source moves, retry with its new location before the test cluster health wait times out.
+            .put(SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5))
             .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5));
     }
 

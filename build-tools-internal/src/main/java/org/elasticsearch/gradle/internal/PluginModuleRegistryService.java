@@ -10,6 +10,7 @@
 package org.elasticsearch.gradle.internal;
 
 import org.gradle.api.GradleException;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
 
@@ -17,14 +18,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
  * Shared build service for plugin metadata used by REST-test dependency wiring.
  * <p>
- * Producers register their plugin metadata during configuration ({@code afterEvaluate}), so consumers can resolve
+ * Producers register lazy plugin metadata providers during configuration, so consumers can resolve
  * module/plugin relationships without cross-project reads (required for isolated projects).
  * <p>
  * The mutable maps in this service are configuration-time-only state. On a configuration-cache hit the service
@@ -35,26 +35,18 @@ public abstract class PluginModuleRegistryService implements BuildService<BuildS
 
     public static final String NAME = "elasticsearchPluginModules";
 
-    private final ConcurrentMap<String, ModuleSnapshot> modulesByPath = new ConcurrentHashMap<>();
-    private final ConcurrentMap<String, Set<String>> modulePathsByName = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, ModuleEntry> modulesByPath = new ConcurrentHashMap<>();
 
     /**
-     * Registers plugin metadata for one esplugin project.
+     * Registers plugin metadata for one esplugin project. The providers are only resolved when a consumer
+     * looks the plugin up, so values set later in the producer's build script are picked up.
      */
-    public void registerModule(String projectPath, String pluginName, List<String> extendedPlugins, boolean isModule) {
+    public void registerModule(String projectPath, Provider<String> pluginName, Provider<List<String>> extendedPlugins, boolean isModule) {
         Objects.requireNonNull(projectPath, "projectPath");
         Objects.requireNonNull(pluginName, "pluginName");
         Objects.requireNonNull(extendedPlugins, "extendedPlugins");
 
-        ModuleSnapshot replacement = new ModuleSnapshot(pluginName, List.copyOf(extendedPlugins), isModule);
-        ModuleSnapshot previous = modulesByPath.put(projectPath, replacement);
-
-        if (previous != null && previous.isModule()) {
-            removeNameMapping(previous.pluginName(), projectPath);
-        }
-        if (isModule) {
-            modulePathsByName.computeIfAbsent(pluginName, ignored -> ConcurrentHashMap.newKeySet()).add(projectPath);
-        }
+        modulesByPath.put(projectPath, new ModuleEntry(pluginName, extendedPlugins, isModule));
     }
 
     /**
@@ -63,12 +55,12 @@ public abstract class PluginModuleRegistryService implements BuildService<BuildS
     public Optional<String> modulePath(String pluginName) {
         Objects.requireNonNull(pluginName, "pluginName");
 
-        Set<String> paths = modulePathsByName.get(pluginName);
-        if (paths == null || paths.isEmpty()) {
-            return Optional.empty();
-        }
-
-        List<String> matchingPaths = new ArrayList<>(paths);
+        List<String> matchingPaths = new ArrayList<>();
+        modulesByPath.forEach((path, entry) -> {
+            if (entry.isModule() && pluginName.equals(entry.pluginName().get())) {
+                matchingPaths.add(path);
+            }
+        });
         matchingPaths.sort(String::compareTo);
         if (matchingPaths.size() > 1) {
             throw new GradleException(
@@ -80,18 +72,18 @@ public abstract class PluginModuleRegistryService implements BuildService<BuildS
             );
         }
 
-        return Optional.of(matchingPaths.get(0));
+        return matchingPaths.isEmpty() ? Optional.empty() : Optional.of(matchingPaths.get(0));
     }
 
     /**
      * Returns extended-plugin declarations for the registered project path (module or non-module).
      */
     public List<String> extendedPlugins(String projectPath) {
-        ModuleSnapshot moduleSnapshot = modulesByPath.get(projectPath);
-        if (moduleSnapshot == null) {
+        ModuleEntry entry = modulesByPath.get(projectPath);
+        if (entry == null) {
             return List.of();
         }
-        return moduleSnapshot.extendedPlugins();
+        return entry.extendedPlugins().get();
     }
 
     /**
@@ -101,12 +93,5 @@ public abstract class PluginModuleRegistryService implements BuildService<BuildS
         return modulesByPath.containsKey(projectPath);
     }
 
-    private void removeNameMapping(String pluginName, String projectPath) {
-        modulePathsByName.computeIfPresent(pluginName, (ignored, paths) -> {
-            paths.remove(projectPath);
-            return paths.isEmpty() ? null : paths;
-        });
-    }
-
-    private record ModuleSnapshot(String pluginName, List<String> extendedPlugins, boolean isModule) {}
+    private record ModuleEntry(Provider<String> pluginName, Provider<List<String>> extendedPlugins, boolean isModule) {}
 }

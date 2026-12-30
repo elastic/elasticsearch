@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sparkline.svg
-:alt: Embedded
+:alt: Syntax diagram for the SPARKLINE function
 :class: text-center
 :::
+
+```esql
+SPARKLINE(aggregation, key, buckets, from, to)
+```
 
 
 :::{include} ../parameters/sparkline.md

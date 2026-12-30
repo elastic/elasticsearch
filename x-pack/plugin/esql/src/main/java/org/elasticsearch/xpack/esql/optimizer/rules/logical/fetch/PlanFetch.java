@@ -8,11 +8,14 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -25,6 +28,8 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
@@ -33,6 +38,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -44,10 +50,12 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
@@ -59,7 +67,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
@@ -111,8 +122,7 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * merge passes {@code _doc} on when every branch carries one, so the fetch goes above the first cut after the merge. Each
  * branch runs as an execution of its own, which may end before that fetch starts. So the documents name the readers of
  * the query's snapshot, which stay open until the query ends, and the rule plans such a fetch only for a query that can
- * take a snapshot, see {@link QuerySnapshots#available}. Its cost is not modeled yet, so only {@link FetchPhaseMode#ALWAYS}
- * plans it.
+ * take a snapshot, see {@link QuerySnapshots#available}.
  * <p>
  * {@code FUSE} groups the rows of the branches by {@code _id} and {@code _index}, so the rows of a group are one
  * document, once for each branch that found it, and takes the {@code FIRST} of every other column. The aggregation keeps
@@ -148,6 +158,26 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * snapshot. A data node without it refuses to send documents without fetch contexts of its own.
      */
     public static final TransportVersion SNAPSHOT_MINIMUM = TransportVersion.fromName("esql_fetch_on_snapshot");
+
+    /**
+     * The transport version every node of every cluster needs before a coordinator plans a fetch from a remote cluster. The
+     * coordinator of an older remote cluster can't cut rows whose documents left their nodes, and an older gateway node
+     * can't forward a fetch request.
+     */
+    public static final TransportVersion REMOTE_MINIMUM = TransportVersion.fromName("esql_cross_cluster_fetch");
+
+    /**
+     * The lowest limit of a cut for which {@link FetchPhaseMode#AUTO} fetches from a remote cluster. This is a trade, not a better
+     * default for queries over remote clusters. The eager plan already cuts the rows inside each remote cluster, so a cluster sends no
+     * more rows than the limit. The fetch saves loading {@code _source} for the rows that this cut drops. It also gets the
+     * {@code _source} of the winners in one response per node, not in the many small pages of the exchange. It pays for that with the
+     * snapshot and a round trip of its own.
+     * <p>
+     * The planner doesn't know how long a round trip to the cluster takes. In benchmarks the saving covered the cost for a limit of
+     * 1000 both within a region and between two continents, and for a limit of 100 within a region only. No limit between them was
+     * measured.
+     */
+    static final int MIN_LIMIT_ACROSS_CLUSTERS = 1000;
 
     @Override
     public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext context) {
@@ -187,6 +217,52 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return clusterMode;
     }
 
+    /**
+     * Whether the rule may plan a fetch from a remote cluster for {@code query}, which is parsed but not analyzed. Its views and
+     * subqueries are part of it already, so it names every relation the plan can read. Such a fetch reads the
+     * query's snapshot, also in a query that runs once. So the query needs the names its snapshot opens on, like one with a
+     * {@link MayNeedSnapshot} command. This must hold for every query the rule plans such a fetch for. With
+     * {@link FetchPhaseMode#AUTO} those load {@code _source}, see {@link #paysOff}, so the other queries don't pay for the names.
+     *
+     * @param clusterMode see {@link #mode}
+     */
+    public static boolean mayFetchFromARemoteCluster(LogicalPlan query, FetchPhaseMode clusterMode, Configuration configuration) {
+        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() == false || namesARemoteCluster(query) == false) {
+            return false;
+        }
+        return switch (mode(clusterMode, configuration.pragmas().fetchPhase())) {
+            case DISABLED -> false;
+            case AUTO -> mayLoadTheSource(query, configuration);
+            case ALWAYS -> true;
+        };
+    }
+
+    private static boolean namesARemoteCluster(LogicalPlan query) {
+        return query.anyMatch(
+            command -> command instanceof UnresolvedRelation relation
+                && Arrays.stream(Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern()))
+                    .anyMatch(RemoteClusterAware::isRemoteIndexName)
+        );
+    }
+
+    /**
+     * Whether {@code query}, which is parsed but not analyzed, can return {@code _source}: a relation asks for it, or the query returns
+     * exemplars. Those come with their {@code _source}, and the query that reads them replaces this one only during the analysis. The
+     * {@code METADATA} clause of a {@code FROM} over subqueries or views doesn't count, because it reaches none of their relations.
+     */
+    private static boolean mayLoadTheSource(LogicalPlan query, Configuration configuration) {
+        return QuerySettings.EXEMPLARS.get(configuration.resolvedSettings()).enabled()
+            || query.anyMatch(command -> command instanceof UnresolvedRelation relation && asksForTheSource(relation));
+    }
+
+    /** A name of a {@code METADATA} clause can be a pattern, which the analyzer matches like this. */
+    private static boolean asksForTheSource(UnresolvedRelation relation) {
+        return relation.metadataFields()
+            .stream()
+            .map(MetadataAttribute::metadataName)
+            .anyMatch(name -> SourceFieldMapper.NAME.matches(StringUtils.wildcardToJavaPattern(name, '\\')));
+    }
+
     private static LogicalPlan declined(LogicalPlan plan, String reason) {
         logger.debug("fetch phase not planned: {}", reason);
         return plan;
@@ -221,7 +297,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *                     see {@link #standingFor}
      * @param relabeled    columns computed from the fetched ones right after the fetch, under the ids of the columns of
      *                     the cut they replace. Each takes the name of a fetched column, and hides it.
-     * @param fromAFork    whether the rows of the cut come from the branches of a {@code FORK}
+     * @param branchRows   how many rows the cuts of the branches of a {@code FORK} keep together at most, or empty if the
+     *                     rows of the cut come from no {@code FORK}
      */
     private record Candidate(
         UnaryPlan cut,
@@ -231,7 +308,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         List<Attribute> eager,
         List<Attribute> fetched,
         List<Alias> relabeled,
-        boolean fromAFork
+        OptionalLong branchRows
     ) implements Shape {}
 
     /**
@@ -249,7 +326,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *     <li>the commands after the cut can run on the coordinator, see {@link #isSupportedAfterCut},</li>
      *     <li>the commands before the cut form one chain down to the relation and run on the data nodes, see
      *     {@link #isSupportedBeforeCut}, or down to a {@code FORK}, see {@link #mergeShape},</li>
-     *     <li>the relation is {@code STANDARD} or {@code TIME_SERIES}, on the local cluster,</li>
+     *     <li>the relation is {@code STANDARD} or {@code TIME_SERIES}. If it reads a remote cluster, the query can take a
+     *     snapshot, whose readers the documents name,</li>
      *     <li>no column is named {@code _doc}, the name of the document column the rule adds,</li>
      *     <li>at least one column the query only needs after the cut can be fetched.</li>
      * </ul>
@@ -326,7 +404,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         assert docs.size() == 1 : "several [_doc] reach the cut: " + docs;
         Attribute doc = docs.getFirst();
         EsRelation relation = relationOf(input, doc);
-        Declined unsupported = unsupported(relation);
+        Declined unsupported = unsupported(relation, plan, minimumVersion);
         if (unsupported != null) {
             return unsupported;
         }
@@ -338,17 +416,26 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // the input carries _doc from the relation up. Nothing above the narrowed cut reads the deferred columns from it,
         // so they don't cross the exchange
         Project narrowed = new Project(cut.source(), cut.replaceChild(input), CollectionUtils.prependToCopy(doc, demand.eager()));
-        return new Candidate(cut, narrowed, doc, relation, demand.eager(), demand.deferred(), List.of(), false);
+        return new Candidate(cut, narrowed, doc, relation, demand.eager(), demand.deferred(), List.of(), OptionalLong.empty());
     }
 
     /** Why the fetch phase can't read {@code relation} yet, or {@code null} if it can. */
     @Nullable
-    private static Declined unsupported(EsRelation relation) {
+    private static Declined unsupported(EsRelation relation, LogicalPlan plan, TransportVersion minimumVersion) {
         if (relation.indexMode() != IndexMode.STANDARD && relation.indexMode() != IndexMode.TIME_SERIES) {
             return new Declined("[" + relation.indexMode() + "] relation");
         }
-        if (isLocal(relation) == false) {
-            return new Declined("the relation reads a remote cluster");
+        if (isLocal(relation)) {
+            return null;
+        }
+        if (indicesByCluster(relation).isEmpty()) {
+            return new Declined("the relation reads no index");
+        }
+        if (QuerySnapshots.available(plan, minimumVersion) == false) {
+            return new Declined("the fetch from a remote cluster needs a snapshot, which the query can't take");
+        }
+        if (minimumVersion.supports(REMOTE_MINIMUM) == false) {
+            return new Declined("a node of a cluster can't take part in a fetch across clusters");
         }
         return null;
     }
@@ -358,11 +445,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *
      * @param root            the projection that ends the branch, whose output lines up with the merge's
      * @param relation        the relation the branch reads
+     * @param limit           how many rows the cut of the branch keeps at most
      * @param demand          the columns the branch would defer on its own, see {@link #demand}
      * @param readAfterTheCut the columns the branch reads between its cut and its root, other than to pass them on, and
      *                        the ones it overwrites there, see {@link #readOrOverwritten}
      */
-    private record Branch(Project root, EsRelation relation, Demand demand, AttributeSet readAfterTheCut) implements BranchShape {}
+    private record Branch(Project root, EsRelation relation, int limit, Demand demand, AttributeSet readAfterTheCut)
+        implements
+            BranchShape {}
 
     /**
      * Checks a plan whose cut reads the rows of a {@code FORK}, and splits the columns of the merge.
@@ -418,7 +508,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         }
         List<Branch> branches = new ArrayList<>(fork.children().size());
         for (LogicalPlan child : fork.children()) {
-            switch (branch(child, fork.output().size())) {
+            switch (branch(child, fork.output().size(), plan, minimumVersion)) {
                 case Declined declined -> {
                     return declined;
                 }
@@ -429,7 +519,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         for (Branch branch : branches) {
             EsRelation other = branch.relation();
             if (other.indexPattern().equals(relation.indexPattern()) == false
-                || localIndices(other).equals(localIndices(relation)) == false) {
+                || indicesByCluster(other).equals(indicesByCluster(relation)) == false) {
                 return new Declined("the branches of the [FORK] read different indices");
             }
         }
@@ -497,7 +587,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         AttributeSet notMerged = droppedColumns.build();
         LogicalPlan narrowed = input.transformUp(Fork.class, carried -> withoutColumns(carried, dropped))
             .transformUp(Aggregate.class, aggregate -> withoutTheAggregatesOf(aggregate, notMerged));
-        return new Candidate(cut, cut.replaceChild(narrowed), doc, relation, eager, fetched, relabeled, true);
+        OptionalLong branchRows = OptionalLong.of(branches.stream().mapToLong(Branch::limit).sum());
+        return new Candidate(cut, cut.replaceChild(narrowed), doc, relation, eager, fetched, relabeled, branchRows);
     }
 
     /**
@@ -621,7 +712,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * Checks one branch of a {@code FORK}: a projection on top, then commands that a detached {@code _doc} passes through,
      * then a cut and, below it, the commands and the relation a plan of its own would need, see {@link #shape}.
      */
-    private static BranchShape branch(LogicalPlan child, int forkWidth) {
+    private static BranchShape branch(LogicalPlan child, int forkWidth, LogicalPlan plan, TransportVersion minimumVersion) {
         if (child instanceof Project == false) {
             return new Declined("a [FORK] branch does not end in a projection");
         }
@@ -640,7 +731,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return new Declined("a [FORK] branch reads [" + leaf.nodeName() + "] instead of an index relation");
         }
         EsRelation relation = (EsRelation) leaf;
-        Declined unsupported = unsupported(relation);
+        Declined unsupported = unsupported(relation, plan, minimumVersion);
         if (unsupported != null) {
             return unsupported;
         }
@@ -673,7 +764,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
         }
         UnaryPlan cut = chain.get(cutIndex);
-        return new Branch(root, relation, demand(root, cut, relation), readAfterTheCut.build());
+        return new Branch(root, relation, limitOf(cut), demand(root, cut, relation), readAfterTheCut.build());
     }
 
     /**
@@ -956,25 +1047,113 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * sending the deferred columns of the rows the data nodes keep and the coordinator drops. It costs one more round
      * trip after the coordinator cut, which nothing overlaps. With few or small deferred columns the round trip costs
      * more than it saves.
+     * <p>
+     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
+     * <p>
+     * A fetch from a remote cluster costs more, see {@link #tooLittleAcrossClusters}, so it must pass that check too.
+     */
+    private static Shape paysOff(Candidate candidate) {
+        // the branches of a FORK read the same indices, so the relation of the first one tells for all of them
+        if (isLocal(candidate.relation()) == false) {
+            Declined tooLittle = tooLittleAcrossClusters(candidate);
+            if (tooLittle != null) {
+                return tooLittle;
+            }
+        }
+        return candidate.branchRows().isPresent()
+            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong())
+            : paysOffOverOneRelation(candidate);
+    }
+
+    /**
+     * Why a fetch from a remote cluster saves too little to pay for its round trips between the clusters, or {@code null} if it
+     * saves enough. The bar is higher than for local indices, because the query also has to open its snapshot on every cluster.
+     * <ul>
+     *     <li>The fetch must load {@code _source}. Without it, the fetch lost at every limit in benchmarks.</li>
+     *     <li>The cut must keep at least {@link #MIN_LIMIT_ACROSS_CLUSTERS} rows. A {@code SORT} without a {@code LIMIT} does by
+     *     default.</li>
+     * </ul>
+     */
+    @Nullable
+    private static Declined tooLittleAcrossClusters(Candidate candidate) {
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isSource)) {
+            return new Declined("the fetch loads no [_source], so it saves too little to pay for its round trips to a remote cluster");
+        }
+        int rowsOfTheCut = limitOf(candidate.cut());
+        if (rowsOfTheCut < MIN_LIMIT_ACROSS_CLUSTERS) {
+            return new Declined(
+                "the cut keeps ["
+                    + rowsOfTheCut
+                    + "] rows, fewer than the ["
+                    + MIN_LIMIT_ACROSS_CLUSTERS
+                    + "] that pay for the round trips to a remote cluster"
+            );
+        }
+        return null;
+    }
+
+    /**
+     * {@link #paysOff} for a cut over the rows of one relation.
      * <ul>
      *     <li>The relation must have more than one shard. The data node that holds a single shard cuts its rows down to
      *     the global winners, and node-level late materialization already loads the deferred columns of those only.</li>
      *     <li>The fetch must defer {@code _source}. It is usually the largest column per row and the most expensive to
      *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
      * </ul>
-     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only {@code _source}.
      */
-    private static Shape paysOff(Candidate candidate) {
-        if (candidate.fromAFork()) {
-            return new Declined("the cost of the fetch phase of a [FORK] is not modeled yet");
-        }
+    private static Shape paysOffOverOneRelation(Candidate candidate) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.fetched().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isSource)) {
             return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
         }
         return candidate;
+    }
+
+    /**
+     * {@link #paysOff} for a cut over the rows of a {@code FORK}.
+     * <ul>
+     *     <li>The branches must keep at least twice the rows of the cut. When they fill their limits, the cut drops at least
+     *     half of the rows whose columns the eager plan loads.</li>
+     *     <li>The fetch must load {@code _source} or a {@code text} field. A {@code text} field has no doc values, so the
+     *     eager plan usually parses the {@code _source} of every row for it. {@code FUSE} can't return {@code _source}, so
+     *     with it a {@code text} field is the only large column.</li>
+     * </ul>
+     * One shard is enough, unlike for {@link #paysOffOverOneRelation}. Its data node cuts the rows of each branch, but only
+     * the coordinator cuts them again after the merge.
+     *
+     * @param branchRows how many rows the branches keep together at most
+     */
+    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows) {
+        long rowsOfTheCut = limitOf(candidate.cut());
+        if (branchRows < 2 * rowsOfTheCut) {
+            return new Declined(
+                "the branches of the [FORK] keep ["
+                    + branchRows
+                    + "] rows, fewer than twice the ["
+                    + rowsOfTheCut
+                    + "] rows of the cut, so the fetch saves too little to pay for its round trip"
+            );
+        }
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
+            return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
+        }
+        return candidate;
+    }
+
+    private static boolean isLarge(Attribute fetched) {
+        return isSource(fetched) || fetched.dataType() == DataType.TEXT;
+    }
+
+    private static boolean isSource(Attribute fetched) {
+        return fetched.dataType() == DataType.SOURCE;
+    }
+
+    /** How many rows {@code cut} keeps at most. Every cut is a {@code TopN}, see {@link #isCut}. */
+    private static int limitOf(UnaryPlan cut) {
+        TopN topN = (TopN) cut;
+        return Foldables.limitValue(topN.limit(), topN.sourceText());
     }
 
     /** Whether the shards of the relation add up to one. An index that doesn't report its shards counts as 0, unknown. */
@@ -1134,7 +1313,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             candidate.doc(),
             candidate.fetched(),
             candidate.relation().indexPattern(),
-            localIndices(candidate.relation())
+            indicesByCluster(candidate.relation())
         );
 
         LogicalPlan afterTheFetch = candidate.relabeled().isEmpty() ? fetch : new Eval(cut.source(), fetch, candidate.relabeled());
@@ -1148,9 +1327,22 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return rewritten;
     }
 
-    private static List<String> localIndices(EsRelation relation) {
-        List<String> local = relation.originalIndices().get(LOCAL_CLUSTER_GROUP_KEY);
-        return local == null ? List.of() : List.copyOf(local);
+    /**
+     * The index expressions the user wrote for each cluster whose indices {@code relation} reads. A cluster without a matching
+     * index has no document to fetch.
+     */
+    private static Map<String, List<String>> indicesByCluster(EsRelation relation) {
+        if (relation.concreteIndices().isEmpty() && isLocal(relation)) {
+            // a relation that didn't resolve its indices, as in tests
+            return Map.of(LOCAL_CLUSTER_GROUP_KEY, relation.originalIndices().getOrDefault(LOCAL_CLUSTER_GROUP_KEY, List.of()));
+        }
+        Map<String, List<String>> indices = new TreeMap<>();
+        relation.concreteIndices().forEach((cluster, concrete) -> {
+            if (concrete.isEmpty() == false) {
+                indices.put(cluster, relation.originalIndices().getOrDefault(cluster, List.of()));
+            }
+        });
+        return indices;
     }
 
     private static boolean sameIds(List<Attribute> left, List<Attribute> right) {

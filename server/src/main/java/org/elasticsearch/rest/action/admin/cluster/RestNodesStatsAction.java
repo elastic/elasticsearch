@@ -82,7 +82,9 @@ public class RestNodesStatsAction extends BaseRestHandler {
     static {
         final Map<String, Consumer<CommonStatsFlags>> flags = new HashMap<>();
         for (final Flag flag : CommonStatsFlags.Flag.values()) {
-            flags.put(flag.getRestName(), f -> f.set(flag, true));
+            if (flag.getRestName() != null) {
+                flags.put(flag.getRestName(), f -> f.set(flag, true));
+            }
         }
         FLAGS = Collections.unmodifiableMap(flags);
     }

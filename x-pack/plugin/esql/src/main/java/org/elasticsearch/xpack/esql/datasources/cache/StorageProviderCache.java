@@ -151,6 +151,15 @@ public class StorageProviderCache implements Closeable {
         }
     }
 
+    /** Test-only: total number of active pooled provider borrows across all entries. */
+    public int leasedCountForTests() {
+        int leased = 0;
+        for (Entry entry : entries.values()) {
+            leased += Math.max(0, entry.refCount() - 1);
+        }
+        return leased;
+    }
+
     /** Removes all map slots. In-flight leases keep their clients alive until returned. */
     public void invalidateAll() {
         List<Entry> toClose = new ArrayList<>();

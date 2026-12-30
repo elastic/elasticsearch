@@ -31,6 +31,8 @@ import org.elasticsearch.xpack.esql.datasource.gzip.GzipDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.lz4.Lz4DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.snappy.SnappyDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
+import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -47,6 +49,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -80,6 +83,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -1852,6 +1856,153 @@ public class DataSourceModuleTests extends ESTestCase {
                 StorageProviderCache.closeLease(leaseC);
             }
         }
+    }
+
+    public void testExternalByteCacheIsForwardedToFormatReadersAndRejectsDuplicates() throws Exception {
+        ExternalByteCache ssdCache = new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return null;
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {}
+        };
+        AtomicReference<ExternalByteCache> captured = new AtomicReference<>();
+        DataSourcePlugin byteCachePlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return ssdCache;
+            }
+        };
+        DataSourcePlugin formatPlugin = new DataSourcePlugin() {
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("stubfmt", ".stubfmt"));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("stubfmt", new FormatReaderFactory() {
+                    @Override
+                    public FormatReader create(Settings s, BlockFactory bf) {
+                        return stubFormatReader();
+                    }
+
+                    @Override
+                    public FormatReader create(Settings s, BlockFactory bf, NodeByteBudget budget, ExternalByteCache byteCache) {
+                        captured.set(byteCache);
+                        return stubFormatReader();
+                    }
+                });
+            }
+        };
+
+        try (
+            DataSourceModule module = new DataSourceModule(
+                List.of(byteCachePlugin, formatPlugin),
+                DataSourceCapabilities.build(List.of(byteCachePlugin, formatPlugin)),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(ENCRYPTION_SERVICE),
+                () -> false
+            )
+        ) {
+            assertNotNull(module.formatReaderRegistry().byName("stubfmt"));
+            assertSame(ssdCache, captured.get());
+        }
+
+        class ClosingExternalByteCache implements ExternalByteCache, Closeable {
+            final AtomicBoolean closed = new AtomicBoolean();
+            private final boolean throwOnClose;
+
+            ClosingExternalByteCache(boolean throwOnClose) {
+                this.throwOnClose = throwOnClose;
+            }
+
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return null;
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {}
+
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                if (throwOnClose) {
+                    throw new IOException("close failure");
+                }
+            }
+        }
+
+        // Duplicate binding must close ALL acquired Closeable byte caches (suppressing close failures onto the ISE).
+        ClosingExternalByteCache firstStore = new ClosingExternalByteCache(true);
+        ClosingExternalByteCache duplicateStore = new ClosingExternalByteCache(false);
+        DataSourcePlugin firstPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return firstStore;
+            }
+        };
+        DataSourcePlugin secondPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return duplicateStore;
+            }
+        };
+        IllegalStateException dup = expectThrows(
+            IllegalStateException.class,
+            () -> new DataSourceModule(
+                List.of(firstPlugin, secondPlugin),
+                DataSourceCapabilities.build(List.of()),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(ENCRYPTION_SERVICE),
+                () -> false
+            )
+        );
+        assertThat(dup.getMessage(), containsString("Multiple ExternalByteCache implementations registered"));
+        assertTrue("first acquired Closeable ExternalByteCache must be closed", firstStore.closed.get());
+        assertTrue("duplicate acquired Closeable ExternalByteCache must be closed", duplicateStore.closed.get());
+        assertEquals(1, dup.getSuppressed().length);
+        assertThat(dup.getSuppressed()[0].getMessage(), containsString("close failure"));
+
+        // Subsequent acquisition failure must also close already-acquired Closeable ExternalByteCache instances.
+        ClosingExternalByteCache acquiredBeforeFailure = new ClosingExternalByteCache(false);
+        DataSourcePlugin okPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return acquiredBeforeFailure;
+            }
+        };
+        DataSourcePlugin failingPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                throw new IllegalStateException("byte cache init failed");
+            }
+        };
+        IllegalStateException initFailure = expectThrows(
+            IllegalStateException.class,
+            () -> new DataSourceModule(
+                List.of(okPlugin, failingPlugin),
+                DataSourceCapabilities.build(List.of()),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(ENCRYPTION_SERVICE),
+                () -> false
+            )
+        );
+        assertThat(initFailure.getMessage(), containsString("byte cache init failed"));
+        assertTrue("already-acquired Closeable ExternalByteCache must be closed on failure", acquiredBeforeFailure.closed.get());
+    }
+
+    private static FormatReader stubFormatReader() {
+        return new MockCsvFormatReader("stubfmt", List.of(".stubfmt"));
     }
 
     private static byte[] buildNdjsonPayload(int rows) {

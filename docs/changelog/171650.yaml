@@ -1,0 +1,7 @@
+area: ES|QL
+issues:
+ - 165584
+ - 167064
+pr: 171650
+summary: Make the EQL source command available in release builds
+type: feature

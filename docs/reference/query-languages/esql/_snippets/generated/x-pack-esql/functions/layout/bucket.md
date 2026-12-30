@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/bucket.svg
-:alt: Embedded
+:alt: Syntax diagram for the BUCKET function
 :class: text-center
 :::
+
+```esql
+BUCKET(field, buckets[, from, to[, options]])
+```
 
 
 :::{include} ../parameters/bucket.md

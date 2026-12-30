@@ -190,7 +190,7 @@ public class IntervalsTests extends ESTestCase {
         String value = format(Locale.ROOT, "%s%d-%d", sign, randomYear, randomTooBig);
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_YEAR_TO_MONTH));
         assertEquals(
-            "line -1:0: Invalid [INTERVAL YEAR TO MONTH] value ["
+            "line -1:-1: Invalid [INTERVAL YEAR TO MONTH] value ["
                 + value
                 + "]: [MONTH] unit has illegal value ["
                 + randomTooBig
@@ -205,7 +205,7 @@ public class IntervalsTests extends ESTestCase {
         String value = format(Locale.ROOT, "%s%d.%d", sign, randomSeconds, millisTooLarge);
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_SECOND));
         assertEquals(
-            "line -1:0: Invalid [INTERVAL SECOND] value ["
+            "line -1:-1: Invalid [INTERVAL SECOND] value ["
                 + value
                 + "]: [MILLISECOND] unit has illegal value ["
                 + millisTooLarge
@@ -221,7 +221,7 @@ public class IntervalsTests extends ESTestCase {
         String value = format(Locale.ROOT, "%s%d %d:%d", sign, randomDay, randomHour, randomMinute);
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_DAY_TO_MINUTE));
         assertEquals(
-            "line -1:0: Invalid [INTERVAL DAY TO MINUTE] value ["
+            "line -1:-1: Invalid [INTERVAL DAY TO MINUTE] value ["
                 + value
                 + "]: [HOUR] unit has illegal value ["
                 + randomHour
@@ -234,7 +234,7 @@ public class IntervalsTests extends ESTestCase {
         String value = "123-";
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_YEAR_TO_MONTH));
         assertEquals(
-            "line -1:0: Invalid [INTERVAL YEAR TO MONTH] value [123-]: incorrect format, expecting [numeric]-[numeric]",
+            "line -1:-1: Invalid [INTERVAL YEAR TO MONTH] value [123-]: incorrect format, expecting [numeric]-[numeric]",
             pe.getMessage()
         );
     }
@@ -243,7 +243,7 @@ public class IntervalsTests extends ESTestCase {
         String value = "123 23:";
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_DAY_TO_HOUR));
         assertEquals(
-            "line -1:0: Invalid [INTERVAL DAY TO HOUR] value [123 23:]: unexpected trailing characters found [:]",
+            "line -1:-1: Invalid [INTERVAL DAY TO HOUR] value [123 23:]: unexpected trailing characters found [:]",
             pe.getMessage()
         );
     }
@@ -251,29 +251,29 @@ public class IntervalsTests extends ESTestCase {
     public void testExtraCharLeading() throws Exception {
         String value = "a123";
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_YEAR));
-        assertEquals("line -1:0: Invalid [INTERVAL YEAR] value [a123]: expected digit (at [0]) but found [a]", pe.getMessage());
+        assertEquals("line -1:-1: Invalid [INTERVAL YEAR] value [a123]: expected digit (at [0]) but found [a]", pe.getMessage());
     }
 
     public void testExtraCharTrailing() throws Exception {
         String value = "123x";
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_YEAR));
-        assertEquals("line -1:0: Invalid [INTERVAL YEAR] value [123x]: unexpected trailing characters found [x]", pe.getMessage());
+        assertEquals("line -1:-1: Invalid [INTERVAL YEAR] value [123x]: unexpected trailing characters found [x]", pe.getMessage());
     }
 
     public void testIncorrectSeparator() throws Exception {
         String value = "123^456";
         ParsingException pe = expectThrows(ParsingException.class, () -> parseInterval(EMPTY, value, INTERVAL_SECOND));
-        assertEquals("line -1:0: Invalid [INTERVAL SECOND] value [123^456]: expected [.] (at [3]) but found [^]", pe.getMessage());
+        assertEquals("line -1:-1: Invalid [INTERVAL SECOND] value [123^456]: expected [.] (at [3]) but found [^]", pe.getMessage());
     }
 
     public void testOfValueTooLarge() throws Exception {
         ParsingException pe = expectThrows(ParsingException.class, () -> of(EMPTY, Long.MAX_VALUE, TimeUnit.YEAR));
-        assertEquals("line -1:0: Value [9223372036854775807] cannot be used as it is too large to convert into [YEAR]s", pe.getMessage());
+        assertEquals("line -1:-1: Value [9223372036854775807] cannot be used as it is too large to convert into [YEAR]s", pe.getMessage());
     }
 
     public void testIntervalType() throws Exception {
         ParsingException pe = expectThrows(ParsingException.class, () -> intervalType(EMPTY, TimeUnit.DAY, TimeUnit.YEAR));
-        assertEquals("line -1:0: Cannot determine datatype for combination [DAY] [YEAR]", pe.getMessage());
+        assertEquals("line -1:-1: Cannot determine datatype for combination [DAY] [YEAR]", pe.getMessage());
     }
 
     private Object maybeNegate(String sign, TemporalAmount interval) {

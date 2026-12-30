@@ -216,7 +216,9 @@ public final class SplitDiscoveryPhase {
         // What discovery has to tell the query's author, gathered from every relation it resolved. The caller
         // raises these on the request's own thread context; nothing here can.
         List<String> warnings,
-        int splitDiscoveryProbes
+        int splitDiscoveryProbes,
+        boolean hasExternalScan,
+        boolean usedPagedListing
     ) {
         /** Backwards-compatible constructor without cpuNanos (defaults to 0). */
         public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned) {
@@ -230,6 +232,18 @@ public final class SplitDiscoveryPhase {
         public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned, long cpuNanos, List<String> warnings) {
             this(plan, filesScanned, splitsScanned, bytesPlanned, cpuNanos, warnings, 0);
         }
+
+        public Result(
+            PhysicalPlan plan,
+            int filesScanned,
+            int splitsScanned,
+            long bytesPlanned,
+            long cpuNanos,
+            List<String> warnings,
+            int splitDiscoveryProbes
+        ) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, cpuNanos, warnings, splitDiscoveryProbes, false, false);
+        }
     }
 
     /** Mutable accumulator threaded through the recursive walk. */
@@ -240,6 +254,8 @@ public final class SplitDiscoveryPhase {
         private long bytesPlanned;
         private long cpuNanos;
         private int splitDiscoveryProbes;
+        private boolean hasExternalScan;
+        private boolean usedPagedListing;
     }
 
     /**
@@ -458,7 +474,9 @@ public final class SplitDiscoveryPhase {
             stats.bytesPlanned,
             stats.cpuNanos,
             List.copyOf(stats.warnings),
-            stats.splitDiscoveryProbes
+            stats.splitDiscoveryProbes,
+            stats.hasExternalScan,
+            stats.usedPagedListing
         );
     }
 
@@ -741,7 +759,9 @@ public final class SplitDiscoveryPhase {
                         stats.bytesPlanned,
                         stats.cpuNanos,
                         List.copyOf(stats.warnings),
-                        stats.splitDiscoveryProbes
+                        stats.splitDiscoveryProbes,
+                        stats.hasExternalScan,
+                        stats.usedPagedListing
                     )
                 )
             );
@@ -974,7 +994,7 @@ public final class SplitDiscoveryPhase {
         } catch (Exception e) {
             throw wrapDiscoveryFailure(exec, e);
         }
-        return applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context);
+        return applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context, splitProvider != SplitProvider.SINGLE);
     }
 
     private static void resolveExternalSourceAsync(
@@ -989,9 +1009,10 @@ public final class SplitDiscoveryPhase {
         SplitProvider splitProvider = factory != null ? factory.splitProvider() : SplitProvider.SINGLE;
         SplitDiscoveryContext context = discoveryContext(exec, ancestorFilters, rowLimit, traversal);
 
+        boolean performedDiscovery = splitProvider != SplitProvider.SINGLE;
         splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
             try {
-                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context));
+                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context, performedDiscovery));
             } catch (Exception e) {
                 closeDiscoveryResult(result);
                 listener.onFailure(wrapDiscoveryFailure(exec, e));
@@ -1134,8 +1155,15 @@ public final class SplitDiscoveryPhase {
         SplitDiscoveryResult result,
         ScanStats stats,
         FileList fileList,
-        SplitDiscoveryContext context
+        SplitDiscoveryContext context,
+        boolean performedDiscovery
     ) {
+        if (performedDiscovery) {
+            stats.hasExternalScan = true;
+        }
+        if (result.usedPagedListing()) {
+            stats.usedPagedListing = true;
+        }
         // A provider that discovered its own files says so here. Until this is applied the plan still holds the
         // listing resolution had - a prefix - and the fall-through below reads it as though it were the dataset.
         if (result.fileSet() != null) {

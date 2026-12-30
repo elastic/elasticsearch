@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/avg.svg
-:alt: Embedded
+:alt: Syntax diagram for the AVG function
 :class: text-center
 :::
+
+```esql
+AVG(number)
+```
 
 
 :::{include} ../parameters/avg.md

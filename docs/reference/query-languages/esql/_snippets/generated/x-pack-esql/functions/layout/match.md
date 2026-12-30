@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/match.svg
-:alt: Embedded
+:alt: Syntax diagram for the MATCH function
 :class: text-center
 :::
+
+```esql
+MATCH(field, query[, options])
+```
 
 
 :::{include} ../parameters/match.md

@@ -33,6 +33,7 @@ import org.openjdk.jmh.infra.Blackhole;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
@@ -73,7 +74,7 @@ public class ColumnarStringIngestBenchmark {
     )
     private StringData data;
 
-    @Param({ "COLUMNAR", "LUCENE_SORTED", "ES819_SORTED", "ES95_SORTED", "ES819_BINARY" })
+    @Param({ "COLUMNAR", "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_ADAPTIVE", "LUCENE_SORTED", "ES819_SORTED", "ES95_SORTED", "ES819_BINARY" })
     private StringFormat format;
 
     @Param({ "1000000" })
@@ -141,9 +142,12 @@ public class ColumnarStringIngestBenchmark {
         mergePath = Files.createTempDirectory("columnar-string-merge");
         mergeDirectory = new MMapDirectory(mergePath);
         format.writeSegments(mergeDirectory, values, segmentSize, false);
-        final int segments = StringFormat.segmentCount(mergeDirectory);
-        if (segments < 2) {
-            throw new AssertionError("a merge needs segments to merge, got " + segments);
+        final int[] docs = StringFormat.segmentDocs(mergeDirectory);
+        final int[] expected = new int[Math.ceilDiv(values.length, segmentSize)];
+        Arrays.fill(expected, segmentSize);
+        expected[expected.length - 1] = values.length - segmentSize * (expected.length - 1);
+        if (expected.length < 2 || Arrays.equals(docs, expected) == false) {
+            throw new AssertionError("expected segments of " + Arrays.toString(expected) + " documents, got " + Arrays.toString(docs));
         }
     }
 

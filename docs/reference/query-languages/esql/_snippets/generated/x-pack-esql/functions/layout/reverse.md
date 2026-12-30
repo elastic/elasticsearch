@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/reverse.svg
-:alt: Embedded
+:alt: Syntax diagram for the REVERSE function
 :class: text-center
 :::
+
+```esql
+REVERSE(str)
+```
 
 
 :::{include} ../parameters/reverse.md

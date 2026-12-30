@@ -33,6 +33,7 @@ import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -48,6 +49,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.hamcrest.Matcher;
 import org.junit.Before;
@@ -59,6 +62,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -599,7 +603,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "time_zone": { "type": "keyword" },
                 "description": { "type": "keyword" },
                 "original_types": { "type": "keyword" },
-                "suggested_cast": { "type": "keyword" }
+                "suggested_cast": { "type": "keyword" },
+                "approximation": {
+                  "properties": {
+                    "type": { "type": "keyword" },
+                    "column": { "type": "keyword" }
+                  }
+                }
               }
             }
             """));
@@ -829,6 +839,50 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + source + "]")
             );
         }
+    }
+
+    public void testDestinationCannotAlsoBeReadWithRequestFilterAnalyzesOnce() throws Exception {
+        indexRandom(true, client().prepareIndex(DESTINATION).setSource("k", "a"));
+        for (boolean withFilter : List.of(false, true)) {
+            long into = usageCounter("features.into");
+            long from = usageCounter("features.from");
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + DESTINATION + " | INTO " + DESTINATION);
+            if (withFilter) {
+                request.filter(QueryBuilders.existsQuery("k"));
+            }
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                containsString("INTO destination [" + DESTINATION + "] is also read by the query"),
+                () -> run(request).close()
+            );
+            assertThat(usageCounter("features.into") - into, equalTo(1L));
+            assertThat(usageCounter("features.from") - from, equalTo(1L));
+        }
+    }
+
+    public void testDestinationCannotAlsoBeReadWithTimeRangeAnalyzesOnce() throws Exception {
+        createDataStream();
+        long into = usageCounter("features.into");
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> run("FROM " + DATA_STREAM + " | WHERE @timestamp >= \"2025-01-01\" | INTO " + DATA_STREAM).close()
+        );
+        assertThat(e.getClass(), equalTo(VerificationException.class));
+        assertThat(e.getMessage(), containsString("INTO destination [" + DATA_STREAM + "] is also read by the query"));
+        assertThat(usageCounter("features.into") - into, equalTo(1L));
+    }
+
+    /** Sums a usage counter over every node: the node that coordinated a query counts it. */
+    private long usageCounter(String name) throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        return client().execute(EsqlStatsAction.INSTANCE, request)
+            .get()
+            .getNodes()
+            .stream()
+            .flatMap(node -> Optional.of(node.getStats()).stream())
+            .mapToLong(stats -> stats.get(name))
+            .sum();
     }
 
     public void testFromShardFailureFailsEvenWithPartialResults() {
@@ -1063,16 +1117,12 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<List<String>> warnings = new AtomicReference<>();
         AtomicReference<Exception> failure = new AtomicReference<>();
-        client(coordinator.getName()).execute(
-            EsqlQueryAction.INSTANCE,
-            syncEsqlQueryRequest(query),
-            ActionListener.runAfter(ActionListener.wrap(response -> {
-                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
-                    .getThreadPool()
-                    .getThreadContext();
-                warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
-            }, failure::set), latch::countDown)
-        );
+        execute(client(coordinator.getName()), syncEsqlQueryRequest(query), ActionListener.runAfter(ActionListener.wrap(response -> {
+            ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                .getThreadPool()
+                .getThreadContext();
+            warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+        }, failure::set), latch::countDown));
         assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
         if (failure.get() != null) {
             throw failure.get();
@@ -1271,6 +1321,8 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertRefreshFalseLeavesThreeRowsInvisibleUntilRefreshed(String producer) {
+        // A replica refreshes when its recovery ends, which shows the rows that were written to it while it was recovering
+        ensureGreen(DESTINATION);
         try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH {\"refresh\": false}")) {
             assertStats(response, IntoStats.builder().total(3).created(3).build());
         }
@@ -1467,13 +1519,21 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         return warningsOf(request, response -> {});
     }
 
+    /**
+     * Runs the request with {@code client}, for the tests that read what the node of that client answered with, such as its
+     * warnings. A subclass that runs the queries of {@link #run} in another way runs these in that way too.
+     */
+    protected void execute(Client client, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
+        client.execute(EsqlQueryAction.INSTANCE, request, listener);
+    }
+
     /** Runs the request and returns the warnings it responded with, after {@code onResponse} has looked at the response. */
     private List<String> warningsOf(EsqlQueryRequest request, Consumer<EsqlQueryResponse> onResponse) {
         // One client: each call to client() picks a random node, and the warnings are in the thread context of the node that ran it
         Client client = client();
         PlainActionFuture<List<String>> warnings = new PlainActionFuture<>();
         // The framework releases the response after the listener returns, so it is not closed here
-        client.execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
+        execute(client, request, ActionListener.wrap(response -> {
             onResponse.accept(response);
             warnings.onResponse(
                 client.threadPool()

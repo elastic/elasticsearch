@@ -1181,6 +1181,18 @@ public class Cache<K, V> {
         lruLock.unlock();
     }
 
+    /**
+     * Evicts entries at the LRU tail that are currently expired or over the weight limit.
+     */
+    public void pruneExpired() {
+        lruLock.lock();
+        try {
+            evict(now());
+        } finally {
+            unlockLru();
+        }
+    }
+
     private void evict(long now) {
         assert lruLock.isHeldByCurrentThread();
 

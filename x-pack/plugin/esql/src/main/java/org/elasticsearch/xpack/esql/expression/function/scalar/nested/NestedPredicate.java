@@ -23,7 +23,6 @@ import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -37,8 +36,6 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
-import org.elasticsearch.xpack.esql.plan.QueryPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -51,7 +48,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.stream.IntStream;
 
 /**
  * A {@link NestedAny} over an index's nested objects, lowered to one boolean per parent, {@code null} where no child is
@@ -78,13 +74,6 @@ public final class NestedPredicate extends AbstractNestedPredicate {
      */
     @Nullable
     private final QueryBuilder queryBuilder;
-    /**
-     * The collection column whose value holds the nested objects when they are not child documents of the rows the plan reads, or
-     * {@code null} when they are read through the row's {@code _doc}. It is not a child of this expression, so rewrites of the body
-     * leave it alone, but {@link #references()} names it.
-     */
-    @Nullable
-    private final Attribute container;
 
     public NestedPredicate(
         Source source,
@@ -93,24 +82,10 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         List<Attribute> inputs,
         List<String> relativePaths,
         @Nullable QueryBuilder queryBuilder,
-        Configuration configuration
-    ) {
-        this(source, path, body, inputs, relativePaths, queryBuilder, null, configuration);
-    }
-
-    public NestedPredicate(
-        Source source,
-        String path,
-        Expression body,
-        List<Attribute> inputs,
-        List<String> relativePaths,
-        @Nullable QueryBuilder queryBuilder,
-        @Nullable Attribute container,
         Configuration configuration
     ) {
         super(source, path, body, inputs, relativePaths, configuration);
         this.queryBuilder = queryBuilder;
-        this.container = container;
     }
 
     private NestedPredicate(StreamInput in) throws IOException {
@@ -121,16 +96,8 @@ public final class NestedPredicate extends AbstractNestedPredicate {
             in.readNamedWriteableCollectionAsList(Attribute.class),
             in.readStringCollectionAsList(),
             null,
-            NestedExpand.readContainer(in),
             ((PlanStreamInput) in).configuration()
         );
-    }
-
-    /** Whether an expression of this node, not of its children, reads child documents through the row's {@code _doc}. */
-    public static boolean readsDocs(QueryPlan<?> plan) {
-        boolean[] found = { false };
-        plan.forEachExpression(NestedPredicate.class, predicate -> found[0] |= predicate.container == null);
-        return found[0];
     }
 
     public static void checkVersion(StreamOutput out) throws IOException {
@@ -147,7 +114,6 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         out.writeNamedWriteable(body());
         out.writeNamedWriteableCollection(inputs());
         out.writeStringCollection(relativePaths());
-        NestedExpand.writeContainer(out, container, "NESTED_ANY");
     }
 
     @Override
@@ -160,14 +126,8 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         return queryBuilder;
     }
 
-    /** The column whose value holds the nested objects, or {@code null} when they are read through the row's {@code _doc}. */
-    @Nullable
-    public Attribute container() {
-        return container;
-    }
-
     public NestedPredicate withQueryBuilder(QueryBuilder queryBuilder) {
-        return new NestedPredicate(source(), path(), body(), inputs(), relativePaths(), queryBuilder, container, configuration());
+        return new NestedPredicate(source(), path(), body(), inputs(), relativePaths(), queryBuilder, configuration());
     }
 
     /**
@@ -212,60 +172,37 @@ public final class NestedPredicate extends AbstractNestedPredicate {
 
     @Override
     protected NodeInfo<NestedPredicate> info() {
-        return NodeInfo.create(
-            this,
-            NestedPredicate::new,
-            path(),
-            body(),
-            inputs(),
-            relativePaths(),
-            queryBuilder,
-            container,
-            configuration()
-        );
+        return NodeInfo.create(this, NestedPredicate::new, path(), body(), inputs(), relativePaths(), queryBuilder, configuration());
     }
 
     @Override
     public NestedPredicate replaceChildren(List<Expression> newChildren) {
-        return new NestedPredicate(
-            source(),
-            path(),
-            newChildren.getFirst(),
-            inputs(),
-            relativePaths(),
-            queryBuilder,
-            container,
-            configuration()
-        );
+        Expression body = newChildren.getFirst();
+        return new NestedPredicate(source(), path(), body, inputsOf(body), relativePaths(), queryBuilder, configuration());
     }
 
     /**
-     * The inputs are loaded from the child documents by {@link NestedChildren}, or from the value of the {@link #container}, so they
-     * are not columns of the parent row. The container is.
+     * The inputs as {@code body} reads them. A rule that rewrites the attributes of the plan, such as the one that makes a conflicting
+     * sub-field transportable, reaches the body only, and the inputs are sent with it.
      */
-    @Override
-    public AttributeSet references() {
-        AttributeSet read = super.references();
-        return container == null ? read : read.combine(AttributeSet.of(container));
+    private List<Attribute> inputsOf(Expression body) {
+        Map<NameId, Attribute> read = new HashMap<>();
+        body.forEachDown(Attribute.class, attribute -> read.putIfAbsent(attribute.id(), attribute));
+        return inputs().stream().map(input -> read.getOrDefault(input.id(), input)).toList();
     }
 
     @Override
     public boolean equals(Object obj) {
-        return super.equals(obj)
-            && Objects.equals(queryBuilder, ((NestedPredicate) obj).queryBuilder)
-            && Objects.equals(container, ((NestedPredicate) obj).container);
+        return super.equals(obj) && Objects.equals(queryBuilder, ((NestedPredicate) obj).queryBuilder);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), queryBuilder, container);
+        return Objects.hash(super.hashCode(), queryBuilder);
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(EvaluatorMapper.ToEvaluator toEvaluator) {
-        if (container != null) {
-            return fromContainer(toEvaluator);
-        }
         if (queryBuilder != null) {
             return new LuceneQueryExpressionEvaluator.Factory(
                 toEvaluator.shardContexts().map(shard -> new ShardConfig(shard.toQuery(queryBuilder), shard.searcher()))
@@ -293,41 +230,13 @@ public final class NestedPredicate extends AbstractNestedPredicate {
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {
-                ChildPages read = new SourceChildPages(children.get(context));
+                NestedChildren read = children.get(context);
                 ExpressionEvaluator eval = predicate.get(context);
                 return new NestedPredicateEvaluator(context, read, eval, fieldChannels);
             }
         };
     }
 
-    /** Evaluates the body over the nested objects the value of the {@link #container} holds, which no shard has documents for. */
-    private ExpressionEvaluator.Factory fromContainer(EvaluatorMapper.ToEvaluator toEvaluator) {
-        Layout layout = new Layout.Builder().append(inputs()).build();
-        ExpressionEvaluator.Factory predicate = EvalMapper.toEvaluatorContext(layout, toEvaluator).apply(body());
-        ExpressionEvaluator.Factory carried = toEvaluator.apply(container);
-        List<DataType> types = inputs().stream().map(Attribute::dataType).toList();
-        // The nested objects' fields follow the position of their parent in the pages the container gives.
-        int[] fieldChannels = IntStream.rangeClosed(1, inputs().size()).toArray();
-        return new ExpressionEvaluator.Factory() {
-            @Override
-            public ExpressionEvaluator get(DriverContext context) {
-                ChildPages read = new ContainerChildPages(
-                    context,
-                    carried.get(context),
-                    relativePaths(),
-                    types,
-                    ContainerChildPages.DEFAULT_PAGE_SIZE
-                );
-                return new NestedPredicateEvaluator(context, read, predicate.get(context), fieldChannels);
-            }
-        };
-    }
-
-    /**
-     * A full-text function of the body runs its query on the child documents, which a runtime field under the nested path is not
-     * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing. Analysis refuses
-     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned.
-     */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
         checkSearchesIndexedChildren("NESTED_ANY", path(), body(), shards);
     }

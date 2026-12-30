@@ -13,6 +13,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -147,19 +148,41 @@ public class DatasetListingServiceAsyncTests extends ESTestCase {
         try (ExternalSourceCacheService cache = new ExternalSourceCacheService(cacheEnabled())) {
             DatasetListingService service = new DatasetListingService(Settings.EMPTY, cache, null, null, null);
             StubProvider provider = new StubProvider(twoFolders());
+            ListingCacheKey canonicalKey = DatasetListingService.listingCacheKey(
+                GLOB,
+                StoragePath.of(GLOB),
+                "",
+                "",
+                null,
+                Map.of(),
+                ListingExtents.UNBOUNDED,
+                null
+            );
+            long genBefore = cache.captureListingGeneration(canonicalKey);
 
             PlainActionFuture<FileList> bounded = new PlainActionFuture<>();
             list(service, provider, bytes -> {}, EsExecutors.DIRECT_EXECUTOR_SERVICE, new ListingExtents(1000), bounded);
             FileList listing = bounded.actionGet();
             assertEquals(2, listing.fileCount());
             assertFalse(listing.isTruncated());
+            // Bounded complete delivery carries query-local provenance while the shared cache stores the raw listing.
+            assertEquals(new FileList.CanonicalListingProvenance(canonicalKey, genBefore), listing.canonicalListingProvenance());
             int afterBounded = provider.listObjectsCalls.get();
             assertTrue("the bounded ask listed", afterBounded > 0);
+            FileList cached = cache.getListingIfPresent(canonicalKey);
+            assertNotNull("the bounded ask published the canonical entry", cached);
+            assertNull("cached entry must not pin query-local provenance", cached.canonicalListingProvenance());
+            assertEquals(
+                "bounded wrapper must delegate to the published canonical listing",
+                listing,
+                FileList.withCanonicalListingProvenance(cached, listing.canonicalListingProvenance())
+            );
 
             PlainActionFuture<FileList> unbounded = new PlainActionFuture<>();
             list(service, provider, bytes -> {}, EsExecutors.DIRECT_EXECUTOR_SERVICE, ListingExtents.UNBOUNDED, unbounded);
             FileList served = unbounded.actionGet();
-            assertSame("the unbounded ask is the same listing the bound published", listing, served);
+            assertSame("the unbounded ask is the same listing the bound published", cached, served);
+            assertNull("unbounded response must remain untagged", served.canonicalListingProvenance());
             assertEquals("and must not list again", afterBounded, provider.listObjectsCalls.get());
         }
     }

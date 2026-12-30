@@ -13,6 +13,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.common.util.iterable.Iterables;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.Block;
@@ -87,11 +88,10 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
@@ -236,6 +236,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
@@ -289,6 +290,7 @@ import java.util.SortedMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -1503,8 +1505,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     enrichFields
                 );
             } else {
-                // A policy failure would hide that a remote ENRICH after an EQL source is rejected wherever the policy lives.
-                String error = plan.mode() == Enrich.Mode.REMOTE ? Enrich.remoteEnrichAfterEqlError(plan.child()) : null;
+                // A policy failure would hide that a remote ENRICH after an EQL source or a dataset is rejected wherever the
+                // policy lives.
+                String error = plan.mode() == Enrich.Mode.REMOTE ? Enrich.remoteEnrichAfterCoordinatorSourceError(plan.child()) : null;
                 if (error == null) {
                     error = context.enrichResolution().getError(plan.source());
                 }
@@ -2039,6 +2042,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case FillNull f -> resolveFillNull(f, context);
                 case Fuse fuse -> resolveFuse(fuse, childrenOutput);
                 case Rerank r -> resolveRerank(r, childrenOutput, context, readChildren);
+                case Decision d -> resolveDecision(d, childrenOutput, context, readChildren);
                 case Row row -> resolveRow(row);
                 case MMR mmr -> resolveMMR(mmr, childrenOutput);
                 case DenseVector e -> resolveDenseVector(e, childrenOutput);
@@ -2143,19 +2147,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return resolveExpressions(expand, childrenOutput);
             }
             String path = collection.fieldPath();
-            NestedScopeField scope = collection.field().scope();
-            if (scope != null && scope.conflict() != null) {
-                throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
-            }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
-            if (scope != null) {
-                failForAConflict(target, path, scope);
-            }
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            Map<String, FieldAttribute> runtimeParents = scope == null
-                ? Map.of()
-                : runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
+            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, collection.field(), expand.child());
             boolean copy = NestedRowChecks.isACopy(expand.child(), collection);
             for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
                 assert child.getValue().size() == 1 : "a child of an index's collection is one field: " + child;
@@ -2194,33 +2189,40 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
+         * The columns of the runtime fields that some index names under {@code collection}, by name. A column of a LOOKUP JOIN
+         * index is not one, as its documents are not the rows being read.
+         */
+        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(
+            List<Attribute> output,
+            NestedEsField collection,
+            LogicalPlan input
+        ) {
+            Map<String, FieldAttribute> parents = new HashMap<>();
+            for (Attribute attribute : output) {
+                if (attribute instanceof FieldAttribute field
+                    && field.synthetic() == false
+                    && collection.parentRuntimeFields().contains(field.name())
+                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
+                    parents.putIfAbsent(field.name(), field);
+                }
+            }
+            return parents;
+        }
+
+        /**
          * Whether the child {@code relative} of {@code collection} is under a child that is {@code flattened}, in any index, as a key
          * of it is.
          */
         private static boolean isUnderFlattenedField(NestedEsField collection, String relative) {
             for (int dot = relative.indexOf('.'); dot > 0; dot = relative.indexOf('.', dot + 1)) {
-                NestedScopeField ancestor = collection.scopeOf(relative.substring(0, dot));
+                EsField ancestor = collection.child(relative.substring(0, dot));
                 if (ancestor != null
                     && (ancestor.getDataType() == DataType.FLATTENED
-                        || (ancestor.leaf() instanceof TypeConflictedField conflict && conflict.types().contains(DataType.FLATTENED)))) {
+                        || (ancestor instanceof TypeConflictedField conflict && conflict.types().contains(DataType.FLATTENED)))) {
                     return true;
                 }
             }
             return false;
-        }
-
-        /**
-         * Fails for a field below {@code field}, the private nested schema of the collection {@code path} or of an object under it,
-         * that another index nests under a different path: one path is read for all indices.
-         */
-        private static void failForAConflict(NamedExpression target, String path, EsField field) {
-            for (Map.Entry<String, EsField> entry : field.getProperties().entrySet()) {
-                String mappedName = path + "." + entry.getKey();
-                if (entry.getValue() instanceof NestedScopeField child && child.conflict() != null) {
-                    throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + mappedName + "]: " + child.conflict());
-                }
-                failForAConflict(target, mappedName, entry.getValue());
-            }
         }
 
         /**
@@ -2234,10 +2236,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 Attribute column = CollectionColumnBoundary.column(childrenOutput, name.substring(0, dot));
                 if (column != null
                     && NestedAttribute.of(column) instanceof IndexNestedAttribute collection
-                    && collection.field().scopeOf(name.substring(dot + 1)) instanceof NestedScopeField inner
-                    && inner.kind() == NestedScopeField.Kind.COLLECTION) {
+                    && collection.field().child(name.substring(dot + 1)) instanceof NestedEsField) {
                     throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
                 }
+            }
+            Attribute column = CollectionColumnBoundary.column(childrenOutput, name);
+            if (column instanceof FieldAttribute field && field.hasTypeConflicts()) {
+                throw nestedExpandError(target, ((UnsupportedAttribute) field.flagTypeConflicts()).unresolvedMessage());
             }
             if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name))) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
@@ -2328,28 +2333,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             SortedMap<String, Attribute> children = column.children(expand.source());
             List<Attribute> expanded = List.copyOf(children.values());
             return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
-        }
-
-        /**
-         * The columns of the runtime fields that some index defines under {@code collection}, by name. A column of a LOOKUP JOIN
-         * index is not one, as its documents are not the rows being read.
-         */
-        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(
-            List<Attribute> output,
-            NestedScopeField collection,
-            LogicalPlan input
-        ) {
-            Map<String, FieldAttribute> parents = new HashMap<>();
-            for (Attribute attribute : output) {
-                if (attribute instanceof FieldAttribute field
-                    && field.synthetic() == false
-                    && field.field() instanceof NestedScopeField == false
-                    && collection.parentRuntimeFields().contains(field.name())
-                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
-                    parents.putIfAbsent(field.name(), field);
-                }
-            }
-            return parents;
         }
 
         private static boolean inNestedPath(String attributeName, String path) {
@@ -3378,6 +3361,27 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case MergePlan mergePlan when mergeCanSurface != null -> mergeCanSurface.test(mergePlan);
                 case null, default -> false;
             };
+        }
+
+        /** The inputs are sent as text, so a non-string one is converted to a string. */
+        private LogicalPlan resolveDecision(
+            Decision decision,
+            List<Attribute> childrenOutput,
+            AnalyzerContext context,
+            boolean readChildren
+        ) {
+            List<Alias> newFields = new ArrayList<>(decision.inputFields().size());
+            for (Alias field : decision.inputFields()) {
+                Alias resolved = (Alias) field.transformUp(
+                    UnresolvedAttribute.class,
+                    ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, childrenOutput, readChildren)
+                );
+                if (resolved.resolved() && DataType.isString(resolved.dataType()) == false) {
+                    resolved = resolved.replaceChild(new ToString(resolved.child().source(), resolved.child(), context.configuration()));
+                }
+                newFields.add(resolved);
+            }
+            return decision.withInputFields(newFields);
         }
 
         private LogicalPlan resolveRerank(Rerank rerank, List<Attribute> childrenOutput, AnalyzerContext context, boolean readChildren) {
@@ -5138,6 +5142,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // See if the eval function has an unresolved UnionTypeEsField field
             // Replace the entire convert function with a new FieldAttribute (containing type conversion knowledge)
             LogicalPlan beforeConverts = plan;
+            Set<NameId> nestedFieldReads = BindNestedAny.nestedFieldReads(plan);
             plan = plan.transformExpressionsOnly(e -> {
                 if (e instanceof ConvertFunction convert) {
                     int before = state.unionFieldAttributes.size();
@@ -5146,7 +5151,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         for (int i = before; i < state.unionFieldAttributes.size(); i++) {
                             if (state.expandedChildren.containsKey(child.id())) {
                                 state.convertedChildren.put(state.unionFieldAttributes.get(i).inner().id(), child);
-                            } else if (NestedScopeField.readsChild(child)) {
+                            } else if (nestedFieldReads.contains(child.id())) {
                                 state.nestedPredicateConversions.add(state.unionFieldAttributes.get(i).inner().id());
                             }
                         }
@@ -5692,13 +5697,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // If not, we apply checkUnresolved to the field attributes of the original plan, resulting in unsupported attributes
             // This removes attributes such as converted types if they are aliased, but retains them otherwise, while also guaranteeing that
             // unsupported / unresolved fields can be explicitly retained
-            return cleanPlan.transformUp(
-                LogicalPlan.class,
-                p -> p.transformExpressionsOnly(FieldAttribute.class, UnionTypesCleanup::cleanTypeConflicts)
-            );
+            return cleanPlan.transformUp(LogicalPlan.class, p -> {
+                // Only a node with a conflict asks, as the reads need the node's input, which an unresolved node does not have
+                Supplier<Set<NameId>> nestedFieldReads = CachedSupplier.wrap(() -> BindNestedAny.nestedFieldReads(p));
+                return p.transformExpressionsOnly(FieldAttribute.class, fa -> cleanTypeConflicts(fa, nestedFieldReads));
+            });
         }
 
-        private static Attribute cleanTypeConflicts(FieldAttribute fa) {
+        private static Attribute cleanTypeConflicts(FieldAttribute fa, Supplier<Set<NameId>> nestedFieldReads) {
             EsField field = fa.field();
             FieldAttribute shipped;
             if (field instanceof PotentiallyUnmappedSingleTypeEsField punk) {
@@ -5706,6 +5712,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 shipped = fallbackToMappedType(fa, punk);
             } else if (field instanceof TypeConflictedField) {
                 // A top-level conflict is representable as an UnsupportedAttribute; its properties never ship.
+                // A nested field read is named as the index names it, so its error quotes the name the query gives it instead.
+                if (nestedFieldReads.get().contains(fa.id())) {
+                    return ((FieldAttribute) fa.withName(fa.sourceText())).flagTypeConflicts();
+                }
                 return fa.flagTypeConflicts();
             } else {
                 shipped = fa;
@@ -5742,8 +5752,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (field instanceof TypeConflictedField tcf) {
                 return new UnsupportedEsField(tcf.getName(), tcf.getTypesToIndices().keySet().stream().toList());
             }
-            if (field instanceof InvalidMappedTsField imtf) {
-                return new UnsupportedEsField(imtf.getName(), List.of());
+            if (field instanceof InvalidMappedRoleField role) {
+                return new UnsupportedEsField(role.getName(), List.of());
             }
             return stripNestedConflicts(field);
         }
@@ -5947,27 +5957,60 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             return relation.transformExpressionsUp(FieldAttribute.class, f -> {
                 if (f.field() instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
-                    Map<ResolveUnionTypes.TypeResolutionKey, Expression> typeResolutions = new HashMap<>();
-                    var convert = new ToDateNanos(f.source(), f, context.configuration());
-                    tcf.types().forEach(type -> typeResolutions(convert, type, f, tcf, typeResolutions));
-                    // The allDates check filters out fields that are not mapped in all indices, which includes
-                    // potentiallyUnmapped fields. This assertion guards against future changes breaking that invariant.
-                    assert tcf.isPotentiallyUnmapped() == false
-                        : "Unexpected potentially unmapped field [" + tcf.getName() + "] in DateMillisToNanosInEsRelation";
-                    var resolvedField = ResolveUnionTypes.resolvedUnionTypeFields(f, tcf, typeResolutions, null, context);
-                    return new FieldAttribute(
-                        f.source(),
-                        f.parentName(),
-                        f.qualifier(),
-                        f.name(),
-                        resolvedField,
-                        f.nullable(),
-                        f.id(),
-                        f.synthetic()
-                    );
+                    return f.withField(dateNanosUnion(f, tcf, context));
+                }
+                if (f.field() instanceof NestedEsField collection) {
+                    Map<String, EsField> children = datesAsNanos(f.source(), collection.children(), f.name(), loads, context);
+                    return children == collection.children()
+                        ? f
+                        : f.withField(new NestedEsField(collection, children, collection.parentRuntimeFields()));
                 }
                 return f;
             });
+        }
+
+        /**
+         * {@code fields}, the fields below {@code path} in a nested object, with each one the indices map as {@code date} and
+         * {@code date_nanos} read as {@code date_nanos}, as such a field outside a nested object is. {@code NESTED_EXPAND} and
+         * {@code NESTED_ANY} read the children of a collection from its field. The other forms of such a field stay below it. The
+         * children of a nested object below this one are left as is, as neither reads a second nesting level, but its properties are
+         * fields of this one.
+         */
+        private static Map<String, EsField> datesAsNanos(
+            Source source,
+            Map<String, EsField> fields,
+            String path,
+            boolean loads,
+            AnalyzerContext context
+        ) {
+            Map<String, EsField> read = new LinkedHashMap<>();
+            boolean changed = false;
+            for (Map.Entry<String, EsField> entry : fields.entrySet()) {
+                String childPath = path + "." + entry.getKey();
+                EsField field = entry.getValue();
+                Map<String, EsField> properties = datesAsNanos(source, field.getProperties(), childPath, loads, context);
+                EsField readField;
+                if (field instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
+                    FieldAttribute child = new FieldAttribute(source, path, null, childPath, tcf, true);
+                    readField = dateNanosUnion(child, tcf, context).withProperties(properties);
+                } else {
+                    readField = properties == field.getProperties() ? field : field.withProperties(properties);
+                }
+                changed |= readField != field;
+                read.put(entry.getKey(), readField);
+            }
+            return changed ? read : fields;
+        }
+
+        private static EsField dateNanosUnion(FieldAttribute f, TypeConflictedField tcf, AnalyzerContext context) {
+            Map<ResolveUnionTypes.TypeResolutionKey, Expression> typeResolutions = new HashMap<>();
+            var convert = new ToDateNanos(f.source(), f, context.configuration());
+            tcf.types().forEach(type -> typeResolutions(convert, type, f, tcf, typeResolutions));
+            // The allDates check filters out fields that are not mapped in all indices, which includes
+            // potentiallyUnmapped fields. This assertion guards against future changes breaking that invariant.
+            assert tcf.isPotentiallyUnmapped() == false
+                : "Unexpected potentially unmapped field [" + tcf.getName() + "] in DateMillisToNanosInEsRelation";
+            return ResolveUnionTypes.resolvedUnionTypeFields(f, tcf, typeResolutions, null, context);
         }
 
         private static boolean allDates(boolean loads, TypeConflictedField tcf) {

@@ -204,6 +204,42 @@ public final class PartitionMetadata {
     }
 
     /**
+     * Takes ownership of {@code valuesByColumn} and optional {@code fileToRow}; intended for internal codecs
+     * reconstructing ordinal-aligned metadata without re-copying column arrays or dropping group sharing.
+     */
+    public static PartitionMetadata fromColumnar(
+        Map<String, DataType> partitionColumns,
+        Object[][] valuesByColumn,
+        int rowCount,
+        int fileCount,
+        @Nullable int[] fileToRow,
+        int templateDepth
+    ) {
+        return new PartitionMetadata(partitionColumns, valuesByColumn, rowCount, fileCount, fileToRow, null, templateDepth);
+    }
+
+    /** Returns {@code true} if this metadata carries the legacy path-keyed lookup index. */
+    public boolean hasPathIndex() {
+        return pathsByFile != null;
+    }
+
+    /** Returns {@code true} if this metadata maps file ordinals to shared value rows via {@code fileToRow}. */
+    public boolean hasFileToRow() {
+        return fileToRow != null;
+    }
+
+    /** Returns the shared value row index for {@code fileIndex}; requires {@link #hasFileToRow()}. */
+    public int fileToRowAt(int fileIndex) {
+        return fileToRow[fileIndex];
+    }
+
+    /** Returns the raw scalar value stored at {@code (column, row)} without remapping through {@code fileToRow}. */
+    @Nullable
+    public Object rawValueAt(int column, int row) {
+        return valuesByColumn[column][row];
+    }
+
+    /**
      * Uniform folder depth detected for a path template, or {@code -1} when unconstrained.
      */
     public int templateDepth() {

@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -29,15 +30,16 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
-import java.util.Collections;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -48,10 +50,11 @@ import java.util.TreeMap;
  * through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a {@code STATS}, a function
  * or a {@code FORK} branch, is rejected. Copying, moving or returning it is not reading it.
  * <p>
- * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_CONTAINER}, the parent of an index's nested objects and its
+ * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_VALUE}, the parent of an index's nested objects and its
  * copies hold the nested objects of their row, which the data node reads from the child documents: the result returns them, and
- * {@code DEDUP} compares them. The other collection columns hold no value yet: those of a merge, of a {@code LOOKUP JOIN} index, of a
- * dataset, an expanded one, the rows {@code INTO} writes, and all of them on an older cluster. The result shows them as unsupported
+ * {@code DEDUP} compares them, in each row of a {@code NESTED_EXPAND} too, as does a column of a merge whose branches each hold a
+ * nested object. The other collection columns hold no value yet: those of a {@code LOOKUP JOIN} index, of a dataset, the rows
+ * {@code INTO} writes, of a merge with such a branch, and all of them on an older cluster. The result shows them as unsupported
  * columns of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
  * The children a collection column carries are read while the plan is analyzed and, for the value, by the data node. This is the last
@@ -62,6 +65,10 @@ import java.util.TreeMap;
  * An index's nested parent and a dataset's list of structs are such columns. A dataset's other lists and its maps have the unsupported
  * type, and are unsupported columns like any other. Which collections it covers is decided by their type, see
  * {@link #isCollectionColumn}, and not by their source.
+ * <p>
+ * This is transitional. Which columns hold a value is worked out here by walking the plan, see {@link #valueColumns}. The column is
+ * to say so itself instead, set by the plan node that outputs it, as it already carries its children. Once every source gives the
+ * column its value and functions read it by its type, this rule is left with nothing to do.
  */
 public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
@@ -77,49 +84,127 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             return plan;
         }
         checkNoCollectionReads(plan);
-        Set<NameId> values = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_CONTAINER) ? valueColumns(plan) : Set.of();
-        LogicalPlan carried = withoutCarriedChildren(plan, values);
+        Map<NameId, IndexNestedAttribute> values = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_VALUE)
+            ? valueColumns(plan)
+            : Map.of();
+        LogicalPlan withChildren = withChildrenToRead(plan, values);
         // DEDUP chose its keys while a collection column could not say yet whether it holds a value
-        return carried.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
+        return withChildren.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
     }
 
     /**
-     * The ids of the columns that hold the nested objects of their row: the parent of an index's nested objects as the index maps it,
-     * and its copies by {@code EVAL} or {@code RENAME}. The parent of a {@code LOOKUP JOIN} index is not one, nor one of a relation
-     * below a merge, whose columns have no value yet, or below {@code INTO}, which writes no collection. Above a {@code NESTED_EXPAND}
-     * the column it expanded stands for the current nested object, and has no value either.
+     * The columns that hold the nested objects of their row, by id, each with the nested object it holds: the parent of an index's
+     * nested objects as the index maps it, and its copies by {@code EVAL} or {@code RENAME}. The parent of a {@code LOOKUP JOIN} index
+     * is not one. Above a {@code NESTED_EXPAND} the column it expanded still holds all the nested objects of its row, in each row the
+     * expansion makes. {@code INTO} writes no collection, so the columns it writes hold none, below it too, as a column keeps its id
+     * there; a collection that never reaches {@code INTO} keeps its value.
+     * <p>
+     * Each branch of a merge reads the value of its own rows, so a column of the merge holds one where every branch's column holds
+     * one, or is filled with nulls, see {@link #mergedValue}.
      */
-    private static Set<NameId> valueColumns(LogicalPlan plan) {
-        Set<EsRelation> withoutValues = Collections.newSetFromMap(new IdentityHashMap<>());
-        plan.forEachDown(p -> {
-            if (p instanceof MergePlan || p instanceof Into) {
-                p.forEachDown(EsRelation.class, withoutValues::add);
-            }
-        });
-        Set<NameId> ids = new HashSet<>();
+    private static Map<NameId, IndexNestedAttribute> valueColumns(LogicalPlan plan) {
+        Map<NameId, IndexNestedAttribute> values = new HashMap<>();
+        Set<NameId> nullFills = new HashSet<>();
         plan.forEachUp(p -> {
-            if (p instanceof AbstractNestedExpand expand) {
-                Set<String> expanded = expandedColumns(expand);
-                for (Attribute column : expand.child().output()) {
-                    if (expanded.contains(column.name())) {
-                        ids.remove(column.id());
+            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP) {
+                for (Attribute column : relation.output()) {
+                    if (isMappedParent(column)
+                        && column.dataType() == DataType.NESTED
+                        && NestedAttribute.of(column) instanceof IndexNestedAttribute value) {
+                        values.put(column.id(), value);
                     }
                 }
             }
-            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && withoutValues.contains(relation) == false) {
-                for (Attribute column : relation.output()) {
-                    if (isMappedParent(column) && column.dataType() == DataType.NESTED) {
-                        ids.add(column.id());
+            if (p instanceof Into into) {
+                into.child().output().forEach(column -> values.remove(column.id()));
+            }
+            if (p instanceof MergePlan merge) {
+                for (Attribute column : merge.output()) {
+                    IndexNestedAttribute value = mergedValue(merge, column, values, nullFills);
+                    if (value != null) {
+                        values.put(column.id(), value);
+                    } else {
+                        values.remove(column.id());
                     }
                 }
             }
             p.forEachExpression(Alias.class, alias -> {
-                if (alias.child() instanceof Attribute source && ids.contains(source.id())) {
-                    ids.add(alias.id());
+                if (alias.child() instanceof Attribute source && values.containsKey(source.id())) {
+                    values.put(alias.id(), values.get(source.id()));
+                } else if (alias.child() instanceof Literal literal && literal.value() == null) {
+                    nullFills.add(alias.id());
                 }
             });
         });
-        return ids;
+        return values;
+    }
+
+    /**
+     * The nested object {@code column} of {@code merge} holds, or {@code null} where a branch's column holds none. A branch's column
+     * filled with nulls is left out. Where the branches hold the same nested object it is that one, else one whose children are those
+     * of every branch, see {@link #unionOfChildren}, at the path of the first branch's. Each row's value is the one its branch read,
+     * which names and types its own children, so the result returns it as it is.
+     */
+    @Nullable
+    private static IndexNestedAttribute mergedValue(
+        MergePlan merge,
+        Attribute column,
+        Map<NameId, IndexNestedAttribute> values,
+        Set<NameId> nullFills
+    ) {
+        if (column.dataType() != DataType.NESTED) {
+            return null;
+        }
+        List<IndexNestedAttribute> branchValues = new ArrayList<>();
+        for (LogicalPlan branch : merge.children()) {
+            Attribute branchColumn = column(branch.output(), column.name());
+            if (branchColumn == null || nullFills.contains(branchColumn.id())) {
+                continue;
+            }
+            IndexNestedAttribute value = values.get(branchColumn.id());
+            if (value == null) {
+                return null;
+            }
+            branchValues.add(value);
+        }
+        if (branchValues.isEmpty()) {
+            return null;
+        }
+        IndexNestedAttribute first = branchValues.getFirst();
+        if (branchValues.stream().allMatch(v -> v.field().equals(first.field()) && v.fieldPath().equals(first.fieldPath()))) {
+            return first;
+        }
+        NestedEsField field = new NestedEsField(first.field(), unionOfChildren(branchValues), first.field().parentRuntimeFields());
+        return new IndexNestedAttribute(
+            column.source(),
+            column.qualifier(),
+            column.name(),
+            field,
+            first.fieldPath(),
+            column.nullable(),
+            column.id(),
+            column.synthetic()
+        );
+    }
+
+    /**
+     * The children of the nested objects of {@code branchValues}, by their path. A child the branches give different types is
+     * unsupported, as it is for a read of the merged column's children.
+     */
+    private static Map<String, EsField> unionOfChildren(List<IndexNestedAttribute> branchValues) {
+        Map<String, List<EsField>> byPath = new TreeMap<>();
+        for (IndexNestedAttribute value : branchValues) {
+            value.field().childFields().forEach((path, child) -> byPath.computeIfAbsent(path, p -> new ArrayList<>()).add(child));
+        }
+        Map<String, EsField> children = new TreeMap<>();
+        byPath.forEach((path, fields) -> {
+            boolean conflicting = fields.stream().map(EsField::getDataType).distinct().count() > 1;
+            children.put(
+                path,
+                conflicting ? new EsField(path, DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE) : fields.getFirst()
+            );
+        });
+        return children;
     }
 
     /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */
@@ -184,28 +269,33 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * columns: the mapped parents without the fields of their nested objects, and their copies as plain references, which an
      * {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */
-    private static LogicalPlan withoutCarriedChildren(LogicalPlan plan, Set<NameId> values) {
+    private static LogicalPlan withChildrenToRead(LogicalPlan plan, Map<NameId, IndexNestedAttribute> values) {
         return plan.transformUp(
             LogicalPlan.class,
-            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withoutChildren(attribute, values))
+            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withChildrenToRead(attribute, values))
         );
     }
 
-    private static Attribute withoutChildren(Attribute attribute, Set<NameId> values) {
-        if (values.contains(attribute.id())) {
+    /**
+     * {@code attribute} carrying what the data node reads of it where it holds a value, also a column of a merge that is a plain
+     * reference, and its copies, which carry the nested object of the branches.
+     */
+    private static Attribute withChildrenToRead(Attribute attribute, Map<NameId, IndexNestedAttribute> values) {
+        IndexNestedAttribute value = values.get(attribute.id());
+        if (value != null) {
             if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
-                return field.withField(new NestedEsField(nested, readChildren(nested)));
+                return field.withField(new NestedEsField(nested, childrenToRead(nested), nested.parentRuntimeFields()));
             }
-            if (attribute instanceof IndexNestedAttribute copy) {
+            if (attribute instanceof IndexNestedAttribute || attribute.getClass() == ReferenceAttribute.class) {
                 return new IndexNestedAttribute(
-                    copy.source(),
-                    copy.qualifier(),
-                    copy.name(),
-                    new NestedEsField(copy.field(), readChildren(copy.field())),
-                    copy.fieldPath(),
-                    copy.nullable(),
-                    copy.id(),
-                    copy.synthetic()
+                    attribute.source(),
+                    attribute.qualifier(),
+                    attribute.name(),
+                    new NestedEsField(value.field(), childrenToRead(value.field()), value.field().parentRuntimeFields()),
+                    value.fieldPath(),
+                    attribute.nullable(),
+                    attribute.id(),
+                    attribute.synthetic()
                 );
             }
         }
@@ -239,10 +329,10 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
 
     /**
      * The child fields the data node reads for the value of {@code nested}: each field of one nested object by its path, with only its
-     * type. A field of a type conflict or of the private nested schema is written to other nodes as no more than that, and an inner
+     * type. A field of a type conflict is written to other nodes as no more than that, and an inner
      * nested object is no field of the value.
      */
-    private static Map<String, EsField> readChildren(NestedEsField nested) {
+    private static Map<String, EsField> childrenToRead(NestedEsField nested) {
         Map<String, EsField> children = new TreeMap<>();
         for (Map.Entry<String, EsField> child : nested.childFields().entrySet()) {
             EsField field = child.getValue();
@@ -299,6 +389,15 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             || plan instanceof Project
             || plan instanceof AbstractNestedExpand
             || plan instanceof Dedup) {
+            return;
+        }
+        // LIMIT BY compares a grouping column by its value, as DEDUP does; an expression over a collection still reads it
+        if (plan instanceof LimitBy limitBy) {
+            limitBy.groupings().forEach(grouping -> {
+                if (grouping instanceof Attribute == false) {
+                    grouping.forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
+                }
+            });
             return;
         }
         if (plan instanceof Eval eval) {

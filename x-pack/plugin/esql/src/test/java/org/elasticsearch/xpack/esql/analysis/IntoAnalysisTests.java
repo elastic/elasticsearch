@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -33,6 +34,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
@@ -154,7 +156,24 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         assertWarnings("INTO dropped metadata column [_score] from the rows it writes");
     }
 
-    public void testExternalSourceIsRejected() {
+    public void testSortBeforeDecisionIsBoundedByItsRowLimit() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        String query = """
+            FROM books
+            | SORT title
+            | DECISION p = PREDICATE("Is it about food?") ON title WITH { "inference_id" : "decision-inference-id" }
+            | INTO dst
+            """;
+        as(
+            analyzer().addIndex("books", "mapping-books.json")
+                .addAnalysisTestsInferenceResolution()
+                .minimumTransportVersion(TransportVersion.current())
+                .query(query),
+            Into.class
+        );
+    }
+
+    public void testExternalSourceIsAnEligibleSource() {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
         String location = "s3://bucket/data.parquet";
@@ -162,6 +181,13 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
         Failures failures = new Failures();
         new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);
+        assertThat(failures.failures(), empty());
+    }
+
+    public void testUnsupportedSourceIsRejected() {
+        var stub = new StubRelation(Source.EMPTY, List.of(new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER)));
+        Failures failures = new Failures();
+        new Into(Source.EMPTY, stub, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);
         assertThat(failures.failures().stream().map(Failure::message).toList(), equalTo(List.of(Into.UNSUPPORTED_SOURCE)));
     }
 

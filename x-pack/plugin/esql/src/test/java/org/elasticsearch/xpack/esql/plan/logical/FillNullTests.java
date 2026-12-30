@@ -393,7 +393,8 @@ public class FillNullTests extends ESTestCase {
             "holds_value",
             new NestedEsField(
                 new EsField("holds_value", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
-                Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+                Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
+                Set.of()
             )
         );
         Attribute alwaysNull = new FieldAttribute(Source.EMPTY, "always_null", plain);

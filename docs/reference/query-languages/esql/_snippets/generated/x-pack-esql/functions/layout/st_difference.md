@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_difference.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_DIFFERENCE function
 :class: text-center
 :::
+
+```esql
+ST_DIFFERENCE(geomA, geomB)
+```
 
 
 :::{include} ../parameters/st_difference.md

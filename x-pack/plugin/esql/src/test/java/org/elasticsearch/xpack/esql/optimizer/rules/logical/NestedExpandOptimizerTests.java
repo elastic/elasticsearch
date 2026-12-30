@@ -468,7 +468,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     public void testLocalOptimizerKeepsTheNestedParentItReturns() {
         assumeTrue("the nested type needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         for (String query : List.of("FROM ne | KEEP id, items", "FROM ne | EVAL o = items | KEEP id, o")) {
-            LogicalPlan local = localPlan(optimize(analyze(query, NestedEsField.ESQL_NESTED_CONTAINER)));
+            LogicalPlan local = localPlan(optimize(analyze(query, NestedEsField.ESQL_NESTED_VALUE)));
             List<String> nulled = new ArrayList<>();
             local.forEachExpressionDown(Alias.class, alias -> {
                 if (alias.child() instanceof Literal literal && literal.value() == null) {

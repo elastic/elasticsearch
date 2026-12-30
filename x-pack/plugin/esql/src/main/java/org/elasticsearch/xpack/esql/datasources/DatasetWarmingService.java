@@ -1355,6 +1355,9 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         if (schemaBudget > 0L && cacheService.schemaWeightBytes() >= schemaBudget * MAX_CACHE_FILL_RATIO) {
             return true;
         }
+        if (dataSourceModule.formatReaderRegistry().isExternalByteCacheUnderWritePressure()) {
+            return true;
+        }
         return dataSourceModule.formatReaderRegistry().maxFooterCacheFillRatio() >= MAX_CACHE_FILL_RATIO;
     }
 
@@ -1669,6 +1672,8 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         final AtomicBoolean inPhase2 = new AtomicBoolean();
         final AtomicInteger insertedListings = new AtomicInteger();
         final AtomicInteger insertedSchemas = new AtomicInteger();
+        final Object footerBytesCounterLock = new Object();
+        boolean footerBytesSnapshotted;
         final AtomicInteger insertedFooterBytes = new AtomicInteger();
         final AtomicInteger insertedParsedFooters = new AtomicInteger();
         final AtomicLong runBytes = new AtomicLong();
@@ -1733,7 +1738,19 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
 
                 @Override
                 public void onFooterBytesInserted() {
-                    insertedFooterBytes.incrementAndGet();
+                    boolean late;
+                    synchronized (footerBytesCounterLock) {
+                        late = footerBytesSnapshotted;
+                        if (late == false) {
+                            insertedFooterBytes.incrementAndGet();
+                        }
+                    }
+                    if (late) {
+                        // Async disk write completed after run snapshotted its per-run counter;
+                        // credit node global metrics without mutating the finished run's snapshot.
+                        dataSourceModule.externalSourceMetrics()
+                            .recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, 1L);
+                    }
                 }
 
                 @Override
@@ -1870,7 +1887,11 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                 if (schemas > 0L) {
                     metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_SCHEMA, schemas);
                 }
-                long footerBytesCount = insertedFooterBytes.get();
+                final long footerBytesCount;
+                synchronized (footerBytesCounterLock) {
+                    footerBytesSnapshotted = true;
+                    footerBytesCount = insertedFooterBytes.get();
+                }
                 if (footerBytesCount > 0L) {
                     metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, footerBytesCount);
                 }

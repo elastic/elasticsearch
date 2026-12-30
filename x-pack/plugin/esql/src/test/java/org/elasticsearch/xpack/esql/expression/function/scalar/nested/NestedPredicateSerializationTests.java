@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
@@ -30,7 +29,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.expression.function.FieldAttributeTestUtils.createFieldAttribute;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
-import static org.elasticsearch.xpack.esql.plan.logical.NestedExpandSerializationTests.randomContainer;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
@@ -48,7 +46,6 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
             randomInputs(size),
             randomRelativePaths(size),
             null,
-            randomBoolean() ? null : randomContainer(),
             configuration()
         );
     }
@@ -59,13 +56,8 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         Expression body = instance.body();
         List<Attribute> inputs = instance.inputs();
         List<String> relativePaths = instance.relativePaths();
-        Attribute container = instance.container();
         int size = inputs.size();
-        int mutation = between(0, size == 0 ? 3 : 5);
-        if (size == 0 && mutation == 3) {
-            mutation = 5;
-        }
-        switch (mutation) {
+        switch (between(0, size == 0 ? 2 : 4)) {
             case 0 -> path = randomValueOtherThan(path, NestedPredicateSerializationTests::randomPath);
             case 1 -> body = randomValueOtherThan(body, AbstractExpressionSerializationTests::randomChild);
             case 2 -> {
@@ -74,28 +66,9 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
             }
             case 3 -> inputs = randomValueOtherThan(inputs, () -> randomInputs(size));
             case 4 -> relativePaths = randomValueOtherThan(relativePaths, () -> randomRelativePaths(size));
-            case 5 -> container = container == null ? randomContainer() : null;
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedPredicate(instance.source(), path, body, inputs, relativePaths, null, container, instance.configuration());
-    }
-
-    public void testWriteToRefusesAContainerWithoutNestedContainerSupport() {
-        NestedPredicate predicate = new NestedPredicate(
-            randomSource(),
-            randomPath(),
-            randomChild(),
-            randomInputs(1),
-            randomRelativePaths(1),
-            null,
-            randomContainer(),
-            configuration()
-        );
-        IOException e = expectThrows(
-            IOException.class,
-            () -> copyInstance(predicate, TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER))
-        );
-        assertThat(e.getMessage(), containsString("requires nested container transport support"));
+        return new NestedPredicate(instance.source(), path, body, inputs, relativePaths, null, instance.configuration());
     }
 
     public void testWriteToRefusesNodesWithoutNestedPredicates() throws IOException {
@@ -148,6 +121,16 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         TextEsField field = as(title.field(), TextEsField.class);
         assertThat(field.analyzerName(), equalTo("english"));
         assertThat(field.positionIncrementGap(), is(50));
+    }
+
+    /**
+     * A multi-field of a child whose type differs across indices is no column the predicate reads, so it is sent like the same
+     * multi-field of an ordinary column.
+     */
+    public void testRoundTripsAPredicateOverAChildWithAConflictingMultiField() throws IOException {
+        SerializationTestUtils.assertSerialization(
+            analyzedPredicate("FROM ne_raw | EVAL hit = NESTED_ANY(items.sku == \"x\") | KEEP hit | LIMIT 10")
+        );
     }
 
     public void testRoundTripsAPredicateOverTheCollection() throws IOException {

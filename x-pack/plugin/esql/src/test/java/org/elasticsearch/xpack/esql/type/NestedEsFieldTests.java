@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
@@ -23,6 +24,7 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.contains;
@@ -40,14 +42,15 @@ public class NestedEsFieldTests extends ESTestCase {
     }
 
     private static NestedEsField nested(Map<String, EsField> nestedFields) {
-        return new NestedEsField(parent(Map.of()), nestedFields);
+        return new NestedEsField(parent(Map.of()), nestedFields, Set.of());
     }
 
     /** As a schema field, the fields under the parent of nested objects are those of one nested object, and not its properties. */
     public void testTheChildrenAreTheNestedFields() {
         NestedEsField field = new NestedEsField(
             parent(Map.of("stray", value("stray", DataType.LONG))),
-            Map.of("qty", value("qty", DataType.LONG))
+            Map.of("qty", value("qty", DataType.LONG)),
+            Set.of()
         );
         assertThat(field.children().keySet(), contains("qty"));
         assertThat(field.getProperties().keySet(), contains("stray"));
@@ -104,7 +107,7 @@ public class NestedEsFieldTests extends ESTestCase {
     public void testOnlyAFieldOfTheNestedTypeIsTheParentOfNestedObjects() {
         for (DataType type : List.of(DataType.OBJECT, DataType.UNSUPPORTED, DataType.KEYWORD)) {
             EsField field = new EsField("items", type, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-            expectThrows(AssertionError.class, () -> new NestedEsField(field, Map.of("qty", value("qty", DataType.LONG))));
+            expectThrows(AssertionError.class, () -> new NestedEsField(field, Map.of("qty", value("qty", DataType.LONG)), Set.of()));
         }
     }
 
@@ -140,10 +143,20 @@ public class NestedEsFieldTests extends ESTestCase {
      * the field without the nested fields.
      */
     public void testIsWrittenAsEsFieldToANodeThatCannotReadTheValue() throws IOException {
-        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER);
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_VALUE);
         EsField plain = parent(Map.of());
         assertThat(
-            wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG))), version),
+            wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)), Set.of()), version),
+            equalTo(wireBytes(plain, version))
+        );
+    }
+
+    /** A node that can decode a collection container but has no reader for the nested fields gets a plain {@link EsField} too. */
+    public void testIsWrittenAsEsFieldToANodeThatOnlyDecodesCollectionContainers() throws IOException {
+        TransportVersion version = CollectionContainerCodec.VERSION;
+        EsField plain = parent(Map.of());
+        assertThat(
+            wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)), Set.of()), version),
             equalTo(wireBytes(plain, version))
         );
     }
@@ -152,9 +165,10 @@ public class NestedEsFieldTests extends ESTestCase {
     public void testIsReadBackWithItsNestedFields() throws IOException {
         NestedEsField field = new NestedEsField(
             parent(Map.of("stray", value("stray", DataType.LONG))),
-            Map.of("qty", value("qty", DataType.LONG), "parts", nested(Map.of("id", value("id", DataType.KEYWORD))))
+            Map.of("qty", value("qty", DataType.LONG), "parts", nested(Map.of("id", value("id", DataType.KEYWORD)))),
+            Set.of()
         );
-        EsField read = roundTrip(field, NestedEsField.ESQL_NESTED_CONTAINER);
+        EsField read = roundTrip(field, NestedEsField.ESQL_NESTED_VALUE);
         assertThat(read, equalTo(field));
         assertThat(((NestedEsField) read).children().get("parts"), instanceOf(NestedEsField.class));
     }

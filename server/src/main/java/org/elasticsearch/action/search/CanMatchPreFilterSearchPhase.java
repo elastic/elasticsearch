@@ -219,6 +219,9 @@ final class CanMatchPreFilterSearchPhase {
             @Override
             protected void doRun() {
                 assert assertSearchCoordinationThread();
+                if (task != null) {
+                    task.attributeCoordinatorLoad();
+                }
                 CanMatchPreFilterSearchPhase phase = new CanMatchPreFilterSearchPhase(
                     logger,
                     searchTransportService,
@@ -357,6 +360,9 @@ final class CanMatchPreFilterSearchPhase {
         @Override
         protected void doRun() {
             assert assertSearchCoordinationThread();
+            if (task != null) {
+                task.attributeCoordinatorLoad();
+            }
             final Map<SendingTarget, List<SearchShardIterator>> requests = groupByNode(shards);
 
             for (Map.Entry<SendingTarget, List<SearchShardIterator>> entry : requests.entrySet()) {

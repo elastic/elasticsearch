@@ -8,21 +8,21 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.test.TestDriverRunner;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -32,17 +32,24 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.notNullValue;
 
 public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
+    private static final String PATH = "items";
     private static final List<String> NAMES = List.of("price", "note");
     private static final List<DataType> TYPES = List.of(DataType.LONG, DataType.TEXT);
+
+    @Override
+    protected boolean childrenHaveParts() {
+        return true;
+    }
 
     @Override
     protected Operator.OperatorFactory simple(SimpleOptions options) {
@@ -50,15 +57,23 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     private NestedChildren.Factory children() {
+        return children(NAMES, TYPES, PlannerSettings.DEFAULTS);
+    }
+
+    private NestedChildren.Factory children(List<String> names, List<DataType> types, PlannerSettings settings) {
         return NestedChildren.factory(
             shards(),
-            "items",
-            NAMES,
-            TYPES,
-            Collections.nCopies(2, (UnionTypeEsField) null),
-            PlannerSettings.DEFAULTS,
+            PATH,
+            names,
+            types,
+            Collections.nCopies(names.size(), (UnionTypeEsField) null),
+            settings,
             EsqlTestUtils.TEST_CFG
         );
+    }
+
+    private Operator.OperatorFactory withOutputPageBytes(long outputPageBytes) {
+        return new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES, outputPageBytes);
     }
 
     @Override
@@ -81,10 +96,102 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testEachParentHoldsItsChildrenWithTheirNamesAndTypes() throws IOException {
+        assertEachParentHoldsItsChildren(simple());
+    }
+
+    public void testChildrenTheReaderGivesInManyPagesArePackedTogether() throws IOException {
+        PlannerSettings oneChildPerReadPage = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
+        assertEachParentHoldsItsChildren(
+            new NestedContainerPackOperator.Factory(0, children(NAMES, TYPES, oneChildPerReadPage), NAMES, TYPES)
+        );
+    }
+
+    public void testOutputPagesOfBoundedBytesHoldEveryParent() throws IOException {
+        assertEachParentHoldsItsChildren(withOutputPageBytes(between(1, 2_000)));
+    }
+
+    public void testAnOutputPageEndsOnceItsContainersReachTheTarget() {
         var context = driverContext();
-        List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parents(context.blockFactory(), 0, PARENTS)))
-            .run(simple().get(context));
+        long outputPageBytes = between(1, 2_000);
+        List<Page> packed = pack(context, withOutputPageBytes(outputPageBytes), 0, PARENTS);
+        assertThat(packed.size(), greaterThan(1));
+        int rows = 0;
+        for (int i = 0; i < packed.size(); i++) {
+            Page page = packed.get(i);
+            BytesRefBlock containers = page.getBlock(1);
+            long beforeTheLast = 0;
+            for (int p = 0; p < page.getPositionCount() - 1; p++) {
+                beforeTheLast += containerBytes(containers, p);
+            }
+            assertThat(beforeTheLast, lessThan(outputPageBytes));
+            if (i < packed.size() - 1) {
+                assertThat(beforeTheLast + containerBytes(containers, page.getPositionCount() - 1), greaterThanOrEqualTo(outputPageBytes));
+            }
+            rows += page.getPositionCount();
+        }
+        assertThat(rows, equalTo(PARENTS));
+        packed.forEach(Page::releaseBlocks);
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testANonPositiveOutputPageTargetIsRejected() {
+        long outputPageBytes = randomLongBetween(Long.MIN_VALUE, 0);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> withOutputPageBytes(outputPageBytes));
+        assertThat(e.getMessage(), equalTo("outputPageBytes must be positive but was [" + outputPageBytes + "]"));
+    }
+
+    public void testClosingBetweenOutputPagesReleasesEverything() {
+        var context = driverContext();
+        try (Operator operator = withOutputPageBytes(1).get(context)) {
+            operator.addInput(parents(context.blockFactory(), 0, 200));
+            operator.getOutput().releaseBlocks();
+            operator.getOutput().releaseBlocks();
+            assertThat(operator.needsInput(), equalTo(false));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A child whose fields are all null is an object, so its parent differs from one without children. */
+    public void testAChildWithoutValuesIsStillAnObject() throws IOException {
+        var context = driverContext();
+        List<String> names = List.of("score");
+        List<DataType> types = List.of(DataType.LONG);
+        var factory = new NestedContainerPackOperator.Factory(0, children(names, types, PlannerSettings.DEFAULTS), names, types);
+        int parent = 9;
+        assertThat(parent % 4, equalTo(1));
+        assertNull(score(parent, 0));
+        // Alone, and in a page with a parent without children
+        for (int start : new int[] { parent, parent - 1 }) {
+            List<Page> packed = pack(context, factory, start, parent - start + 1);
+            BytesRefBlock containers = packed.getFirst().getBlock(1);
+            int position = parent - start;
+            BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(position), new BytesRef());
+            assertThat(containers.isNull(position), equalTo(false));
+            try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
+                assertThat(children.page().getPositionCount(), equalTo(1));
+                assertTrue(children.page().getBlock(0).isNull(0));
+            }
+            if (position > 0) {
+                assertTrue(containers.isNull(0));
+            }
+            packed.forEach(Page::releaseBlocks);
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    private List<Page> pack(DriverContext context, Operator.OperatorFactory factory, int start, int count) {
+        return new TestDriverRunner().builder(context)
+            .input(List.of(parents(context.blockFactory(), start, count)))
+            .run(factory.get(context));
+    }
+
+    private static int containerBytes(BytesRefBlock containers, int position) {
+        return containers.isNull(position) ? 0 : containers.getBytesRef(containers.getFirstValueIndex(position), new BytesRef()).length;
+    }
+
+    private void assertEachParentHoldsItsChildren(Operator.OperatorFactory factory) throws IOException {
+        var context = driverContext();
+        List<Page> packed = pack(context, factory, 0, PARENTS);
         List<List<Object>> actual = new ArrayList<>();
         for (Page page : packed) {
             BytesRefBlock containers = page.getBlock(1);
@@ -95,7 +202,7 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
                     continue;
                 }
                 BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef());
-                try (NestedContainerCodec.Children children = NestedContainerCodec.decode(context.blockFactory(), container)) {
+                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
                     assertThat(children.names(), equalTo(NAMES));
                     assertThat(children.types(), equalTo(TYPES));
                     LongBlock prices = children.page().getBlock(0);
@@ -126,6 +233,76 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
+    public void testMultivaluedChildFieldsKeepEveryValue() throws IOException {
+        List<String> names = List.of("price", "tags");
+        List<List<Object>> expected = new ArrayList<>();
+        for (int parent = 0; parent < PARENTS; parent++) {
+            for (int j = 0; j < parent % 4; j++) {
+                List<BytesRef> tags = tags(parent, j).stream().map(BytesRef::new).toList();
+                Object tagsValue = switch (tags.size()) {
+                    case 0 -> null;
+                    case 1 -> tags.getFirst();
+                    default -> tags;
+                };
+                expected.add(Arrays.asList(parent, price(parent, j), tagsValue));
+            }
+        }
+        assertThat(packedObjects(names, List.of(DataType.LONG, DataType.KEYWORD)), equalTo(expected));
+    }
+
+    public void testAChildOfAnUnsupportedTypeIsPackedAsNulls() throws IOException {
+        assertSecondFieldIsNull(List.of("price", "note"), List.of(DataType.LONG, DataType.UNSUPPORTED));
+    }
+
+    /** The nested objects of a child are not packed yet: the child holds null in every object. */
+    public void testANestedChildIsPackedAsNulls() throws IOException {
+        assertSecondFieldIsNull(List.of("price", "parts"), List.of(DataType.LONG, DataType.NESTED));
+    }
+
+    private void assertSecondFieldIsNull(List<String> names, List<DataType> types) throws IOException {
+        List<List<Object>> expected = new ArrayList<>();
+        for (int parent = 0; parent < PARENTS; parent++) {
+            for (int j = 0; j < parent % 4; j++) {
+                expected.add(Arrays.asList(parent, price(parent, j), null));
+            }
+        }
+        assertThat(packedObjects(names, types), equalTo(expected));
+    }
+
+    /**
+     * Packs every parent with the child fields {@code names} of {@code types} and decodes each container: one list per object,
+     * its parent followed by the value of each field.
+     */
+    private List<List<Object>> packedObjects(List<String> names, List<DataType> types) throws IOException {
+        var context = driverContext();
+        var factory = new NestedContainerPackOperator.Factory(0, children(names, types, PlannerSettings.DEFAULTS), names, types);
+        List<List<Object>> objects = new ArrayList<>();
+        for (Page page : pack(context, factory, 0, PARENTS)) {
+            BytesRefBlock containers = page.getBlock(1);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                if (containers.isNull(p)) {
+                    continue;
+                }
+                BytesRef container = containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef());
+                try (CollectionContainer children = CollectionContainerCodec.decode(context.blockFactory(), container)) {
+                    assertThat(children.names(), equalTo(names));
+                    assertThat(children.types(), equalTo(types));
+                    for (int c = 0; c < children.page().getPositionCount(); c++) {
+                        List<Object> object = new ArrayList<>();
+                        object.add(parent(page, p));
+                        for (int f = 0; f < names.size(); f++) {
+                            object.add(BlockUtils.toJavaObject(children.page().getBlock(f), c));
+                        }
+                        objects.add(object);
+                    }
+                }
+            }
+            page.releaseBlocks();
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+        return objects;
+    }
+
     public void testWithoutChildFieldsEveryParentIsNull() {
         var context = driverContext();
         List<Page> packed = new TestDriverRunner().builder(context)
@@ -152,29 +329,6 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(small.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testPackingAContainerOverTheLimitFailsWithoutLeaking() {
-        var context = driverContext();
-        Page input = parents(context.blockFactory(), 0, 200);
-        try (Operator operator = new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES, 1).get(context)) {
-            operator.addInput(input);
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
-            assertThat(e.getMessage(), containsString("more than [1] bytes"));
-        }
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testPackingStopsBeforeEncodingAParentOverTheLimit() {
-        var context = driverContext();
-        Page input = parents(context.blockFactory(), 3, 1);
-        try (Operator operator = new NestedContainerPackOperator.Factory(0, children(), NAMES, TYPES, 1).get(context)) {
-            operator.addInput(input);
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
-            assertThat(e.getMessage(), containsString("bytes of memory, more than [1] bytes"));
-            assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
-        }
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
     public void testPackingWithACrankyBreakerReleasesEverything() {
         testWithCrankyBlockFactory(factory -> {
             DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
@@ -189,262 +343,67 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         });
     }
 
-    public void testExpandingTheContainerGivesTheRowsOfExpandingTheIndexAndKeepsTheValue() {
+    /** {@code NESTED_EXPAND} gives a parent once per nested object, so its positions follow each other. */
+    public void testConsecutivePositionsOfOneParentShareOneContainer() {
+        var context = driverContext();
+        int[] parents = { 9, 9, 9, 8, 8, 10, 10, 9 };
+        assertThat(8 % 4, equalTo(0));
+        List<Page> packed = new TestDriverRunner().builder(context)
+            .input(List.of(parentsAt(context.blockFactory(), parents)))
+            .run(simple().get(context));
+        assertThat(packed, hasSize(1));
+        BytesRefBlock containers = packed.getFirst().getBlock(1);
+        OrdinalBytesRefBlock ordinals = containers.asOrdinals();
+        assertThat(ordinals, notNullValue());
+        assertThat(ordinals.getDictionaryVector().getPositionCount(), equalTo(3));
+        for (int p = 0; p < parents.length; p++) {
+            List<Page> alone = pack(context, simple(), parents[p], 1);
+            BytesRefBlock expected = alone.getFirst().getBlock(1);
+            assertThat(containers.isNull(p), equalTo(expected.isNull(0)));
+            if (expected.isNull(0) == false) {
+                assertThat(containers.getBytesRef(p, new BytesRef()), equalTo(expected.getBytesRef(0, new BytesRef())));
+            }
+            alone.forEach(Page::releaseBlocks);
+        }
+        packed.forEach(Page::releaseBlocks);
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testAParentWithoutChildrenAtEveryPositionIsAColumnOfNulls() {
         var context = driverContext();
         List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parents(context.blockFactory(), 0, PARENTS)))
+            .input(List.of(parentsAt(context.blockFactory(), 8, 8, 4)))
             .run(simple().get(context));
-        Map<Integer, BytesRef> values = new HashMap<>();
-        for (Page page : packed) {
-            BytesRefBlock containers = page.getBlock(1);
-            for (int p = 0; p < page.getPositionCount(); p++) {
-                if (containers.isNull(p) == false) {
-                    values.put(
-                        parent(page, p),
-                        BytesRef.deepCopyOf(containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef()))
-                    );
-                }
-            }
-        }
-        List<Page> expanded = new TestDriverRunner().builder(context).input(packed).run(expandFromContainer(1).get(context));
-        List<List<Object>> actual = new ArrayList<>();
-        for (Page page : expanded) {
-            BytesRefBlock containers = page.getBlock(1);
-            LongBlock prices = page.getBlock(2);
-            BytesRefBlock notes = page.getBlock(3);
-            for (int p = 0; p < page.getPositionCount(); p++) {
-                // Each row of a parent keeps the parent's value
-                BytesRef value = values.get(parent(page, p));
-                if (value == null) {
-                    assertTrue(containers.isNull(p));
-                } else {
-                    assertThat(containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef()), equalTo(value));
-                }
-                actual.add(
-                    Arrays.asList(
-                        parent(page, p),
-                        prices.isNull(p) ? null : prices.getLong(prices.getFirstValueIndex(p)),
-                        notes.isNull(p) ? null : notes.getBytesRef(notes.getFirstValueIndex(p), new BytesRef()).utf8ToString()
-                    )
-                );
-            }
-        }
-        List<List<Object>> expected = new ArrayList<>();
-        for (int parent = 0; parent < PARENTS; parent++) {
-            if (parent % 4 == 0) {
-                expected.add(Arrays.asList(parent, null, null));
-            }
-            for (int j = 0; j < parent % 4; j++) {
-                expected.add(List.of(parent, price(parent, j), "n" + j));
-            }
-        }
-        assertThat(actual, equalTo(expected));
-        for (Page page : expanded) {
-            page.releaseBlocks();
-        }
+        Block containers = packed.getFirst().getBlock(1);
+        assertTrue(containers.areAllValuesNull());
+        assertThat(containers.getPositionCount(), equalTo(3));
+        packed.forEach(Page::releaseBlocks);
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testExpandingReadsTheFieldsByTheirNameInTheValue() {
+    /** A run of one parent stays on one page however many bytes the page already holds. */
+    public void testARunOfOneParentIsNotSplitBetweenPages() {
         var context = driverContext();
         List<Page> packed = new TestDriverRunner().builder(context)
-            .input(List.of(parents(context.blockFactory(), 0, 8)))
-            .run(simple().get(context));
-        List<Page> expanded = new TestDriverRunner().builder(context)
-            .input(packed)
-            .run(
-                new NestedExpandFromContainerOperator.Factory(1, List.of("note", "missing"), List.of(DataType.TEXT, DataType.LONG)).get(
-                    context
-                )
-            );
-        List<List<Object>> actual = new ArrayList<>();
-        for (Page page : expanded) {
-            BytesRefBlock notes = page.getBlock(2);
-            for (int p = 0; p < page.getPositionCount(); p++) {
-                assertTrue(page.getBlock(3).isNull(p));
-                actual.add(
-                    Arrays.asList(
-                        parent(page, p),
-                        notes.isNull(p) ? null : notes.getBytesRef(notes.getFirstValueIndex(p), new BytesRef()).utf8ToString()
-                    )
-                );
-            }
-            page.releaseBlocks();
-        }
-        List<List<Object>> expected = new ArrayList<>();
-        for (int parent = 0; parent < 8; parent++) {
-            if (parent % 4 == 0) {
-                expected.add(Arrays.asList(parent, null));
-            }
-            for (int j = 0; j < parent % 4; j++) {
-                expected.add(List.of(parent, "n" + j));
-            }
-        }
-        assertThat(actual, equalTo(expected));
+            .input(List.of(parentsAt(context.blockFactory(), 9, 9, 9, 10, 10, 11)))
+            .run(withOutputPageBytes(1).get(context));
+        assertThat(packed.stream().map(Page::getPositionCount).toList(), equalTo(List.of(3, 2, 1)));
+        packed.forEach(Page::releaseBlocks);
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testExpandingTripsTheBreakerWithoutLeaking() {
-        var big = driverContext();
-        List<Page> packed = new TestDriverRunner().builder(big).input(List.of(parents(big.blockFactory(), 0, 200))).run(simple().get(big));
-        BlockFactory small = blockFactory(ByteSizeValue.ofBytes(2048));
-        DriverContext context = new DriverContext(small.bigArrays(), small, null);
-        try (Operator operator = expandFromContainer(1).get(context)) {
-            operator.addInput(packed.get(0));
-            expectThrows(CircuitBreakingException.class, operator::getOutput);
-        }
-        for (int i = 1; i < packed.size(); i++) {
-            packed.get(i).releaseBlocks();
-        }
-        assertThat(small.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testExpandingWithACrankyBreakerReleasesEverything() {
-        var big = driverContext();
-        List<Page> packed = new TestDriverRunner().builder(big).input(List.of(parents(big.blockFactory(), 0, 50))).run(simple().get(big));
-        try {
-            testWithCrankyBlockFactory(factory -> {
-                DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
-                Page page = packed.get(0);
-                for (int b = 0; b < page.getBlockCount(); b++) {
-                    page.getBlock(b).incRef();
-                }
-                try (Operator operator = expandFromContainer(1).get(context)) {
-                    operator.addInput(page);
-                    Page output = operator.getOutput();
-                    if (output != null) {
-                        output.releaseBlocks();
-                    }
-                }
-            });
-        } finally {
-            packed.forEach(Page::releaseBlocks);
-        }
-        assertThat(big.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testExpandingParentsWithManyChildrenSharesTheValueRatherThanCopyingItForEachChild() {
-        int children = 1000;
-        BlockFactory small = blockFactory(ByteSizeValue.ofMb(1));
-        BytesRefBlock container;
-        try (BytesRefBlock.Builder packed = small.newBytesRefBlockBuilder(2)) {
-            for (int parent = 0; parent < 2; parent++) {
-                try (
-                    LongBlock.Builder prices = small.newLongBlockBuilder(children);
-                    BytesRefBlock.Builder notes = small.newBytesRefBlockBuilder(children)
-                ) {
-                    for (int i = 0; i < children; i++) {
-                        prices.appendLong(i);
-                        notes.appendBytesRef(new BytesRef("note-" + i));
-                    }
-                    try (Page page = new Page(children, prices.build(), notes.build())) {
-                        NestedContainerCodec.append(packed, NAMES, TYPES, page, small, NestedContainerCodec.MAX_ENCODED_BYTES);
-                    }
+    public void testPackingRepeatedParentsWithACrankyBreakerReleasesEverything() {
+        testWithCrankyBlockFactory(factory -> {
+            DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
+            Page input = parentsAt(blockFactory(), 9, 9, 10, 8, 8, 11, 11, 11);
+            try (Operator operator = simple().get(context)) {
+                operator.addInput(input);
+                Page output = operator.getOutput();
+                if (output != null) {
+                    output.releaseBlocks();
                 }
             }
-            container = packed.build();
-        }
-        Map<Long, BytesRef> values = Map.of(
-            7L,
-            BytesRef.deepCopyOf(container.getBytesRef(0, new BytesRef())),
-            8L,
-            BytesRef.deepCopyOf(container.getBytesRef(1, new BytesRef()))
-        );
-        DriverContext context = new DriverContext(small.bigArrays(), small, null);
-        LongBlock ids = small.newLongBlockBuilder(2).appendLong(7L).appendLong(8L).build();
-        List<Page> expanded = new TestDriverRunner().builder(context)
-            .input(List.of(new Page(ids, container)))
-            .run(expandFromContainer(1).get(context));
-        int rows = 0;
-        for (Page page : expanded) {
-            assertThat(page.getBlockCount(), equalTo(4));
-            LongBlock parents = page.getBlock(0);
-            BytesRefBlock containers = page.getBlock(1);
-            for (int p = 0; p < page.getPositionCount(); p++) {
-                assertThat(
-                    containers.getBytesRef(containers.getFirstValueIndex(p), new BytesRef()),
-                    equalTo(values.get(parents.getLong(p)))
-                );
-            }
-            rows += page.getPositionCount();
-            page.releaseBlocks();
-        }
-        assertThat(rows, equalTo(2 * children));
-        assertThat(small.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testExpandingAConstantNullContainerKeepsEveryParentWithNullChildren() {
-        var context = driverContext();
-        Page input = new Page(context.blockFactory().newConstantNullBlock(3));
-        List<Page> expanded = new TestDriverRunner().builder(context).input(List.of(input)).run(expandFromContainer(0).get(context));
-        assertThat(expanded, hasSize(1));
-        Page page = expanded.get(0);
-        assertThat(page.getPositionCount(), equalTo(3));
-        for (int p = 0; p < 3; p++) {
-            assertThat(page.getBlock(1).isNull(p), equalTo(true));
-            assertThat(page.getBlock(2).isNull(p), equalTo(true));
-        }
-        page.releaseBlocks();
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testPredicateOverAConstantNullContainerIsFalse() {
-        var context = driverContext();
-        ExpressionEvaluator container = new ExpressionEvaluator() {
-            @Override
-            public Block eval(Page page) {
-                return context.blockFactory().newConstantNullBlock(page.getPositionCount());
-            }
-
-            @Override
-            public long baseRamBytesUsed() {
-                return 0;
-            }
-
-            @Override
-            public void close() {}
-        };
-        ExpressionEvaluator predicate = new ExpressionEvaluator() {
-            @Override
-            public Block eval(Page page) {
-                return context.blockFactory().newConstantBooleanBlockWith(true, page.getPositionCount());
-            }
-
-            @Override
-            public long baseRamBytesUsed() {
-                return 0;
-            }
-
-            @Override
-            public void close() {}
-        };
-        Page input = new Page(context.blockFactory().newConstantNullBlock(3));
-        try (
-            ExpressionEvaluator evaluator = new NestedPredicateEvaluator(
-                context,
-                new ContainerChildPages(
-                    context,
-                    container,
-                    List.of("price"),
-                    List.of(DataType.LONG),
-                    ContainerChildPages.DEFAULT_PAGE_SIZE
-                ),
-                predicate,
-                new int[] { 1 }
-            );
-            Block matches = evaluator.eval(input)
-        ) {
-            assertThat(matches.getPositionCount(), equalTo(3));
-            for (int p = 0; p < 3; p++) {
-                assertThat(((BooleanBlock) matches).getBoolean(p), equalTo(false));
-            }
-        }
-        input.releaseBlocks();
-        assertThat(context.breaker().getUsed(), equalTo(0L));
-    }
-
-    private static NestedExpandFromContainerOperator.Factory expandFromContainer(int containerChannel) {
-        return new NestedExpandFromContainerOperator.Factory(containerChannel, NAMES, TYPES);
+        });
     }
 
     @Override

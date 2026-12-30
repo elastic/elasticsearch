@@ -12,6 +12,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
@@ -22,6 +23,7 @@ import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongRangeBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramXContent;
@@ -31,6 +33,9 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -88,6 +93,41 @@ public abstract class PositionToXContent {
         try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes)) {
             parser.nextToken();
             return builder.copyCurrentStructure(parser);
+        }
+    }
+
+    /**
+     * Writes one value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec}, as an array of
+     * its nested objects. Each child field that has a value is written as a column of its type writes it. The objects are decoded
+     * with {@code blockFactory}, so its circuit breaker accounts for them while they are written.
+     */
+    static XContentBuilder nestedToXContent(
+        XContentBuilder builder,
+        ToXContent.Params params,
+        BlockFactory blockFactory,
+        BytesRef value,
+        ZoneId zoneId
+    ) throws IOException {
+        try (CollectionContainer collection = CollectionContainerCodec.decode(blockFactory, value)) {
+            Page page = collection.page();
+            BytesRef scratch = new BytesRef();
+            PositionToXContent[] fields = new PositionToXContent[page.getBlockCount()];
+            for (int field = 0; field < fields.length; field++) {
+                ColumnInfoImpl column = new ColumnInfoImpl(collection.names().get(field), collection.types().get(field), null);
+                fields[field] = positionToXContent(column, page.getBlock(field), zoneId, scratch);
+            }
+            builder.startArray();
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                builder.startObject();
+                for (int field = 0; field < fields.length; field++) {
+                    if (page.getBlock(field).isNull(position) == false) {
+                        builder.field(collection.names().get(field));
+                        fields[field].positionToXContent(builder, params, position);
+                    }
+                }
+                builder.endObject();
+            }
+            return builder.endArray();
         }
     }
 
@@ -305,8 +345,8 @@ public abstract class PositionToXContent {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
                     throws IOException {
-                    BytesRef container = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
-                    return builder.value(ResponseValueUtils.nestedObjects(container, zoneId));
+                    BytesRef value = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
+                    return nestedToXContent(builder, params, block.blockFactory(), value, zoneId);
                 }
             };
             case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,

@@ -1443,7 +1443,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     private TestAnalyzer eqlAnalyzer() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         return analyzer().addIndex("eql_test", "mapping-eql_test.json")
             .addLanguagesLookup()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");

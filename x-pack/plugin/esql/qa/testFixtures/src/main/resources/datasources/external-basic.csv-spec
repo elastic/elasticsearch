@@ -709,6 +709,27 @@ emp_no:integer | languages:integer | language_code:integer | language_name:keywo
 10001          | 2                 | 2                     | French
 ;
 
+lookupJoinWithInSubqueryOverIndex
+required_capability: dataset_in_from_command
+required_capability: join_lookup_v12
+required_capability: where_in_subquery_without_view
+required_capability: fix_lookup_join_scope_after_dataset
+dataset: employees_no_mv: "{{employees_no_mv}}"
+
+FROM employees_no_mv
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE language_code IN (FROM languages | WHERE language_name == "Spanish" | KEEP language_code)
+| WHERE emp_no >= 10091 AND emp_no < 10094
+| SORT emp_no
+| KEEP emp_no, language_code, language_name
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10091          | 3                     | Spanish
+10093          | 3                     | Spanish
+;
+
 // completion-Ignore (TODO query), externalRerankBooks, topSnippetsFunction, scoreFunction relocated
 // to external-multivalue.csv-spec — they read {{books}} which has bracket-MV author cells, which
 // non-CSV format readers (Parquet/ORC/NDJSON) decode natively but CSV reader under the new

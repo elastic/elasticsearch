@@ -140,6 +140,7 @@ import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
@@ -156,6 +157,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -235,6 +237,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
@@ -281,10 +284,10 @@ public class EsqlSession {
         }
 
         /**
-         * @param maxResultSize limit on the result pages of an {@code INTERMEDIATE} plan that becomes a local relation, or
-         *                      {@code null} for no limit. The run should fail as soon as the pages exceed it, instead of
-         *                      reading its whole input first. A runner that ignores it still fails the query, because the session
-         *                      checks the complete result against the same limit.
+         * @param resultLimit limit on the result pages of an {@code INTERMEDIATE} plan that becomes a local relation, or
+         *                    {@code null} for no limit. The run should fail as soon as the pages exceed it, instead of
+         *                    reading its whole input first. A runner that ignores it still fails the query, because the session
+         *                    checks the complete result against the same limit.
          */
         void run(
             Role role,
@@ -292,7 +295,7 @@ public class EsqlSession {
             Configuration configuration,
             FoldContext foldContext,
             PlanTimeProfile planTimeProfile,
-            @Nullable ByteSizeValue maxResultSize,
+            @Nullable SubPlanResultLimit resultLimit,
             ActionListener<Result> listener
         );
 
@@ -465,6 +468,16 @@ public class EsqlSession {
     }
 
     private volatile PlanSnapshot planSnapshot = PlanSnapshot.EMPTY;
+
+    /**
+     * The names under which the query may read the indices of each of its patterns, by {@link EsRelation#indexPattern()}.
+     */
+    private volatile Map<String, GrantedNames> grantedNames = Map.of();
+
+    /**
+     * Whether the resolution of the indices asked for {@link #grantedNames}.
+     */
+    private volatile boolean askedForGrantedNames;
 
     public PlanSnapshot planSnapshot() {
         return planSnapshot;
@@ -1149,13 +1162,16 @@ public class EsqlSession {
             execution.accept(listener);
             return;
         }
+        // without the names, a user whose privileges come through an alias is denied
+        assert askedForGrantedNames : "the resolution of the indices didn't ask for the granted names of [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,
             configuration,
             minimumVersion,
             request.filter(),
-            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings())
+            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings()),
+            grantedNames
         );
         ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
             Exception denied = snapshot.skippedClusters().values().stream().filter(QuerySnapshots::unauthorized).findFirst().orElse(null);
@@ -1236,13 +1252,13 @@ public class EsqlSession {
             : listener;
 
         PlanRunner executionRunner = explainContext != null
-            ? (role, plan, cfg, foldCtx, profile, maxResultSize, l) -> planRunner.run(
+            ? (role, plan, cfg, foldCtx, profile, resultLimit, l) -> planRunner.run(
                 PlanRunner.Role.INTERMEDIATE,
                 plan,
                 cfg,
                 foldCtx,
                 profile,
-                maxResultSize,
+                resultLimit,
                 l
             )
             : planRunner;
@@ -1770,7 +1786,7 @@ public class EsqlSession {
      * @param subPlan     the subplan that needs to be executed
      * @param onResult    callback that hands the subplan results to the plans that wait for them
      * @param cleanup     callback to release any resources hold by the subplan results
-     * @param maxResultSize limit enforced while the subplan runs, or {@code null} if its result does not become a local relation
+     * @param resultLimit limit enforced while the subplan runs, or {@code null} if its result does not become a local relation
      */
     private record SubPlanAndCallback(
         int phaseId,
@@ -1781,7 +1797,7 @@ public class EsqlSession {
         boolean isApproximationCalibration,
         String kind,
         Source origin,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable SubPlanResultLimit resultLimit
     ) {};
 
     /**
@@ -1794,6 +1810,7 @@ public class EsqlSession {
         // are resolved before outer ones that depend on them.
         SubPlans.SubPlan next = subPlans.next();
         if (next != null) {
+            var resultLimit = new SubPlanResultLimit(plannerSettings.intermediateLocalRelationMaxSize(), next.origin());
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
             // The same subquery in other joins does not run again. Each of those joins gets a page of its own on the blocks of the
             // result, so that what one join does with its page leaves the others alone. The blocks go with the last page.
@@ -1804,6 +1821,7 @@ public class EsqlSession {
                     next.plan().source(),
                     result,
                     next.resultSentToDataNodes() ? sendableBlockFactory(blockFactory) : blockFactory,
+                    resultLimit,
                     next.checkCopiedResultSize()
                 );
                 // An IN subquery join may release this page eagerly (filter / empty paths) or swap
@@ -1848,13 +1866,15 @@ public class EsqlSession {
             }, () -> {
                 releaseLocalRelationBlocks(localRelationPage);
                 sharedPages.forEach(EsqlSession::releaseLocalRelationBlocks);
-            }, next.isSubqueryJoin(), false, next.kind(), next.origin(), plannerSettings.intermediateLocalRelationMaxSize());
+            }, next.isSubqueryJoin(), false, next.kind(), next.origin(), resultLimit);
         }
 
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
         if (ApproximationPlan.is(plan)) {
             if (approximation.get() == null) {
-                approximation.set(ApproximationDriver.create(plan, QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())));
+                approximation.set(
+                    ApproximationDriver.create(subPlans.query(), QuerySettings.APPROXIMATION.get(configuration.resolvedSettings()))
+                );
             }
             LogicalPlan subPlan = approximation.get().firstSubPlan();
             if (subPlan != null) {
@@ -1949,7 +1969,7 @@ public class EsqlSession {
             configuration,
             foldContext,
             planTimeProfile,
-            subPlan.maxResultSize(),
+            subPlan.resultLimit(),
             listener.delegateFailureAndWrap((next, result) -> {
                 // Approximation subplans (to get the sample probability) may approximate internally to estimate
                 // the result count. This does not affect whether the final result is approximate or not.
@@ -2056,13 +2076,16 @@ public class EsqlSession {
      * checked against {@link PlannerSettings#INTERMEDIATE_LOCAL_RELATION_MAX_SIZE}. With {@code checkCopiedSize} the copied blocks are
      * checked too: copying expands ordinal and constant blocks, and a relation sent to every data node must stay within the limit.
      */
-    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory, boolean checkCopiedSize) {
+    static LocalRelation resultToPlan(
+        Source planSource,
+        Result result,
+        BlockFactory factory,
+        SubPlanResultLimit resultLimit,
+        boolean checkCopiedSize
+    ) {
         List<Attribute> schema = result.schema();
-        ByteSizeValue maxSize = plannerSettings.intermediateLocalRelationMaxSize();
-        LongFunction<String> tooLarge = actual -> "sub-plan execution results too large ["
-            + ByteSizeValue.ofBytes(actual)
-            + "] > "
-            + maxSize;
+        ByteSizeValue maxSize = resultLimit.maxSize();
+        LongFunction<String> tooLarge = actual -> resultLimit.exceededMessage(actual, false);
         Block[] blocks;
         if (checkCopiedSize) {
             blocks = fromPagesBelowSize(schema, result.pages(), factory, maxSize, tooLarge);
@@ -2077,7 +2100,7 @@ public class EsqlSession {
                 planSource,
                 page.getPositionCount(),
                 ByteSizeValue.ofBytes(page.ramBytesUsedByBlocks()),
-                plannerSettings.intermediateLocalRelationMaxSize(),
+                maxSize,
                 PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey()
             );
         }
@@ -2442,7 +2465,9 @@ public class EsqlSession {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
         assert planningCpu.isMeteringCurrentThread() : "analyzedPlanAfterDatasetResolution reached on an unmetered thread";
         // Classified here, where views and datasets are resolved but PROMQL is not yet translated into the same plan as TS.
-        planTelemetry.sourceCommand(QuerySourceCommand.of(rewritten));
+        QuerySourceCommand sourceCommand = QuerySourceCommand.of(rewritten);
+        planTelemetry.sourceCommand(sourceCommand);
+        executionInfo.sourceCommand(sourceCommand);
         // The time range that the query itself restricts each index pattern to prunes index resolution like the request filter
         // does, and next to it: both must match, and the query is often narrower than the time picker.
         Map<IndexPattern, QueryBuilder> queryTimeFilters = queryTimeFilters(
@@ -2455,11 +2480,8 @@ public class EsqlSession {
         LogicalPlan parsed = scopeEqlIndexPatterns(rewritten, requestFilter, queryTimeFilters.keySet());
         TimeSpanMarker preAnalysisProfile = executionInfo.queryProfile().preAnalysis();
         preAnalysisProfile.start();
-        PreAnalyzer.PreAnalysis parsedPreAnalysis = preAnalyzer.preAnalyze(parsed);
-        // column_metadata reports the field semantics of every column.
-        PreAnalyzer.PreAnalysis preAnalysis = QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())
-            ? parsedPreAnalysis.withFieldSemantics()
-            : parsedPreAnalysis;
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyze(parsed, configuration);
+        askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
         // in case of ROW queries. ROW queries can still require inter-node communication (for ENRICH and LOOKUP JOIN execution) with
@@ -2934,6 +2956,10 @@ public class EsqlSession {
      * relation - contributes the local cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
+     * An {@link UnresolvedExternalRelation} - a dataset or an EXTERNAL source - is read on the local cluster only, so it also
+     * contributes the local cluster. Without it the scope is empty, which {@link EsqlCCSUtils#onlyRunning} masks only while no
+     * cluster is registered: once another part of the query, e.g. an IN subquery, reads an index, a LOOKUP JOIN after a dataset
+     * finds no lookup index. The behavior is validated by the {@code lookupJoinWithInSubqueryOverIndex} csv-spec.
      */
     private static void collectSourceClusterScope(LogicalPlan plan, Set<String> scope, Map<IndexPattern, IndexResolution> indexResolution) {
         switch (plan) {
@@ -2944,6 +2970,8 @@ public class EsqlSession {
                 }
             }
             case Row row -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            // A dataset (FROM <dataset>, rewritten before pre-analysis) or an EXTERNAL source is read on the local cluster only.
+            case UnresolvedExternalRelation external -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             // The EQL engine returns its matches to the coordinator, so its rows are local even when its pattern targets a remote.
             case UnresolvedEqlRelation eql -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             case IndependentSubqueryJoin subqueryJoin -> collectSourceClusterScope(subqueryJoin.left(), scope, indexResolution);
@@ -2991,6 +3019,9 @@ public class EsqlSession {
         // resolver to selective eager stats: only the listed specs read every file's footer at
         // planning time; the rest defer (see ExternalStatsRequirementExtractor).
         Set<ExternalSourceSpec> specsRequiringStats = ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan);
+        // Preserve unbounded listing warming and cache reuse for ungrouped aggregates whose eager footer stats are
+        // deferred (such as SUM and AVG).
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing = ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan);
 
         // Always non-null (empty when every relation is read for its rows). A spec in this set is one whose rows
         // the query all discards, so its resolution owes a schema and nothing else and may stop listing as soon
@@ -3003,6 +3034,7 @@ public class EsqlSession {
             filterHints.isEmpty() ? null : filterHints,
             declaredMappings.isEmpty() ? null : declaredMappings,
             specsRequiringStats,
+            specsRequiringUnboundedListing,
             specsReadingNoRows,
             folderRanges.isEmpty() ? null : folderRanges,
             configuration.pragmas().externalPagedReducers(),
@@ -3559,6 +3591,7 @@ public class EsqlSession {
                 preAnalysis.hasTimeSeriesAggregation(),
                 preAnalysis.needsAnalyzerGroups(),
                 preAnalysis.needsFieldSemantics(),
+                preAnalysis.needsGrantedNames(),
                 trackUnmappedFieldIndices,
                 namedFields,
                 indicesExpressionGrouper,
@@ -3579,6 +3612,7 @@ public class EsqlSession {
                             false,
                             preAnalysis.needsAnalyzerGroups(),
                             preAnalysis.needsFieldSemantics(),
+                            preAnalysis.needsGrantedNames(),
                             trackUnmappedFieldIndices,
                             namedFields,
                             indicesExpressionGrouper,
@@ -4032,6 +4066,43 @@ public class EsqlSession {
         return physicalPlan;
     }
 
+    /**
+     * What {@code parsed} needs from the resolution of its indices, with what the settings and pragmas of the query add.
+     */
+    private PreAnalyzer.PreAnalysis preAnalyze(LogicalPlan parsed, Configuration configuration) {
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyzer.preAnalyze(parsed);
+        if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
+            // column_metadata reports the field semantics of every column.
+            preAnalysis = preAnalysis.withFieldSemantics();
+        }
+        // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
+        if (crossProjectModeDecider.crossProjectEnabled()
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+            preAnalysis = preAnalysis.withGrantedNames();
+        }
+        return preAnalysis;
+    }
+
+    /**
+     * {@code known} with the names of every pattern that {@code main} and {@code linked} resolved. A query whose analysis fails with
+     * its filter is analyzed again without it. The later names replace the ones of the same pattern, since its plan reads the
+     * indices of the later resolution. A pattern the later one lacks keeps its names.
+     */
+    static Map<String, GrantedNames> withGrantedNames(
+        Map<String, GrantedNames> known,
+        Collection<IndexResolution> main,
+        Collection<IndexResolution> linked
+    ) {
+        Map<String, GrantedNames> names = new HashMap<>();
+        Stream.concat(main.stream(), linked.stream())
+            .filter(IndexResolution::isValid)
+            .map(IndexResolution::get)
+            .forEach(index -> names.putIfAbsent(index.name(), index.grantedNames()));
+        Map<String, GrantedNames> all = new HashMap<>(known);
+        all.putAll(names);
+        return all;
+    }
+
     private LogicalPlan analyzedPlan(
         LogicalPlan parsed,
         UnmappedResolution unmappedResolution,
@@ -4047,6 +4118,7 @@ public class EsqlSession {
             indexResolutions.add(r.exemplarsResolution());
         }
         handleFieldCapsFailures(configuration.allowPartialResults(), executionInfo, indexResolutions);
+        grantedNames = withGrantedNames(grantedNames, indexResolutions, r.linkedResolution().values());
         AnalyzerContext analyzerContext = new AnalyzerContext(
             configuration,
             functionRegistry,

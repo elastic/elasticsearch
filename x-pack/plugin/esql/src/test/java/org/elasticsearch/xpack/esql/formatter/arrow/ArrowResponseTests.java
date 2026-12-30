@@ -94,10 +94,11 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerCodec;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -271,18 +272,15 @@ public class ArrowResponseTests extends ESTestCase {
         factory -> factory.newBytesRefBlockBuilder(0),
         block -> {
             try (Page children = new Page(NESTED_BLOCK_FACTORY.newConstantLongBlockWith(randomIntBetween(-42, 42), 1))) {
-                NestedContainerCodec.append(
+                CollectionContainerCodec.append(
                     block,
-                    List.of("n"),
-                    List.of(DataType.LONG),
-                    children,
-                    NESTED_BLOCK_FACTORY,
-                    NestedContainerCodec.MAX_ENCODED_BYTES
+                    new CollectionContainer(List.of("n"), List.of(DataType.LONG), children),
+                    NESTED_BLOCK_FACTORY
                 );
             }
         },
         (b, i, s) -> {
-            try (NestedContainerCodec.Children children = NestedContainerCodec.decode(NESTED_BLOCK_FACTORY, b.getBytesRef(i, s))) {
+            try (CollectionContainer children = CollectionContainerCodec.decode(NESTED_BLOCK_FACTORY, b.getBytesRef(i, s))) {
                 return "[{\"n\":" + children.page().<LongBlock>getBlock(0).getLong(0) + "}]";
             } catch (IOException e) {
                 throw new UncheckedIOException(e);

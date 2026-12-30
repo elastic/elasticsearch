@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/date_parse.svg
-:alt: Embedded
+:alt: Syntax diagram for the DATE_PARSE function
 :class: text-center
 :::
+
+```esql
+DATE_PARSE([datePattern, ]dateString[, options])
+```
 
 
 :::{include} ../parameters/date_parse.md

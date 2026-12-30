@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171435
+summary: Add local disk slab byte cache for external sources
+type: enhancement

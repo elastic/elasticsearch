@@ -71,14 +71,17 @@ import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -656,6 +659,67 @@ public class ExternalDistributionTests extends ESTestCase {
         assertFalse(
             "mixed version TopN stays eager",
             ComputeService.multiNodePagedReducer(topN, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
+        );
+
+        QueryPragmas pagedAdaptiveAffinity = pagedReducers(ComputeService.ADAPTIVE_AFFINITY_DISTRIBUTION);
+        assertTrue(
+            "adaptive_affinity STATS is eligible for multi-node paged reducer",
+            ComputeService.multiNodePagedReducer(
+                stats,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity LIMIT BY is eligible for multi-node paged reducer",
+            ComputeService.multiNodePagedReducer(
+                limitBy,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity TopN is eligible with ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
+        assertFalse(
+            "adaptive_affinity TopN requires ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity requestPagedListing delegates to multiNodePagedReducer",
+            ComputeService.requestPagedListing(
+                stats,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "adaptive_affinity stays eager below ESQL_EXTERNAL_SPLIT_BROKER",
+            ComputeService.multiNodePagedReducer(stats, pagedAdaptiveAffinity, multi, local, null, TransportVersion.minimumCompatible())
         );
     }
 
@@ -1341,6 +1405,26 @@ public class ExternalDistributionTests extends ESTestCase {
             ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new TopNBy(SRC, external, List.of(), limitExpr, List.of())))
         );
         assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new LimitBy(SRC, limitExpr, external, List.of()))));
+    }
+
+    /** An INTO needs a gather, but it does not reduce rows, so it leaves the distribution decisions of its source as they are. */
+    public void testIntoNeedsGatherBoundaryWithoutBeingReducing() {
+        ExternalRelation external = createExternalRelation();
+        LogicalPlan source = randomBoolean() ? external : new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external);
+        Into into = new Into(SRC, source, "dst", IntoOptions.DEFAULT);
+
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(mapped));
+        assertFalse(ExternalDistributionStrategy.hasReducingOperator(mapped));
+    }
+
+    /** A LIMIT before an INTO keeps the limit-only path: no reducer, so the listing stays paged by the limit. */
+    public void testLimitBeforeIntoStaysLimitOnly() {
+        Limit limit = new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), createExternalRelation());
+        Into into = new Into(SRC, limit, "dst", IntoOptions.DEFAULT);
+
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
+        assertTrue(AdaptiveStrategy.isLimitOnly(mapped));
     }
 
     public void testHasCollapsibleExternalExchangeFalseWithoutExchange() {

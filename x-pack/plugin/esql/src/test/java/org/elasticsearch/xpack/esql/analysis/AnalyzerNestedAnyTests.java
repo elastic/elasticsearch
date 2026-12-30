@@ -8,16 +8,20 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -27,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.junit.Before;
 
@@ -35,7 +40,9 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -67,6 +74,19 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         return withDefaultLimitWarning(super.filteredWarnings());
     }
 
+    /** Every node keeps its input, which is as wide as all the columns below it, so a long chain of commands must not ask for it. */
+    public void testNestedFieldReadsOfANodeWithoutNestedAnyDoNotReadItsInput() {
+        UnionAllOutputReferencesTests.CountingList output = new UnionAllOutputReferencesTests.CountingList(
+            UnionAllOutputReferencesTests.attributes(between(1, 100))
+        );
+        LogicalPlan relation = UnionAllOutputReferencesTests.relation("a", output);
+        Eval eval = new Eval(Source.EMPTY, relation, List.of(new Alias(Source.EMPTY, "x", Literal.TRUE)));
+        output.reads = 0;
+
+        assertThat(BindNestedAny.nestedFieldReads(eval), empty());
+        assertThat(output.reads, equalTo(0));
+    }
+
     public void testWhereBindsToANestedPredicate() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         NestedPredicate predicate = predicate(plan);
@@ -85,11 +105,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testOutputHasNoNestedScope() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         assertThat(names(plan.output()), hasItems("id"));
-        assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
-        plan.forEachDown(
-            EsRelation.class,
-            relation -> assertThat(names(relation.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))))
-        );
+        assertThat(names(plan.output()), everyItem(not(startsWith("$$"))));
+        plan.forEachDown(EsRelation.class, relation -> assertThat(names(relation.output()), everyItem(not(startsWith("$$")))));
     }
 
     public void testDropBeforePredicateIsConsistent() {
@@ -347,6 +364,67 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * A collection whose name is under another collection's is not nested in it where no index nests one in the other: here each is
+     * a collection of the top-level documents, so the predicate reads one nesting level, whether or not the other is a column.
+     */
+    public void testCollectionNamedUnderAnotherIndexsCollectionIsOneNestingLevel() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_apart",
+            AnalyzerNestedExpandTests.resolution(
+                "ne_apart",
+                AnalyzerNestedExpandTests.index(
+                    "ne_apart_a",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "nested"),
+                    AnalyzerNestedExpandTests.field("items.qty", "long")
+                ),
+                AnalyzerNestedExpandTests.index(
+                    "ne_apart_b",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "object"),
+                    AnalyzerNestedExpandTests.field("items.sub", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub.v", "keyword")
+                )
+            )
+        );
+        for (String query : List.of(
+            "FROM ne_apart | WHERE NESTED_ANY(items.sub, items.sub.v == \"x\")",
+            "FROM ne_apart | KEEP items.sub | WHERE NESTED_ANY(items.sub, items.sub.v == \"x\")"
+        )) {
+            assertThat(query, predicate(analyzer.statement(query)).path(), equalTo("items.sub"));
+        }
+    }
+
+    /**
+     * A name that one index maps as a collection of the top-level documents and another nests inside another collection is only a
+     * child of that collection, so reading it is a second nesting level.
+     */
+    public void testCollectionThatAnotherIndexNestsDeeperIsOnlyAChild() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_depth",
+            AnalyzerNestedExpandTests.resolution(
+                "ne_depth",
+                AnalyzerNestedExpandTests.index(
+                    "ne_depth_top",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "object"),
+                    AnalyzerNestedExpandTests.field("items.sub", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub.v", "keyword")
+                ),
+                AnalyzerNestedExpandTests.index(
+                    "ne_depth_inner",
+                    IndexMode.STANDARD,
+                    AnalyzerNestedExpandTests.field("items", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub", "nested"),
+                    AnalyzerNestedExpandTests.field("items.sub.v", "keyword")
+                )
+            )
+        );
+        analyzer.error("FROM ne_depth | WHERE NESTED_ANY(items.sub.v == \"x\")", containsString("NESTED_ANY supports one nesting level"));
+        analyzer.error("FROM ne_depth | NESTED_EXPAND items.sub", containsString("NESTED_EXPAND supports one nesting level"));
+    }
+
     public void testParentFieldInTheBodyIsRejected() {
         nestedAnalyzer().error("FROM ne | WHERE NESTED_ANY(items.sku == id)", containsString("Field [id] is outside the nested scope"));
     }
@@ -581,6 +659,16 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testEveryConflictingChildOfOneNestedAnyIsAmbiguous() {
+        nestedAnalyzer().error(
+            "FROM ne_types | WHERE NESTED_ANY(items.v == \"a\" AND items.n > 1)",
+            allOf(
+                containsString("Cannot use field [items.v] due to ambiguities being mapped as [2] incompatible types"),
+                containsString("Cannot use field [items.n] due to ambiguities being mapped as [2] incompatible types")
+            )
+        );
+    }
+
     public void testCastOfConflictingChildReadsEachIndexsType() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id");
         NestedPredicate predicate = predicate(plan);
@@ -606,10 +694,80 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("v")));
     }
 
+    /**
+     * A name under a copy of the collection reads the field of the nested objects, an ordinary field attribute named as the index
+     * names it, so its errors name that field.
+     */
+    public void testAChildReadThroughACopyIsTheFieldOfTheIndexAndErrorsQuoteTheQueryName() {
+        nestedAnalyzer().error(
+            "FROM ne_types | EVAL o = items | WHERE NESTED_ANY(o, o.v == \"a\")",
+            containsString(
+                "Cannot use field [o.v] due to ambiguities being mapped as [2] incompatible types: "
+                    + "[integer] in [ne_types_a], [keyword] in [ne_types_b]"
+            )
+        );
+        LogicalPlan cast = nestedAnalyzer().statement("FROM ne_types | EVAL o = items | WHERE NESTED_ANY(o, TO_LONG(o.v) == 1)");
+        assertThat(predicate(cast).path(), equalTo("items"));
+        FieldAttribute sku = as(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.sku == \"a\")")).inputs().getFirst(),
+            FieldAttribute.class
+        );
+        assertThat(sku.name(), equalTo("items.sku"));
+        assertThat(sku.fieldName().string(), equalTo("items.sku"));
+        assertFalse(sku.synthetic());
+        nestedAnalyzer().error(
+            "FROM ne_rt_mix | EVAL o = items | WHERE NESTED_ANY(o, o.calc == 1)",
+            containsString("NESTED_ANY cannot read [o.calc]: it is a runtime field in some indices")
+        );
+    }
+
     public void testUncastConflictInsideACastedBodyIsStillAmbiguous() {
         nestedAnalyzer().error(
             "FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1 AND items.n > 1)",
             containsString("Cannot use field [items.n] due to ambiguities being mapped as [2] incompatible types")
+        );
+    }
+
+    public void testDateAndDateNanosChildIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_dates | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\"::date_nanos) | KEEP id"
+        );
+        NestedPredicate predicate = predicate(plan);
+        assertThat(predicate.relativePaths(), equalTo(List.of("ts")));
+        assertThat(predicate.inputs(), hasSize(1));
+        assertThat(((FieldAttribute) predicate.inputs().getFirst()).field(), instanceOf(UnionTypeEsField.class));
+        assertThat(predicate.inputs().getFirst().dataType(), equalTo(DataType.DATE_NANOS));
+    }
+
+    /**
+     * Each index searches the child as the type it maps, so the {@code date} index cannot take the {@code date_nanos} search the
+     * union would give it. Analysis rejects it rather than leaving that shard to fail.
+     */
+    public void testMatchOnDateAndDateNanosChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_dates | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))",
+            containsString("NESTED_ANY cannot search [items.ts] with [MATCH]: only a field mapped as one type can be searched")
+        );
+    }
+
+    public void testOtherFormsOfADateAndDateNanosChildCanBeRead() {
+        NestedPredicate predicate = predicate(
+            nestedAnalyzer().query("FROM ne_dates | WHERE NESTED_ANY(MATCH(items.ts.raw, \"2020\") AND items.ts.alt IS NOT NULL)")
+        );
+        assertThat(predicate.relativePaths(), containsInAnyOrder("ts.raw", "ts.alt"));
+        assertThat(
+            predicate.inputs().stream().map(Attribute::dataType).toList(),
+            containsInAnyOrder(DataType.KEYWORD, DataType.DATE_NANOS)
+        );
+    }
+
+    public void testDateAndKeywordChildIsAmbiguousLikeAnOrdinaryColumn() {
+        nestedAnalyzer().error(
+            "FROM ne_dates_keyword | WHERE NESTED_ANY(items.ts IS NOT NULL)",
+            containsString(
+                "Cannot use field [items.ts] due to ambiguities being mapped as [2] incompatible types: "
+                    + "[datetime] in [ne_dates_keyword_a], [keyword] in [ne_dates_keyword_b]"
+            )
         );
     }
 
@@ -621,7 +779,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testIndicesDisagreeingOnTheNestedPathAreRejected() {
         nestedAnalyzer().error(
             "FROM ne_conflict | WHERE NESTED_ANY(items.sub.v == \"a\")",
-            containsString("NESTED_ANY cannot read [items.sub.v]")
+            containsString(
+                "Cannot use field [items.sub.v]: it is a field of nested [items.sub] in [ne_conflict_nested] "
+                    + "and of nested [items] in [ne_conflict_object]"
+            )
         );
     }
 

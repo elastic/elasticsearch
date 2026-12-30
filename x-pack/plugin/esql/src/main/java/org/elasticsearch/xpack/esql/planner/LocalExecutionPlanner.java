@@ -201,13 +201,13 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerPackOperator;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandFromContainerOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.inference.completion.CompletionOperator;
+import org.elasticsearch.xpack.esql.inference.decision.DecisionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
@@ -278,6 +278,7 @@ import org.elasticsearch.xpack.esql.plan.physical.UnpackDimsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UserAgentExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.CompletionExec;
+import org.elasticsearch.xpack.esql.plan.physical.inference.DecisionExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.RerankExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.ShardContext;
@@ -785,6 +786,8 @@ public class LocalExecutionPlanner {
             return planCompletion(completion, context);
         } else if (node instanceof DenseVectorExec denseVector) {
             return planDenseVector(denseVector, context);
+        } else if (node instanceof DecisionExec decision) {
+            return planDecision(decision, context);
         } else if (node instanceof SampleExec Sample) {
             return planSample(Sample, context);
         } else if (node instanceof IpLocationExec ipLoc) {
@@ -957,6 +960,31 @@ public class LocalExecutionPlanner {
         );
     }
 
+    private PhysicalOperation planDecision(DecisionExec decision, LocalExecutionPlannerContext context) {
+        PhysicalOperation source = plan(decision.child(), context);
+        String inferenceId = BytesRefs.toString(decision.inferenceId().fold(context.foldCtx()));
+        List<ExpressionEvaluator.Factory> inputEvaluators = decision.inputFields()
+            .stream()
+            .map(field -> EvalMapper.toEvaluator(context.foldCtx(), field.child(), source.layout, context.analysisRegistry()))
+            .toList();
+        assert decision.generatedAttributes().size() == decision.outputColumns().size() : "one attribute per generated column";
+        Layout outputLayout = source.layout.builder().append(decision.generatedAttributes()).build();
+        return source.with(
+            new DecisionOperator.Factory(
+                inferenceService,
+                inferenceId,
+                decision.inputFields().stream().map(Alias::name).toList(),
+                inputEvaluators,
+                decision.questions(),
+                decision.outputColumns(),
+                decision.timeout(),
+                decision.source(),
+                true
+            ),
+            outputLayout
+        );
+    }
+
     private PhysicalOperation planDenseVector(DenseVectorExec denseVector, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(denseVector.child(), context);
         String inferenceId = BytesRefs.toString(denseVector.inferenceId().fold(context.foldCtx()));
@@ -1088,11 +1116,26 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planFieldExtractNode(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
+        if (fieldExtractExec.attributesToExtract().stream().anyMatch(LocalExecutionPlanner::isNestedParent)) {
+            return planFieldExtractWithNestedParents(fieldExtractExec, context);
+        }
+        return physicalOperationProviders.fieldExtractPhysicalOperation(fieldExtractExec, plan(fieldExtractExec.child(), context), context);
+    }
+
+    private static boolean isNestedParent(Attribute attribute) {
+        return attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
+    }
+
+    /**
+     * Extracts the other fields as usual, then the value of each nested parent with {@link #planNestedValue}, which reads it from the
+     * child documents of the row's document rather than from a field of that document.
+     */
+    private PhysicalOperation planFieldExtractWithNestedParents(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
         List<FieldAttribute> nested = new ArrayList<>();
         List<Attribute> others = new ArrayList<>();
         for (Attribute attribute : fieldExtractExec.attributesToExtract()) {
-            if (attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED) {
-                nested.add(field);
+            if (isNestedParent(attribute)) {
+                nested.add((FieldAttribute) attribute);
             } else {
                 others.add(attribute);
             }
@@ -1100,7 +1143,7 @@ public class LocalExecutionPlanner {
         PhysicalOperation source = plan(fieldExtractExec.child(), context);
         if (others.isEmpty() == false) {
             source = physicalOperationProviders.fieldExtractPhysicalOperation(
-                nested.isEmpty() ? fieldExtractExec : fieldExtractExec.withAttributesToExtract(others),
+                fieldExtractExec.withAttributesToExtract(others),
                 source,
                 context
             );
@@ -1327,7 +1370,8 @@ public class LocalExecutionPlanner {
                     into.sourceAttributes(),
                     indexing,
                     into.options(),
-                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target)
+                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target),
+                    EXTERNAL_SOURCE_PAGE_BYTES_BUDGET
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),
@@ -1426,7 +1470,7 @@ public class LocalExecutionPlanner {
             SharedMinCompetitive.Supplier minCompetitive = tryBuildExternalMinCompetitive(topNExec, source, topNExec.minCompetitive());
             TopNOperator.GlobalTopKMergeConfig globalTopKMerge = null;
             if (minCompetitive != null) {
-                if (common.limit > 1) {
+                if (common.limit > 1 && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(
                         blockFactory.breaker(),
                         common.limit,
@@ -1440,7 +1484,9 @@ public class LocalExecutionPlanner {
                 }
             } else if (luceneMinCompetitivePilot != null) {
                 minCompetitive = luceneMinCompetitivePilot.supplier();
-                if (luceneMinCompetitivePilot.globalTopK() != null && common.limit > 1) {
+                if (luceneMinCompetitivePilot.globalTopK() != null
+                    && common.limit > 1
+                    && context.plannerSettings().minCompetitiveGlobalMergeEnabled()) {
                     globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
                         luceneMinCompetitivePilot.globalTopK(),
                         context.plannerSettings().minCompetitiveGlobalMergeBatchPages(),
@@ -3849,16 +3895,6 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
-        if (expand.container() != null) {
-            return source.with(
-                new NestedExpandFromContainerOperator.Factory(
-                    source.layout.get(expand.container().id()).channel(),
-                    expand.paths(),
-                    expand.expanded().stream().map(Attribute::dataType).toList()
-                ),
-                source.layout.builder().append(expand.expanded()).build()
-            );
-        }
         ReferenceAttribute childDocs = context.childDocsByExpansion().get(expand);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {

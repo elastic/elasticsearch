@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/month_name.svg
-:alt: Embedded
+:alt: Syntax diagram for the MONTH_NAME function
 :class: text-center
 :::
+
+```esql
+MONTH_NAME(date)
+```
 
 
 :::{include} ../parameters/month_name.md

@@ -10,6 +10,7 @@ package org.elasticsearch.compute.operator.exchange;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.core.Nullable;
 
@@ -43,6 +44,20 @@ public final class ExchangeSinkHandler {
     private final AtomicLong lastUpdatedInMillis;
     private volatile Consumer<Page> onPageDiscarded = page -> {};
     private volatile @Nullable Exception failure;
+    private volatile @Nullable CpuTracker cpuTracker;
+
+    /**
+     * Counts, in {@code cpuTracker}, the CPU time {@link ExchangeService} uses on its handler threads to serve fetches of this
+     * handler, including writing the response. Used by the batch exchange, whose owner bills that tracker.
+     */
+    public void setCpuTracker(CpuTracker cpuTracker) {
+        this.cpuTracker = cpuTracker;
+    }
+
+    @Nullable
+    CpuTracker cpuTracker() {
+        return cpuTracker;
+    }
 
     public ExchangeSinkHandler(int maxBufferSize, LongSupplier nowInMillis) {
         this.buffer = new ExchangeBuffer(maxBufferSize, page -> onPageDiscarded.accept(page));

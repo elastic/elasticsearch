@@ -36,7 +36,7 @@ public final class NestedRowChecks {
 
     /**
      * The index collection that {@code column}, a column of {@code input}, is, if its nested documents are those of the rows of
-     * {@code input}, or {@code null}. The column says everything about the collection, see {@link NestedEsField#scope}. This only
+     * {@code input}, or {@code null}. The column says everything about the collection, see {@link NestedEsField#children}. This only
      * asks where its rows come from: an index that {@code input} reads on its own rows. A merge's branches read their own nested
      * documents, and an expansion below already turned the collection into rows of its nested documents.
      */

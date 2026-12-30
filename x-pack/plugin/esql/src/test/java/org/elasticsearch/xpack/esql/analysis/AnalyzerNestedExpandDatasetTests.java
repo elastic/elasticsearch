@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -378,7 +377,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         )) {
             List<EsRelation> indices = analyze(query).collect(EsRelation.class);
             assertThat(query, indices, hasSize(1));
-            assertThat(query, names(indices.getFirst().output()), not(hasItem(startsWith(NestedScopeField.PREFIX))));
+            assertThat(query, names(indices.getFirst().output()), not(hasItem(startsWith("$$"))));
         }
     }
 

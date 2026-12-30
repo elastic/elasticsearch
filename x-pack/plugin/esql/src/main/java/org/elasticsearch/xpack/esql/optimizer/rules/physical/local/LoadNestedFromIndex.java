@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -35,12 +36,12 @@ public final class LoadNestedFromIndex extends PhysicalOptimizerRules.OptimizerR
 
     @Override
     protected PhysicalPlan rule(PhysicalPlan plan) {
-        if (plan instanceof NestedExpandExec expand && expand.container() == null) {
-            UnaryExec unary = expand;
+        if (plan instanceof NestedExpandExec) {
+            UnaryExec unary = (UnaryExec) plan;
             PhysicalPlan child = keepDoc(unary.child(), carriedDocName(plan));
             return child == unary.child() ? plan : unary.replaceChild(child);
         }
-        if (plan instanceof UnaryExec unary && NestedPredicate.readsDocs(unary)) {
+        if (plan instanceof UnaryExec unary && AbstractNestedPredicate.usedBy(unary, NestedPredicate.class)) {
             PhysicalPlan child = keepDoc(unary.child(), carriedDocName(plan));
             if (child == unary.child()) {
                 return plan;

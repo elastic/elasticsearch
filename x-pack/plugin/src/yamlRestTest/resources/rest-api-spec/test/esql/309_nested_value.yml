@@ -182,16 +182,22 @@ setup:
   - length: { values.0.1: 2 }
 
 ---
-"An expanded nested parent is an unsupported column of nulls":
+"An expanded nested parent returns all the nested objects of its document in each row":
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
       esql.query:
         body:
-          query: 'FROM dns | NESTED_EXPAND answers | WHERE id == "3" | KEEP answers, id'
+          query: 'FROM dns | NESTED_EXPAND answers | WHERE id == "1" | KEEP id, answers.type, answers | SORT answers.type'
 
-  - match: { columns: [{name: answers, type: unsupported}, {name: id, type: keyword}] }
-  - match: { values: [[null, "3"]] }
+  - match: { columns: [{name: id, type: keyword}, {name: answers.type, type: keyword}, {name: answers, type: nested}] }
+  - length: { values: 2 }
+  - match: { values.0.1: "A" }
+  - match: { values.1.1: "CNAME" }
+  - length: { values.0.2: 2 }
+  - length: { values.1.2: 2 }
+  - match: { values.0.2.1: { "name": [ "b.example", "c.example" ], "type": "CNAME" } }
+  - match: { values.1.2.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00.000Z", "ttl": 60, "type": "A" } }
 
 ---
 "The nested parent cannot be read as a value":

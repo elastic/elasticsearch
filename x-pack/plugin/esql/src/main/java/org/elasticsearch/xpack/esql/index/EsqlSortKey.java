@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
@@ -36,6 +37,9 @@ import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.Warnings;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.NonDecreasing;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.evaluator.FieldExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -306,6 +310,29 @@ public final class EsqlSortKey {
             throw error(expression, "returns type [" + compiled.type().typeName() + "], which isn't supported yet");
         }
         return new EsqlSortKey(expression, List.copyOf(loaders), compiled.type(), compiled.evaluator());
+    }
+
+    /**
+     * The key of each value of {@code field} if {@code expression} reads only that field and never decreases as it grows, or
+     * {@code null}.
+     */
+    static NonDecreasingKey nonDecreasingKey(String expression, String field, Function<String, MappedFieldType> fieldTypes) {
+        Expression key = parse(expression);
+        if (validate(expression, key).equals(Set.of(field)) == false) {
+            return null;
+        }
+        FieldExpression compiled;
+        try {
+            compiled = FieldExpression.compile(key, Map.of(field, dataType(expression, field, fieldTypes.apply(field))));
+        } catch (IllegalArgumentException e) {
+            throw error(expression, e.getMessage(), e);
+        }
+        if (compiled.expression() instanceof NonDecreasing function
+            && function.nonDecreasingArgument() instanceof FieldAttribute argument
+            && argument.name().equals(field)) {
+            return function.nonDecreasingFunction(FoldContext.small());
+        }
+        return null;
     }
 
     /** The ES|QL type of a field the key reads from doc values. */

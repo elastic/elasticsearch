@@ -12,6 +12,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.TestCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
@@ -21,9 +22,11 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
@@ -82,9 +85,10 @@ import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
 import org.elasticsearch.xpack.core.analytics.mapper.TDigestParser;
 import org.elasticsearch.xpack.esql.CsvTestUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerCodec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
@@ -100,6 +104,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1532,13 +1537,14 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 Page children = new Page(name.build(), seen.build(), ttl.build());
                 BytesRefBlock.Builder answers = blockFactory.newBytesRefBlockBuilder(2)
             ) {
-                NestedContainerCodec.append(
+                CollectionContainerCodec.append(
                     answers,
-                    List.of("name", "seen", "ttl"),
-                    List.of(DataType.KEYWORD, DataType.DATETIME, DataType.LONG),
-                    children,
-                    blockFactory,
-                    NestedContainerCodec.MAX_ENCODED_BYTES
+                    new CollectionContainer(
+                        List.of("name", "seen", "ttl"),
+                        List.of(DataType.KEYWORD, DataType.DATETIME, DataType.LONG),
+                        children
+                    ),
+                    blockFactory
                 );
                 answers.appendNull();
                 try (
@@ -1580,6 +1586,118 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                     );
                 }
             }
+        }
+    }
+
+    public void testNestedXContentAndValuesRenderEachChildAsItsOwnColumn() throws IOException {
+        List<String> names = List.of("f", "h", "t");
+        List<DataType> types = List.of(DataType.FLATTENED, DataType.EXPONENTIAL_HISTOGRAM, DataType.TDIGEST);
+        Map<String, Object> expected = new LinkedHashMap<>();
+        try (
+            BytesRefBlock.Builder flattened = blockFactory.newBytesRefBlockBuilder(1);
+            ExponentialHistogramBlockBuilder histogram = blockFactory.newExponentialHistogramBlockBuilder(1);
+            TDigestBlockBuilder tdigest = blockFactory.newTDigestBlockBuilder(1)
+        ) {
+            flattened.appendBytesRef(new BytesRef("{\"key\":\"value\"}"));
+            histogram.append(EsqlTestUtils.randomExponentialHistogram());
+            tdigest.appendTDigest(EsqlTestUtils.randomTDigest());
+            try (Page children = new Page(flattened.build(), histogram.build(), tdigest.build())) {
+                for (int field = 0; field < names.size(); field++) {
+                    expected.put(names.get(field), renderedAsItsOwnColumn(types.get(field), children.getBlock(field)));
+                }
+                try (EsqlQueryResponse response = responseOfNestedValues(blockFactory, new CollectionContainer(names, types, children))) {
+                    assertThat(expected.get("f"), equalTo(Map.of("key", "value")));
+                    Map<String, Object> json = XContentHelper.convertToMap(
+                        JsonXContent.jsonXContent,
+                        Strings.toString(wrapAsToXContent(response), false, false),
+                        true
+                    );
+                    assertThat(json.get("values"), equalTo(List.of(List.of(List.of(expected)))));
+                    String text = (String) getValuesList(response.values()).get(0).get(0);
+                    try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, text)) {
+                        assertThat(parser.listOrderedMap(), equalTo(List.of(expected)));
+                    }
+                }
+            }
+        }
+    }
+
+    /** The rows of a merge hold the values of different branches, and each renders the children it holds, by their own types. */
+    public void testNestedValuesOfOneColumnRenderTheChildrenEachHolds() throws IOException {
+        try (
+            Page orders = new Page(
+                blockFactory.newConstantLongBlockWith(1, 1),
+                blockFactory.newConstantBytesRefBlockWith(new BytesRef("a"), 1)
+            );
+            Page notes = new Page(blockFactory.newConstantBooleanBlockWith(true, 1), blockFactory.newConstantIntBlockWith(2, 1));
+            EsqlQueryResponse response = responseOfNestedValues(
+                blockFactory,
+                new CollectionContainer(List.of("qty", "sku"), List.of(DataType.LONG, DataType.KEYWORD), orders),
+                new CollectionContainer(List.of("flag", "qty"), List.of(DataType.BOOLEAN, DataType.INTEGER), notes)
+            )
+        ) {
+            Map<String, Object> json = XContentHelper.convertToMap(
+                JsonXContent.jsonXContent,
+                Strings.toString(wrapAsToXContent(response), false, false),
+                true
+            );
+            assertThat(
+                json.get("values"),
+                equalTo(List.of(List.of(List.of(Map.of("qty", 1, "sku", "a"))), List.of(List.of(Map.of("flag", true, "qty", 2)))))
+            );
+            List<List<Object>> text = getValuesList(response.values());
+            assertThat(text.get(0).get(0), equalTo("[{\"qty\":1,\"sku\":\"a\"}]"));
+            assertThat(text.get(1).get(0), equalTo("[{\"flag\":true,\"qty\":2}]"));
+        }
+    }
+
+    public void testNestedXContentAndValuesDecodeUnderTheBreakerOfTheirBlock() {
+        TestCircuitBreaker breaker = new TestCircuitBreaker();
+        BlockFactory factory = new BlockFactory(breaker, BigArrays.NON_RECYCLING_INSTANCE);
+        try (
+            Page children = new Page(factory.newConstantLongBlockWith(1, 1));
+            EsqlQueryResponse response = responseOfNestedValues(
+                factory,
+                new CollectionContainer(List.of("n"), List.of(DataType.LONG), children)
+            )
+        ) {
+            breaker.startBreaking();
+            expectThrows(CircuitBreakingException.class, () -> Strings.toString(wrapAsToXContent(response), false, false));
+            expectThrows(CircuitBreakingException.class, () -> getValuesList(response.values()));
+            breaker.stopBreaking();
+        }
+    }
+
+    private static EsqlQueryResponse responseOfNestedValues(BlockFactory factory, CollectionContainer... values) {
+        try (BytesRefBlock.Builder column = factory.newBytesRefBlockBuilder(values.length)) {
+            for (CollectionContainer value : values) {
+                CollectionContainerCodec.append(column, value, factory);
+            }
+            return new EsqlQueryResponse(
+                List.of(new ColumnInfoImpl("n", DataType.NESTED, null)),
+                List.of(new Page(column.build())),
+                0,
+                0,
+                null,
+                false,
+                null,
+                false,
+                false,
+                ZoneOffset.UTC,
+                0L,
+                0L,
+                null
+            );
+        }
+    }
+
+    private static Object renderedAsItsOwnColumn(DataType type, Block block) throws IOException {
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            builder.startObject().field("v");
+            PositionToXContent.positionToXContent(new ColumnInfoImpl("v", type, null), block, ZoneOffset.UTC, new BytesRef())
+                .positionToXContent(builder, ToXContent.EMPTY_PARAMS, 0);
+            builder.endObject();
+            return XContentHelper.convertToMap(BytesReference.bytes(builder), true, XContentType.JSON).v2().get("v");
         }
     }
 

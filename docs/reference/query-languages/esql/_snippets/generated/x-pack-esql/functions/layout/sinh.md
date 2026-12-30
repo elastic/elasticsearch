@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sinh.svg
-:alt: Embedded
+:alt: Syntax diagram for the SINH function
 :class: text-center
 :::
+
+```esql
+SINH(number)
+```
 
 
 :::{include} ../parameters/sinh.md

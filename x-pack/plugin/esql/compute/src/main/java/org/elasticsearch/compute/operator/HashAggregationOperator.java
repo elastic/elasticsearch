@@ -671,7 +671,7 @@ public class HashAggregationOperator implements Operator {
         }
         requireNonNull(page, "page is null");
         if (spill != null) {
-            addInputSpilling(page);
+            addInputSpilling(page, false);
             return;
         }
         addInputResident(page);
@@ -790,11 +790,16 @@ public class HashAggregationOperator implements Operator {
         if (out == null) {
             if (pendingInputPage != null) {
                 try {
-                    processInputPage(pendingInputPage);
+                    if (spill == null) {
+                        processInputPage(pendingInputPage);
+                    } else {
+                        addInputSpilling(pendingInputPage, true);
+                    }
                 } finally {
                     this.pendingInputPage = null;
                 }
-                if (finished) {
+                // a page its safe point froze on and held waits for the writer: the route emits once it has gone
+                if (finished && held == null) {
                     releaseReserve();
                     emit();
                     out = nextOutputPage();
@@ -1124,8 +1129,10 @@ public class HashAggregationOperator implements Operator {
      * The input path under a scope that spills: resident until the operator, armed, finds at the safe point before a
      * page that the query would cross its budget or that the breaker refuses what the page may add, then frozen. After
      * the freeze a row of a group the hash holds merges into it, a row of any other group goes to a partition's run.
+     * A page a periodic emit deferred comes through a second time when its turn has come, for a safe point of its own:
+     * the emit may have taken what was reserved for it, and the query may have grown while the batch went out.
      */
-    private void addInputSpilling(Page page) {
+    private void addInputSpilling(Page page, boolean deferred) {
         // the page is the operator's from here on: a throw before it was admitted, routed or held releases it
         boolean handedOver = false;
         try {
@@ -1134,7 +1141,11 @@ public class HashAggregationOperator implements Operator {
                 spill.checkSpillFailure();
             } else if (freezeBeforePage(page) == false) {
                 handedOver = true;
-                addInputResident(page);
+                if (deferred) {
+                    processInputPage(page);
+                } else {
+                    addInputResident(page);
+                }
                 return;
             }
             handedOver = true;
@@ -1201,6 +1212,8 @@ public class HashAggregationOperator implements Operator {
     }
 
     private void freeze(String reason) {
+        // a batch already emitted is not this operator's to keep: frozen, its groups would go out a second time
+        maybeReinitializeAfterPeriodicallyEmitted();
         frozenGroups = blockHash.seenGroupIds(driverContext.bigArrays());
         groupsFrozen = blockHash.numKeys();
         int[] channels = new int[groups.size()];
@@ -1371,6 +1384,10 @@ public class HashAggregationOperator implements Operator {
     private final class ReplayHost implements SpillReplay.Host {
         @Override
         public long ownBytes() {
+            if (rowsAddedInCurrentBatch == 0) {
+                // no group of its own to keep: none yet, or a batch already emitted, which the next page clears
+                return 0;
+            }
             long keys = blockHash instanceof PartitionedBlockHash partitioned
                 ? partitioned.estimatedBytesForPartitioning()
                 : blockHash.numKeys() * 32L;

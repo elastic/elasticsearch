@@ -502,6 +502,95 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
     }
 
     /**
+     * A page a periodic emit deferred has a safe point of its own when its turn comes. A middle stage takes a page of
+     * groups, meets the emit threshold with the next page and sets it aside while the batch goes out; meanwhile the
+     * rest of the query grows to the budget. The page must not go into a fresh hash as if nothing had changed: the
+     * stage freezes before it, on no group, since the batch it emitted is not its to keep, and the page's rows go to
+     * the runs. Every group reaches the final stage once.
+     */
+    public void testDeferredPageHasItsSafePoint() throws Exception {
+        List<ElementType> keys = List.of(ElementType.LONG);
+        int rowsPerPage = between(20, 200);
+        // every row a group of its own, so the first page's batch is at the emit threshold when the second comes
+        List<List<Object>> rows = new ArrayList<>();
+        for (int r = 0; r < 2 * rowsPerPage; r++) {
+            rows.add(List.of((long) r, randomIntBetween(-1_000_000, 1_000_000)));
+        }
+        Map<List<Object>, Long> expected = runChain(
+            this::residentDriverContext,
+            residentDriverContext(),
+            keys,
+            rows,
+            rowsPerPage,
+            Freeze.NONE
+        );
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        long budget = ByteSizeValue.ofMb(8).getBytes();
+        List<Page> middleOut = new ArrayList<>();
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            Stages stages = stages(keys);
+            List<Page> partials = partials(() -> spillingDriverContext(ctx), stages, rows, rowsPerPage);
+            assertThat(partials, hasSize(2));
+            CircuitBreaker query = ctx.queryScope().breaker();
+            HashAggregationOperator.FreezeStatus freeze;
+            long others = 0;
+            try (Operator op = stages.middle().get(ctx)) {
+                op.addInput(partials.get(0));
+                op.addInput(partials.get(1));
+                assertFalse("the second page waits for the first batch to go out", op.needsInput());
+                assertNull("nothing is armed yet", freezeOf(op.status()));
+                others = budget - ctx.queryScope().usedBytes();
+                query.addWithoutBreaking(others);
+                op.finish();
+                int rounds = 0;
+                while (op.isFinished() == false) {
+                    assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(10_000));
+                    assertTrue("an inline store never blocks", op.isBlocked().listener().isDone());
+                    Page page = op.getOutput();
+                    if (page != null) {
+                        middleOut.add(page);
+                    }
+                }
+                freeze = freezeOf(op.status());
+            } finally {
+                query.addWithoutBreaking(-others);
+            }
+            assertNotNull("the stage froze before the deferred page", freeze);
+            assertThat("the batch already emitted is not kept", freeze.groupsFrozen(), equalTo(0L));
+            assertThat("the deferred page's rows went to the runs", freeze.rowsSpilled(), equalTo((long) rowsPerPage));
+            List<Page> results = new ArrayList<>();
+            DriverContext resident = residentDriverContext();
+            // the source owns the pages from here on
+            List<Page> input = List.copyOf(middleOut);
+            middleOut.clear();
+            try (
+                Driver d = TestDriverFactory.create(
+                    resident,
+                    new CannedSourceOperator(input.iterator()),
+                    List.of(stages.last().get(resident)),
+                    new TestResultPageSinkOperator(results::add)
+                )
+            ) {
+                new TestDriverRunner().run(d);
+            }
+            assertThat(sums(results, stages.k()), equalTo(expected));
+        } finally {
+            Releasables.close(middleOut);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * Releases what the store holds until {@code done} completes: an operation may still be on its way from the codec
      * thread when the store holds nothing, so the wait is a deadline rather than a number of rounds.
      */
@@ -517,8 +606,16 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         done.get();
     }
 
-    /** The two stages of {@code SUM(value) BY keys}: the value is the channel after the {@code k} keys. */
-    private record Stages(HashAggregationOperator.Factory initial, HashAggregationOperator.Factory last, int k) {}
+    /**
+     * The stages of {@code SUM(value) BY keys}: the value is the channel after the {@code k} keys. The middle stage,
+     * partial pages in and out, emits its batch once it holds ten groups and as many groups as rows.
+     */
+    private record Stages(
+        HashAggregationOperator.Factory initial,
+        HashAggregationOperator.Factory middle,
+        HashAggregationOperator.Factory last,
+        int k
+    ) {}
 
     private static Stages stages(List<ElementType> keys) {
         int k = keys.size();
@@ -532,13 +629,17 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             .mode(AggregatorMode.INITIAL)
             .aggregators(List.of(supplier.groupingAggregatorFactory(AggregatorMode.INITIAL, List.of(k))))
             .build();
+        List<Integer> partialChannels = IntStream.range(k, k + intermediate).boxed().toList();
+        var middle = new HashAggregationOperator.Builder().groups(groups)
+            .mode(AggregatorMode.INTERMEDIATE)
+            .aggregators(List.of(supplier.groupingAggregatorFactory(AggregatorMode.INTERMEDIATE, partialChannels)))
+            .partialEmit(10, 1.0)
+            .build();
         var last = new HashAggregationOperator.Builder().groups(groups)
             .mode(AggregatorMode.FINAL)
-            .aggregators(
-                List.of(supplier.groupingAggregatorFactory(AggregatorMode.FINAL, IntStream.range(k, k + intermediate).boxed().toList()))
-            )
+            .aggregators(List.of(supplier.groupingAggregatorFactory(AggregatorMode.FINAL, partialChannels)))
             .build();
-        return new Stages(initial, last, k);
+        return new Stages(initial, middle, last, k);
     }
 
     /**

@@ -43,6 +43,8 @@ public final class FramedRunReader implements Releasable {
     private static final int INDEX_CACHE_BLOCKS = 4;
     /** What a decoded index entry is charged: its offset, length and partition. */
     private static final int INDEX_ENTRY_CHARGE = Integer.BYTES + Long.BYTES + Integer.BYTES;
+    /** The least window the index is checked in at open, see {@link #openBytesHeld}. */
+    private static final int INDEX_VERIFY_WINDOW_BYTES = 1024 * 1024;
 
     /**
      * The most a reader of a one-partition run of {@code records} records holds for its index at once: the cached blocks
@@ -54,6 +56,15 @@ public final class FramedRunReader implements Releasable {
         long cached = Math.min(records, (long) (INDEX_CACHE_BLOCKS + 1) * INDEX_BLOCK_ENTRIES);
         long loading = Math.min(records, INDEX_BLOCK_ENTRIES);
         return cached * INDEX_ENTRY_CHARGE + loading * FramedRunLayout.INDEX_ENTRY_BYTES + 2L * FramedRunLayout.DIRECTORY_ENTRY_BYTES;
+    }
+
+    /**
+     * The most a reader of a one-partition run of {@code records} records holds while it opens: the window its index is
+     * checked in, before any window of the body is read and any block of the index is cached.
+     */
+    public static long openBytesHeld(long records, int windowBytes) {
+        long indexBytes = records * FramedRunLayout.INDEX_ENTRY_BYTES + FramedRunLayout.DIRECTORY_ENTRY_BYTES;
+        return Math.min(Math.max(windowBytes, INDEX_VERIFY_WINDOW_BYTES), indexBytes);
     }
 
     private final String name;
@@ -238,7 +249,16 @@ public final class FramedRunReader implements Releasable {
     ) {
         long covered = indexBytes - FramedRunLayout.INDEX_CRC_BYTES;
         CRC32 crc = new CRC32();
-        verifyIndexFrom(name, object, breaker, footer.indexOffset(), covered, Math.max(windowBytes, 1024 * 1024), crc, listener);
+        verifyIndexFrom(
+            name,
+            object,
+            breaker,
+            footer.indexOffset(),
+            covered,
+            Math.max(windowBytes, INDEX_VERIFY_WINDOW_BYTES),
+            crc,
+            listener
+        );
     }
 
     /**

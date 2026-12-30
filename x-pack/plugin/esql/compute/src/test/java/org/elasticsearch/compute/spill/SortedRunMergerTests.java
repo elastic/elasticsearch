@@ -11,8 +11,13 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.test.ComputeTestCase;
@@ -30,6 +35,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -438,30 +444,177 @@ public class SortedRunMergerTests extends ComputeTestCase {
     }
 
     /**
-     * A budget below what a merge of two runs holds: the merge goes ahead at a fan-in of two, and the breaker stops it
-     * with a trip that fails the merge, with nothing left behind and no wait that never ends.
+     * The default options over runs of small rows, enough of them for an intermediate pass: the breaker's peak during
+     * the merge stays within {@link SortedRunMerger.Options#bytesHeld} at the frames of all the runs.
+     */
+    public void testPeakOfADefaultMergeWithinBytesHeld() throws Exception {
+        assertPeakWithinBytesHeld(SortedRunMerger.Options.DEFAULT, 4000, 100);
+    }
+
+    /**
+     * Frames and windows of a few chunks each, over runs of several windows: a run that reloads holds the window it
+     * moves off, the bytes read and their copy at once, while every other run holds its window and frame, and the
+     * breaker's peak stays within {@link SortedRunMerger.Options#bytesHeld}.
+     */
+    public void testPeakOfAMergeOfLargeFramesWithinBytesHeld() throws Exception {
+        int chunk = 16 * 1024;
+        SortedRunWriter.Options writer = new SortedRunWriter.Options(chunk, chunk, 2);
+        assertPeakWithinBytesHeld(new SortedRunMerger.Options(4, 4 * (chunk + FramedRunLayout.CHUNK_TRAILER_BYTES), writer), 200, 1000);
+    }
+
+    /**
+     * Merges twice the fan-in in runs, and three more, of {@code rowsPerRun} rows of {@code rowBytes} value bytes, with
+     * an inline store and the codec on this thread, so that the operations happen in the same order every time.
+     */
+    private void assertPeakWithinBytesHeld(SortedRunMerger.Options options, int rowsPerRun, int rowBytes) throws Exception {
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking();
+        PeakBreaker peak = new PeakBreaker(bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST));
+        BlockFactory node = BlockFactory.builder(bigArrays).breaker(peak).build();
+        store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            threadPool.generic(),
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        int runCount = 2 * options.fanIn() + 3;
+        List<SortedRun> runs = new ArrayList<>();
+        long frames = 0;
+        for (int r = 0; r < runCount; r++) {
+            List<Row> rows = new ArrayList<>();
+            for (int i = 0; i < rowsPerRun; i++) {
+                // the runs interleave, so that every one of them is read through to its end
+                rows.add(new Row(longBytes((long) i * runCount + r), new BytesRef(new byte[rowBytes])));
+            }
+            SortedRun run = writeRun(ctx, "run-" + r, rows, options.writer());
+            frames += run.frames();
+            runs.add(run);
+        }
+        long baseline = peak.used.get();
+        peak.peak.set(baseline);
+        long rows = 0;
+        try (SortedRunMerger merger = new SortedRunMerger(ctx, ctx.queryScope(), "merge", runs, null, Long.MAX_VALUE, options)) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(DEADLINE_SECONDS);
+            while (merger.isFinished() == false) {
+                int emitted = merger.emit((key, value) -> true);
+                rows += emitted;
+                if (emitted == 0 && merger.isFinished() == false) {
+                    waitFor(merger.blocked().listener());
+                }
+                assertTrue("the merge made no progress", System.nanoTime() < deadline);
+            }
+            assertThat(merger.intermediateMerges(), greaterThan(0));
+        }
+        assertThat(rows, equalTo((long) runCount * rowsPerRun));
+        long held = peak.peak.get() - baseline;
+        logger.info("merge peak [{}] bound [{}] over [{}] frames", held, options.bytesHeld(frames), frames);
+        assertThat(held, lessThanOrEqualTo(options.bytesHeld(frames)));
+        assertNothingLeft(ctx);
+    }
+
+    /** Counts what is charged to the node's breaker and keeps the most it held: the peak a merge's bound must cover. */
+    private static final class PeakBreaker implements CircuitBreaker {
+        private final CircuitBreaker delegate;
+        final AtomicLong used = new AtomicLong();
+        final AtomicLong peak = new AtomicLong();
+
+        PeakBreaker(CircuitBreaker delegate) {
+            this.delegate = delegate;
+        }
+
+        private void count(long bytes) {
+            peak.accumulateAndGet(used.addAndGet(bytes), Math::max);
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            delegate.circuitBreak(fieldName, bytesNeeded);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            delegate.addEstimateBytesAndMaybeBreak(bytes, label);
+            count(bytes);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            delegate.addWithoutBreaking(bytes);
+            count(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return delegate.getUsed();
+        }
+
+        @Override
+        public long getLimit() {
+            return delegate.getLimit();
+        }
+
+        @Override
+        public double getOverhead() {
+            return delegate.getOverhead();
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return delegate.getTrippedCount();
+        }
+
+        @Override
+        public String getName() {
+            return delegate.getName();
+        }
+
+        @Override
+        public Durability getDurability() {
+            return delegate.getDurability();
+        }
+
+        @Override
+        public void setLimitAndOverhead(long limit, double overhead) {
+            delegate.setLimitAndOverhead(limit, overhead);
+        }
+    }
+
+    /**
+     * A budget below what a merge of two runs holds and above what one holds: a run alone merges, and two go ahead at a
+     * fan-in of two, and the breaker stops them with a trip that fails the merge, with nothing left behind and no wait
+     * that never ends.
      */
     public void testAMergeThatDoesNotFitTripsTheBreaker() throws Exception {
         ByteSizeValue limit = ByteSizeValue.ofKb(256);
         DriverContext ctx = context(blockFactory(limit), randomFrom(MemorySpillStore.Completion.values()));
         SortedRunWriter.Options writerOptions = new SortedRunWriter.Options(1024, 1024, 2);
+        // a run reloading holds three windows, 223 kb, and every other run one more, 74 kb: one run fits, two do not
+        int window = 74 * (1024 + FramedRunLayout.CHUNK_TRAILER_BYTES);
+        List<List<Row>> sources = new ArrayList<>();
         List<SortedRun> runs = new ArrayList<>();
         long frames = 0;
-        for (int r = 0; r < between(2, 4); r++) {
+        for (int r = 0; r < 3; r++) {
             List<Row> rows = new ArrayList<>();
+            // four windows of rows, so that a run reloads from a full window to a full window
             for (int i = 0; i < 300; i++) {
-                rows.add(new Row(longBytes(i), new BytesRef(new byte[1000])));
+                rows.add(new Row(longBytes((long) i * 3 + r), new BytesRef(new byte[1000])));
             }
+            sources.add(rows);
             SortedRun run = writeRun(ctx, "run-" + r, rows, writerOptions);
             frames += run.frames();
             runs.add(run);
         }
-        // each window takes a run whole: two of them are more than the limit
-        SortedRunMerger.Options shape = new SortedRunMerger.Options(between(2, 8), (int) limit.getBytes(), writerOptions);
+        SortedRunMerger.Options shape = new SortedRunMerger.Options(between(2, 8), window, writerOptions);
         SortedRunMerger.Options options = shape.fitting(limit.getBytes(), frames);
         assertThat(options.fanIn(), equalTo(2));
         assertThat(options.bytesHeld(frames), greaterThan(limit.getBytes()));
-        SortedRunMerger merger = new SortedRunMerger(ctx, ctx.queryScope(), "merge", runs, null, Long.MAX_VALUE, options);
+        try (
+            SortedRunMerger alone = new SortedRunMerger(ctx, ctx.queryScope(), "alone", runs.subList(0, 1), null, Long.MAX_VALUE, options)
+        ) {
+            assertThat("one run fits", drain(alone), equalTo(expected(sources.subList(0, 1), Long.MAX_VALUE)));
+        }
+        SortedRunMerger merger = new SortedRunMerger(ctx, ctx.queryScope(), "merge", runs.subList(1, 3), null, Long.MAX_VALUE, options);
         try {
             expectThrows(CircuitBreakingException.class, () -> drain(merger));
         } finally {

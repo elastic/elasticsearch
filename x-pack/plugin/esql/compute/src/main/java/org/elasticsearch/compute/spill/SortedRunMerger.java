@@ -33,8 +33,10 @@ import java.util.List;
  * in every pass: the output is stable as to the order of the sources.
  * <p>
  * Memory, all of it on the breaker the scope's root view is: an open run holds one read window of at least a chunk,
- * one frame and the reader's index cache, so a merge holds at most {@code fanIn x (window + frame + index cache)}; an
- * intermediate merge also holds its writer's chunk buffers and frames. {@link Options#bytesHeld} states the bound and
+ * three while it reloads (the one it moves off, the bytes read and their verified copy), one frame and the reader's
+ * index cache, or the window its index is checked in while it opens, so a merge holds at most
+ * {@code fanIn x (3 x window + frame + index)}; an intermediate merge also holds its writer's chunk buffers, frames and
+ * index. {@link Options#bytesHeld} states the bound and
  * {@link Options#fitting} picks the fan-in a share of the budget allows; the breaker is the limit beyond it. Nothing is
  * read ahead: a run whose frame is used up is read again before the merge goes on, and the driver waits on that read
  * through {@link #blocked}.
@@ -66,32 +68,52 @@ public final class SortedRunMerger implements Releasable {
         }
 
         /**
-         * The most one open run of a merge holds, for runs of at most {@code frames} frames: its read window, the frame
-         * decoded from it and its reader's index. A frame past {@link SortedRunWriter.Options#frameBytes}, by a row that
+         * The most one open run of a merge holds, for runs of at most {@code frames} frames: three read windows while it
+         * reloads (the window it moves off is kept until the next one is verified, and the bytes read are copied before
+         * they are released), the frame decoded and its reader's index, or the window the index is checked in while
+         * the run opens, whichever is more. A frame past {@link SortedRunWriter.Options#frameBytes}, by a row that
          * crosses it, adds that row.
          */
         public long bytesPerRun(long frames) {
             long window = Math.max(windowBytes, writer.chunkBytes() + FramedRunLayout.CHUNK_TRAILER_BYTES);
-            return window + writer.frameBytes() + FramedRunReader.indexBytesHeld(frames);
+            long index = Math.max(FramedRunReader.indexBytesHeld(frames), FramedRunReader.openBytesHeld(frames, windowBytes));
+            return 3 * window + writer.frameBytes() + index;
         }
 
         /**
-         * The most a merge holds at once, over runs of at most {@code frames} frames: {@link #fanIn} open runs and an
-         * intermediate merge's writer. The frames of all the runs merged bound those of any run an intermediate merge
-         * writes, as the rows repacked fill frames no less than their inputs did.
+         * The most a merge holds at once, where {@code frames} is the sum of the frames of all the runs merged:
+         * {@link #fanIn} open runs and an intermediate merge's writer with its index. A run an intermediate merge writes
+         * may have more frames than the runs it merges: a frame closes at the row that fills it, so every frame of it
+         * but the last holds at least a frame's bytes, while a frame of an input holds less than that before its last
+         * row and that row may be of any size. Each input frame repacks into at most three, its rows before the last
+         * into two and the last row alone, and one more frame ends the run.
          */
         public long bytesHeld(long frames) {
-            return fanIn * bytesPerRun(frames) + writer.bytesHeld();
+            long repacked = repacked(frames);
+            return fanIn * bytesPerRun(repacked) + writerBytesHeld(repacked);
+        }
+
+        private static long repacked(long frames) {
+            return 3 * frames + 1;
         }
 
         /**
-         * These options with the largest fan-in, no larger than this one's, whose merge of runs of at most {@code frames}
-         * frames holds no more than {@code bytes}; a fan-in of two when not even that fits, and then the breaker is the
-         * limit.
+         * An intermediate merge's writer, for a run of {@code frames} frames: its buffers and its index, whose arrays
+         * double and so hold up to two entries per frame, and whose encoding at the finish holds one more.
+         */
+        private long writerBytesHeld(long frames) {
+            return writer.bytesHeld() + 3 * frames * FramedRunLayout.INDEX_ENTRY_BYTES;
+        }
+
+        /**
+         * These options with the largest fan-in, no larger than this one's, whose merge holds no more than {@code bytes},
+         * for {@code frames} as {@link #bytesHeld} takes them; a fan-in of two when not even that fits, and then the
+         * breaker is the limit.
          */
         public Options fitting(long bytes, long frames) {
-            long perRun = bytesPerRun(frames);
-            long room = bytes - writer.bytesHeld();
+            long repacked = repacked(frames);
+            long perRun = bytesPerRun(repacked);
+            long room = bytes - writerBytesHeld(repacked);
             int fits = room <= 0 ? 0 : (int) Math.min(fanIn, room / perRun);
             return fits == fanIn ? this : new Options(Math.max(2, fits), windowBytes, writer);
         }

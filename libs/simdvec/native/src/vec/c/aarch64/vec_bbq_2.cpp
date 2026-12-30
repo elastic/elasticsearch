@@ -314,25 +314,50 @@ EXPORT void vec_dotd1q4_bulk_sparse_2(
     dotd1q4_inner_bulk<const int8_t*, sparse_mapper>((const int8_t* const*)addresses, query, length, 0, NULL, count, results);
 }
 
-static inline int64_t dotd1q2_inner(const int8_t* a, const int8_t* query, const int32_t length) {
-    int r = 0;
+// Score both doc planes against the same two query planes. UDOT weights each plane pair by
+// 2^(doc bit + query bit). Predicated loads zero inactive bytes in the final step.
+static inline void dot_d2q2_step_sv(
+    svuint32_t& lo_acc,
+    svuint32_t& hi_acc,
+    const svbool_t pg,
+    const int8_t* a,
+    const int32_t bit_length,
+    const svuint8_t q0,
+    const svuint8_t q1
+) {
+    const svuint8_t lo = svld1_u8(pg, (const uint8_t*)a);
+    const svuint8_t hi = svld1_u8(pg, (const uint8_t*)(a + bit_length));
+    lo_acc = dot_bit_weighted_sv(lo_acc, lo, q0, svdup_n_u8(1));
+    lo_acc = dot_bit_weighted_sv(lo_acc, lo, q1, svdup_n_u8(2));
+    hi_acc = dot_bit_weighted_sv(hi_acc, hi, q0, svdup_n_u8(2));
+    hi_acc = dot_bit_weighted_sv(hi_acc, hi, q1, svdup_n_u8(4));
+}
 
+static inline int64_t sum_d2q2_sv(const svuint32_t lo, const svuint32_t hi) {
+    return svaddv_u32(svptrue_b32(), svadd_u32_x(svptrue_b32(), lo, hi));
+}
+
+// With one document, keep four independent popcount sums and apply the weights once after the loop.
+// The two cross terms both have weight 2. Combine all four terms before a single horizontal reduction.
+static inline int64_t dotd2q2_inner(const int8_t* a, const int8_t* query, const int32_t length) {
+    const int32_t bit_length = length / 2;
     svuint64_t acc0 = svdup_n_u64(0);
     svuint64_t acc1 = svdup_n_u64(0);
-
-    for (svbool_t pg = svwhilelt_b8(r, length); svptest_any(svptrue_b8(), pg); pg = svwhilelt_b8(r, length)) {
-        const svuint8_t value = svld1_u8(pg, (const uint8_t*)(a + r));
-
-        acc0 = svadd_u64_x(svptrue_b64(), acc0, dot_bit_sv(pg, value, query + r));
-        acc1 = svadd_u64_x(svptrue_b64(), acc1, dot_bit_sv(pg, value, query + r + length));
-
+    svuint64_t acc2 = svdup_n_u64(0);
+    svuint64_t acc3 = svdup_n_u64(0);
+    int r = 0;
+    for (svbool_t pg = svwhilelt_b8(r, bit_length); svptest_any(svptrue_b8(), pg); pg = svwhilelt_b8(r, bit_length)) {
+        const svuint8_t lo = svld1_u8(pg, (const uint8_t*)(a + r));
+        const svuint8_t hi = svld1_u8(pg, (const uint8_t*)(a + r + bit_length));
+        acc0 = svadd_u64_x(svptrue_b64(), acc0, dot_bit_sv(pg, lo, query + r));
+        acc1 = svadd_u64_x(svptrue_b64(), acc1, dot_bit_sv(pg, lo, query + r + bit_length));
+        acc2 = svadd_u64_x(svptrue_b64(), acc2, dot_bit_sv(pg, hi, query + r));
+        acc3 = svadd_u64_x(svptrue_b64(), acc3, dot_bit_sv(pg, hi, query + r + bit_length));
         r += svcntb();
     }
-
-    int64_t subRet0 = svaddv_u64(svptrue_b64(), acc0);
-    int64_t subRet1 = svaddv_u64(svptrue_b64(), acc1);
-
-    return subRet0 + (subRet1 << 1);
+    const svuint64_t mid = svadd_u64_x(svptrue_b64(), acc1, acc2);
+    const svuint64_t outer = svadd_u64_x(svptrue_b64(), acc0, svlsl_n_u64_x(svptrue_b64(), acc3, 2));
+    return svaddv_u64(svptrue_b64(), svadd_u64_x(svptrue_b64(), outer, svlsl_n_u64_x(svptrue_b64(), mid, 1)));
 }
 
 EXPORT int64_t vec_dotd2q2_2(
@@ -340,9 +365,7 @@ EXPORT int64_t vec_dotd2q2_2(
     const int8_t* query,
     const int32_t length
 ) {
-    int64_t lower = dotd1q2_inner(a, query, length/2);
-    int64_t upper = dotd1q2_inner(a + length/2, query, length/2);
-    return lower + (upper << 1);
+    return dotd2q2_inner(a, query, length);
 }
 
 template <
@@ -358,13 +381,29 @@ static inline void dotd2q2_inner_bulk(
     const int32_t count,
     f32_t* results
 ) {
+    const int32_t bit_length = length / 2;
     int c = 0;
-    const int bit_length = length/2;
-    for (; c < count; c++) {
+    // Share the query loads across the batch. SVE accumulators cannot be array elements.
+    for (; c + 1 < count; c += 2) {
         const int8_t* a0 = mapper(a, c, offsets, pitch);
-        int64_t lower = dotd1q2_inner(a0, query, bit_length);
-        int64_t upper = dotd1q2_inner(a0 + bit_length, query, bit_length);
-        results[out_mapper(offsets, c)] = (f32_t)(lower + (upper << 1));
+        const int8_t* a1 = mapper(a, c + 1, offsets, pitch);
+        svuint32_t lo0 = svdup_n_u32(0);
+        svuint32_t hi0 = svdup_n_u32(0);
+        svuint32_t lo1 = svdup_n_u32(0);
+        svuint32_t hi1 = svdup_n_u32(0);
+        int r = 0;
+        for (svbool_t pg = svwhilelt_b8(r, bit_length); svptest_any(svptrue_b8(), pg); pg = svwhilelt_b8(r, bit_length)) {
+            const svuint8_t q0 = svld1_u8(pg, (const uint8_t*)(query + r));
+            const svuint8_t q1 = svld1_u8(pg, (const uint8_t*)(query + bit_length + r));
+            dot_d2q2_step_sv(lo0, hi0, pg, a0 + r, bit_length, q0, q1);
+            dot_d2q2_step_sv(lo1, hi1, pg, a1 + r, bit_length, q0, q1);
+            r += svcntb();
+        }
+        results[out_mapper(offsets, c)] = (f32_t)sum_d2q2_sv(lo0, hi0);
+        results[out_mapper(offsets, c + 1)] = (f32_t)sum_d2q2_sv(lo1, hi1);
+    }
+    if (c < count) {
+        results[out_mapper(offsets, c)] = (f32_t)dotd2q2_inner(mapper(a, c, offsets, pitch), query, length);
     }
 }
 

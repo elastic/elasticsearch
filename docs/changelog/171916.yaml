@@ -1,0 +1,6 @@
+area: Geo
+issues:
+ - 168137
+pr: 171916
+summary: "[8.19] Treat empty shape geometries as null"
+type: bug

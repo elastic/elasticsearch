@@ -103,6 +103,8 @@ import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivileg
 import org.elasticsearch.xpack.core.security.authz.privilege.ClusterPrivilegeResolver;
 import org.elasticsearch.xpack.core.security.authz.privilege.IndexPrivilege;
 import org.elasticsearch.xpack.core.security.authz.store.RoleReference;
+import org.elasticsearch.xpack.core.security.authz.support.DlsPrincipalResolver;
+import org.elasticsearch.xpack.core.security.authz.support.ResolvedDlsPrincipal;
 import org.elasticsearch.xpack.core.security.user.AnonymousUser;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.core.security.user.SystemUser;
@@ -177,6 +179,8 @@ public class AuthorizationService {
     private final AuthorizedProjectsResolver authorizedProjectsResolver;
     private final ProjectRoutingResolver projectRoutingResolver;
     private final UsageService usageService;
+    @Nullable
+    private final DlsPrincipalResolver dlsPrincipalResolver;
 
     public AuthorizationService(
         Settings settings,
@@ -199,7 +203,8 @@ public class AuthorizationService {
         AuthorizedProjectsResolver authorizedProjectsResolver,
         CrossProjectModeDecider crossProjectModeDecider,
         ProjectRoutingResolver projectRoutingResolver,
-        UsageService usageService
+        UsageService usageService,
+        @Nullable DlsPrincipalResolver dlsPrincipalResolver
     ) {
         this.clusterService = clusterService;
         this.auditTrailService = auditTrailService;
@@ -233,6 +238,7 @@ public class AuthorizationService {
         this.projectResolver = projectResolver;
         this.authorizedProjectsResolver = authorizedProjectsResolver;
         this.usageService = usageService;
+        this.dlsPrincipalResolver = dlsPrincipalResolver;
     }
 
     public void checkPrivileges(
@@ -771,6 +777,85 @@ public class AuthorizationService {
         final ActionListener<Void> listener
     ) {
         final IndicesAccessControl indicesAccessControl = indicesAccessControlWrapper.wrap(result.getIndicesAccessControl());
+        // The unwrapped access control is inspected, because the wrapper records DLS feature usage on access
+        final IndicesAccessControl unwrappedIndicesAccessControl = result.getIndicesAccessControl();
+        if (dlsPrincipalResolver == null
+            || unwrappedIndicesAccessControl == null
+            || unwrappedIndicesAccessControl.requiresDlsPrincipal() == false
+            || securityContext.getResolvedDlsPrincipal() != null) {
+            dispatchAuthorizedIndexAction(
+                result,
+                requestInfo,
+                requestId,
+                authzInfo,
+                authzEngine,
+                resolvedIndicesAsyncSupplier,
+                projectMetadata,
+                listener,
+                indicesAccessControl
+            );
+            return;
+        }
+        // A DLS query needs the principal and no node resolved it for this request yet. It is resolved once here, and travels
+        // with the request so that every shard renders the same value.
+        final Authentication authentication = requestInfo.getAuthentication();
+        final Consumer<ResolvedDlsPrincipal> dispatchWithPrincipal = principal -> ActionListener.run(
+            listener,
+            l -> securityContext.executeWithResolvedDlsPrincipal(
+                principal,
+                () -> dispatchAuthorizedIndexAction(
+                    result,
+                    requestInfo,
+                    requestId,
+                    authzInfo,
+                    authzEngine,
+                    resolvedIndicesAsyncSupplier,
+                    projectMetadata,
+                    l,
+                    indicesAccessControl
+                )
+            )
+        );
+        final ActionListener<Map<String, Object>> principalListener = wrapPreservingContext(new ActionListener<>() {
+            @Override
+            public void onResponse(Map<String, Object> value) {
+                if (value == null) {
+                    logger.debug(
+                        "DLS principal resolver returned no value for authentication [{}], continuing without one",
+                        authentication
+                    );
+                    dispatchWithPrincipal.accept(ResolvedDlsPrincipal.UNKNOWN);
+                } else {
+                    dispatchWithPrincipal.accept(new ResolvedDlsPrincipal(value));
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                logger.debug(
+                    () -> Strings.format(
+                        "failed to resolve the DLS principal for authentication [%s], continuing without one",
+                        authentication
+                    ),
+                    e
+                );
+                dispatchWithPrincipal.accept(ResolvedDlsPrincipal.UNKNOWN);
+            }
+        }, threadContext);
+        ActionListener.run(principalListener, l -> dlsPrincipalResolver.resolve(authentication, l));
+    }
+
+    private void dispatchAuthorizedIndexAction(
+        final IndexAuthorizationResult result,
+        final RequestInfo requestInfo,
+        final String requestId,
+        final AuthorizationInfo authzInfo,
+        final AuthorizationEngine authzEngine,
+        final AsyncSupplier<ResolvedIndices> resolvedIndicesAsyncSupplier,
+        final ProjectMetadata projectMetadata,
+        final ActionListener<Void> listener,
+        final IndicesAccessControl indicesAccessControl
+    ) {
         final TransportRequest request = requestInfo.getRequest();
         final String action = requestInfo.getAction();
         securityContext.putIndicesAccessControl(indicesAccessControl);

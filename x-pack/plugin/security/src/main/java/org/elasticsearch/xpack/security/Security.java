@@ -243,6 +243,7 @@ import org.elasticsearch.xpack.core.security.authz.privilege.ImplicitPrivilegesP
 import org.elasticsearch.xpack.core.security.authz.privilege.IndexPrivilege;
 import org.elasticsearch.xpack.core.security.authz.store.ReservedRolesStore;
 import org.elasticsearch.xpack.core.security.authz.store.RoleRetrievalResult;
+import org.elasticsearch.xpack.core.security.authz.support.DlsPrincipalResolver;
 import org.elasticsearch.xpack.core.security.support.Automatons;
 import org.elasticsearch.xpack.core.security.user.AnonymousUser;
 import org.elasticsearch.xpack.core.security.user.InternalUsers;
@@ -1263,6 +1264,7 @@ public class Security extends Plugin
             authorizationDenialMessages.set(new AuthorizationDenialMessages.Default());
         }
         final var authorizedProjectsResolver = getCustomAuthorizedProjectsResolverOrDefault(extensionComponents);
+        final DlsPrincipalResolver dlsPrincipalResolver = getDlsPrincipalResolverFromExtensions(extensionComponents);
         final AuthorizationService authzService = new AuthorizationService(
             settings,
             allRolesStore,
@@ -1284,7 +1286,8 @@ public class Security extends Plugin
             authorizedProjectsResolver,
             crossProjectModeDecider,
             projectRoutingResolver,
-            usageService
+            usageService,
+            dlsPrincipalResolver
         );
 
         components.add(nativeRolesStore); // used by roles actions
@@ -1425,6 +1428,35 @@ public class Security extends Plugin
             );
         }
         return rcsExtension;
+    }
+
+    /**
+     * @return the DLS principal resolver of the single extension that has one, or {@code null} when no extension has one
+     */
+    @Nullable
+    private DlsPrincipalResolver getDlsPrincipalResolverFromExtensions(SecurityExtension.SecurityComponents extensionComponents) {
+        DlsPrincipalResolver resolver = null;
+        String extensionName = null;
+        for (final SecurityExtension securityExtension : securityExtensions) {
+            final DlsPrincipalResolver extensionResolver = securityExtension.getDlsPrincipalResolver(extensionComponents);
+            if (extensionResolver != null) {
+                if (resolver != null) {
+                    throw new IllegalStateException(
+                        "Extensions ["
+                            + extensionName
+                            + "] and ["
+                            + securityExtension.extensionName()
+                            + "] both attempted to install a DLS principal resolver"
+                    );
+                }
+                resolver = extensionResolver;
+                extensionName = securityExtension.extensionName();
+            }
+        }
+        if (resolver != null) {
+            logger.debug("DLS principal resolver provided by extension [{}]", extensionName);
+        }
+        return resolver;
     }
 
     private List<CustomAuthenticator> getCustomAuthenticatorFromExtensions(SecurityExtension.SecurityComponents extensionComponents) {

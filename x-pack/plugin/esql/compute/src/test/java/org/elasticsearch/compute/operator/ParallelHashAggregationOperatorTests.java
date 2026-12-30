@@ -1134,14 +1134,16 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             finalDriverContext,
             parallelConfig,
             keyRange,
-            between(1, 1024)
+            // each page's size drawn up to 1024, as main draws it: a single draw for the whole input made inputs of pages
+            // of a few rows reachable, which the parallel aggregation cannot hold in a test's heap
+            1024
         );
     }
 
     /**
      * @param finalDriverContext the context of the second stage's driver, or null for one over the first's block factory
      * @param keyRange keys are drawn from {@code [0, keyRange]}: small for skew, many generations over few partitions
-     * @param maxPageSize the largest input page
+     * @param maxPageSize the largest input page: each page's size is drawn up to it
      */
     DriverStatus runTest(
         int numValues,

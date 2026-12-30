@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.spatial.search.runtime;
 
 import org.apache.lucene.geo.Component2D;
 import org.apache.lucene.geo.LatLonGeometry;
+import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.geo.ShapeRelation;
@@ -25,6 +26,7 @@ import org.elasticsearch.script.Script;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 
 public class GeoShapeScriptFieldGeoShapeQuery extends AbstractGeoShapeScriptFieldQuery {
@@ -53,10 +55,15 @@ public class GeoShapeScriptFieldGeoShapeQuery extends AbstractGeoShapeScriptFiel
         if (geometry == null) {
             return false;
         }
+        final List<IndexableField> fields = indexer.getIndexableFields(geometry);
+        if (fields.isEmpty()) {
+            // an empty geometry has no triangles, so like an empty indexed value it matches nothing
+            return false;
+        }
         final GeometryDocValueReader reader = new GeometryDocValueReader();
         final Component2DVisitor visitor = Component2DVisitor.getVisitor(component2D, relation.getLuceneRelation(), CoordinateEncoder.GEO);
         try {
-            reader.reset(encodeGeometry(geometry));
+            reader.reset(encodeGeometry(fields, geometry));
             reader.visit(visitor);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -64,10 +71,10 @@ public class GeoShapeScriptFieldGeoShapeQuery extends AbstractGeoShapeScriptFiel
         return visitor.matches();
     }
 
-    private BytesRef encodeGeometry(Geometry geometry) throws IOException {
+    private static BytesRef encodeGeometry(List<IndexableField> fields, Geometry geometry) throws IOException {
         final CentroidCalculator centroidCalculator = new CentroidCalculator();
         centroidCalculator.add(geometry);
-        return GeometryDocValueWriter.write(indexer.getIndexableFields(geometry), CoordinateEncoder.GEO, centroidCalculator);
+        return GeometryDocValueWriter.write(fields, CoordinateEncoder.GEO, centroidCalculator);
     }
 
     @Override

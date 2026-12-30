@@ -20,7 +20,7 @@ public class RLikePattern extends AbstractStringPattern {
     }
 
     @Override
-    public Automaton createAutomaton() {
+    protected Automaton doCreateAutomaton() {
         return new RegExp(regexpPattern).toAutomaton();
     }
 

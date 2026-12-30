@@ -35,7 +35,7 @@ repositories {
   }
 }
 
-def otelVersion = '1.62.0'
+def otelVersion = '1.67.0'
 
 dependencies {
   // dependencies consistent with 'com.google.cloud:google-cloud-storage-bom:2.71.0'

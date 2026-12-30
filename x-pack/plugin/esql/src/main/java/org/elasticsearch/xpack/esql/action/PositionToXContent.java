@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.BoundedXContentCopy;
@@ -39,6 +40,7 @@ import java.io.IOException;
 import java.time.ZoneId;
 import java.util.Iterator;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAsNumber;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER;
@@ -114,7 +116,6 @@ public abstract class PositionToXContent {
      * see {@link BoundedXContentCopy#copySerialized}.
      */
     private abstract static class Serialized extends PositionToXContent {
-        private final BytesRef scratch;
         private final boolean allowRaw;
         private final boolean source;
 
@@ -122,9 +123,8 @@ public abstract class PositionToXContent {
          * @param allowRaw whether the bytes may be copied as they are when the builder can
          * @param source   whether the bytes are a stored {@code _source}, which is read as {@link BoundedXContentCopy#copySource} does
          */
-        Serialized(Block block, BytesRef scratch, boolean allowRaw, boolean source) {
+        Serialized(Block block, boolean allowRaw, boolean source) {
             super(block);
-            this.scratch = scratch;
             this.allowRaw = allowRaw;
             this.source = source;
         }
@@ -153,9 +153,12 @@ public abstract class PositionToXContent {
         }
 
         private Iterator<ToXContent> valueFragments(int valueIndex) {
-            BytesRef value = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
-            // The bytes are those of the block, which outlives the response, and not the scratch that the next value overwrites.
-            BytesArray bytes = new BytesArray(value);
+            // Fetched when the first fragment is written, so that a value which a filter drops is not fetched, and not before the
+            // fragments of the values ahead of it. The BytesRef is a new one and not the scratch of the writer: a value that spans
+            // the pages of the block is copied into the one it is given, and the scratch is shared with the other columns and rows, which
+            // are fetched while the fragments of this value are still being written. A value that does not span pages is a view of
+            // the block, which outlives the response.
+            Supplier<BytesReference> bytes = () -> new BytesArray(((BytesRefBlock) block).getBytesRef(valueIndex, new BytesRef()));
             return source
                 ? BoundedXContentCopy.copySource(bytes, MAX_EVENTS_PER_FRAGMENT)
                 : BoundedXContentCopy.copySerialized(bytes, MAX_EVENTS_PER_FRAGMENT, allowRaw);
@@ -340,7 +343,7 @@ public abstract class PositionToXContent {
                     return builder.value((String) null);
                 }
             };
-            case SOURCE -> new Serialized(block, scratch, true, true) {
+            case SOURCE -> new Serialized(block, true, true) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
                     throws IOException {
@@ -381,7 +384,7 @@ public abstract class PositionToXContent {
                 }
             };
             // A flattened value is always written again, so its output does not depend on how it was stored.
-            case FLATTENED -> new Serialized(block, scratch, false, false) {
+            case FLATTENED -> new Serialized(block, false, false) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
                     throws IOException {

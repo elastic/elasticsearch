@@ -773,8 +773,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
             int columnCount = resp.pages().get(0).getBlockCount();
             int bodySize = resp.pages().stream().mapToInt(p -> p.getPositionCount() * p.getBlockCount()).sum() + columnCount * 2;
             bodySize += valuesThatMayTakeLong(resp);
-            int expectedBodySize = bodySize;
-            assertChunkCount(resp, r -> 7 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + expectedBodySize); // is_running
+            int body = bodySize;
+            assertChunkCount(resp, r -> 7 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + body); // is_running
         }
     }
 

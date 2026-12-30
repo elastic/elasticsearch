@@ -23,10 +23,13 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 
@@ -375,6 +378,96 @@ public class BoundedXContentCopyTests extends ESTestCase {
                 b.endArray();
                 assertThat(BytesReference.bytes(b), equalTo(expected));
             }
+        }
+    }
+
+    /**
+     * The bytes are fetched once, when the first fragment is written, and not at all for a value that a filter drops. A fetch can copy
+     * the value (when it spans the pages of a block), and one made early is made for a value that may be dropped, and ahead of the
+     * values before it.
+     */
+    public void testTheBytesAreFetchedWhenTheFirstFragmentIsWrittenAndOnlyIfTheValueIsWritten() throws IOException {
+        BytesReference document = randomDocument(XContentType.JSON);
+        AtomicInteger fetches = new AtomicInteger();
+        Iterator<ToXContent> all = BoundedXContentCopy.copySerialized(() -> {
+            fetches.incrementAndGet();
+            return document;
+        }, randomIntBetween(1, 10), false);
+        assertThat(all.hasNext(), is(true));
+        ToXContent first = all.next();
+        assertThat("neither the iterator nor taking its first fragment fetches", fetches.get(), equalTo(0));
+        try (XContentBuilder b = builder(XContentType.JSON, false, null)) {
+            first.toXContent(b, ToXContent.EMPTY_PARAMS);
+            assertThat(fetches.get(), equalTo(1));
+            while (all.hasNext()) {
+                all.next().toXContent(b, ToXContent.EMPTY_PARAMS);
+            }
+            assertThat("later fragments do not fetch again", fetches.get(), equalTo(1));
+            assertThat(BytesReference.bytes(b), equalTo(copyWhole(document, XContentType.JSON, XContentType.JSON, false, null)));
+        }
+
+        AtomicInteger dropped = new AtomicInteger();
+        try (XContentBuilder b = XContentBuilder.builder(XContentType.JSON, Set.of("keep"), Set.of())) {
+            b.startObject().startArray("drop");
+            Iterator<ToXContent> none = BoundedXContentCopy.copySource(() -> {
+                dropped.incrementAndGet();
+                return document;
+            }, 10);
+            while (none.hasNext()) {
+                none.next().toXContent(b, ToXContent.EMPTY_PARAMS);
+            }
+            b.endArray().field("keep", 1).endObject();
+            assertThat(BytesReference.bytes(b).utf8ToString(), equalTo("{\"keep\":1}"));
+        }
+        assertThat("a value that the filter drops is not fetched", dropped.get(), equalTo(0));
+    }
+
+    /**
+     * The structural copy that fragments replace writes a {@code BigDecimal} that SMILE and CBOR can hold, and
+     * {@code copyCurrentEvent} alone asserts and writes nothing for it, which leaves a field name without a value.
+     */
+    public void testABigDecimalIsWrittenAsTheStructuralCopyWritesIt() throws IOException {
+        for (XContentType type : List.of(XContentType.SMILE, XContentType.CBOR)) {
+            BytesReference source;
+            try (XContentBuilder b = XContentBuilder.builder(type.xContent())) {
+                b.startObject().field("small", 1).field("exact", new BigDecimal("12345678901234567890.123456789")).field("after", "x");
+                source = BytesReference.bytes(b.endObject());
+            }
+            BytesReference expected = copyWhole(source, type, XContentType.JSON, false, null);
+            assertThat(expected.utf8ToString(), containsString("\"after\":\"x\""));
+            BytesReference actual = copySerialized(source, XContentType.JSON, false, null, randomIntBetween(1, 5), false, new int[1]);
+            assertThat(type.toString(), actual, equalTo(expected));
+        }
+    }
+
+    /**
+     * Compressed values are read without the pooled per-thread {@code Inflater}, because the parser of a value stays open while other
+     * values are written on the same thread. That the pool is left alone cannot be seen from here, so this checks what can: two
+     * compressed values written in turns, one fragment of each at a time, are each written correctly.
+     */
+    public void testTwoCompressedValuesCanBeWrittenInTurns() throws IOException {
+        BytesReference firstDocument = randomDocument(XContentType.JSON);
+        BytesReference secondDocument = randomDocument(XContentType.JSON);
+        int maxEvents = randomIntBetween(1, 5);
+        Iterator<ToXContent> first = randomBoolean()
+            ? BoundedXContentCopy.copySource(CompressorFactory.COMPRESSOR.compress(firstDocument), maxEvents)
+            : BoundedXContentCopy.copySerialized(CompressorFactory.COMPRESSOR.compress(firstDocument), maxEvents, false);
+        Iterator<ToXContent> second = BoundedXContentCopy.copySerialized(
+            CompressorFactory.COMPRESSOR.compress(secondDocument),
+            maxEvents,
+            false
+        );
+        try (XContentBuilder b1 = builder(XContentType.JSON, false, null); XContentBuilder b2 = builder(XContentType.JSON, false, null)) {
+            while (first.hasNext() || second.hasNext()) {
+                if (first.hasNext()) {
+                    first.next().toXContent(b1, ToXContent.EMPTY_PARAMS);
+                }
+                if (second.hasNext()) {
+                    second.next().toXContent(b2, ToXContent.EMPTY_PARAMS);
+                }
+            }
+            assertThat(BytesReference.bytes(b1), equalTo(copyWhole(firstDocument, XContentType.JSON, XContentType.JSON, false, null)));
+            assertThat(BytesReference.bytes(b2), equalTo(copyWhole(secondDocument, XContentType.JSON, XContentType.JSON, false, null)));
         }
     }
 }

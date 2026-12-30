@@ -10,17 +10,24 @@
 package org.elasticsearch.common.xcontent;
 
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.DeflateCompressor;
 import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.io.BufferedInputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
+import java.math.BigDecimal;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 
 /**
  * Copies an already serialised value into a response in bounded steps.
@@ -49,8 +56,8 @@ public final class BoundedXContentCopy {
 
     /**
      * @param parser         positioned on the first token of the value to copy, which may be a scalar, an object or an array. It is closed
-     *                       when the value has been copied. A value that is never copied completely leaves it open, which holds no
-     *                       resources beyond its buffer.
+     *                       when the value has been copied. A value that is never copied completely leaves it open, so a parser that
+     *                       holds more than its buffer, such as one reading from a pooled per-thread resource, must not be passed.
      * @param maxEvents      how many parser events a single fragment copies, at least one
      * @return fragments that write the value, in order. There is always at least one.
      */
@@ -77,6 +84,19 @@ public final class BoundedXContentCopy {
      * @return fragments that write the value, in order. There is always at least one.
      */
     public static Iterator<ToXContent> copySerialized(BytesReference bytes, int maxEvents, boolean allowRaw) {
+        return copySerialized(() -> bytes, maxEvents, allowRaw);
+    }
+
+    /**
+     * Like {@link #copySerialized(BytesReference, int, boolean)}, but the bytes are fetched when the first fragment is written, and only
+     * if the value is going to be written: a part that a {@code filter_path} drops never calls {@code bytes}. Where fetching the bytes
+     * copies them (a value that spans the pages of a block), that copy is then not made for a value that is discarded, and a fetch is not
+     * made ahead of the fragments of the values before it.
+     *
+     * @param bytes      supplies the value. It is called at most once, on the thread that writes the first fragment, and what it returns
+     *                   must stay unchanged until the last fragment has been written, so it must not be a view of a buffer that is reused.
+     */
+    public static Iterator<ToXContent> copySerialized(Supplier<? extends BytesReference> bytes, int maxEvents, boolean allowRaw) {
         if (maxEvents < 1) {
             throw new IllegalArgumentException("maxEvents must be at least 1 but was [" + maxEvents + "]");
         }
@@ -95,6 +115,14 @@ public final class BoundedXContentCopy {
      * @return fragments that write the value, in order. There is always at least one.
      */
     public static Iterator<ToXContent> copySource(BytesReference bytes, int maxEvents) {
+        return copySource(() -> bytes, maxEvents);
+    }
+
+    /**
+     * Like {@link #copySource(BytesReference, int)}, with the bytes fetched when the first fragment is written as described for
+     * {@link #copySerialized(Supplier, int, boolean)}.
+     */
+    public static Iterator<ToXContent> copySource(Supplier<? extends BytesReference> bytes, int maxEvents) {
         if (maxEvents < 1) {
             throw new IllegalArgumentException("maxEvents must be at least 1 but was [" + maxEvents + "]");
         }
@@ -102,7 +130,7 @@ public final class BoundedXContentCopy {
     }
 
     private static final class SerializedValue implements Iterator<ToXContent>, ToXContent {
-        private final BytesReference bytes;
+        private final Supplier<? extends BytesReference> bytesSupplier;
         private final int maxEvents;
         private final boolean allowRaw;
         /** The bytes are a stored {@code _source}, see {@link #copySource}. */
@@ -114,8 +142,8 @@ public final class BoundedXContentCopy {
         /** {@link #next} has returned the fragment that follows the last one. */
         private boolean drained;
 
-        SerializedValue(BytesReference bytes, int maxEvents, boolean allowRaw, boolean source) {
-            this.bytes = bytes;
+        SerializedValue(Supplier<? extends BytesReference> bytesSupplier, int maxEvents, boolean allowRaw, boolean source) {
+            this.bytesSupplier = bytesSupplier;
             this.maxEvents = maxEvents;
             this.allowRaw = allowRaw;
             this.source = source;
@@ -146,6 +174,7 @@ public final class BoundedXContentCopy {
                     done = true;
                     return builder;
                 }
+                final BytesReference bytes = bytesSupplier.get();
                 if (allowRaw) {
                     final XContentType type = XContentHelper.xContentType(bytes);
                     if (type != null && builder.mayWriteRawValue(type)) {
@@ -161,17 +190,17 @@ public final class BoundedXContentCopy {
                             parser = XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, bytes, fallback);
                         } else {
                             try {
-                                parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes);
+                                parser = createParser(bytes);
                             } catch (NotXContentException e) {
                                 done = true;
                                 return builder.nullValue();
                             }
                         }
                     } else {
-                        parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes);
+                        parser = createParser(bytes);
                     }
                 } else {
-                    parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes);
+                    parser = createParser(bytes);
                 }
                 boolean started = false;
                 try {
@@ -187,6 +216,31 @@ public final class BoundedXContentCopy {
             steps.toXContent(builder, params);
             done = steps.done;
             return builder;
+        }
+    }
+
+    /**
+     * Like {@link XContentHelper#createParser(XContentParserConfiguration, BytesReference)} for the bytes of a value, except that
+     * compressed bytes are not read through the pooled per-thread {@code Inflater}. That stream is for a single call on one thread, and
+     * the parser of a value that is written in fragments stays open while other responses run on the same thread. If the response is
+     * abandoned part way, as when the client disconnects, the parser is never closed, and the pooled {@code Inflater} would stay marked as
+     * in use, so that every later decompression on the thread allocated a new one. A fresh {@code Inflater} that is dropped is reclaimed
+     * by the garbage collector.
+     */
+    private static XContentParser createParser(BytesReference bytes) throws IOException {
+        if (CompressorFactory.compressor(bytes) == null) {
+            return XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes);
+        }
+        final InputStream decompressed = new BufferedInputStream(DeflateCompressor.inputStream(bytes.streamInput(), false));
+        try {
+            final XContentType type = XContentFactory.xContentType(decompressed);
+            if (type == null) {
+                throw new NotXContentException("compressed bytes that are not xcontent");
+            }
+            return XContentFactory.xContent(type).createParser(XContentParserConfiguration.EMPTY, decompressed);
+        } catch (IOException | RuntimeException e) {
+            decompressed.close();
+            throw e;
         }
     }
 
@@ -230,7 +284,12 @@ public final class BoundedXContentCopy {
                 if (token == null) {
                     throw new EOFException("the value ended before its structure was complete");
                 }
-                builder.copyCurrentEvent(parser);
+                if (token == XContentParser.Token.VALUE_NUMBER && parser.numberType() == XContentParser.NumberType.BIG_DECIMAL) {
+                    // copyCurrentEvent does not write these, but the structural copy that this replaces did, in SMILE and CBOR
+                    builder.value((BigDecimal) parser.numberValue());
+                } else {
+                    builder.copyCurrentEvent(parser);
+                }
                 switch (token) {
                     case START_OBJECT, START_ARRAY -> depth++;
                     case END_OBJECT, END_ARRAY -> depth--;

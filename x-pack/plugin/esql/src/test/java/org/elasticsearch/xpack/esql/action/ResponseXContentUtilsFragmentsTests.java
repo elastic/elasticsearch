@@ -30,6 +30,7 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.is;
 
 /**
  * A {@code _source}, {@code _unmapped_fields} or flattened value that has to be parsed and written again is written in bounded
@@ -304,5 +305,37 @@ public class ResponseXContentUtilsFragmentsTests extends ESTestCase {
             b.endArray().endObject();
             assertThat(BytesReference.bytes(b).utf8ToString(), equalTo("{\"columns\":[\"doc\",\"flat\"]}"));
         }
+    }
+
+    /**
+     * One scratch {@code BytesRef} serves every column of a page. A value of at least 8 KB that spans the 16 KB pages of its block is
+     * copied into a buffer that the block caches and hands out again to the next such read of the same block through the same
+     * {@code BytesRef}. Fragments that kept a view of that buffer then read the bytes of a later value. It happens when the fragments of
+     * the next row are made before the last cell of the row before is written, and a column after the flattened one reads the same
+     * block, as {@code TO_STRING(flat)} does. Here that column is a keyword on the very same block.
+     */
+    public void testValuesThatSpanBlockPagesDoNotShareTheirBytes() throws IOException {
+        BytesRef firstDocument = document(XContentType.JSON, 1500);
+        BytesRef secondDocument = document(XContentType.JSON, 1500);
+        assertThat("the values must span a page", firstDocument.length > 16 * 1024, is(true));
+        assertThat("the values must be of one length", secondDocument.length, equalTo(firstDocument.length));
+        assertThat("the values must differ", firstDocument.equals(secondDocument), is(false));
+        BytesRefBlock shared;
+        try (BytesRefBlock.Builder b = BLOCKS.newBytesRefBlockBuilder(2)) {
+            shared = b.appendBytesRef(firstDocument).appendBytesRef(secondDocument).build();
+        }
+        shared.incRef();
+        Page page = new Page(shared, shared);
+        List<ColumnInfoImpl> columns = List.of(
+            new ColumnInfoImpl("flat", DataType.FLATTENED, null),
+            new ColumnInfoImpl("text", DataType.KEYWORD, null)
+        );
+        for (boolean columnar : new boolean[] { false, true }) {
+            XContentType type = randomFrom(XContentType.values());
+            BytesReference expected = reference(List.of(page), columns, columnar, null, type, false, null);
+            BytesReference actual = actual(List.of(page), columns, columnar, null, type, false, null, new int[1]);
+            assertThat("type=" + type + " columnar=" + columnar, actual, equalTo(expected));
+        }
+        page.releaseBlocks();
     }
 }

@@ -170,6 +170,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
+import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -182,6 +183,7 @@ import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
@@ -238,6 +240,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toSet;
@@ -4108,37 +4111,37 @@ public class EsqlSession {
     }
 
     /**
-     * The first {@code DESCRIBE} of {@code plan}, which is the last one above its input, or null. A {@code DESCRIBE} of a subquery
-     * is another query's.
+     * The first {@code DESCRIBE} of {@code plan}, which is the last one above its input, or null. Only the main chain is searched:
+     * the commands from the top of the query, and the left side of joins. A {@code DESCRIBE} in a subquery or in a branch of a
+     * {@code FROM} is another query's.
      */
     @Nullable
     private static Describe firstDescribe(LogicalPlan plan) {
-        Holder<Describe> described = new Holder<>();
-        IndependentSubqueryJoin.forEachDownInMainScope(plan, Describe.class, described::set);
-        return described.get();
+        Describe described = null;
+        while (true) {
+            if (plan instanceof Describe describe) {
+                described = describe;
+            }
+            if (plan instanceof UnaryPlan unary) {
+                plan = unary.child();
+            } else if (plan instanceof BinaryPlan binary) {
+                plan = binary.left();
+            } else {
+                return described;
+            }
+        }
     }
 
     /**
-     * The query that exemplars are selected for: the input of the first {@code DESCRIBE}, else of the {@code INTO}, else
-     * {@code plan}. {@code DESCRIBE} and {@code INTO} apply to the exemplars, not to this query.
+     * {@code plan} with {@code rewrite} applied to the input of its first {@code DESCRIBE}, else of its {@code INTO}, else to
+     * {@code plan}. {@code DESCRIBE} and {@code INTO} apply to the rewritten query, not to the one they are given.
      */
-    private static LogicalPlan metricsQuery(LogicalPlan plan) {
+    private static LogicalPlan rewriteInput(LogicalPlan plan, UnaryOperator<LogicalPlan> rewrite) {
         Describe describe = firstDescribe(plan);
         if (describe != null) {
-            return describe.child();
+            return plan.transformUp(Describe.class, d -> d == describe ? d.replaceChild(rewrite.apply(d.child())) : d);
         }
-        return plan instanceof Into into ? into.child() : plan;
-    }
-
-    /**
-     * {@code plan} with {@code exemplars} as its {@link #metricsQuery}.
-     */
-    private static LogicalPlan replaceMetricsQuery(LogicalPlan plan, LogicalPlan exemplars) {
-        Describe describe = firstDescribe(plan);
-        if (describe != null) {
-            return plan.transformUp(Describe.class, d -> d == describe ? d.replaceChild(exemplars) : d);
-        }
-        return plan instanceof Into into ? into.replaceChild(exemplars) : exemplars;
+        return plan instanceof Into into ? into.replaceChild(rewrite.apply(into.child())) : rewrite.apply(plan);
     }
 
     private LogicalPlan analyzedPlan(
@@ -4178,16 +4181,19 @@ public class EsqlSession {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
             // metrics it aggregates, analyzed in turn to resolve its fields. A DESCRIBE or an INTO stays on top of the exemplars. An
             // INTO writes every row it is given, so the exemplars are unlimited unless the setting limits them.
-            LogicalPlan metricsQuery = metricsQuery(parsed);
-            boolean writesExemplars = parsed instanceof Into && firstDescribe(parsed) == null;
-            LogicalPlan exemplars = ExemplarsRewriter.exemplarsQuery(
-                analyzer.analyze(metricsQuery),
-                r.indexResolution().values(),
-                r.exemplarsResolution(),
-                exemplarsSettings,
-                configuration.unlimitedResults() || writesExemplars
+            boolean unlimited = configuration.unlimitedResults() || parsed instanceof Into;
+            plan = analyzer.analyze(
+                rewriteInput(
+                    parsed,
+                    metricsQuery -> ExemplarsRewriter.exemplarsQuery(
+                        analyzer.analyze(metricsQuery),
+                        r.indexResolution().values(),
+                        r.exemplarsResolution(),
+                        exemplarsSettings,
+                        unlimited
+                    )
+                )
             );
-            plan = analyzer.analyze(replaceMetricsQuery(parsed, exemplars));
         } else {
             plan = analyzer.analyze(parsed);
         }

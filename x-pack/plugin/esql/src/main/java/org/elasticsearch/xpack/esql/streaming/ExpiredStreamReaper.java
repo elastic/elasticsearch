@@ -12,9 +12,11 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
@@ -24,19 +26,25 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregation;
+import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
+import org.elasticsearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
+import org.elasticsearch.search.aggregations.metrics.Min;
+import org.elasticsearch.search.aggregations.metrics.MinAggregationBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.fetch.StoredFieldsContext;
 import org.elasticsearch.search.sort.SortOrder;
-import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
-import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -60,8 +68,15 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
 
     private static final Logger logger = LogManager.getLogger(ExpiredStreamReaper.class);
 
+    private static final String STREAMS_AGGREGATION = "streams";
+    private static final String LOWEST_SEQ_AGGREGATION = "lowest_seq";
+
     /** The streams one search returns. */
     static final int SEARCH_PAGE_SIZE = 100;
+    /** The most streams, or documents, one search of the sweep returns. */
+    static final int SWEEP_PAGE_SIZE = 10_000;
+    /** A search of the sweep that hits a circuit breaker is not made smaller than this. */
+    static final int MIN_SWEEP_PAGE_SIZE = 100;
     /**
      * The most expired streams one run removes, or leaves after a try: one that was extended or has changed in between, or whose index was
      * not found. A stream whose removal fails does not count: every run finds it again, and such streams would hide the streams after
@@ -70,26 +85,15 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      */
     static final int MAX_STREAMS_PER_RUN = 10_000;
 
-    /**
-     * The streams that have pages and no metadata. The page number of the metadata is below that of every page, so a stream whose lowest
-     * number is that of a page has none.
-     */
-    private static final String STREAMS_WITHOUT_METADATA = Strings.format(
-        "FROM %s | STATS lowest_seq = MIN(%s) BY %s | WHERE lowest_seq > %d | KEEP %s",
-        INDEX,
-        PAGE_SEQ_FIELD,
-        STREAM_ID_FIELD,
-        METADATA_SEQ,
-        STREAM_ID_FIELD
-    );
-
     private final String description;
     private final Client storeClient;
     private final SystemIndexStreamDeleter deleter;
     private final BooleanSupplier stopped;
     private final LongSupplier currentTimeMillis;
+    private final IntSupplier maxBuckets;
     private final StreamMetrics metrics;
     private final int searchPageSize;
+    private final int sweepPageSize;
     private final int maxStreamsPerRun;
 
     /**
@@ -97,15 +101,27 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      * @param storeClient       scoped to the project and the ESQL origin
      * @param stopped           whether to end the run before its next search or sweep
      * @param currentTimeMillis the wall clock, for expirations
+     * @param maxBuckets        the current value of {@code search.max_buckets}
      */
     ExpiredStreamReaper(
         String description,
         Client storeClient,
         BooleanSupplier stopped,
         LongSupplier currentTimeMillis,
+        IntSupplier maxBuckets,
         StreamMetrics metrics
     ) {
-        this(description, storeClient, stopped, currentTimeMillis, metrics, SEARCH_PAGE_SIZE, MAX_STREAMS_PER_RUN);
+        this(
+            description,
+            storeClient,
+            stopped,
+            currentTimeMillis,
+            maxBuckets,
+            metrics,
+            SEARCH_PAGE_SIZE,
+            SWEEP_PAGE_SIZE,
+            MAX_STREAMS_PER_RUN
+        );
     }
 
     ExpiredStreamReaper(
@@ -113,8 +129,10 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         Client storeClient,
         BooleanSupplier stopped,
         LongSupplier currentTimeMillis,
+        IntSupplier maxBuckets,
         StreamMetrics metrics,
         int searchPageSize,
+        int sweepPageSize,
         int maxStreamsPerRun
     ) {
         this.description = description;
@@ -122,8 +140,10 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         this.deleter = new SystemIndexStreamDeleter(storeClient);
         this.stopped = Objects.requireNonNull(stopped);
         this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis);
+        this.maxBuckets = Objects.requireNonNull(maxBuckets);
         this.metrics = Objects.requireNonNull(metrics);
         this.searchPageSize = searchPageSize;
+        this.sweepPageSize = sweepPageSize;
         this.maxStreamsPerRun = maxStreamsPerRun;
     }
 
@@ -155,6 +175,8 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         final AtomicInteger failedTries = new AtomicInteger();
         final AtomicInteger deleted = new AtomicInteger();
         final AtomicInteger skipped = new AtomicInteger();
+        /** The streams without metadata that the sweep tried to remove. Limited by {@link #maxStreamsPerRun}. */
+        final AtomicInteger sweepTries = new AtomicInteger();
         final AtomicInteger swept = new AtomicInteger();
         /** The failed removals and sweeps, and the metadata that could not be read. */
         final AtomicInteger failed = new AtomicInteger();
@@ -189,7 +211,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
                 // the search can be behind if a shard was not refreshed: the deleter reads the metadata again before it deletes anything
                 searchAndReap(run, null, l);
             })
-            .<Void>andThen((l, ignored) -> sweep(run, l))
+            .<Void>andThen((l, ignored) -> sweep(run, null, sweepPageSize, l))
             .addListener(ActionListener.wrap(ignored -> {
                 finish(run, null);
                 listener.onResponse(run.result());
@@ -309,32 +331,128 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     }
 
     /**
-     * Looks for streams without metadata and sweeps them. That is never a stream whose first pages are being stored: a shard stores the
-     * metadata before them, and the query reads each shard from one copy at one point in time, so if it sees a page it sees the metadata.
+     * Removes the pages of streams that have no metadata. Each call looks at the next streams, in the order of their ids, and then calls
+     * itself for the ones after them.
+     * <p>
+     * The metadata has {@code seq} -1, and pages start at 0. So a stream has no metadata if its lowest {@code seq} is 0 or more.
+     * <p>
+     * A stream that is still being written is safe: its metadata is stored before its first page, so a search that sees a page also sees
+     * the metadata.
+     *
+     * @param after    the last stream of the previous call, or null to start with the first stream
+     * @param pageSize the most streams, or documents, to ask for in one search. Smaller after a circuit breaker
      */
-    private void sweep(Run run, ActionListener<Void> listener) {
-        if (stopped.getAsBoolean()) {
+    private void sweep(Run run, @Nullable String after, int pageSize, ActionListener<Void> listener) {
+        if (run.sweepTries.get() >= maxStreamsPerRun || stopped.getAsBoolean()) {
             listener.onResponse(null);
             return;
         }
-        String query = STREAMS_WITHOUT_METADATA + " | LIMIT " + maxStreamsPerRun;
-        // a partial result could have the pages of a stream and not its metadata
-        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query).allowPartialResults(false);
-        storeClient.execute(EsqlQueryAction.INSTANCE, request, listener.delegateFailureAndWrap((l, response) -> {
-            // the rows are released when this returns
-            List<String> streamIds = new ArrayList<>();
-            response.values().forEachRemaining(row -> streamIds.add((String) row.next()));
-            sweepEach(run, streamIds.iterator(), l);
-        }));
+        int buckets = maxBuckets.getAsInt();
+        // an aggregation that asks for more buckets than the limit fails, and with a limit of 0 every one does
+        boolean aggregate = buckets > 0;
+        int size = aggregate ? Math.min(buckets, pageSize) : pageSize;
+        ActionListener<SweepPage> pageListener = listener.delegateFailureAndWrap(
+            (l, page) -> sweepEach(run, page.withoutMetadata().iterator(), l.delegateFailureAndWrap((next, ignored) -> {
+                if (page.last() != null) {
+                    sweep(run, page.last(), pageSize, next);
+                } else {
+                    next.onResponse(null);
+                }
+            }))
+        );
+        // without partial results: a shard that hits a circuit breaker would only be missing from the response
+        SearchRequest request = new SearchRequest(INDEX).source(aggregate ? lowestSeqs(after, size) : inOrder(after, size))
+            .allowPartialSearchResults(false)
+            .requestCache(false);
+        storeClient.search(
+            request,
+            pageListener.<SearchResponse>map(response -> aggregate ? fromLowestSeqs(response, size) : fromOrder(response, size))
+                .delegateResponse((l, e) -> {
+                    if (size > MIN_SWEEP_PAGE_SIZE && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
+                        int smaller = Math.max(size / 10, MIN_SWEEP_PAGE_SIZE);
+                        logger.debug(() -> Strings.format("sweep [%s] instead of [%s] streams at a time", smaller, size), e);
+                        sweep(run, after, smaller, listener);
+                    } else {
+                        l.onFailure(e);
+                    }
+                })
+        );
+    }
+
+    /**
+     * What one search of the sweep found.
+     *
+     * @param withoutMetadata the streams to sweep
+     * @param last            the last stream it looked at, or null if there are no more
+     */
+    private record SweepPage(List<String> withoutMetadata, @Nullable String last) {}
+
+    /** The next streams with their lowest page number. The memory this takes depends on {@code size}, not on the number of streams. */
+    private static SearchSourceBuilder lowestSeqs(@Nullable String after, int size) {
+        CompositeAggregationBuilder streams = new CompositeAggregationBuilder(
+            STREAMS_AGGREGATION,
+            List.of(new TermsValuesSourceBuilder(STREAM_ID_FIELD).field(STREAM_ID_FIELD))
+        ).size(size).subAggregation(new MinAggregationBuilder(LOWEST_SEQ_AGGREGATION).field(PAGE_SEQ_FIELD));
+        if (after != null) {
+            streams.aggregateAfter(Map.of(STREAM_ID_FIELD, after));
+        }
+        return new SearchSourceBuilder().size(0).trackTotalHits(false).aggregation(streams);
+    }
+
+    private static SweepPage fromLowestSeqs(SearchResponse response, int size) {
+        CompositeAggregation streams = response.getAggregations().get(STREAMS_AGGREGATION);
+        List<String> withoutMetadata = new ArrayList<>();
+        String last = null;
+        for (CompositeAggregation.Bucket stream : streams.getBuckets()) {
+            last = (String) stream.getKey().get(STREAM_ID_FIELD);
+            Min lowestSeq = stream.getAggregations().get(LOWEST_SEQ_AGGREGATION);
+            if (lowestSeq.value() > METADATA_SEQ) {
+                withoutMetadata.add(last);
+            }
+        }
+        return new SweepPage(withoutMetadata, streams.getBuckets().size() == size ? last : null);
+    }
+
+    /** The next documents in the order of the index. Slower than {@link #lowestSeqs} if streams have many pages, but has no buckets. */
+    private static SearchSourceBuilder inOrder(@Nullable String after, int size) {
+        SearchSourceBuilder source = new SearchSourceBuilder().size(size)
+            .storedField(StoredFieldsContext._NONE_)
+            .fetchSource(false)
+            .sort(STREAM_ID_FIELD, SortOrder.ASC)
+            .sort(PAGE_SEQ_FIELD, SortOrder.ASC)
+            .trackTotalHits(false);
+        if (after != null) {
+            // the first document of that stream was enough, so skip the rest of it
+            source.searchAfter(new Object[] { after, Integer.MAX_VALUE });
+        }
+        return source;
+    }
+
+    private static SweepPage fromOrder(SearchResponse response, int size) {
+        SearchHit[] hits = response.getHits().getHits();
+        List<String> withoutMetadata = new ArrayList<>();
+        String last = null;
+        for (SearchHit hit : hits) {
+            String streamId = (String) hit.getSortValues()[0];
+            if (streamId.equals(last)) {
+                continue;
+            }
+            last = streamId;
+            if (((Number) hit.getSortValues()[1]).longValue() > METADATA_SEQ) {
+                withoutMetadata.add(streamId);
+            }
+        }
+        return new SweepPage(withoutMetadata, hits.length == size ? last : null);
     }
 
     /** Sweeps the streams one after the other, in the same way as {@link #reapEach}. */
     private void sweepEach(Run run, Iterator<String> streamIds, ActionListener<Void> listener) {
         ThrottledIterator.run(streamIds, (ref, streamId) -> {
-            if (stopped.getAsBoolean()) {
+            if (run.sweepTries.get() >= maxStreamsPerRun || stopped.getAsBoolean()) {
                 ref.close();
                 return;
             }
+            run.sweepTries.incrementAndGet();
             ActionListener<Boolean> done = ActionListener.wrap(swept -> {
                 if (swept) {
                     run.swept.incrementAndGet();

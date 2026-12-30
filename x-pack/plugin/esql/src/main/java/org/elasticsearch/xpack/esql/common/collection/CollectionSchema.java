@@ -48,7 +48,8 @@ public record CollectionSchema(List<Child> children) implements ChildTypes {
     /**
      * The schema of the collections of {@code column}, built from its field alone, so an index and a dataset give it the same
      * way, whatever the column is named. A child is in the order of {@link NestedAttribute#children}, with the type of its
-     * attribute; a path that more than one field has is {@link DataType#UNSUPPORTED}. An index's nested field is sent without
+     * attribute; a path that more than one field has is {@link DataType#UNSUPPORTED}. These are the types that
+     * {@code MapLike#childTypesOf} gives for the column's children. An index's nested field is sent without
      * its children, see {@link org.elasticsearch.xpack.esql.core.type.NestedEsField}, so the coordinator builds the schema.
      */
     public static CollectionSchema from(NestedAttribute<?> column) {

@@ -275,7 +275,9 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
             assertSameRows(spilled, expectedSortRows(), false);
             String stages = "spilled " + spilledByStage(spilled);
             // keys and document references only under late materialization: values too narrow for a run to free much of
-            // the heap, so the reduce keeps them in memory; the full rows are on the coordinator
+            // the heap, so the reduce keeps them in memory; the full rows are on the coordinator. Not a matter of the
+            // sample or the seed: a run would free less than a third of every single row of the reduce, a document
+            // reference being three ints, so this fails on every run or on none
             assertThat(stages, spilledBytes(spilled, "node_reduce"), equalTo(0L));
             assertThat(stages, spilledBytes(spilled, "final"), greaterThan(0L));
         }
@@ -321,12 +323,19 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testCancelWhileTheSortSpills() throws Exception {
-        // held back enough that the sort is still running when the cancellation comes
-        slowStore(50);
+        String coordinator = randomFrom(internalCluster().getNodeNames());
+        CrankySpillStore store = CrankySpillStorePlugin.storeOf(getNodeId(coordinator));
+        // the coordinator's sort does not get past the chunk it wrote: it is still spilling when the cancellation comes
+        store.holdAppends();
         try {
-            ActionFuture<EsqlQueryResponse> response = client().execute(EsqlQueryAction.INSTANCE, request(SORT_QUERY, spilling()));
-            assertBusy(() -> assertThat(runningSpilledBytes("final"), greaterThan(0L)), 1, TimeUnit.MINUTES);
-            cancelQuery();
+            ActionFuture<EsqlQueryResponse> response = client(coordinator).execute(
+                EsqlQueryAction.INSTANCE,
+                request(SORT_QUERY, spilling())
+            );
+            awaitTheSortHeld(store);
+            // not waited for: the drivers end with their appends, which end when the test lets them
+            cancelQuery(false);
+            store.releaseAppends();
             Exception e = expectThrows(Exception.class, response);
             assertThat(
                 "cancelled: " + ExceptionsHelper.stackTrace(e),
@@ -334,7 +343,7 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
                 notNullValue()
             );
         } finally {
-            slowStore(0);
+            store.releaseAppends();
         }
         assertClean();
     }
@@ -395,12 +404,21 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
      * one started after it never spills.
      */
     public void testTheKillSwitchAppliesToLaterQueries() throws Exception {
+        String coordinator = randomFrom(internalCluster().getNodeNames());
+        CrankySpillStore store = CrankySpillStorePlugin.storeOf(getNodeId(coordinator));
+        // the query in flight waits in the middle of its spill until the switch is off on every node, and then goes
+        // on over completions that come a little late, so its drivers block and resume through the listeners
+        store.holdAppends();
         slowStore(2);
         try {
-            ActionFuture<EsqlQueryResponse> inFlight = client().execute(EsqlQueryAction.INSTANCE, request(SORT_QUERY, spilling()));
-            assertBusy(() -> assertThat(runningSpilledBytes("final"), greaterThan(0L)), 1, TimeUnit.MINUTES);
+            ActionFuture<EsqlQueryResponse> inFlight = client(coordinator).execute(
+                EsqlQueryAction.INSTANCE,
+                request(SORT_QUERY, spilling())
+            );
+            awaitTheSortHeld(store);
             updateClusterSettings(Settings.builder().put(SpillSettings.ENABLED.getKey(), false));
             try {
+                store.releaseAppends();
                 try (EsqlQueryResponse response = inFlight.actionGet(5, TimeUnit.MINUTES)) {
                     assertThat(getValuesList(response), hasSize(SORT_LIMIT));
                     assertThat("the query that started with the switch on spilled", spilledBytes(response, "final"), greaterThan(0L));
@@ -416,6 +434,7 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
                 updateClusterSettings(Settings.builder().putNull(SpillSettings.ENABLED.getKey()));
             }
         } finally {
+            store.releaseAppends();
             slowStore(0);
         }
         assertClean();
@@ -425,20 +444,20 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
      * A node restarted with runs on its disk sweeps them at start; the query fails, every node ends clean.
      */
     public void testANodeRestartSweepsItsRuns() throws Exception {
-        // held back enough that the sort is still spilling when the node goes
-        slowStore(50);
-        String spillingNode = null;
+        // the coordinator, where the sort's rows are wide
+        String coordinator = randomFrom(internalCluster().getNodeNames());
+        CrankySpillStore store = CrankySpillStorePlugin.storeOf(getNodeId(coordinator));
+        // the sort does not get past the chunk it wrote, which is on the node's disk when the node goes: the store
+        // lets the append complete only as the node shuts it down
+        store.holdAppends();
         try {
-            ActionFuture<EsqlQueryResponse> response = client().execute(EsqlQueryAction.INSTANCE, request(SORT_QUERY, spilling()));
-            Map<String, Long> spilledByNode = new HashMap<>();
-            assertBusy(() -> {
-                spilledByNode.clear();
-                runningDrivers("final", (node, status) -> spilledByNode.merge(node, spilledBytes(status), Long::sum));
-                assertThat(spilledByNode.values().stream().mapToLong(Long::longValue).sum(), greaterThan(0L));
-            }, 1, TimeUnit.MINUTES);
-            // the coordinator, where the sort's rows are wide
-            spillingNode = spilledByNode.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
-            internalCluster().restartNode(spillingNode);
+            ActionFuture<EsqlQueryResponse> response = client(coordinator).execute(
+                EsqlQueryAction.INSTANCE,
+                request(SORT_QUERY, spilling())
+            );
+            awaitTheSortHeld(store);
+            assertThat("a run is on the disk of " + coordinator, store.bytesInUse(), greaterThan(0L));
+            internalCluster().restartNode(coordinator);
             // the node's going ends the query; one still running after the restart is cancelled, and the sweep of the
             // restarted node's directory is what the clean check then proves
             if (response.isDone() == false) {
@@ -446,7 +465,8 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
             }
             expectThrows(Exception.class, () -> response.actionGet(2, TimeUnit.MINUTES));
         } finally {
-            slowStore(0);
+            // the store of the node before its restart, which let them go when it was shut down: for an early failure
+            store.releaseAppends();
         }
         // the next test's queries must find the restarted node's shards, from every node's view of the cluster
         ensureStableCluster(internalCluster().size());
@@ -576,13 +596,6 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         return sum;
     }
 
-    /** Bytes spilled so far by the running drivers of the stage, out of the task statuses. */
-    private long runningSpilledBytes(String stage) {
-        long[] sum = new long[1];
-        runningDrivers(stage, (node, status) -> sum[0] += spilledBytes(status));
-        return sum[0];
-    }
-
     private void runningDrivers(String stage, BiConsumer<String, DriverStatus> consumer) {
         List<TaskInfo> tasks = client().admin()
             .cluster()
@@ -598,21 +611,47 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    private void cancelQuery() {
+    /**
+     * Waits for the sort of the final stage to be in the middle of its spill and to stay there: an append of the store
+     * the test holds, see {@link CrankySpillStore#holdAppends}, has reached the disk and not completed, and the stage
+     * reports the bytes it spilled. The query cannot go on from there, let alone finish, before the test releases the
+     * appends, so what the test does next finds it spilling whenever it comes. The status a blocked driver shows is
+     * the one it had when it blocked; the sort is woken by every record that lands and so shows the records of the
+     * chunks written before its run stopped.
+     */
+    private void awaitTheSortHeld(CrankySpillStore store) throws Exception {
+        assertBusy(() -> {
+            assertThat("an append is held", store.appendsHeld(), greaterThan(0L));
+            // the drivers as the listing has them, for a run that never gets here
+            StringBuilder drivers = new StringBuilder("the final stage has spilled; its drivers:");
+            long[] spilled = new long[1];
+            runningDrivers("final", (node, status) -> {
+                spilled[0] += spilledBytes(status);
+                drivers.append('\n').append(status);
+            });
+            assertThat(drivers.toString(), spilled[0], greaterThan(0L));
+        }, 1, TimeUnit.MINUTES);
+    }
+
+    /**
+     * Cancels the one query that runs. A cancellation that waits for the tasks returns once the drivers are gone, and
+     * a driver is not gone before its appends have completed: not to be waited for while the test holds them.
+     */
+    private void cancelQuery(boolean waitForCompletion) {
         List<TaskInfo> tasks = client().admin().cluster().prepareListTasks().setActions(EsqlQueryAction.NAME).get().getTasks();
         assertThat(tasks, hasSize(1));
-        cancel(tasks.get(0));
+        cancel(tasks.get(0), waitForCompletion);
     }
 
     private void cancelQueryIfRunning() {
         for (TaskInfo task : client().admin().cluster().prepareListTasks().setActions(EsqlQueryAction.NAME).get().getTasks()) {
-            cancel(task);
+            cancel(task, true);
         }
     }
 
-    private void cancel(TaskInfo task) {
+    private void cancel(TaskInfo task, boolean waitForCompletion) {
         CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(task.taskId()).setReason("test cancel");
-        cancel.setWaitForCompletion(true);
+        cancel.setWaitForCompletion(waitForCompletion);
         client().admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel).actionGet();
     }
 

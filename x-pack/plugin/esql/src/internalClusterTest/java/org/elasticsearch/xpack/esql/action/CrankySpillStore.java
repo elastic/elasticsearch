@@ -24,7 +24,9 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.Executor;
@@ -36,9 +38,11 @@ import java.util.concurrent.atomic.LongAdder;
  * Delegates every call to the disk store and, at the configured rate, misbehaves instead: a failure before or after
  * a write, a refused cap, a failed seal, a failed open or read, a short read, a skipped delete, a failed writer
  * creation, and a delayed completion, so that real drivers block and resume through the listener. Every injection is
- * counted by kind and logged with the seed and the call's ordinal, so a failure reproduces from the log. The wrapper
- * also checks what the in-memory store checks of its callers, never two operations outstanding on one writer or reader
- * and nothing after a finish or a close, and counts the violations for the test to assert there were none.
+ * counted by kind and logged with the seed and the call's ordinal, so a failure reproduces from the log. A test can
+ * also hold the completions of the appends back until it lets them go, see {@link #holdAppends}: a stage that spills
+ * then stays where it is for as long as the test needs it there, not for as long as a delay happens to last. The
+ * wrapper also checks what the in-memory store checks of its callers, never two operations outstanding on one writer
+ * or reader and nothing after a finish or a close, and counts the violations for the test to assert there were none.
  */
 public final class CrankySpillStore implements SpillStore {
     private static final Logger logger = LogManager.getLogger(CrankySpillStore.class);
@@ -67,6 +71,11 @@ public final class CrankySpillStore implements SpillStore {
     private final Map<Kind, LongAdder> injected = new EnumMap<>(Kind.class);
     private final LongAdder delays = new LongAdder();
     private final LongAdder violations = new LongAdder();
+    /** Whether the completion of an append is kept in {@link #heldAppends} instead of delivered; guarded by the list. */
+    private boolean holdingAppends;
+    private final List<Runnable> heldAppends = new ArrayList<>();
+    /** Appends that reached the disk while their completions were held; these stay counted after the release. */
+    private final LongAdder appendsHeld = new LongAdder();
 
     CrankySpillStore(SpillStore delegate, SpillStoreServices services, Runnable onShutdown) {
         this.delegate = delegate;
@@ -158,6 +167,67 @@ public final class CrankySpillStore implements SpillStore {
         });
     }
 
+    /**
+     * From now on the bytes of an append reach the disk as ever and its completion is kept back until
+     * {@link #releaseAppends}: the writer has its one append outstanding, so the run and the operator that feeds it
+     * stop where they are, with what was written on the disk. A test that has to find a stage in the middle of its
+     * spill holds the appends of that stage's node first and has all the time it wants. The first append of a writer
+     * is let through: it is the header of a run, written before any record, and a run stopped there has spilled
+     * nothing an operator's status could show. The store lets the completions go when the node shuts it down, so a
+     * held append never keeps a node from closing.
+     */
+    public void holdAppends() {
+        synchronized (heldAppends) {
+            holdingAppends = true;
+        }
+    }
+
+    /** Delivers the completions held since {@link #holdAppends}, on the I/O pool, and holds none from now on. */
+    public void releaseAppends() {
+        List<Runnable> release;
+        synchronized (heldAppends) {
+            holdingAppends = false;
+            release = new ArrayList<>(heldAppends);
+            heldAppends.clear();
+        }
+        for (Runnable completion : release) {
+            later(0, completion);
+        }
+    }
+
+    /** Appends whose bytes reached the disk and whose completions were held back, released since or not. */
+    public long appendsHeld() {
+        return appendsHeld.sum();
+    }
+
+    private void holdOrRun(Runnable completion, boolean written) {
+        synchronized (heldAppends) {
+            if (holdingAppends) {
+                heldAppends.add(completion);
+                if (written) {
+                    appendsHeld.increment();
+                }
+                return;
+            }
+        }
+        completion.run();
+    }
+
+    /** The listener of an append: completed at once unless the test holds the appends, see {@link #holdAppends}. */
+    private ActionListener<Void> maybeHeld(ActionListener<Void> listener) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Void value) {
+                holdOrRun(() -> listener.onResponse(value), true);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                holdOrRun(() -> listener.onFailure(e), false);
+            }
+        };
+    }
+
     private static void pause(long millis) {
         try {
             Thread.sleep(millis);
@@ -216,6 +286,8 @@ public final class CrankySpillStore implements SpillStore {
     @Override
     public void shutdown(ActionListener<Void> listener) {
         onShutdown.run();
+        // a test that restarts the node while it holds the appends: the scopes close on their completions
+        releaseAppends();
         delegate.shutdown(listener);
     }
 
@@ -265,6 +337,8 @@ public final class CrankySpillStore implements SpillStore {
         private volatile boolean finished;
         /** Set by an injected failure: a later append or finish is the caller's violation, as it would be on a failed writer. */
         private volatile boolean failed;
+        /** Whether an append was issued before: the first is never held, see {@link CrankySpillStore#holdAppends}. */
+        private volatile boolean appended;
 
         CrankyWriter(SpillWriter delegate, String name) {
             this.delegate = delegate;
@@ -303,7 +377,7 @@ public final class CrankySpillStore implements SpillStore {
                 return;
             }
             boolean failAfter = kind == Kind.WRITE_AFTER;
-            delegate.append(chunk, maybeDelayed(done(listener).delegateFailureAndWrap((l, v) -> {
+            ActionListener<Void> completion = maybeDelayed(done(listener).delegateFailureAndWrap((l, v) -> {
                 if (failAfter) {
                     // the bytes are on the disk and the listener fails: the cleanup path of the writer's owner
                     failed = true;
@@ -311,7 +385,10 @@ public final class CrankySpillStore implements SpillStore {
                 } else {
                     l.onResponse(v);
                 }
-            })));
+            }));
+            boolean first = appended == false;
+            appended = true;
+            delegate.append(chunk, first ? completion : maybeHeld(completion));
         }
 
         @Override

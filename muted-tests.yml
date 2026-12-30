@@ -448,11 +448,6 @@ tests:
   - :integTest
   method: selects launcher when minimum runtime differs from current jvm
   issue: https://github.com/elastic/elasticsearch/issues/171665
-- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
-  tasks:
-  - :modules:reindex-management:internalClusterTest
-  method: testListReindexShowsOriginalIdentityAfterRelocation
-  issue: https://github.com/elastic/elasticsearch/issues/171199
 - class: org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheServiceTests
   tasks:
   - :x-pack:plugin:esql:test

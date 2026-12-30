@@ -268,6 +268,23 @@ public class APMTracerTests extends ESTestCase {
     }
 
     /**
+     * Check that {@code ~} in a name pattern is read as complement, as on main.
+     */
+    public void test_whenTraceStarted_andSpanNameIncludedByComplement_thenSpanIsStarted() {
+        Settings settings = Settings.builder()
+            .put(APMAgentSettings.TELEMETRY_TRACING_ENABLED_SETTING.getKey(), true)
+            .putList(APMAgentSettings.TELEMETRY_TRACING_NAMES_INCLUDE_SETTING.getKey(), List.of("name-~(aaa)"))
+            .build();
+        APMTracer apmTracer = buildTracer(settings);
+
+        startTraceInNewContext(apmTracer, TRACEABLE1, "name-aaa");
+        startTraceInNewContext(apmTracer, TRACEABLE2, "name-bbb");
+
+        assertThat(apmTracer.getSpans(), not(hasKey(TRACEABLE1.getSpanId())));
+        assertThat(apmTracer.getSpans(), hasKey(TRACEABLE2.getSpanId()));
+    }
+
+    /**
      * Check that when a tracer has a list of include and exclude names configured, and
      * a span matches both, then the exclude filters take precedence.
      */

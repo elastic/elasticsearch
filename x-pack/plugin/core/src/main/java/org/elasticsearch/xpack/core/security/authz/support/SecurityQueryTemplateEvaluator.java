@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.core.security.authz.support;
 
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
@@ -26,6 +27,12 @@ import java.util.Map;
  * Helper class that helps to evaluate the query source template.
  */
 public final class SecurityQueryTemplateEvaluator {
+
+    /**
+     * Name of the template variable that holds the principal resolved for the request by the installed
+     * {@code DlsPrincipalResolver}. A query uses the variable when its text contains this name.
+     */
+    public static final String KIBANA_PRINCIPAL_TEMPLATE_VARIABLE = "_kibana_principal";
 
     private SecurityQueryTemplateEvaluator() {}
 
@@ -46,6 +53,22 @@ public final class SecurityQueryTemplateEvaluator {
      * source without any modifications.
      */
     public static String evaluateTemplate(final String querySource, final ScriptService scriptService, final User user) {
+        return evaluateTemplate(querySource, scriptService, user, null);
+    }
+
+    /**
+     * Same as {@link #evaluateTemplate(String, ScriptService, User)}, and additionally exposes the principal resolved for the
+     * request to the template as {@link #KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}.
+     *
+     * @param principal the principal resolved for the request, or {@code null} when nothing was resolved. The variable is then
+     * absent from the template parameters.
+     */
+    public static String evaluateTemplate(
+        final String querySource,
+        final ScriptService scriptService,
+        final User user,
+        @Nullable final ResolvedDlsPrincipal principal
+    ) {
         // EMPTY is safe here because we never use namedObject
         try (XContentParser parser = XContentFactory.xContent(querySource).createParser(XContentParserConfiguration.EMPTY, querySource)) {
             XContentParser.Token token = parser.nextToken();
@@ -67,7 +90,11 @@ public final class SecurityQueryTemplateEvaluator {
                 userModel.put("email", user.email());
                 userModel.put("roles", Arrays.asList(user.roles()));
                 userModel.put("metadata", Collections.unmodifiableMap(user.metadata()));
-                Map<String, Object> extraParams = Collections.singletonMap("_user", userModel);
+                Map<String, Object> extraParams = new HashMap<>();
+                extraParams.put("_user", userModel);
+                if (principal != null) {
+                    extraParams.put(KIBANA_PRINCIPAL_TEMPLATE_VARIABLE, principal.value());
+                }
 
                 return MustacheTemplateEvaluator.evaluate(scriptService, parser, extraParams);
             } else {
@@ -79,7 +106,15 @@ public final class SecurityQueryTemplateEvaluator {
     }
 
     public static DlsQueryEvaluationContext wrap(User user, ScriptService scriptService) {
-        return q -> SecurityQueryTemplateEvaluator.evaluateTemplate(q.utf8ToString(), scriptService, user);
+        return wrap(user, scriptService, null);
+    }
+
+    /**
+     * Same as {@link #wrap(User, ScriptService)}, with the principal resolved for the request, or {@code null} when nothing was
+     * resolved.
+     */
+    public static DlsQueryEvaluationContext wrap(User user, ScriptService scriptService, @Nullable ResolvedDlsPrincipal principal) {
+        return q -> SecurityQueryTemplateEvaluator.evaluateTemplate(q.utf8ToString(), scriptService, user, principal);
     }
 
     @FunctionalInterface

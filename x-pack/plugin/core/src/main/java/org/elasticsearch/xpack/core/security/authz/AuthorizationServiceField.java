@@ -32,5 +32,12 @@ public final class AuthorizationServiceField {
         AUTHORIZATION_INFO_VALUE.getKey()
     );
 
+    /**
+     * Request header that carries the DLS principal resolved for the request to the other nodes that take part in it.
+     * It is a request header and not a transient, and it is deliberately not action scoped: child actions and shard requests
+     * must render document level security queries with the value resolved for the parent.
+     */
+    public static final String DLS_PRINCIPAL_KEY = "_security_dls_principal";
+
     private AuthorizationServiceField() {}
 }

@@ -97,6 +97,7 @@ public final class ExtractDimensionFieldsAfterAggregation extends PhysicalOptimi
                 int size = intermediateStateSize(af);
                 if (af instanceof PackDimsAgg packDimsAgg) {
                     if (packedAttr != null) {
+                        // Duplicate PackDimsAgg is deliberately unsupported; TranslateTimeSeriesAggregate emits at most one.
                         return oldAgg;
                     }
                     skipAgg = true;

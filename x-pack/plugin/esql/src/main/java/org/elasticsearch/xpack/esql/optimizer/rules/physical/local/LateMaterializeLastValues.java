@@ -110,7 +110,7 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                     continue;
                 }
                 // Local optimization can collapse distinct aggregates (e.g. two missing fields) into equal functions;
-                // compute once and alias the duplicate state back in the EvalExec already emitted below.
+                // compute once and alias the duplicate's state to the kept one in the EvalExec below.
                 List<Attribute> existing = af.anyMatch(NonDeterministic.class::isInstance) ? null : keptStates.putIfAbsent(af, state);
                 if (existing != null) {
                     for (int i = 0; i < size; i++) {

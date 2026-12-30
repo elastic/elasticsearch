@@ -382,14 +382,20 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         AggregateExec initial = initialAggregate(plan);
         assertThat("one LAST_DOC_ID serves the mapped LAST", lastDocIds(initial), hasSize(1));
         assertThat("duplicate missing-field LASTs are computed once", lasts(initial), hasSize(1));
-        assertThat("initial intermediate layout matches 1 group + 1 kept LAST + 1 LAST_DOC_ID", initial.output(), hasSize(1 + 2 * 4));
+        int lastStateWidth = AggregateMapper.intermediateStateDesc(lasts(initial).getFirst(), true).size();
+        int lastDocIdStateWidth = AggregateMapper.intermediateStateDesc(lastDocIds(initial).getFirst(), true).size();
+        assertThat(
+            "initial intermediate layout matches 1 group + 1 kept LAST + 1 LAST_DOC_ID",
+            initial.output(),
+            hasSize(1 + lastStateWidth + lastDocIdStateWidth)
+        );
         assertThat(extractedAbove(plan, initial), contains(List.of("first_name")));
 
         List<ExchangeExec> exchanges = new ArrayList<>();
         plan.forEachDown(ExchangeExec.class, exchanges::add);
         assertThat(exchanges, hasSize(1));
         ExchangeExec exchange = exchanges.getFirst();
-        assertThat("coordinator exchange expects 1 group + 3 LAST states", exchange.output(), hasSize(1 + 3 * 4));
+        assertThat("coordinator exchange expects 1 group + 3 LAST states", exchange.output(), hasSize(1 + 3 * lastStateWidth));
         assertThat("local plan output matches coordinator exchange", exchange.child().output(), hasSize(exchange.output().size()));
     }
 
@@ -424,15 +430,13 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
             new EsField("first_name", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
         );
         EsSourceExec source = new EsSourceExec(Source.EMPTY, "test", IndexMode.STANDARD, List.of(doc, group, sort), null);
-        List<NamedExpression> aggs = List.of(
-            group,
-            new Alias(Source.EMPTY, "a", new Last(Source.EMPTY, field, sort)),
-            new Alias(Source.EMPTY, "b", new Last(Source.EMPTY, field, sort))
-        );
+        Last last = new Last(Source.EMPTY, field, sort);
+        int lastStateWidth = AggregateMapper.intermediateStateDesc(last, true).size();
+        List<NamedExpression> aggs = List.of(group, new Alias(Source.EMPTY, "a", last), new Alias(Source.EMPTY, "b", last));
         List<Attribute> intermediates = new ArrayList<>();
         intermediates.add(group);
         intermediates.addAll(Expressions.asAttributes(AggregateMapper.mapGrouping(aggs.subList(1, aggs.size()))));
-        assertThat(intermediates, hasSize(1 + 2 * 4));
+        assertThat(intermediates, hasSize(1 + 2 * lastStateWidth));
         AggregateExec aggregate = new AggregateExec(
             Source.EMPTY,
             source,

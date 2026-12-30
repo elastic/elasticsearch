@@ -2214,4 +2214,184 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
         awaitRequestBreakerZero(coordinator);
     }
+
+    /**
+     * Guards that Hive partition values past {@code partition_sample_size = 1} stay populated whenever
+     * the path carries the sampled key and its value fits the sampled type, across flat, keyed, and
+     * globstar patterns, {@code hive}/{@code auto} detection, row, sort, top-N, filter, and stats
+     * queries, multi-level folders with shadowed physical columns, Parquet, and eager scans. Only
+     * non-fitting values (e.g. {@code p=us} under inferred {@code integer}) read {@code null}.
+     */
+    public void testHivePartitionValuesPastSampleAllQueryShapes() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+        Path root = createTempDir();
+        for (int p = 1; p <= 6; p++) {
+            Path folder = root.resolve("p=" + p);
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("part-0.csv"), "id,v\n" + p + ",row" + p + "\n", StandardCharsets.UTF_8);
+        }
+        List<List<Object>> allRowsByP = List.of(List.of(1, 1), List.of(2, 2), List.of(3, 3), List.of(4, 4), List.of(5, 5), List.of(6, 6));
+        String[] patterns = new String[] {
+            CountingStorageProvider.location(root) + "/*/*.csv",
+            CountingStorageProvider.location(root) + "/p=*/*.csv",
+            CountingStorageProvider.location(root) + "/**/*.csv" };
+        String[] detections = new String[] { "hive", "auto" };
+        for (int pi = 0; pi < patterns.length; pi++) {
+            for (String detection : detections) {
+                Map<String, Object> opts = new HashMap<>();
+                opts.put("format", "csv");
+                opts.put("schema_resolution", "first_file_wins");
+                opts.put("partition_sample_size", 1);
+                opts.put("partition_detection", detection);
+                String ds = registerDataset("hive_past_sample_" + pi + "_" + detection, patterns[pi], opts);
+                String label = "pattern=" + patterns[pi] + " detection=" + detection;
+
+                CountingStorageProvider.reset();
+                CountingStorageProvider.listPageSize(PAGE_SIZE);
+                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | KEEP p, id | SORT p", pagedReducers())) {
+                    assertThat(label + " KEEP+SORT p", getValuesList(r), equalTo(allRowsByP));
+                }
+                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | SORT p DESC | LIMIT 2 | KEEP p, id", pagedReducers())) {
+                    assertThat(label + " TopN p", getValuesList(r), equalTo(List.of(List.of(6, 6), List.of(5, 5))));
+                }
+                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | WHERE p == 5 | KEEP p, id", pagedReducers())) {
+                    assertThat(label + " WHERE p==5", getValuesList(r), equalTo(List.of(List.of(5, 5))));
+                }
+                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())) {
+                    assertThat(label + " STATS COUNT(p)", getValuesList(r), equalTo(List.of(List.of(6L, 6L))));
+                }
+                awaitRequestBreakerZero(coordinator);
+            }
+        }
+        // Mixed-type p=1, p=2, p=us with partition_sample_size=1:
+        // p=2 carries a valid integer past the sample -> must NOT read null even when p=us does!
+        Path mixedRoot = createTempDir();
+        String[] mixedVals = new String[] { "1", "2", "us" };
+        for (int i = 0; i < mixedVals.length; i++) {
+            Path folder = mixedRoot.resolve("p=" + mixedVals[i]);
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("part-0.csv"), "id,v\n" + (i + 1) + ",r\n", StandardCharsets.UTF_8);
+        }
+        String mixedGlob = CountingStorageProvider.location(mixedRoot) + "/*/*.csv";
+        String mixedDs = registerDataset(
+            "hive_past_sample_mixed",
+            mixedGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + mixedDs + " | KEEP id, p | SORT id", pagedReducers())) {
+            assertThat("mixed KEEP+SORT", getValuesList(r), equalTo(Arrays.asList(List.of(1, 1), List.of(2, 2), Arrays.asList(3, null))));
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + mixedDs + " | WHERE p == 2 | KEEP id, p", pagedReducers())) {
+            assertThat("mixed WHERE p==2", getValuesList(r), equalTo(List.of(List.of(2, 2))));
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + mixedDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())) {
+            assertThat("mixed STATS COUNT(p)", getValuesList(r), equalTo(List.of(List.of(2L, 3L))));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // Plain row query (no SORT/STATS), LIMIT, STATS BY p, STATS COUNT(p) BY v, multi-level Hive, shadowed physical p.
+        Path multiRoot = createTempDir();
+        for (int p = 1; p <= 4; p++) {
+            Path folder = multiRoot.resolve("p=" + p).resolve("q=" + (p * 10));
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("a.csv"), "p,id,v\n" + (p * 100) + "," + (p * 10) + ",g\n", StandardCharsets.UTF_8);
+            Files.writeString(folder.resolve("b.csv"), "p,id,v\n" + (p * 100 + 1) + "," + (p * 10 + 1) + ",g\n", StandardCharsets.UTF_8);
+        }
+        List<List<Object>> expectedMultiRows = List.of(
+            List.of(1, 10, 10),
+            List.of(1, 10, 11),
+            List.of(2, 20, 20),
+            List.of(2, 20, 21),
+            List.of(3, 30, 30),
+            List.of(3, 30, 31),
+            List.of(4, 40, 40),
+            List.of(4, 40, 41)
+        );
+        String multiDs = registerDataset(
+            "hive_past_sample_multi",
+            CountingStorageProvider.location(multiRoot) + "/*/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_detection", "hive")
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | KEEP p, q, id", pagedReducers())) {
+            List<List<Object>> rows = new ArrayList<>(getValuesList(r));
+            rows.sort((a, b) -> Integer.compare((Integer) a.get(2), (Integer) b.get(2)));
+            assertThat("multi plain KEEP", rows, equalTo(expectedMultiRows));
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | KEEP p, q, id | LIMIT 8", pagedReducers())) {
+            List<List<Object>> rows = new ArrayList<>(getValuesList(r));
+            rows.sort((a, b) -> Integer.compare((Integer) a.get(2), (Integer) b.get(2)));
+            assertThat("multi LIMIT", rows, equalTo(expectedMultiRows));
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | STATS c = COUNT(*) BY p | SORT p", pagedReducers())) {
+            assertThat(
+                "multi STATS BY p",
+                getValuesList(r),
+                equalTo(List.of(List.of(2L, 1), List.of(2L, 2), List.of(2L, 3), List.of(2L, 4)))
+            );
+        }
+        try (
+            EsqlQueryResponse r = query(
+                coordinator,
+                "FROM " + multiDs + " | STATS cp = COUNT(p), cq = COUNT(q), n = COUNT(*) BY v",
+                pagedReducers()
+            )
+        ) {
+            assertThat("multi STATS COUNT(p,q) BY v", getValuesList(r), equalTo(List.of(List.of(8L, 8L, 8L, "g"))));
+        }
+        try (
+            EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | WHERE p == 3 AND q == 30 | KEEP id | SORT id", pagedReducers())
+        ) {
+            assertThat("multi WHERE p==3 AND q==30", getValuesList(r), equalTo(List.of(List.of(30), List.of(31))));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // Parquet homogeneous past sample (partition_sample_size=1).
+        Path pqRoot = createTempDir();
+        for (int p = 1; p <= 5; p++) {
+            Path folder = pqRoot.resolve("p=" + p);
+            Files.createDirectories(folder);
+            int pv = p;
+            writeParquet(
+                folder.resolve("part-0.parquet"),
+                "message test { required int64 id; }",
+                1,
+                64 * 1024,
+                (g, r) -> g.append("id", (long) pv)
+            );
+        }
+        String pqDs = registerDataset(
+            "hive_past_sample_pq",
+            CountingStorageProvider.location(pqRoot) + "/*/*.parquet",
+            Map.of("schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_detection", "hive")
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + pqDs + " | KEEP p, id | SORT p", pagedReducers())) {
+            assertThat(
+                "pq KEEP+SORT p",
+                getValuesList(r),
+                equalTo(List.of(List.of(1, 1L), List.of(2, 2L), List.of(3, 3L), List.of(4, 4L), List.of(5, 5L)))
+            );
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + pqDs + " | WHERE p == 4 | KEEP p, id", pagedReducers())) {
+            assertThat("pq WHERE p==4", getValuesList(r), equalTo(List.of(List.of(4, 4L))));
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + pqDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())) {
+            assertThat("pq STATS COUNT(p)", getValuesList(r), equalTo(List.of(List.of(5L, 5L))));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // Also check eagerPragmas() (external_paged_reducers=false) on multiDs.
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | KEEP p, q, id | SORT id", eagerPragmas())) {
+            assertThat("eager multi KEEP+SORT", getValuesList(r), equalTo(expectedMultiRows));
+        }
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | WHERE p == 4 | STATS c = COUNT(p)", eagerPragmas())) {
+            assertThat("eager multi WHERE p==4", getValuesList(r), equalTo(List.of(List.of(2L))));
+        }
+        awaitRequestBreakerZero(coordinator);
+    }
 }

@@ -336,11 +336,13 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
             }
 
             final int[] vecIds = addAndCapture(vecHash, new Page(vecBlocks), n);
-            final List<Integer> mvIds = new ArrayList<>(n + 2);
+            final List<Integer> mvIds = new ArrayList<>(n + 1);
+            final int[] mvValueCount = { 0 };
             mvHash.add(new Page(mvBlocks), new GroupingAggregatorFunction.AddInput() {
                 @Override
                 public void add(int positionOffset, IntArrayBlock groupIds) {
                     for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                        mvValueCount[0] += groupIds.getValueCount(i);
                         mvIds.add(groupIds.getInt(i));
                     }
                 }
@@ -352,6 +354,7 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
 
                 @Override
                 public void add(int positionOffset, IntVector groupIds) {
+                    mvValueCount[0] += groupIds.getPositionCount();
                     for (int i = 0; i < groupIds.getPositionCount(); i++) {
                         mvIds.add(groupIds.getInt(i));
                     }
@@ -365,8 +368,9 @@ public class PackedValuesBlockHashFixedWidthTests extends BlockHashTestCase {
             for (int i = 0; i < n; i++) {
                 assertThat("group id mismatch at row " + i + " for " + specs, mvIds.get(i), equalTo(vecIds[i]));
             }
-            // The trailing MV row contributes two distinct keys beyond the single-valued keys.
-            assertThat(mvIds.size(), equalTo(n + 2));
+            // The trailing MV row keeps 1 output position containing 2 expanded group ids.
+            assertThat(mvIds.size(), equalTo(n + 1));
+            assertThat(mvValueCount[0], equalTo(n + 2));
 
             // Cross-hash getKeys round-trip matches for every key produced by the vector path.
             try (IntVector sel = vecHash.nonEmpty()) {

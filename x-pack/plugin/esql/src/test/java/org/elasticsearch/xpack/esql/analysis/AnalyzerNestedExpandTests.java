@@ -792,6 +792,18 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testCollectionABranchAlreadyExpandedAfterAMerge() {
+        String query = "FROM ne | FORK (NESTED_EXPAND items | KEEP id, items) (WHERE id == \"2\" | KEEP id, items) | NESTED_EXPAND items";
+        nestedAnalyzer().error(
+            query,
+            equalTo(
+                "1:"
+                    + (query.lastIndexOf("items") + 1)
+                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+            )
+        );
+    }
+
     public void testSameCollectionTwiceAfterAMerge() {
         nestedAnalyzer().error(
             "FROM ne, (FROM ne) | NESTED_EXPAND items | NESTED_EXPAND items",

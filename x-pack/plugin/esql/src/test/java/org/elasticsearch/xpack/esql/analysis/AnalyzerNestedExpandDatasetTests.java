@@ -529,6 +529,18 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
     }
 
+    public void testListNextToAnIndexCollectionAfterAMerge() {
+        String query = "FROM ne, (FROM ds) | NESTED_EXPAND items";
+        assertError(
+            query,
+            equalTo(
+                "1:"
+                    + (query.lastIndexOf("items") + 1)
+                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+            )
+        );
+    }
+
     public void testListFromAJoinSubquery() {
         assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         String query = "FROM ne_orders | LEFT OUTER JOIN (FROM ds | KEEP id, items) ON id | NESTED_EXPAND items";

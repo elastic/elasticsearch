@@ -375,10 +375,42 @@ public final class MergedNestedReads {
         }
         MergedColumn inner = branchColumn.dataType() == DataType.NESTED ? of(branch, branchColumn) : null;
         if (inner == null) {
-            return BranchCollection.NONE;
+            return noCollection(branch, branchColumn, at, "NESTED_EXPAND", name);
         }
         MergedNestedExpand read = expand(source, branch, branchColumn, name, inner, at);
         return BranchCollection.merged(read.expanded(), read.paths(), read.branches());
+    }
+
+    /**
+     * {@link BranchCollection#NONE} for {@code column}, a column of {@code branch} that is no collection of its index rows, if the
+     * merge fills it with {@code null} in that branch. Anything else, such as a dataset's list or a collection the branch already
+     * expanded, is an error of {@code command} reading {@code name} at {@code at}.
+     */
+    public static BranchCollection noCollection(LogicalPlan branch, Attribute column, Expression at, String command, String name) {
+        if (isNullFill(branch, column)) {
+            return BranchCollection.NONE;
+        }
+        throw new VerificationException(
+            List.of(
+                Failure.fail(
+                    at,
+                    command
+                        + " cannot read ["
+                        + name
+                        + "]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+                )
+            )
+        );
+    }
+
+    private static boolean isNullFill(LogicalPlan branch, Attribute column) {
+        boolean[] nullFill = { false };
+        branch.forEachExpressionDown(Alias.class, alias -> {
+            if (alias.id().equals(column.id()) && alias.child() instanceof Literal literal && literal.value() == null) {
+                nullFill[0] = true;
+            }
+        });
+        return nullFill[0];
     }
 
     /**

@@ -424,7 +424,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             MergedNestedPredicate predicate = (MergedNestedPredicate) bindMerged(bound, branch, Map.of(), configuration);
             return MergedNestedReads.BranchCollection.merged(predicate.inputs(), predicate.relativePaths(), predicate.branches());
         }
-        return MergedNestedReads.BranchCollection.NONE;
+        return MergedNestedReads.noCollection(branch, branchColumn, nested, "NESTED_ANY", branchColumn.name());
     }
 
     private static NestedAny find(LogicalPlan plan) {

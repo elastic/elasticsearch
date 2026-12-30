@@ -219,6 +219,15 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         }
     }
 
+    public void testCollectionABranchAlreadyExpandedAfterAMerge() {
+        nestedAnalyzer().error(
+            "FROM ne | FORK (NESTED_EXPAND items) (WHERE id == \"2\") | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            containsString(
+                "NESTED_ANY cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+            )
+        );
+    }
+
     public void testPredicateAfterAMergeOfChildrenOfDifferentTypes() {
         nestedAnalyzer().error(
             "FROM ne, (FROM ne_qty_keyword) | WHERE NESTED_ANY(items.qty > 1) | KEEP id",

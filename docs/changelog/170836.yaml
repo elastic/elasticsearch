@@ -1,0 +1,6 @@
+area: Geo
+issues:
+ - 168137
+pr: 170836
+summary: "Treat empty geometries as null values in shape fields"
+type: bug

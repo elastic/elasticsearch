@@ -16,7 +16,10 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.index.IndexingPressure;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Creates the {@link EscfBulkWriter}s of a node. The writers count the rows they hold in the node's coordinating
@@ -28,15 +31,26 @@ public final class EscfBulkService {
     private final Executor executor;
     private final Recycler<BytesRef> recycler;
     private final EscfBulkWriter.Policy defaultPolicy;
+    // the writers that have bulks to send or in flight, which share the bulks in flight of their policies
+    private final Set<EscfBulkWriter> demandingWriters = ConcurrentHashMap.newKeySet();
+    // the bytes that all the writers hold
+    private final AtomicLong writerBytes = new AtomicLong();
 
     /**
      * @param executor settles the bulks and calls the writers back, off the threads that complete the bulks
      */
     public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler) {
+        this(indexingPressure, executor, recycler, EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT);
+    }
+
+    /**
+     * @param maxBulksInFlight the most bulks a default writer keeps in flight, usually the size of the write thread pool
+     */
+    public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler, int maxBulksInFlight) {
         this.indexingPressure = indexingPressure;
         this.executor = executor;
         this.recycler = recycler;
-        this.defaultPolicy = EscfBulkWriter.Policy.fromIndexingPressure(indexingPressure);
+        this.defaultPolicy = EscfBulkWriter.Policy.fromIndexingPressure(indexingPressure, maxBulksInFlight);
     }
 
     /** This node's {@link EscfBulkWriter.Policy#fromIndexingPressure} policy. */
@@ -65,6 +79,41 @@ public final class EscfBulkService {
         Runnable onCapacity
     ) {
         return new EscfBulkWriter(this, client, breaker, recycler, index, createMissingTargets, policy, onResponse, onCapacity);
+    }
+
+    int demandingWriters() {
+        return demandingWriters.size();
+    }
+
+    /**
+     * Counts {@code writer} as demanding, or not.
+     *
+     * @return whether it stopped demanding
+     */
+    boolean setDemand(EscfBulkWriter writer, boolean demanding) {
+        if (demanding) {
+            demandingWriters.add(writer);
+            return false;
+        }
+        return demandingWriters.remove(writer);
+    }
+
+    /** Wakes the writers that demand, since the share of one that stopped may let them send. */
+    void wakeDemandingWritersBut(EscfBulkWriter writer) {
+        for (EscfBulkWriter other : demandingWriters) {
+            if (other != writer) {
+                execute(other::wake);
+            }
+        }
+    }
+
+    void addWriterBytes(long bytes) {
+        writerBytes.addAndGet(bytes);
+    }
+
+    /** The bytes that the writers hold, which indexing pressure counts. */
+    long writerBytes() {
+        return writerBytes.get();
     }
 
     IndexingPressure indexingPressure() {

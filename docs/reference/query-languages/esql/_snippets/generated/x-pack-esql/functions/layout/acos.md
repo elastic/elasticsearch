@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/acos.svg
-:alt: Embedded
+:alt: Syntax diagram for the ACOS function
 :class: text-center
 :::
+
+```esql
+ACOS(number)
+```
 
 
 :::{include} ../parameters/acos.md

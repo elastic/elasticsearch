@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 171834
+summary: Upgrade httpclient5 to 5.6.6
+type: upgrade

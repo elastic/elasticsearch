@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/exp.svg
-:alt: Embedded
+:alt: Syntax diagram for the EXP function
 :class: text-center
 :::
+
+```esql
+EXP(number)
+```
 
 
 :::{include} ../parameters/exp.md

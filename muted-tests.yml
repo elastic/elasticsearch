@@ -148,18 +148,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUploadedCommitPrefetchNeverHitsIndexingNode
   issue: https://github.com/elastic/elasticsearch/issues/157813
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:generativeTests
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test {feature:SUBQUERIES}
-  issue: https://github.com/elastic/elasticsearch/issues/149681
-- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:generativeTests
-  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
-  method: test {feature:SUBQUERIES}
-  issue: https://github.com/elastic/elasticsearch/issues/149681
 - class: org.elasticsearch.xpack.transform.integration.continuous.TransformContinuousIT
   tasks:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
@@ -304,11 +292,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLookupDisconnect
   issue: https://github.com/elastic/elasticsearch/issues/165050
-- class: org.elasticsearch.xpack.sql.qa.single_node.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
-  method: testNestedFieldsHierarchy
-  issue: https://github.com/elastic/elasticsearch/issues/165099
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -398,11 +381,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testLeftHashJoinBuildSideIsNotFoldable
   issue: https://github.com/elastic/elasticsearch/issues/169870
-- class: org.elasticsearch.xpack.ilm.CCRIndexLifecycleIT
-  tasks:
-  - :x-pack:plugin:ilm:javaRestTest
-  method: testTsdbLeaderIndexRolloverAndSyncAfterWaitUntilEndTime {targetCluster=FOLLOWER}
-  issue: https://github.com/elastic/elasticsearch/issues/169915
 - class: org.elasticsearch.xpack.sql.qa.jdbc.multi_node.MultiNodeJdbcConnectionIT
   tasks:
   - :x-pack:plugin:sql:qa:jdbc:v9.6.1#bwcTest
@@ -446,11 +424,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
-  tasks:
-  - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
-  method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
-  issue: https://github.com/elastic/elasticsearch/issues/170505
 - class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
   - :qa:smoke-test-multinode:yamlRestTest
@@ -481,11 +454,6 @@ tests:
   - :server:test
   method: testDuel
   issue: https://github.com/elastic/elasticsearch/issues/170981
-- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
-  tasks:
-  - :modules:reindex-management:internalClusterTest
-  method: testListReindexShowsOriginalIdentityAfterRelocation
-  issue: https://github.com/elastic/elasticsearch/issues/171199
 - class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
   tasks:
   - :server:internalClusterTest
@@ -501,21 +469,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testAutoconfigSucceedsAfterPromotionFailure
   issue: https://github.com/elastic/elasticsearch/issues/171538
-- class: org.elasticsearch.index.reindex.ReindexClientYamlTestSuiteIT
-  tasks:
-  - :modules:reindex:yamlRestCompatTest
-  method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
-  issue: https://github.com/elastic/elasticsearch/issues/171469
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testWarmAsyncPrefetchConsumeDropsIncomingSliceBeforeRetryReservation
-  issue: https://github.com/elastic/elasticsearch/issues/171572
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testPrefetchBreakerTripSkipsSpeculativePrefetchAndCompletesQuery
-  issue: https://github.com/elastic/elasticsearch/issues/171628
 - class: org.elasticsearch.xpack.esql.CsvLoadAllFromLoadIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -531,3 +484,38 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testStoredSourceBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/171723
+- class: org.elasticsearch.xpack.esql.qa.single_node.IntoGenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/171765
+- class: org.elasticsearch.xpack.security.authz.microsoft.MicrosoftGraphAuthzPluginIT
+  tasks:
+  - :x-pack:plugin:security:qa:microsoft-graph-authz-tests:javaRestTest
+  method: testAuthenticationSuccessful
+  issue: https://github.com/elastic/elasticsearch/issues/171693
+- class: org.elasticsearch.xpack.esql.datasource.orc.OrcStorageObjectAdapterTests
+  tasks:
+  - :x-pack:plugin:esql-datasource-orc:test
+  method: testCloseProgressesWhileLazyOpenBlocksAndClosesLateStream
+  issue: https://github.com/elastic/elasticsearch/issues/171780
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testFlushesDeprecationsOnceTemplateAndPolicyExist
+  issue: https://github.com/elastic/elasticsearch/issues/170735
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testCloseDoesNotWaitWhenFlushNeverEnabled
+  issue: https://github.com/elastic/elasticsearch/issues/170931
+- class: org.elasticsearch.xpack.ilm.actions.SearchableSnapshotActionIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testResumingSearchableSnapshotFromPartialToFull
+  issue: https://github.com/elastic/elasticsearch/issues/171853
+- class: org.elasticsearch.xpack.esql.action.IntoExternalSourceIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testWorkerLostAfterTheWriteWasSentFailsInto
+  issue: https://github.com/elastic/elasticsearch/issues/171921

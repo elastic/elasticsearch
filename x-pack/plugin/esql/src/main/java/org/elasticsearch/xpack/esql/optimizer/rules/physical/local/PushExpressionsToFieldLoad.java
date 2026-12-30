@@ -17,13 +17,17 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundTo;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -32,6 +36,7 @@ import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -81,6 +86,20 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporar
  * </p>
  */
 public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, PhysicalPlan, LocalPhysicalOptimizerContext> {
+    private final boolean readsByDoc;
+
+    public PushExpressionsToFieldLoad() {
+        this(false);
+    }
+
+    /**
+     * @param readsByDoc whether the plan loads fields by the {@code _doc} that an exchange delivers, as a node reduce plan does. Such
+     *                   an exchange is a source of the fields like an {@link EsQueryExec} is, and only the {@link EvaluatedOnDataNodes}
+     *                   calls are pushed, as the others run on few rows.
+     */
+    public PushExpressionsToFieldLoad(boolean readsByDoc) {
+        this.readsByDoc = readsByDoc;
+    }
 
     @Override
     public PhysicalPlan apply(PhysicalPlan plan, LocalPhysicalOptimizerContext context) {
@@ -155,9 +174,13 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             if (plan.children().isEmpty()) {
                 if (plan instanceof EsQueryExec exec && exec.indexMode() != IndexMode.LOOKUP) {
                     counts.put(plan, 1);
-                } else {
-                    counts.put(plan, UNSUPPORTED);
-                }
+                } else if (readsByDoc
+                    && plan instanceof ExchangeSourceExec exchange
+                    && exchange.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
+                        counts.put(plan, 1);
+                    } else {
+                        counts.put(plan, UNSUPPORTED);
+                    }
             } else {
                 int total = 0;
                 for (PhysicalPlan child : plan.children()) {
@@ -211,8 +234,21 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
         }
 
         private PhysicalPlan transformPotentialInvocation(PhysicalPlan plan) {
+            Set<Expression> lazy = Collections.newSetFromMap(new IdentityHashMap<>());
+            boolean markedCall = plan.expressions().stream().anyMatch(e -> e.anyMatch(x -> x instanceof EvaluatedOnDataNodes));
+            if (markedCall && context.configuration().pragmas().evaluateOnDataNodes()) {
+                plan.forEachExpression(Expression.class, e -> {
+                    if (e instanceof Case || e instanceof Coalesce) {
+                        // only the first condition or argument is evaluated for every row
+                        e.children().stream().skip(1).forEach(child -> child.forEachDown(lazy::add));
+                    }
+                });
+            }
             PhysicalPlan transformedPlan = plan.transformExpressionsOnly(Expression.class, e -> {
-                if (e instanceof BlockLoaderExpression ble) {
+                // a loader evaluates the call for every row, so a lazy child would lose its guard
+                if (e instanceof BlockLoaderExpression ble
+                    && (readsByDoc == false || e instanceof EvaluatedOnDataNodes)
+                    && (e instanceof EvaluatedOnDataNodes == false || lazy.contains(e) == false)) {
                     return transformExpression(plan, e, ble);
                 }
                 return e;

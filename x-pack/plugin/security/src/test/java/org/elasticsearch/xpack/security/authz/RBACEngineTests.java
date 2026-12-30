@@ -2138,17 +2138,19 @@ public class RBACEngineTests extends ESTestCase {
         });
     }
 
-    public void testEsqlStreamGetNeedsTheActionOnSomeIndex() {
+    /** The cancel_task override is checked by the transport action and cannot replace baseline index privileges. */
+    public void testEsqlStreamGetAndCancelNeedTheActionOnSomeIndex() {
         final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.READ, "some-index").build();
-        final IndexAuthorizationResult granted = authorizeEsqlStreamGet(reader);
-        assertTrue(granted.isGranted());
-        assertThat(granted, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
-
         final Role writer = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.WRITE, "some-index").build();
-        for (Role role : List.of(Role.EMPTY, writer)) {
-            final IndexAuthorizationResult denied = authorizeEsqlStreamGet(role);
-            assertFalse(denied.isGranted());
-            assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));
+        final Role cancelOnly = Role.builder(RESTRICTED_INDICES, "cancel-only").cluster(Set.of("cancel_task"), Set.of()).build();
+        for (String action : List.of(
+            EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME,
+            EsqlStreamActionNames.ESQL_STREAM_CANCEL_ACTION_NAME
+        )) {
+            assertThat(authorizeEsqlStreamAction(reader, action), sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
+            for (Role role : List.of(Role.EMPTY, writer, cancelOnly)) {
+                assertThat(authorizeEsqlStreamAction(role, action), sameInstance(IndexAuthorizationResult.DENIED));
+            }
         }
     }
 
@@ -2159,10 +2161,6 @@ public class RBACEngineTests extends ESTestCase {
             assertFalse(denied.isGranted());
             assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));
         }
-    }
-
-    private IndexAuthorizationResult authorizeEsqlStreamGet(Role role) {
-        return authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
     }
 
     private IndexAuthorizationResult authorizeEsqlStreamAction(Role role, String action) {

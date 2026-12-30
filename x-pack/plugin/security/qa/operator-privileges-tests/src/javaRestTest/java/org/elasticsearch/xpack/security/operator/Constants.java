@@ -638,6 +638,7 @@ public class Constants {
         "indices:data/read/esql/resolve_views",
         "indices:data/read/esql/search_shards",
         "indices:data/read/esql/stream",
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/cancel" : null,
         new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/delete" : null,
         new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/get" : null,
         "indices:data/read/esql/stream/internal_query",

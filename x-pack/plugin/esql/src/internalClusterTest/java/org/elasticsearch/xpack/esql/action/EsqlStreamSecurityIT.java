@@ -11,20 +11,27 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
@@ -74,6 +81,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -81,6 +90,9 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken.basicAuthHeaderValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.action.AbstractPausableIntegTestCase.scriptPermits;
+import static org.elasticsearch.xpack.esql.action.AbstractPausableIntegTestCase.scriptWaits;
+import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.status;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
@@ -113,8 +125,11 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     private static final String USER_2 = "stream_user2";
     /** May run as {@link #USER_1}. */
     private static final String RUN_AS_USER = "stream_run_as";
+    private static final String CANCEL_ONLY = "stream_cancel_only";
+    private static final String CANCEL_WITH_READ = "stream_cancel_with_read";
     /** Has the built-in {@code superuser} role. */
     private static final String SUPERUSER = "stream_superuser";
+    private static final Map<String, Object> ACKNOWLEDGED = Map.of("acknowledged", true);
 
     @BeforeClass
     public static void disableForReleaseBuilds() {
@@ -124,7 +139,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     @Override
     protected String configUsers() {
         StringBuilder users = new StringBuilder(super.configUsers());
-        for (String user : List.of(USER_1, USER_2, RUN_AS_USER, SUPERUSER)) {
+        for (String user : List.of(USER_1, USER_2, RUN_AS_USER, CANCEL_ONLY, CANCEL_WITH_READ, SUPERUSER)) {
             users.append(user).append(':').append(SecuritySettingsSource.TEST_PASSWORD_HASHED).append('\n');
         }
         return users.toString();
@@ -141,6 +156,14 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             + "stream_run_as:"
             + RUN_AS_USER
             + "\n"
+            + "stream_cancel:"
+            + CANCEL_ONLY
+            + ","
+            + CANCEL_WITH_READ
+            + "\n"
+            + "unrelated_reader:"
+            + CANCEL_WITH_READ
+            + "\n"
             + "superuser:"
             + SUPERUSER
             + "\n";
@@ -156,6 +179,12 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
                   privileges: [ 'read' ]
             stream_run_as:
               run_as: [ 'stream_user1' ]
+            stream_cancel:
+              cluster: [ 'cancel_task' ]
+            unrelated_reader:
+              indices:
+                - names: [ 'unrelated_index' ]
+                  privileges: [ 'read' ]
             """;
     }
 
@@ -164,6 +193,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(TestEncryptionServicePlugin.class);
         plugins.add(EsqlPluginWithEnterpriseOrTrialLicense.class);
+        plugins.add(AbstractPausableIntegTestCase.PausableFieldPlugin.class);
         return plugins;
     }
 
@@ -439,10 +469,117 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
     }
 
+    /** A completed stream is authorized from its stored owner, even when the original POST used run-as. */
+    public void testCancelCompletedStreamRequiresReadAndOwnershipOrCancelTask() throws Exception {
+        int docCount = indexDocs();
+        String id = storeStream(
+            Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD), AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1)
+        );
+        storedHeaders(id);
+        assertBusy(() -> assertNull(StreamQueryTestUtils.taskOfStream(internalCluster(), StreamId.decode(id))));
+        long expiration = storedExpiration(id);
+
+        assertCancelDenied(id);
+        assertThat(cancelStream(USER_1, Map.of(), id), equalTo(ACKNOWLEDGED));
+        assertThat(cancelStream(RUN_AS_USER, Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1), id), equalTo(ACKNOWLEDGED));
+        assertThat(cancelStream(CANCEL_WITH_READ, Map.of(), id), equalTo(ACKNOWLEDGED));
+
+        // The override is for cancellation only, even though the caller can read an unrelated index.
+        assertThat(status(expectThrows(ResponseException.class, () -> getStream(CANCEL_WITH_READ, id))), equalTo(404));
+        assertThat(storedExpiration(id), equalTo(expiration));
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, id), id, docCount));
+    }
+
+    /** The task is the only source of ownership while the writer's first bulk is pending. */
+    public void testCancelBeforeFirstWriteChecksTheLiveOwner() throws Exception {
+        assertAcked(prepareCreate(SOURCE_INDEX).setMapping("""
+            {"runtime":{"pause_me":{"type":"long","script":{"source":"","lang":"pause"}}}}
+            """));
+        indexRandom(true, prepareIndex(SOURCE_INDEX).setSource("value", 1));
+        assertCancelBeforeFirstWrite(RUN_AS_USER, Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1));
+        assertCancelBeforeFirstWrite(CANCEL_WITH_READ, Map.of());
+    }
+
+    private void assertCancelBeforeFirstWrite(String user, Map<String, String> headers) throws Exception {
+        Client nodeClient = internalCluster().getInstance(Client.class);
+        CountDownLatch firstWrite = new CountDownLatch(1);
+        SubscribableListener<Void> releaseWrites = new SubscribableListener<>();
+        // Only the writer uses this client. Resume the pending bulk with its original ESQL origin, not the test's context.
+        Client storeClient = new FilterClient(nodeClient) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                releaseWrites.addListener(
+                    listener.delegateFailureIgnoreResponseAndWrap(delegate -> super.doExecute(action, request, delegate)),
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                    threadPool().getThreadContext()
+                );
+                firstWrite.countDown();
+            }
+        };
+        scriptPermits.drainPermits();
+        scriptWaits.drainPermits();
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            PlainActionFuture<StreamId> started = new PlainActionFuture<>();
+            var post = executor.submit(
+                () -> StreamQueryTestUtils.executeStreamRequestOverRest(
+                    nodeClient.filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD))),
+                    storeClient,
+                    internalCluster().getInstance(EscfBulkService.class),
+                    internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+                    EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | KEEP pause_me | LIMIT 1000"),
+                    new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT),
+                    header -> started.onResponse(header.streamId())
+                )
+            );
+            try {
+                StreamId stream = safeGet(started);
+                safeAwait(firstWrite);
+                safeAcquire(scriptWaits);
+                var task = as(StreamQueryTestUtils.taskOfStream(internalCluster(), stream), EsqlStreamQueryRequestTask.class);
+                String id = stream.encoded();
+                assertCancelDenied(id);
+                assertFalse(task.isCancelled());
+
+                var cancel = executor.submit(() -> cancelStream(user, headers, id));
+                assertBusy(() -> assertTrue(task.isCancelled()));
+                scriptPermits.release();
+                safeGet(post);
+                assertBusy(() -> assertNull(StreamQueryTestUtils.taskOfStream(internalCluster(), stream)));
+                assertFalse("the writer has not stored anything yet", cancel.isDone());
+                releaseWrites.onResponse(null);
+                assertThat(safeGet(cancel), equalTo(ACKNOWLEDGED));
+                assertThat(checkStreamAccess(authenticate(USER_1), id).status(), equalTo(StreamMetadata.Status.CANCELED));
+                assertThat(status(expectThrows(ResponseException.class, () -> getStream(CANCEL_WITH_READ, id))), equalTo(404));
+            } finally {
+                scriptPermits.release();
+                releaseWrites.onResponse(null);
+            }
+        } finally {
+            scriptPermits.drainPermits();
+            scriptWaits.drainPermits();
+        }
+    }
+
+    private static void assertCancelDenied(String id) {
+        // Without read the action is forbidden. With read but no ownership or override the stream is hidden.
+        for (var denial : Map.of(RUN_AS_USER, 403, CANCEL_ONLY, 403, USER_2, 404).entrySet()) {
+            ResponseException denied = expectThrows(ResponseException.class, () -> cancelStream(denial.getKey(), Map.of(), id));
+            assertThat(denial.getKey(), status(denied), equalTo(denial.getValue()));
+        }
+    }
+
+    private static Map<String, Object> cancelStream(String user, Map<String, String> headers, String id) throws IOException {
+        return performAs(user, headers, "POST", "/_query/stream/" + id + "/cancel", null);
+    }
+
     public void testDeleteIsDeniedUntilItHasAnOwnerCheck() throws Exception {
         // the engine denies before any stream is looked up, so the id does not have to exist
         String streamId = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
-        for (String user : List.of(USER_1, USER_2)) {
+        for (String user : List.of(USER_1, USER_2, CANCEL_WITH_READ)) {
             Request delete = new Request("DELETE", "/_query/stream/" + streamId);
             delete.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD)));
             ResponseException denied = expectThrows(ResponseException.class, () -> getRestClient().performRequest(delete));
@@ -537,11 +674,9 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
         headers.forEach(options::addHeader);
         request.setOptions(options);
-        return XContentHelper.convertToMap(
-            JsonXContent.jsonXContent,
-            EntityUtils.toString(getRestClient().performRequest(request).getEntity()),
-            false
-        );
+        Response response = getRestClient().performRequest(request);
+        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+        return XContentHelper.convertToMap(JsonXContent.jsonXContent, EntityUtils.toString(response.getEntity()), false);
     }
 
     /** The authentication the security plugin gives a request with the credentials of this user. */

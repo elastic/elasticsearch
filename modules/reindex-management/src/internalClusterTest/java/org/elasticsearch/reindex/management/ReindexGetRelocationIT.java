@@ -44,9 +44,10 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -102,18 +103,14 @@ public class ReindexGetRelocationIT extends ESIntegTestCase {
         assertThat("status should be present", taskInfo.status(), is(notNullValue()));
         assertThat("no error", taskResult.getError(), is(nullValue()));
 
-        final long nanosElapsedFromReindexStart = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis() - setup.originalStartTimeMillis);
+        final TaskInfo taskInfoBeforeUnthrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
+        assertThat("unadjusted task is the relocated task", taskInfoBeforeUnthrottle.taskId(), equalTo(relocatedTaskId));
 
         // Speed up reindex post-relocation to keep the test fast
         unthrottleReindex(relocatedTaskId);
 
         final GetReindexResponse completedResponse = getReindexWithWaitForCompletion(setup.originalTaskId, true);
-        assertCompletedReindexResponse(
-            completedResponse,
-            setup.originalTaskId,
-            setup.originalStartTimeMillis,
-            nanosElapsedFromReindexStart
-        );
+        assertCompletedReindexResponse(completedResponse, setup.originalTaskId, setup.originalStartTimeMillis, taskInfoBeforeUnthrottle);
     }
 
     /**
@@ -140,13 +137,14 @@ public class ReindexGetRelocationIT extends ESIntegTestCase {
 
         // Speed up reindex post-relocation to keep the test fast
         final TaskId relocatedTaskId = getRelocatedTaskIdFromTasksIndex(setup.originalTaskId, setup.nodeAId);
-        final long nanosElapsedFromReindexStart = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis() - setup.originalStartTimeMillis);
+        final TaskInfo taskInfoBeforeUnthrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
+        assertThat("unadjusted task is the relocated task", taskInfoBeforeUnthrottle.taskId(), equalTo(relocatedTaskId));
         unthrottleReindex(relocatedTaskId);
 
         // The background wait_for_completion=true GET should return a correct completed response
         final GetReindexResponse response = waitFuture.actionGet(60, TimeUnit.SECONDS);
         waitThread.join(10_000);
-        assertCompletedReindexResponse(response, setup.originalTaskId, setup.originalStartTimeMillis, nanosElapsedFromReindexStart);
+        assertCompletedReindexResponse(response, setup.originalTaskId, setup.originalStartTimeMillis, taskInfoBeforeUnthrottle);
     }
 
     private record ReindexSetup(
@@ -204,7 +202,7 @@ public class ReindexGetRelocationIT extends ESIntegTestCase {
         GetReindexResponse completedResponse,
         TaskId originalTaskId,
         long originalStartTimeMillis,
-        long nanosElapsedFromReindexStart
+        TaskInfo taskInfoBeforeUnthrottle
     ) throws IOException {
         final Map<String, Object> responseMap = XContentTestUtils.convertToMap(completedResponse);
 
@@ -220,7 +218,12 @@ public class ReindexGetRelocationIT extends ESIntegTestCase {
         assertThat("original task ID node preserved", responseMap.get("id"), equalTo(originalTaskId.toString()));
         assertThat("original start time still preserved", responseMap.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
         final long runningTimeNanos = ((Number) responseMap.get("running_time_in_nanos")).longValue();
-        assertThat("running time nanos takes relocations into account", runningTimeNanos, greaterThan(nanosElapsedFromReindexStart));
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeUnthrottle.startTime() - originalStartTimeMillis);
+        assertThat(
+            "running time accounts for relocation gap",
+            runningTimeNanos,
+            greaterThanOrEqualTo(taskInfoBeforeUnthrottle.runningTimeNanos() + relocationGapNanos)
+        );
 
         assertThat("total documents", ObjectPath.eval("response.total", responseMap), is(numberOfDocumentsThatTakes60SecondsToIngest));
         assertThat("created documents", ObjectPath.eval("response.created", responseMap), is(numberOfDocumentsThatTakes60SecondsToIngest));

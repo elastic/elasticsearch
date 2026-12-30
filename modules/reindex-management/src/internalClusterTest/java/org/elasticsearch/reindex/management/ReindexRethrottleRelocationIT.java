@@ -33,6 +33,7 @@ import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.ObjectPath;
+import org.hamcrest.Matcher;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -44,7 +45,9 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -93,13 +96,21 @@ public class ReindexRethrottleRelocationIT extends ESIntegTestCase {
 
         // 1st rethrottle: change rate to 2x — exercises chain-following
         final int newRps = requestsPerSecond * 2;
-        final long timeMillisBeforeFirstRethrottle = System.currentTimeMillis();
+        final TaskInfo taskInfoBeforeFirstRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         final Map<String, Object> rethrottleBody = rethrottleReindex(setup.originalTaskId, newRps);
+        final TaskInfo taskInfoAfterFirstRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
+        assertThat("both are the same task", taskInfoAfterFirstRethrottle.taskId(), equalTo(taskInfoBeforeFirstRethrottle.taskId()));
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(
+            taskInfoBeforeFirstRethrottle.startTime() - setup.originalStartTimeMillis
+        );
         assertRethrottleHasTasksAndNoFailures(
             rethrottleBody,
             setup.originalTaskId,
             setup.originalStartTimeMillis,
-            timeMillisBeforeFirstRethrottle
+            allOf(
+                greaterThanOrEqualTo(taskInfoBeforeFirstRethrottle.runningTimeNanos() + relocationGapNanos),
+                lessThanOrEqualTo(taskInfoAfterFirstRethrottle.runningTimeNanos() + relocationGapNanos)
+            )
         );
 
         // GET by original task ID: verify the response shows the relocated task on nodeA
@@ -117,13 +128,14 @@ public class ReindexRethrottleRelocationIT extends ESIntegTestCase {
         assertRethrottledRps(afterRethrottleInfo.taskId(), newRps);
 
         // 2nd rethrottle: unlimited — exercises chain-following a second time
-        final long timeMillisBeforeSecondRethrottle = System.currentTimeMillis();
+        final TaskInfo taskInfoBeforeSecondRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         final Map<String, Object> unthrottleBody = rethrottleReindex(setup.originalTaskId, -1);
+        // the unthrottled task can finish straight away, so there's no task info to read afterwards for an upper bound
         assertRethrottleHasTasksAndNoFailures(
             unthrottleBody,
             setup.originalTaskId,
             setup.originalStartTimeMillis,
-            timeMillisBeforeSecondRethrottle
+            greaterThanOrEqualTo(taskInfoBeforeSecondRethrottle.runningTimeNanos() + relocationGapNanos)
         );
 
         final GetReindexResponse completedResponse = getReindexWithWaitForCompletion(
@@ -153,7 +165,7 @@ public class ReindexRethrottleRelocationIT extends ESIntegTestCase {
         final Map<String, Object> body,
         final TaskId originalTaskId,
         final long originalStartTimeMillis,
-        final long timeMillisBeforeRethrottle
+        final Matcher<Long> runningTimeNanosMatcher
     ) {
         final Map<String, Object> tasks = ObjectPath.eval("nodes." + originalTaskId.getNodeId() + ".tasks", body);
         assertThat("rethrottle should have tasks on expected node", tasks, is(notNullValue()));
@@ -161,12 +173,8 @@ public class ReindexRethrottleRelocationIT extends ESIntegTestCase {
         final Map<String, Object> soleTask = ObjectPath.eval(originalTaskId.toString(), tasks);
         assertThat("task body id", ((Number) soleTask.get("id")).longValue(), equalTo(originalTaskId.getId()));
         assertThat("task body start_time_in_millis", soleTask.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
-        final long runningNanos = ((Number) soleTask.get("running_time_in_nanos")).longValue();
-        // we have millisecond precision here, so leave space for 1ms because runningTimeInNanos has nanosecond resolution
-        final long expectedMinimumRunningTimeNanos = TimeUnit.MILLISECONDS.toNanos(
-            timeMillisBeforeRethrottle - originalStartTimeMillis - 1
-        );
-        assertThat(runningNanos, greaterThanOrEqualTo(expectedMinimumRunningTimeNanos));
+        final long runningTimeNanos = ((Number) soleTask.get("running_time_in_nanos")).longValue();
+        assertThat("running time accounts for relocation gap", runningTimeNanos, runningTimeNanosMatcher);
         assertThat("no originalTaskId", soleTask.get("original_task_id"), is(nullValue()));
         assertThat("no originalStartTimeMillis", soleTask.get("original_start_time_in_millis"), is(nullValue()));
         final List<Object> taskFailures = ObjectPath.eval("task_failures", body);

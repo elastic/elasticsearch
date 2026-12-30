@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
@@ -221,13 +222,18 @@ public class ReindexCancelRelocationIT extends ESIntegTestCase {
         // matching to find the resumed task on the destination.
         internalCluster().stopNode(shutdownNode);
         ensureStableCluster(1);
-        assertThat("relocated parent task should still be running on the destination", listReindexParentTasks(), hasSize(1));
+        final TaskInfo taskInfoBeforeCancel = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
+        assertThat(
+            "relocated parent task should still be running on the destination",
+            taskInfoBeforeCancel.taskId(),
+            equalTo(relocatedTaskId)
+        );
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeCancel.startTime() - originalStartTimeMillis);
 
         // Speed up the resumed task so the synchronous cancel doesn't time out waiting for the throttled work to finish cancelling.
         unthrottleReindex(relocatedTaskId);
 
         // Cancel via the original (stale) task id — this exercises cancel-tasks's originalTaskId match end-to-end.
-        final long timeMillisBeforeCancel = System.currentTimeMillis();
         final CancelReindexResponse cancelResponse = client().execute(
             TransportCancelReindexAction.TYPE,
             new CancelReindexRequest(originalTaskId, true)
@@ -239,13 +245,15 @@ public class ReindexCancelRelocationIT extends ESIntegTestCase {
             body,
             allOf(Matchers.hasEntry("cancelled", true), Matchers.hasEntry("completed", true))
         );
-        assertThat(body.get("id"), equalTo(originalTaskId.toString()));
-        assertThat(body.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
-        // we have millisecond precision here, so leave space for 1ms because runningTimeInNanos has nanosecond resolution
-        final long expectedMinimumRunningTimeMillis = TimeUnit.MILLISECONDS.toNanos(timeMillisBeforeCancel - originalStartTimeMillis - 1);
-        assertThat(((Number) body.get("running_time_in_nanos")).longValue(), greaterThanOrEqualTo(expectedMinimumRunningTimeMillis));
-        assertThat(body.get("original_task_id"), is(nullValue()));
-        assertThat(body.get("original_start_time_in_millis"), is(nullValue()));
+        assertThat("cancelled task ID is the original, not the relocated", body.get("id"), equalTo(originalTaskId.toString()));
+        assertThat("cancelled start time is the original", body.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
+        assertThat(
+            "running time accounts for relocation gap",
+            ((Number) body.get("running_time_in_nanos")).longValue(),
+            greaterThanOrEqualTo(taskInfoBeforeCancel.runningTimeNanos() + relocationGapNanos)
+        );
+        assertThat("original task ID is not exposed", body.get("original_task_id"), is(nullValue()));
+        assertThat("original start time is not exposed", body.get("original_start_time_in_millis"), is(nullValue()));
         @SuppressWarnings("unchecked")
         final Map<String, Object> status = (Map<String, Object>) body.get("status");
         // the status.canceled message varies depending on what code first discovers that the reindex task is canceled

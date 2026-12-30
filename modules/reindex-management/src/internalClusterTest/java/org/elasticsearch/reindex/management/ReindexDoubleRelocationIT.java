@@ -9,6 +9,7 @@
 
 package org.elasticsearch.reindex.management;
 
+import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
@@ -29,6 +30,10 @@ import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.ObjectPath;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
+import org.hamcrest.Matcher;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -38,12 +43,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -125,20 +134,32 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         // prepareForShutdown polls for up to the grace period (10s default), which covers the 5s relocation cooldown, which
         // prevents race conditions
         internalCluster().getInstance(ShutdownPrepareService.class, secondCoordinatorNodeName).prepareForShutdown();
-        final long secondRelocationFinishedMillis = System.currentTimeMillis();
+        final TaskInfo storedMidTaskInfo = readStoredTaskInfoFromTasksIndex(midInfo.taskId());
         assertThat(
-            "second relocation should wait until at least 5s after the task started",
-            secondRelocationFinishedMillis - originalStartTimeMillis,
-            greaterThanOrEqualTo(TimeUnit.SECONDS.toMillis(5))
+            "second relocation should wait until the relocated task has run for at least 5s",
+            storedMidTaskInfo.runningTimeNanos(),
+            greaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(5))
         );
         internalCluster().stopNode(secondCoordinatorNodeName);
         ensureStableCluster(1);
 
         // ---- Rethrottle ----
         final int newRps = requestsPerSecond * 2;
-        final long timeMillisBeforeRethrottle = System.currentTimeMillis();
+        final TaskInfo taskInfoBeforeRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         final Map<String, Object> rethrottleBody = rethrottleReindex(originalTaskId, newRps);
-        assertRethrottleHasTasksAndNoFailures(rethrottleBody, originalTaskId, originalStartTimeMillis, timeMillisBeforeRethrottle, newRps);
+        final TaskInfo taskInfoAfterRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
+        assertThat("both are the same task", taskInfoAfterRethrottle.taskId(), equalTo(taskInfoBeforeRethrottle.taskId()));
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeRethrottle.startTime() - originalStartTimeMillis);
+        assertRethrottleHasTasksAndNoFailures(
+            rethrottleBody,
+            originalTaskId,
+            originalStartTimeMillis,
+            allOf(
+                greaterThanOrEqualTo(taskInfoBeforeRethrottle.runningTimeNanos() + relocationGapNanos),
+                lessThanOrEqualTo(taskInfoAfterRethrottle.runningTimeNanos() + relocationGapNanos)
+            ),
+            newRps
+        );
 
         // ---- List ----
         final List<Map<String, Object>> listedTasks = getRunningReindexes();
@@ -162,21 +183,23 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         assertThat(ObjectPath.eval("status.requests_per_second", getMap), closeTo(newRps, 0.001));
 
         // ---- Cancel ----
-        final long timeMillisBeforeCancel = System.currentTimeMillis();
+        final TaskInfo taskInfoBeforeCancel = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         final CancelReindexResponse cancelResponse = client().execute(
             TransportCancelReindexAction.TYPE,
             new CancelReindexRequest(originalTaskId, true)
         ).actionGet(TimeValue.timeValueSeconds(60));
         final Map<String, Object> cancelBody = XContentTestUtils.convertToMap(cancelResponse);
-        assertThat(cancelBody.get("cancelled"), is(true));
-        assertThat(cancelBody.get("completed"), is(true));
-        assertThat(cancelBody.get("id"), equalTo(originalTaskId.toString()));
-        assertThat(cancelBody.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
-        // we have millisecond precision here, so leave space for 1ms because runningTimeInNanos has nanosecond resolution
-        final long expectedMinimumCancelTimeMillis = TimeUnit.MILLISECONDS.toNanos(timeMillisBeforeCancel - originalStartTimeMillis - 1);
-        assertThat(((Number) cancelBody.get("running_time_in_nanos")).longValue(), greaterThanOrEqualTo(expectedMinimumCancelTimeMillis));
-        assertThat(cancelBody.get("original_task_id"), is(nullValue()));
-        assertThat(cancelBody.get("original_start_time_in_millis"), is(nullValue()));
+        assertThat("cancel response is cancelled", cancelBody.get("cancelled"), is(true));
+        assertThat("cancel response is completed", cancelBody.get("completed"), is(true));
+        assertThat("cancelled task ID is the original, not the relocated", cancelBody.get("id"), equalTo(originalTaskId.toString()));
+        assertThat("cancelled start time is the original", cancelBody.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
+        assertThat(
+            "running time accounts for relocation gap",
+            ((Number) cancelBody.get("running_time_in_nanos")).longValue(),
+            greaterThanOrEqualTo(taskInfoBeforeCancel.runningTimeNanos() + relocationGapNanos)
+        );
+        assertThat("original task ID is not exposed", cancelBody.get("original_task_id"), is(nullValue()));
+        assertThat("original start time is not exposed", cancelBody.get("original_start_time_in_millis"), is(nullValue()));
         // the status.canceled message varies depending on what code first discovers that the reindex task is canceled
         assertThat(ObjectPath.eval("status.canceled", cancelBody), notNullValue());
 
@@ -204,6 +227,23 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         ).actionGet();
     }
 
+    /// Reads the task info that a relocated-away task stored in the `.tasks` index when it handed off to the next node.
+    private TaskInfo readStoredTaskInfoFromTasksIndex(final TaskId taskId) {
+        ensureYellowAndNoInitializingShards(TaskResultsService.TASK_INDEX);
+        assertNoFailures(indicesAdmin().prepareRefresh(TaskResultsService.TASK_INDEX).get());
+
+        final GetResponse response = client().prepareGet(TaskResultsService.TASK_INDEX, taskId.toString()).get();
+        assertThat("task should be recorded in .tasks", response.isExists(), is(true));
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, response.getSourceAsString())
+        ) {
+            return TaskResult.PARSER.apply(parser, null).getTask();
+        } catch (IOException e) {
+            throw new AssertionError("failed to parse task result from .tasks index", e);
+        }
+    }
+
     private List<Map<String, Object>> getRunningReindexes() throws IOException {
         final ListReindexResponse response = client().execute(TransportListReindexAction.TYPE, new ListReindexRequest(true)).actionGet();
         final Map<String, Object> responseMap = XContentTestUtils.convertToMap(response);
@@ -221,7 +261,7 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         final Map<String, Object> body,
         final TaskId originalTaskId,
         final long originalStartTimeMillis,
-        final long timeMillisBeforeRethrottle,
+        final Matcher<Long> runningTimeNanosMatcher,
         final int expectedRps
     ) {
         final Map<String, Object> tasks = ObjectPath.eval("nodes." + originalTaskId.getNodeId() + ".tasks", body);
@@ -230,12 +270,8 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         final Map<String, Object> soleTask = ObjectPath.eval(originalTaskId.toString(), tasks);
         assertThat("task body id", ((Number) soleTask.get("id")).longValue(), equalTo(originalTaskId.getId()));
         assertThat("task body start_time_in_millis", soleTask.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
-        final long runningNanos = ((Number) soleTask.get("running_time_in_nanos")).longValue();
-        // we have millisecond precision here, so leave space for 1ms because runningTimeInNanos has nanosecond resolution
-        final long expectedMinimumRunningTimeNanos = TimeUnit.MILLISECONDS.toNanos(
-            timeMillisBeforeRethrottle - originalStartTimeMillis - 1
-        );
-        assertThat(runningNanos, greaterThanOrEqualTo(expectedMinimumRunningTimeNanos));
+        final long runningTimeNanos = ((Number) soleTask.get("running_time_in_nanos")).longValue();
+        assertThat("running time accounts for relocation gap", runningTimeNanos, runningTimeNanosMatcher);
         assertThat("no originalTaskId", soleTask.get("original_task_id"), is(nullValue()));
         assertThat("no originalStartTimeMillis", soleTask.get("original_start_time_in_millis"), is(nullValue()));
         assertThat("correct RPS", ObjectPath.eval("status.requests_per_second", soleTask), closeTo(expectedRps, 0.0001f));

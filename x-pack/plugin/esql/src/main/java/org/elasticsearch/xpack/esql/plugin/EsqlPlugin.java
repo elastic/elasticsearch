@@ -500,6 +500,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 services.indexingPressure(),
                 services.threadPool().generic(),
                 services.bigArrays().bytesRefRecycler(),
+                services.threadPool().info(ThreadPool.Names.WRITE).getMax(),
                 () -> services.clusterService().state().getMinTransportVersion()
             )
         );

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_min.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_MIN function
 :class: text-center
 :::
+
+```esql
+MV_MIN(field)
+```
 
 
 :::{include} ../parameters/mv_min.md

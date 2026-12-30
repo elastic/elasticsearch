@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/absent_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the ABSENT_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+ABSENT_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/absent_over_time.md

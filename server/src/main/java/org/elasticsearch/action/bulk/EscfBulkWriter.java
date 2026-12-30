@@ -710,8 +710,9 @@ public final class EscfBulkWriter implements Releasable {
         private final Releasable pressure;
         private final boolean tripped;
         private final boolean refresh;
-        // when the first attempt was rejected, and how many attempts were sent again
-        private long firstRejectedAt;
+        // when the first attempt was rejected, in ThreadPool#relativeTimeInMillis: it has no fixed origin, only differences mean anything
+        private long firstRejectedAtMillis;
+        // how many attempts were sent again
         private int rejections;
         // guarded by the writer
         @Nullable
@@ -719,11 +720,9 @@ public final class EscfBulkWriter implements Releasable {
         // the rows of the current attempt and their requests
         private EscfBatch rows;
         private List<IndexRequest> requests;
-        // what the requests held before the first attempt, which routing changes
+        // what each request held before the first attempt, which routing changes
         @Nullable
-        private List<String> ids;
-        @Nullable
-        private List<String> routings;
+        private List<Original> originals;
 
         Bulk(Chunk chunk) {
             this.bytes = chunk.bytes();
@@ -750,14 +749,12 @@ public final class EscfBulkWriter implements Releasable {
             // the first partition holds the rows to send again, the second the others
             int[] partitions = new int[items.length];
             List<IndexRequest> again = new ArrayList<>();
-            List<String> againIds = new ArrayList<>();
-            List<String> againRoutings = new ArrayList<>();
+            List<Original> againOriginals = new ArrayList<>();
             List<BulkItemResponse> settled = new ArrayList<>();
             for (int i = 0; i < items.length; i++) {
                 if (items[i].isFailed() && items[i].getFailure().getStatus() == RestStatus.TOO_MANY_REQUESTS) {
                     again.add(requests.get(i));
-                    againIds.add(ids.get(i));
-                    againRoutings.add(routings.get(i));
+                    againOriginals.add(originals.get(i));
                 } else {
                     partitions[i] = 1;
                     settled.add(items[i]);
@@ -783,8 +780,7 @@ public final class EscfBulkWriter implements Releasable {
                 }
             }
             requests = again;
-            ids = againIds;
-            routings = againRoutings;
+            originals = againOriginals;
             return new Retry(nextDelay(), rest);
         }
 
@@ -797,9 +793,9 @@ public final class EscfBulkWriter implements Releasable {
         private boolean budgetLeft() {
             long now = client.threadPool().relativeTimeInMillis();
             if (rejections == 0) {
-                firstRejectedAt = now;
+                firstRejectedAtMillis = now;
             }
-            return now - firstRejectedAt < RETRY_BUDGET_MILLIS;
+            return now - firstRejectedAtMillis < RETRY_BUDGET_MILLIS;
         }
 
         /** Doubles from the initial wait up to the largest, in the upper half of the step at random. */
@@ -808,6 +804,9 @@ public final class EscfBulkWriter implements Releasable {
             return TimeValue.timeValueMillis(Randomness.get().nextLong(ceiling / 2, ceiling + 1));
         }
     }
+
+    /** The id and routing of a request before the first attempt. */
+    private record Original(@Nullable String id, @Nullable String routing) {}
 
     /** The wait, {@code null} to drop the rows, and the response to the items that were not rejected, {@code null} for a whole bulk. */
     private record Retry(@Nullable TimeValue delay, @Nullable BulkResponse settled) {}
@@ -847,20 +846,19 @@ public final class EscfBulkWriter implements Releasable {
             // the bulk owns the view from here on, the writer keeps the batch
             EscfBatch view = bulk.rows.view(afterScatter);
             request.setPreBuiltBatches(Map.of(index, view));
-            if (bulk.ids == null) {
-                bulk.ids = new ArrayList<>(bulk.requests.size());
-                bulk.routings = new ArrayList<>(bulk.requests.size());
+            if (bulk.originals == null) {
+                bulk.originals = new ArrayList<>(bulk.requests.size());
                 for (IndexRequest item : bulk.requests) {
-                    bulk.ids.add(item.id());
-                    bulk.routings.add(item.routing());
+                    bulk.originals.add(new Original(item.id(), item.routing()));
                 }
             }
             for (int i = 0; i < bulk.requests.size(); i++) {
                 IndexRequest item = bulk.requests.get(i);
                 // back to what it was, as routing changes it
                 item.reset();
-                item.id(bulk.ids.get(i));
-                item.routing(bulk.routings.get(i));
+                Original original = bulk.originals.get(i);
+                item.id(original.id());
+                item.routing(original.routing());
                 item.tsid(null);
                 item.indexSource().setSourceRow(view, i, XContentType.JSON);
                 request.add(item);

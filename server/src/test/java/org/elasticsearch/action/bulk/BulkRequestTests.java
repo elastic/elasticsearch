@@ -523,7 +523,7 @@ public class BulkRequestTests extends ESTestCase {
         bulkRequest.routing(randomBoolean() ? null : randomAlphaOfLength(10));
         bulkRequest.requireAlias(randomBoolean());
         bulkRequest.requireDataStream(randomBoolean());
-        bulkRequest.createMissingTargets(false);
+        bulkRequest.autoCreateIndex(false);
         BulkRequest shallowCopy = bulkRequest.shallowClone();
         assertThat(shallowCopy.requests, equalTo(List.of()));
         assertThat(shallowCopy.getRefreshPolicy(), equalTo(bulkRequest.getRefreshPolicy()));
@@ -533,13 +533,11 @@ public class BulkRequestTests extends ESTestCase {
         assertThat(shallowCopy.routing(), equalTo(bulkRequest.routing()));
         assertThat(shallowCopy.requireAlias(), equalTo(bulkRequest.requireAlias()));
         assertThat(shallowCopy.requireDataStream(), equalTo(bulkRequest.requireDataStream()));
-        assertThat(shallowCopy.createMissingTargets(), equalTo(bulkRequest.createMissingTargets()));
+        assertThat(shallowCopy.autoCreateIndex(), equalTo(bulkRequest.autoCreateIndex()));
     }
 
-    public void testCreateMissingTargetsIsSerialized() throws IOException {
-        assertFalse(
-            copyWriteable(new BulkRequest().createMissingTargets(false), writableRegistry(), BulkRequest::new).createMissingTargets()
-        );
+    public void testAutoCreateIndexIsSerialized() throws IOException {
+        assertFalse(copyWriteable(new BulkRequest().autoCreateIndex(false), writableRegistry(), BulkRequest::new).autoCreateIndex());
     }
 
     public void testTakePreBuiltBatchesTransfersOwnership() {

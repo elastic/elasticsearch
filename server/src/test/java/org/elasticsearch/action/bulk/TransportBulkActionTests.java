@@ -274,8 +274,7 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testIndexIntoMissingIndexDoesNotCreateItWhenTold() {
-        BulkRequest bulkRequest = new BulkRequest().createMissingTargets(false)
-            .add(new IndexRequest("index").id("id").source("field", "value"));
+        BulkRequest bulkRequest = new BulkRequest().autoCreateIndex(false).add(new IndexRequest("index").id("id").source("field", "value"));
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
         ActionTestUtils.execute(bulkAction, null, bulkRequest, future);

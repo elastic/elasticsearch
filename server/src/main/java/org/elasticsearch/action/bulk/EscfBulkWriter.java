@@ -454,7 +454,7 @@ public final class EscfBulkWriter implements Releasable {
     private final CircuitBreaker breaker;
     private final Recycler<BytesRef> recycler;
     private final String index;
-    private final boolean createMissingTargets;
+    private final boolean autoCreateIndex;
     private final Policy policy;
     private final ResponseHandler onResponse;
     private final Runnable onCapacity;
@@ -484,7 +484,7 @@ public final class EscfBulkWriter implements Releasable {
         CircuitBreaker breaker,
         Recycler<BytesRef> recycler,
         String index,
-        boolean createMissingTargets,
+        boolean autoCreateIndex,
         Policy policy,
         ResponseHandler onResponse,
         Runnable onCapacity
@@ -496,7 +496,7 @@ public final class EscfBulkWriter implements Releasable {
         this.breaker = breaker;
         this.recycler = recycler;
         this.index = index;
-        this.createMissingTargets = createMissingTargets;
+        this.autoCreateIndex = autoCreateIndex;
         this.policy = policy;
         this.onResponse = onResponse;
         this.onCapacity = onCapacity;
@@ -839,7 +839,7 @@ public final class EscfBulkWriter implements Releasable {
                 onBulkDone(bulk, null, e);
             }
         });
-        BulkRequest request = new BulkRequest().createMissingTargets(createMissingTargets);
+        BulkRequest request = new BulkRequest().autoCreateIndex(autoCreateIndex);
         if (bulk.refresh) {
             request.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
         }

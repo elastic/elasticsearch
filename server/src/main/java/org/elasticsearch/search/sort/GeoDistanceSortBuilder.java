@@ -458,7 +458,7 @@ public class GeoDistanceSortBuilder extends SortBuilder<GeoDistanceSortBuilder> 
                     point.resetFromString(parser.text());
                     geoPoints.add(point);
                     fieldName = currentName;
-                } else if (fieldName.equals(currentName)) {
+                } else if (currentName.equals(fieldName)) {
                     throw new ParsingException(
                         parser.getTokenLocation(),
                         "Only geohashes of type string supported for field [{}]",

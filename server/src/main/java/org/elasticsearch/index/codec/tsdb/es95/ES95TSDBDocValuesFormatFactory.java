@@ -28,7 +28,7 @@ public final class ES95TSDBDocValuesFormatFactory {
     static final int BINARY_BLOCK_BYTES_SMALL = 128 * 1024;
     static final int BINARY_BLOCK_COUNT_SMALL = 1024;
     static final int BINARY_BLOCK_BYTES_LARGE = 512 * 1024;
-    static final int BINARY_BLOCK_COUNT_LARGE = 8096;
+    static final int BINARY_BLOCK_COUNT_LARGE = 32768;
 
     private ES95TSDBDocValuesFormatFactory() {}
 
@@ -36,7 +36,7 @@ public final class ES95TSDBDocValuesFormatFactory {
      * Allocates a fresh ES95 doc values format matching the given settings.
      *
      * @param useLargeNumericBlockSize whether to use numeric blocks of 512 values (vs 128)
-     * @param useLargeBinaryBlockSize  whether to use large binary block thresholds (512KB/8096 vs 128KB/1024)
+     * @param useLargeBinaryBlockSize  whether to use large binary block thresholds (512KB/32768 vs 128KB/1024)
      * @param writePartitions          whether to write prefix partitioned sorted fields
      * @param fieldContextResolver     bridge from the mapper layer that supplies a
      *                                 {@link org.elasticsearch.index.codec.tsdb.pipeline.FieldContext}

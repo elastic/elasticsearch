@@ -1767,7 +1767,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         return value;
     }
 
-    // TODO: remove once the setting is enabled by default
+    // TODO: remove once the setting SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING is removed
     public void testOpenEngineDuringWarmingDisabledWaitsForOfflineWarming() {
         final var nodeSettings = Settings.builder()
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())

@@ -9,6 +9,7 @@ package org.elasticsearch.compute.aggregation.blockhash;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -19,6 +20,9 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
+import org.elasticsearch.indices.breaker.AllCircuitBreakerStats;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.CircuitBreakerStats;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -26,6 +30,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -178,6 +183,162 @@ public class RowKeyHashTests extends BlockHashTestCase {
             assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
         }
         assertThat(crankyService.getBreaker(CircuitBreaker.REQUEST).getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A breaker trip while a page is added keeps the hash usable: every key added before keeps its group, a key of that
+     * page that made it in has a group at or above the count before the page, so a caller can tell it from the groups
+     * it had, and adding the page again once memory is back gives each row the group its key has.
+     */
+    public void testATrippedAddKeepsTheGroups() {
+        TrippingBreakerService service = new TrippingBreakerService();
+        BlockFactory hashFactory = BlockFactory.builder(
+            new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, service).withCircuitBreaking()
+        ).build();
+        List<ElementType> types = randomList(1, 3, () -> randomFrom(TYPES));
+        int[] channels = IntStream.range(0, types.size()).toArray();
+        // many values per column, so the tables grow
+        List<List<Object>> pools = new ArrayList<>();
+        for (ElementType type : types) {
+            pools.add(randomList(1000, 1000, () -> BlockTestUtils.randomValue(type)));
+        }
+        Map<Integer, List<List<Object>>> keyOfGroup = new HashMap<>();
+        Map<List<List<Object>>, Integer> groupOfKey = new HashMap<>();
+        try (RowKeyHash hash = new RowKeyHash(channels, types, hashFactory)) {
+            int pages = between(5, 20);
+            for (int p = 0; p < pages; p++) {
+                List<List<List<Object>>> rows = randomRows(types, pools, randomFrom(Shape.values()), between(1, 500));
+                assertAddAfterATrip(hash, service.breaker, between(0, 50), types, rows, groupOfKey, keyOfGroup);
+            }
+            assertThat(hash.numKeys(), equalTo(groupOfKey.size()));
+        }
+        assertThat(service.breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * As {@link #testATrippedAddKeepsTheGroups}, tripping each allocation of one add in turn, until the add makes none
+     * that trips. The page holds the first multivalues, so the hash for them and their groups are among the allocations.
+     */
+    public void testATripAtEachAllocationOfAnAdd() {
+        List<ElementType> types = randomBoolean()
+            ? List.of(randomFrom(ElementType.BOOLEAN, ElementType.INT, ElementType.LONG, ElementType.BYTES_REF))
+            : randomList(2, 3, () -> randomFrom(TYPES));
+        int[] channels = IntStream.range(0, types.size()).toArray();
+        List<List<Object>> pools = new ArrayList<>();
+        for (ElementType type : types) {
+            pools.add(randomList(1, 100, () -> BlockTestUtils.randomValue(type)));
+        }
+        List<List<List<Object>>> first = randomRows(types, pools, Shape.NULLS, between(1, 200));
+        List<List<List<Object>>> second = randomRows(types, pools, Shape.MULTIVALUES, between(1, 200));
+        boolean tripped = true;
+        for (int tripAt = 0; tripped; tripAt++) {
+            TrippingBreakerService service = new TrippingBreakerService();
+            BlockFactory hashFactory = BlockFactory.builder(
+                new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, service).withCircuitBreaking()
+            ).build();
+            Map<Integer, List<List<Object>>> keyOfGroup = new HashMap<>();
+            Map<List<List<Object>>, Integer> groupOfKey = new HashMap<>();
+            try (RowKeyHash hash = new RowKeyHash(channels, types, hashFactory)) {
+                assertAdd(hash, types, first, groupOfKey, keyOfGroup);
+                tripped = assertAddAfterATrip(hash, service.breaker, tripAt, types, second, groupOfKey, keyOfGroup);
+                assertThat(hash.numKeys(), equalTo(groupOfKey.size()));
+            }
+            assertThat(service.breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
+     * Adds {@code rows} with the breaker set to trip at its {@code tripAt}-th charge. If it trips, checks the hash with a
+     * lookup that can't trip, then adds the rows again with nothing to trip, and checks their groups against the model.
+     * @return whether the breaker tripped
+     */
+    private boolean assertAddAfterATrip(
+        RowKeyHash hash,
+        TrippingBreaker breaker,
+        int tripAt,
+        List<ElementType> types,
+        List<List<List<Object>>> rows,
+        Map<List<List<Object>>, Integer> groupOfKey,
+        Map<Integer, List<List<Object>>> keyOfGroup
+    ) {
+        int groupsBefore = hash.numKeys();
+        boolean tripped = false;
+        Page page = page(types, rows);
+        try {
+            breaker.tripAt = tripAt;
+            hash.add(page);
+        } catch (CircuitBreakingException e) {
+            tripped = true;
+            breaker.tripAt = -1;
+            int[] found = hash.lookup(page);
+            for (int r = 0; r < rows.size(); r++) {
+                Integer group = groupOfKey.get(rows.get(r));
+                if (group != null) {
+                    assertThat("a key added before keeps its group", found[r], equalTo(group));
+                } else if (found[r] >= 0) {
+                    assertThat("a key of the page that tripped", found[r], greaterThanOrEqualTo(groupsBefore));
+                }
+            }
+        } finally {
+            breaker.tripAt = -1;
+            page.releaseBlocks();
+        }
+        // with memory back the page adds, and its rows get the groups their keys have
+        assertAdd(hash, types, rows, groupOfKey, keyOfGroup);
+        for (int group = 0; group < hash.numKeys(); group++) {
+            assertTrue("group ids are dense, missing " + group, keyOfGroup.containsKey(group));
+        }
+        return tripped;
+    }
+
+    /**
+     * A breaker that trips at its {@link #tripAt}-th charge from when that's set, and never while it's negative, so that a
+     * test can trip a hash at a chosen allocation and look it up right after.
+     */
+    private static class TrippingBreaker extends NoopCircuitBreaker {
+        private final AtomicLong used = new AtomicLong();
+        private int tripAt = -1;
+
+        TrippingBreaker() {
+            super(CircuitBreaker.REQUEST);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (tripAt >= 0 && bytes > 0 && tripAt-- == 0) {
+                throw new CircuitBreakingException("tripped", bytes, Long.MAX_VALUE, Durability.TRANSIENT);
+            }
+            used.addAndGet(bytes);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            used.addAndGet(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return used.get();
+        }
+    }
+
+    private static class TrippingBreakerService extends CircuitBreakerService {
+        private final TrippingBreaker breaker = new TrippingBreaker();
+
+        @Override
+        public CircuitBreaker getBreaker(String name) {
+            return breaker;
+        }
+
+        @Override
+        public AllCircuitBreakerStats stats() {
+            return null;
+        }
+
+        @Override
+        public CircuitBreakerStats stats(String name) {
+            return null;
+        }
     }
 
     /**

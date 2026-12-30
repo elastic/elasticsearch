@@ -134,8 +134,19 @@ public final class RowKeyHash implements Releasable, Accountable {
             return groupIds;
         }
         if (multivalues == null) {
-            multivalues = newMultivalues();
-            multivalueGroups = new GroupMap();
+            // both or neither: a hash without its groups would answer a lookup with its own ids
+            PackedValuesBlockHash hash = newMultivalues();
+            boolean success = false;
+            try {
+                multivalueGroups = new GroupMap();
+                success = true;
+            } finally {
+                if (success) {
+                    multivalues = hash;
+                } else {
+                    hash.close();
+                }
+            }
         }
         if (multivalued.length == groupIds.length) {
             // Every row holds a multivalue, so there's nothing to split.

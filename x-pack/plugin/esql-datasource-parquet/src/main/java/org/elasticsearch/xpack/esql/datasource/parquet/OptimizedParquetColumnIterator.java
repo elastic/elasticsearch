@@ -368,6 +368,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private IntConsumer listColumnSink;
     private long rowsRemainingInGroup;
+    /**
+     * The rows the current row group reads, when not all of them: a flat column keeps whole pages, which break at rows of
+     * their own, so each batch reads its rows by position from {@link #sparseCursor}, the group row it starts at.
+     */
+    @Nullable
+    private RowRanges sparseRows;
+    private long sparseCursor;
     private long rowsBeforeCurrentGroup;
     private long currentGroupRowsForBudget;
     private boolean exhausted = false;
@@ -4414,6 +4421,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // holds a ref-counted BytesRefVector (the cached dictionary) that must be released here.
         // Pages already emitted are unaffected: they keep the vector alive via their own refs.
         closePageColumnReaders();
+        sparseRows = currentRowRanges == null || currentRowRanges.isAll() || emitter != RowEmitter.AS_READ ? null : currentRowRanges;
+        sparseCursor = 0;
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
         listColumnReaders = null;
@@ -5097,7 +5106,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
         // A row group whose every page is needed is read from its first row, but a limit can cut its end off.
         long rowsInGroup = emitter.needsEveryPage() ? currentGroupRowsForBudget : reader.getRowGroups().get(rowGroupOrdinal).getRowCount();
-        int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
+        int firstRowOfBatchInRG = sparseRows != null ? (int) sparseCursor : (int) (rowsInGroup - rowsRemainingInGroup);
 
         lastBatchTruncatedProjection = false;
         if (deferredStrictErrors != null) {
@@ -5413,6 +5422,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (rowDropHelper != null) {
             rowDropHelper.beginBatch(rowsToRead);
         }
+        int[] positions = null;
+        int sourceRows = rowsToRead;
+        if (sparseRows != null && rowsToRead > 0) {
+            assert deferredStrictErrors == null : "deferred strict errors take source rows, not batch positions";
+            positions = sparseRows.positionsFrom(firstRowOfBatchInRG, rowsToRead);
+            sourceRows = positions[rowsToRead - 1] + 1;
+        }
         try {
             for (int col = 0; col < columnInfos.length; col++) {
                 ColumnInfo info = columnInfos[col];
@@ -5420,16 +5436,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     continue;
                 }
                 if (info.isRowPosition()) {
-                    // Standard path: every source row is emitted; positions are contiguous so the
-                    // injector fills the block in run order.
-                    blocks[col] = buildRowPositionBlock(firstRowOfBatchInRG, rowsToRead, null);
+                    // Standard path: every row read is emitted, at the selected positions under sparse rows.
+                    blocks[col] = buildRowPositionBlock(firstRowOfBatchInRG, rowsToRead, positions);
                     if (producedRows < 0) {
                         producedRows = rowsToRead;
                     }
                     continue;
                 }
                 try {
-                    blocks[col] = readColumnBlock(col, info, rowsToRead);
+                    if (positions != null && pageColumnReaders[col] != null) {
+                        assert recordsDictionaryIds[col] == false : "a sparse read records no dictionary ids";
+                        blocks[col] = pageColumnReaders[col].readSurvivors(sourceRows, blockFactory, positions, rowsToRead);
+                    } else {
+                        // List columns are synchronized on the store's row indexes: they read only the selected rows.
+                        blocks[col] = readColumnBlock(col, info, rowsToRead);
+                    }
                     if (producedRows < 0) {
                         producedRows = blocks[col].getPositionCount();
                     }
@@ -5444,6 +5465,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (producedRows < 0) {
                 producedRows = rowsToRead;
             }
+            sparseCursor += sourceRows;
             int[] keptRows = null;
             if (rowDropHelper != null && rowDropHelper.hasFailures()) {
                 // Compact all blocks to exclude failed rows. filterBlocks closes each original

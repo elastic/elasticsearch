@@ -1,0 +1,5 @@
+ExchangeSinkExec[[total{r}#0, created{r}#1, updated{r}#2, version_conflicts{r}#3, failures{r}#4, failure_details{r}#5],false]
+\_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[total{r}#0, created{r}#1, updated{r}#2, version_conflicts{r}#3, failures{r}#4, failure_details{r}#5]]
+\_Into[dst]
+  \_ExternalRelation[events.parquet][parquet][id{r}#6, name{r}#7]<>]]

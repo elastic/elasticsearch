@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.LimitByGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -63,6 +65,11 @@ public final class FullTextFunctionGenerator {
         if (isFromSource(previousCommands.get(0)) == false) {
             return false;
         }
+        // An outer filter is pushed into the subquery, right after its INLINE STATS, where a full-text function can crash a data node.
+        // TODO: remove this once https://github.com/elastic/elasticsearch/issues/171770 is fixed.
+        if (Boolean.TRUE.equals(previousCommands.get(0).context().get(FromGenerator.SUBQUERY_HAS_INLINE_STATS))) {
+            return false;
+        }
         for (CommandGenerator.CommandDescription cmd : previousCommands) {
             if (FULL_TEXT_FORBIDDEN_AFTER_COMMANDS.contains(cmd.commandName())) {
                 return false;
@@ -75,6 +82,15 @@ public final class FullTextFunctionGenerator {
             }
         }
         return true;
+    }
+
+    private static boolean isSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return SubqueryJoinGenerator.SUBQUERY_JOIN.equals(command.commandName());
+    }
+
+    private static boolean forkKeepsSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return ForkGenerator.FORK.equals(command.commandName())
+            && ForkGenerator.keptBranchCommands(command).stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin);
     }
 
     private static boolean isQstrKqlAllowed(List<CommandGenerator.CommandDescription> previousCommands) {
@@ -325,11 +341,22 @@ public final class FullTextFunctionGenerator {
         // column would return null and drop the whole WHERE, even when qstr/kql could have generated a valid clause.
         List<Supplier<String>> forms = new ArrayList<>();
         if (isMatchOnColumnsAllowed(previousCommands)) {
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
-                forms.add(() -> matchFunction(columns));
+            // JOIN payload columns cannot be searched, even as runtime strings. Restrict the choice to mapped
+            // left fields since renames can hide the origin of a materialized column. FORK does not track which
+            // columns its kept branch replaces, so after a JOIN in that branch no column is known to be searchable.
+            List<Column> searchable;
+            if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::forkKeepsSubqueryJoin)) {
+                searchable = List.of();
+            } else if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin)) {
+                searchable = columns.stream().filter(Column::indexMapped).toList();
+            } else {
+                searchable = columns;
             }
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
-                forms.add(() -> matchPhraseFunction(columns));
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
+                forms.add(() -> matchFunction(searchable));
+            }
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
+                forms.add(() -> matchPhraseFunction(searchable));
             }
         }
         if (isQstrKqlAllowed(previousCommands)) {

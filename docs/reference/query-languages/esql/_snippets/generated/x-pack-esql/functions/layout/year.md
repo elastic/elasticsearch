@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/year.svg
-:alt: Embedded
+:alt: Syntax diagram for the YEAR function
 :class: text-center
 :::
+
+```esql
+YEAR(date)
+```
 
 
 :::{include} ../parameters/year.md

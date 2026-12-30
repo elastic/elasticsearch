@@ -375,4 +375,11 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         DENSE_VECTOR,
         FLATTENED
     );
+
+    /**
+     * Whether the join can return a right-side column of this type. Keys have their own, narrower, rules.
+     */
+    public static boolean isSupportedPayloadType(DataType type) {
+        return SUPPORTED_PAYLOAD_TYPES.contains(type);
+    }
 }

@@ -31,6 +31,7 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Predicate;
 
@@ -137,7 +138,20 @@ public class InferenceServiceConfigurationTests extends AbstractBWCSerialization
 
     @Override
     protected InferenceServiceConfiguration mutateInstanceForVersion(InferenceServiceConfiguration instance, TransportVersion version) {
-        return instance;
+        if (version.supports(SettingsConfiguration.INFERENCE_SETTINGS_CONFIGURATION_AUTHENTICATION_METHOD)) {
+            return instance;
+        }
+        var configurationsWithoutAuthenticationMethod = new HashMap<String, SettingsConfiguration>();
+        instance.getConfigurations()
+            .forEach(
+                (name, configuration) -> configurationsWithoutAuthenticationMethod.put(name, configuration.withAuthenticationMethod(null))
+            );
+        return new Builder().setService(instance.getService())
+            .setName(instance.getName())
+            .setTaskTypes(instance.getTaskTypes())
+            .setConfigurations(configurationsWithoutAuthenticationMethod)
+            .setFeatures(instance.getFeatures())
+            .build();
     }
 
     public void testToXContent() throws IOException {

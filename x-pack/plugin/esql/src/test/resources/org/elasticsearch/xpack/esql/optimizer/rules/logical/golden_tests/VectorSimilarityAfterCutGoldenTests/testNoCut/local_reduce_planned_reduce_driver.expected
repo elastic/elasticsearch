@@ -1,0 +1,5 @@
+ExchangeSinkExec[[long{f}#0, s{r}#1],false]
+\_ProjectExec[[long{f}#0, s{r}#1]]
+  \_FieldExtractExec[[long{f}#0]<[],[],[]>,_doc{f}#2]
+    \_TopNExec[[Order[s{r}#1,DESC,FIRST]],10[INTEGER],36]
+      \_ExchangeSourceExec[[_doc{f}#2, s{r}#1],false]

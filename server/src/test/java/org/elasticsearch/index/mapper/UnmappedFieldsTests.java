@@ -230,13 +230,14 @@ public class UnmappedFieldsTests extends MapperServiceTestCase {
     }
 
     /**
-     * A {@code _source} whose format cannot be told from its bytes, such as YAML stored without its leading {@code ---}, has nothing
-     * to walk, as when {@code _source} is disabled: a null value, not an exception that fails the request.
+     * A {@code _source} whose format cannot be told from its bytes has nothing to walk, as when {@code _source} is disabled: a null
+     * value, not an exception that fails the request. YAML stored without its leading {@code ---} is not one of these, because
+     * {@link Source#sourceContentType()} falls back to recognising it, so the bytes here are not an object in any format.
      */
     public void testASourceOfNoDetectableFormatHasNothingToRead() throws IOException {
         MapperService mapperService = createMapperService(topMapping(b -> b.field("dynamic", false)));
         UnmappedFields unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
-        Source source = Source.fromBytes(new BytesArray("a: 1\nb: two\n"));
+        Source source = Source.fromBytes(new BytesArray("not a source"));
         assertNull(source.sourceContentType());
         for (BlockLoader loader : List.of(
             unmappedFields.blockLoader("a"),

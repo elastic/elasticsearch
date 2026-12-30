@@ -403,3 +403,63 @@ FROM employees
 exact:long
 90
 ;
+
+countDistinctExactUngroupedSoleAggUnsignedLongBoundaries
+required_capability: fn_count_distinct_exact
+ROW s = ["0", "9223372036854775807", "9223372036854775808", "18446744073709551615", "9223372036854775808", ""]
+| MV_EXPAND s
+| EVAL u = CASE(s == "", null, TO_UNSIGNED_LONG(s))
+| STATS exact = COUNT_DISTINCT_EXACT(u);
+
+exact:long
+4
+;
+
+countDistinctExactUngroupedSoleAggIp
+required_capability: fn_count_distinct_exact
+FROM hosts
+| STATS exact = COUNT_DISTINCT_EXACT(ip0);
+
+exact:long
+7
+;
+
+countDistinctExactUngroupedSoleAggIp1
+required_capability: fn_count_distinct_exact
+FROM hosts
+| STATS exact = COUNT_DISTINCT_EXACT(ip1);
+
+exact:long
+8
+;
+
+countDistinctExactUngroupedSoleAggVersion
+required_capability: fn_count_distinct_exact
+ROW s = ["1.0.0", "1.2.3", "1.2.3", "2.0.0-alpha", ""]
+| MV_EXPAND s
+| EVAL v = CASE(s == "", null, TO_VERSION(s))
+| STATS exact = COUNT_DISTINCT_EXACT(v);
+
+exact:long
+3
+;
+
+countDistinctExactUngroupedSoleAggDate
+required_capability: fn_count_distinct_exact
+FROM employees
+| EVAL d = DATE_TRUNC(1 year, hire_date)
+| STATS exact = COUNT_DISTINCT_EXACT(d);
+
+exact:long
+14
+;
+
+countDistinctExactUngroupedSoleAggDateNanos
+required_capability: fn_count_distinct_exact
+FROM date_nanos
+| WHERE millis > "2020-01-01"
+| STATS exact = COUNT_DISTINCT_EXACT(nanos);
+
+exact:long
+7
+;

@@ -11,6 +11,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -29,9 +30,11 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -90,6 +93,70 @@ public class RewriteUngroupedCountDistinctExactTests extends AbstractLogicalPlan
         LogicalPlan cdeFull = logicalOptimizer.optimize(typesAnalyzer().query(cdeQuery));
         LogicalPlan twoFull = logicalOptimizer.optimize(typesAnalyzer().query(twoQuery));
         assertSameShape("full optimizer", cdeFull, twoFull);
+    }
+
+    public void testRewrittenPlanPreservesEvalAndRenameWiring() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        String query =
+            "FROM types | EVAL x = long + 1 | RENAME x AS y | STATS u = COUNT_DISTINCT_EXACT(y) | RENAME u AS v | EVAL w = v + 10";
+        LogicalPlan analyzed = typesAnalyzer().query(query);
+        Attribute expectedV = analyzed.output().get(0);
+        Attribute expectedW = analyzed.output().get(1);
+
+        LogicalPlan subst = new TestSubstitutionOnlyOptimizer().optimize(analyzed);
+        assertFalse("substitution-only should rewrite CDE:\n" + subst, hasCdeAggregate(subst));
+        assertThat("substitution-only output[0] id", subst.output().get(0).id(), equalTo(expectedV.id()));
+        assertThat("substitution-only output[1] id", subst.output().get(1).id(), equalTo(expectedW.id()));
+        assertTrue(
+            "expected Project renaming u AS v:\n" + subst,
+            subst.anyMatch(
+                node -> node instanceof Project p
+                    && p.projections().stream().anyMatch(e -> e instanceof Alias a && a.id().equals(expectedV.id()) && a.name().equals("v"))
+            )
+        );
+        assertTrue(
+            "expected Project renaming x AS y:\n" + subst,
+            subst.anyMatch(
+                node -> node instanceof Project p
+                    && p.projections()
+                        .stream()
+                        .anyMatch(
+                            e -> e instanceof Alias a
+                                && a.name().equals("y")
+                                && a.child() instanceof Attribute src
+                                && src.name().equals("x")
+                        )
+            )
+        );
+        assertTrue(
+            "expected downstream Eval referencing v:\n" + subst,
+            subst.anyMatch(
+                node -> node instanceof Eval e
+                    && e.fields()
+                        .stream()
+                        .anyMatch(
+                            f -> f.name().equals("w") && f.anyMatch(expr -> expr instanceof Attribute a && a.id().equals(expectedV.id()))
+                        )
+            )
+        );
+
+        LogicalPlan full = logicalOptimizer.optimize(analyzed);
+        assertFalse("full optimizer should rewrite CDE:\n" + full, hasCdeAggregate(full));
+        assertThat("full optimizer output[0] id", full.output().get(0).id(), equalTo(expectedV.id()));
+        assertThat("full optimizer output[1] id", full.output().get(1).id(), equalTo(expectedW.id()));
+        assertThat("full optimizer output[0] name", full.output().get(0).name(), equalTo("v"));
+        assertThat("full optimizer output[1] name", full.output().get(1).name(), equalTo("w"));
+        assertTrue(
+            "expected full optimizer downstream Eval referencing v:\n" + full,
+            full.anyMatch(
+                node -> node instanceof Eval e
+                    && e.fields()
+                        .stream()
+                        .anyMatch(
+                            f -> f.name().equals("w") && f.anyMatch(expr -> expr instanceof Attribute a && a.id().equals(expectedV.id()))
+                        )
+            )
+        );
     }
 
     public void testRewritesExpressionInput() {
@@ -224,27 +291,109 @@ public class RewriteUngroupedCountDistinctExactTests extends AbstractLogicalPlan
     }
 
     private static void assertSameShape(String label, LogicalPlan actual, LogicalPlan expected) {
+        Map<NameId, NameId> actualToExpectedIds = new HashMap<>();
+        Map<NameId, NameId> expectedToActualIds = new HashMap<>();
+        assertSameShape(label, actual, expected, actualToExpectedIds, expectedToActualIds);
+    }
+
+    private static void assertSameShape(
+        String label,
+        LogicalPlan actual,
+        LogicalPlan expected,
+        Map<NameId, NameId> actualToExpectedIds,
+        Map<NameId, NameId> expectedToActualIds
+    ) {
+        for (int i = 0; i < actual.children().size(); i++) {
+            assertSameShape(
+                label + "[" + i + "]",
+                actual.children().get(i),
+                expected.children().get(i),
+                actualToExpectedIds,
+                expectedToActualIds
+            );
+        }
         assertThat(label + ": node class", actual.getClass(), equalTo(expected.getClass()));
         assertThat(label + ": child count", actual.children().size(), equalTo(expected.children().size()));
+        assertThat(label + ": output size", actual.output().size(), equalTo(expected.output().size()));
+        for (int i = 0; i < actual.output().size(); i++) {
+            Attribute actOut = actual.output().get(i);
+            Attribute expOut = expected.output().get(i);
+            assertThat(label + ": output[" + i + "] type", actOut.dataType(), equalTo(expOut.dataType()));
+            assertThat(label + ": output[" + i + "] nullability", actOut.nullable(), equalTo(expOut.nullable()));
+            bindOrAssertId(label + ": output[" + i + "] id", actOut.id(), expOut.id(), actualToExpectedIds, expectedToActualIds);
+        }
         if (actual instanceof Aggregate actualAgg && expected instanceof Aggregate expectedAgg) {
             assertThat(label + ": groupings size", actualAgg.groupings().size(), equalTo(expectedAgg.groupings().size()));
+            for (int i = 0; i < actualAgg.groupings().size(); i++) {
+                assertSameExprWiring(
+                    label + ": grouping[" + i + "]",
+                    actualAgg.groupings().get(i),
+                    expectedAgg.groupings().get(i),
+                    actualToExpectedIds,
+                    expectedToActualIds
+                );
+            }
             assertThat(label + ": aggregates size", actualAgg.aggregates().size(), equalTo(expectedAgg.aggregates().size()));
             for (int i = 0; i < actualAgg.aggregates().size(); i++) {
-                assertThat(
-                    label + ": agg[" + i + "] expr class",
-                    Alias.unwrap(actualAgg.aggregates().get(i)).getClass(),
-                    equalTo(Alias.unwrap(expectedAgg.aggregates().get(i)).getClass())
+                assertSameExprWiring(
+                    label + ": agg[" + i + "]",
+                    actualAgg.aggregates().get(i),
+                    expectedAgg.aggregates().get(i),
+                    actualToExpectedIds,
+                    expectedToActualIds
                 );
             }
         } else if (actual instanceof Filter actualFilter && expected instanceof Filter expectedFilter) {
-            assertThat(
-                label + ": filter condition class",
-                actualFilter.condition().getClass(),
-                equalTo(expectedFilter.condition().getClass())
+            assertSameExprWiring(
+                label + ": filter condition",
+                actualFilter.condition(),
+                expectedFilter.condition(),
+                actualToExpectedIds,
+                expectedToActualIds
             );
         }
+    }
+
+    private static void assertSameExprWiring(
+        String label,
+        Expression actual,
+        Expression expected,
+        Map<NameId, NameId> actualToExpectedIds,
+        Map<NameId, NameId> expectedToActualIds
+    ) {
+        assertThat(label + ": expr class", actual.getClass(), equalTo(expected.getClass()));
+        assertThat(label + ": expr child count", actual.children().size(), equalTo(expected.children().size()));
+        if (actual instanceof Attribute actAttr && expected instanceof Attribute expAttr) {
+            assertThat(label + ": attr type", actAttr.dataType(), equalTo(expAttr.dataType()));
+            bindOrAssertId(label + ": attr id", actAttr.id(), expAttr.id(), actualToExpectedIds, expectedToActualIds);
+        } else if (actual instanceof Alias actAlias && expected instanceof Alias expAlias) {
+            bindOrAssertId(label + ": alias id", actAlias.id(), expAlias.id(), actualToExpectedIds, expectedToActualIds);
+        }
         for (int i = 0; i < actual.children().size(); i++) {
-            assertSameShape(label + "[" + i + "]", actual.children().get(i), expected.children().get(i));
+            assertSameExprWiring(
+                label + ".arg[" + i + "]",
+                actual.children().get(i),
+                expected.children().get(i),
+                actualToExpectedIds,
+                expectedToActualIds
+            );
+        }
+    }
+
+    private static void bindOrAssertId(
+        String label,
+        NameId actualId,
+        NameId expectedId,
+        Map<NameId, NameId> actualToExpectedIds,
+        Map<NameId, NameId> expectedToActualIds
+    ) {
+        NameId existingExpected = actualToExpectedIds.putIfAbsent(actualId, expectedId);
+        if (existingExpected != null) {
+            assertThat(label + " actual->expected mismatch", existingExpected, equalTo(expectedId));
+        }
+        NameId existingActual = expectedToActualIds.putIfAbsent(expectedId, actualId);
+        if (existingActual != null) {
+            assertThat(label + " expected->actual mismatch", existingActual, equalTo(actualId));
         }
     }
 

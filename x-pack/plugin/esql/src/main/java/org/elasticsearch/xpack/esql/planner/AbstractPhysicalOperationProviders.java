@@ -104,7 +104,6 @@ public abstract class AbstractPhysicalOperationProviders {
     ) {
         // The layout this operation will produce.
         Layout.Builder layout = new Layout.Builder();
-        Operator.OperatorFactory operatorFactory = null;
         AggregatorMode aggregatorMode = aggregateExec.getMode();
         var aggregates = aggregateExec.aggregates();
 
@@ -117,21 +116,33 @@ public abstract class AbstractPhysicalOperationProviders {
             layout.append(aggregateExec.output());
 
             // create the agg factories
+            List<AggFunctionSupplierContext> supplierContexts = new ArrayList<>();
             aggregatesToFactory(
                 aggregateExec,
                 aggregates,
                 aggregatorMode,
                 sourceLayout,
                 false, // non-grouping
-                s -> aggregatorFactories.add(s.supplier.aggregatorFactory(s.mode, s.channels)),
+                supplierContexts::add,
                 context
             );
+            for (AggFunctionSupplierContext s : supplierContexts) {
+                aggregatorFactories.add(s.supplier.aggregatorFactory(s.mode, s.channels));
+            }
 
             if (aggregatorFactories.isEmpty() == false) {
-                operatorFactory = new AggregationOperator.AggregationOperatorFactory(aggregatorFactories, aggregatorMode);
+                Layout builtLayout = layout.build();
+                assert expectedOutputChannels(0, supplierContexts, aggregatorMode, false) == builtLayout.numberOfChannels()
+                    : "aggregation layout channels ["
+                        + builtLayout.numberOfChannels()
+                        + "] do not match operator output ["
+                        + expectedOutputChannels(0, supplierContexts, aggregatorMode, false)
+                        + "]";
+                return source.with(new AggregationOperator.AggregationOperatorFactory(aggregatorFactories, aggregatorMode), builtLayout);
             }
         } else {
             // grouping
+            final Operator.OperatorFactory operatorFactory;
             List<GroupingAggregator.Factory> aggregatorFactories = new ArrayList<>();
             List<GroupSpec> groupSpecs = new ArrayList<>(aggregateExec.groupings().size());
             // Look once for a transient Top-N grouping hint pushed onto an ExternalSourceExec by
@@ -247,11 +258,32 @@ public abstract class AbstractPhysicalOperationProviders {
                 }
                 operatorFactory = builder.build();
             }
-        }
-        if (operatorFactory != null) {
-            return source.with(operatorFactory, layout.build());
+            Layout builtLayout = layout.build();
+            assert expectedOutputChannels(groupSpecs.size(), supplierContexts, aggregatorMode, true) == builtLayout.numberOfChannels()
+                : "aggregation layout channels ["
+                    + builtLayout.numberOfChannels()
+                    + "] do not match operator output ["
+                    + expectedOutputChannels(groupSpecs.size(), supplierContexts, aggregatorMode, true)
+                    + "]";
+            return source.with(operatorFactory, builtLayout);
         }
         throw new EsqlIllegalArgumentException("no operator factory");
+    }
+
+    private static int expectedOutputChannels(
+        int groupingCount,
+        List<AggFunctionSupplierContext> supplierContexts,
+        AggregatorMode mode,
+        boolean grouping
+    ) {
+        if (mode.isOutputPartial() == false) {
+            return groupingCount + supplierContexts.size();
+        }
+        int channels = groupingCount;
+        for (AggFunctionSupplierContext s : supplierContexts) {
+            channels += (grouping ? s.supplier.groupingIntermediateStateDesc() : s.supplier.nonGroupingIntermediateStateDesc()).size();
+        }
+        return channels;
     }
 
     /***
@@ -354,22 +386,31 @@ public abstract class AbstractPhysicalOperationProviders {
     private static class IntermediateInputs {
         private final List<Attribute> inputAttributes;
         private final boolean grouping;
-        private final Map<AggregateFunction, Integer> offsets = new HashMap<>();
+        private final Map<NameId, Integer> offsetsByAliasId = new HashMap<>();
+        private final Map<AggregateFunction, Integer> siblingOffsets = new HashMap<>();
 
         IntermediateInputs(AggregateExec aggregateExec, boolean grouping) {
             this.inputAttributes = aggregateExec.child().output();
             this.grouping = grouping;
             int nextOffset = aggregateExec.groupings().size(); // skip grouping attributes
             for (NamedExpression ne : aggregateExec.aggregates()) {
-                if (ne instanceof Alias alias && alias.child() instanceof AggregateFunction af && offsets.containsKey(af) == false) {
-                    offsets.put(af, nextOffset);
+                if (ne instanceof Alias alias && alias.child() instanceof AggregateFunction af) {
+                    offsetsByAliasId.put(alias.id(), nextOffset);
+                    siblingOffsets.putIfAbsent(af, nextOffset);
                     nextOffset += AggregateMapper.intermediateStateDesc(af, grouping).size();
                 }
             }
         }
 
-        List<Attribute> inputAttributes(AggregateFunction af) {
-            Integer offset = offsets.get(af);
+        List<Attribute> inputAttributes(Alias alias, AggregateFunction af) {
+            return slice(offsetsByAliasId.get(alias.id()), af);
+        }
+
+        List<Attribute> siblingInputAttributes(AggregateFunction sibling) {
+            return slice(siblingOffsets.get(sibling), sibling);
+        }
+
+        private List<Attribute> slice(Integer offset, AggregateFunction af) {
             if (offset == null) {
                 throw new EsqlIllegalArgumentException("no intermediate state for aggregate function [{}]", af);
             }
@@ -396,7 +437,7 @@ public abstract class AbstractPhysicalOperationProviders {
                 if (child instanceof AggregateFunction aggregateFunction) {
                     final List<Attribute> sourceAttr;
                     if (mode.isInputPartial()) {
-                        sourceAttr = intermediateInputs.inputAttributes(aggregateFunction);
+                        sourceAttr = intermediateInputs.inputAttributes(alias, aggregateFunction);
                     } else {
                         // TODO: this needs to be made more reliable - use casting to blow up when dealing with expressions (e+1)
                         // count supports literals, and first/last support literals in the sort field.
@@ -468,7 +509,7 @@ public abstract class AbstractPhysicalOperationProviders {
                             if (mode.isInputPartial()) {
                                 // full state channels followed by the sibling's state channels. The sibling's state
                                 // arrives pre-filtered to the trailing remainder of each bucket
-                                List<Attribute> partialAttrs = intermediateInputs.inputAttributes(sibling);
+                                List<Attribute> partialAttrs = intermediateInputs.siblingInputAttributes(sibling);
                                 List<Integer> partialChannels = partialAttrs.stream().map(attr -> layout.get(attr.id()).channel()).toList();
                                 inputChannels = Stream.concat(inputChannels.stream(), partialChannels.stream()).toList();
                                 partialSupplier = supplier(aggregateFunction);

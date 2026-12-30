@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
@@ -37,10 +38,9 @@ import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.planner.AggregateMapper;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * A rule that moves {@code VALUES(dimension-field)} aggregations in time-series aggregations
@@ -83,11 +83,10 @@ public final class ExtractDimensionFieldsAfterAggregation extends PhysicalOptimi
             return oldAgg;
         }
         List<NamedExpression> newAggregates = new ArrayList<>();
-        List<Attribute> readDims = new ArrayList<>();
+        Map<NameId, Attribute> readDimsByInputId = new LinkedHashMap<>();
         List<Attribute> packDims = new ArrayList<>();
         List<Alias> aliases = new ArrayList<>();
         Attribute packedAttr = null;
-        Set<AggregateFunction> seen = new HashSet<>();
         final boolean partial = oldAgg.getMode().isOutputPartial();
         List<Attribute> oldIntermediates = oldAgg.intermediateAttributes();
         List<Attribute> newIntermediates = new ArrayList<>(oldIntermediates.subList(0, oldAgg.groupings().size()));
@@ -95,53 +94,48 @@ public final class ExtractDimensionFieldsAfterAggregation extends PhysicalOptimi
         for (var agg : oldAgg.aggregates()) {
             boolean skipAgg = false;
             if (Alias.unwrap(agg) instanceof AggregateFunction af) {
+                int size = intermediateStateSize(af);
                 if (af instanceof PackDimsAgg packDimsAgg) {
-                    skipAgg = true;
-                    if (seen.add(af)) {
-                        int size = intermediateStateSize(af);
-                        if (size != 1) {
-                            throw new IllegalStateException("expected one intermediate attribute for [" + af + "] but got [" + size + "]");
-                        }
-                        packedAttr = partial ? oldIntermediates.get(intermediateOffset) : agg.toAttribute();
-                        for (Expression dim : packDimsAgg.fields()) {
-                            Attribute attr = readDimAttribute((Attribute) dim);
-                            readDims.add(attr);
-                            packDims.add(attr);
-                        }
-                        intermediateOffset += size;
-                    } else if (partial == false) {
+                    if (packedAttr != null) {
                         return oldAgg;
+                    }
+                    skipAgg = true;
+                    if (size != 1) {
+                        throw new IllegalStateException("expected one intermediate attribute for [" + af + "] but got [" + size + "]");
+                    }
+                    packedAttr = partial ? oldIntermediates.get(intermediateOffset) : agg.toAttribute();
+                    for (Expression dim : packDimsAgg.fields()) {
+                        Attribute inputDim = (Attribute) dim;
+                        Attribute attr = readDimsByInputId.computeIfAbsent(inputDim.id(), ignored -> readDimAttribute(inputDim));
+                        packDims.add(attr);
                     }
                 } else {
                     Attribute dimensionField = valuesOfDimensionField(af, inputAttributes);
                     skipAgg = (dimensionField != null);
-                    if (seen.add(af)) {
-                        int size = intermediateStateSize(af);
-                        if (dimensionField != null) {
-                            if (size != 1) {
-                                throw new IllegalStateException(
-                                    "expected one intermediate attribute for [" + af + "] but got [" + size + "]"
-                                );
-                            }
-                            Attribute oldAttr = partial ? oldIntermediates.get(intermediateOffset) : agg.toAttribute();
-                            dimensionField = readDimAttribute(dimensionField);
-                            aliases.add(new Alias(agg.source(), agg.name(), dimensionField, oldAttr.id()));
-                            readDims.add(dimensionField);
-                        } else if (partial) {
-                            for (int i = 0; i < size; i++) {
-                                newIntermediates.add(oldIntermediates.get(intermediateOffset + i));
-                            }
+                    if (dimensionField != null) {
+                        if (size != 1) {
+                            throw new IllegalStateException("expected one intermediate attribute for [" + af + "] but got [" + size + "]");
                         }
-                        intermediateOffset += size;
-                    } else if (partial == false && dimensionField != null) {
-                        return oldAgg;
+                        Attribute oldAttr = partial ? oldIntermediates.get(intermediateOffset) : agg.toAttribute();
+                        Attribute readDim = readDimsByInputId.computeIfAbsent(
+                            dimensionField.id(),
+                            ignored -> readDimAttribute(dimensionField)
+                        );
+                        aliases.add(new Alias(agg.source(), agg.name(), readDim, oldAttr.id()));
+                    } else if (partial) {
+                        for (int i = 0; i < size; i++) {
+                            newIntermediates.add(oldIntermediates.get(intermediateOffset + i));
+                        }
                     }
                 }
+                intermediateOffset += size;
             }
             if (skipAgg == false) {
                 newAggregates.add(agg);
             }
         }
+        assert partial == false || intermediateOffset == oldIntermediates.size()
+            : "intermediate attributes " + oldIntermediates + " do not match aggregates " + oldAgg.aggregates();
         if (aliases.isEmpty() && packedAttr == null) {
             return oldAgg;
         }
@@ -166,6 +160,7 @@ public final class ExtractDimensionFieldsAfterAggregation extends PhysicalOptimi
             oldAgg.estimatedRowSize(),
             oldAgg.timeBucket()
         );
+        List<Attribute> readDims = List.copyOf(readDimsByInputId.values());
         if (readDims.isEmpty() == false) {
             plan = new ReadDimsExec(
                 oldAgg.source(),

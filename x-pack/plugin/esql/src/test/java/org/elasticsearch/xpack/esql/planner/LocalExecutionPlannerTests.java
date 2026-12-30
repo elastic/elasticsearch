@@ -114,6 +114,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -178,6 +179,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
@@ -274,6 +276,7 @@ import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.i
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -5282,5 +5285,58 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         RuntimeException err = expectThrows(RuntimeException.class, op::close);
         assertEquals("boom lease", err.getMessage());
         assertNull("closeStatsFoldConsumer() in finally must still release untaken MATCH page", queue.takeStatsFoldPage());
+    }
+
+    public void testDuplicateAggregateFunctionsPreserveIntermediateLayout() throws IOException {
+        Attribute grp = longField("g");
+        Attribute val = longField("v");
+        var blockFactory = TestBlockFactory.getNonBreakingInstance();
+        Page input = new Page(
+            blockFactory.newLongArrayVector(new long[] { 1L, 1L, 2L }, 3).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 10L, 20L, 5L }, 3).asBlock()
+        );
+        LocalSourceExec source = new LocalSourceExec(Source.EMPTY, List.of(grp, val), LocalSupplier.of(input));
+        List<NamedExpression> aggs = List.of(
+            grp,
+            new Alias(Source.EMPTY, "c1", new Count(Source.EMPTY, val)),
+            new Alias(Source.EMPTY, "c2", new Count(Source.EMPTY, val)),
+            new Alias(Source.EMPTY, "s", new Sum(Source.EMPTY, val))
+        );
+        List<Attribute> intermediateAttrs = AbstractPhysicalOperationProviders.intermediateAttributes(aggs, List.of(grp));
+        assertThat("each aggregate gets its own intermediate state", intermediateAttrs, hasSize(1 + 2 * 2 + 2));
+
+        AggregateExec initialAgg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(grp),
+            aggs,
+            AggregatorMode.INITIAL,
+            intermediateAttrs,
+            64
+        );
+        AggregateExec finalAgg = new AggregateExec(
+            Source.EMPTY,
+            initialAgg,
+            List.of(grp),
+            aggs,
+            AggregatorMode.FINAL,
+            intermediateAttrs,
+            64
+        );
+
+        var op = planner().plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            finalAgg,
+            EmptyIndexedByShardId.instance(),
+            false
+        ).driverFactories.get(0).driverSupplier().physicalOperation();
+        List<Page> pages = runPlanned(op);
+        try {
+            assertThat(longRows(pages), containsInAnyOrder(List.of(1L, 2L, 2L, 30L), List.of(2L, 1L, 1L, 5L)));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
     }
 }

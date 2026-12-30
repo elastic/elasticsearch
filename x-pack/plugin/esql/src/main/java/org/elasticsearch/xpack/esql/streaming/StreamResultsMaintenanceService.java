@@ -26,7 +26,6 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.search.aggregations.MultiBucketConsumerService;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
@@ -95,7 +94,6 @@ public class StreamResultsMaintenanceService extends AbstractLifecycleComponent 
             createSystemIndexClient(client, projectId),
             () -> cleanupStopped(projectId),
             threadPool::absoluteTimeInMillis,
-            () -> clusterService.getClusterSettings().get(MultiBucketConsumerService.MAX_BUCKET_SETTING),
             metrics
         );
         this.delay = STREAM_RESULTS_CLEANUP_INTERVAL_SETTING.get(nodeSettings);

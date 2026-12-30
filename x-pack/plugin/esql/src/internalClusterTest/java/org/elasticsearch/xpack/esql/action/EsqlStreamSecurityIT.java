@@ -596,6 +596,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
                     esql,
                     TransportSearchAction.NAME,
                     esql,
+                    EsqlQueryAction.NAME,
+                    esql,
                     TransportGetAction.TYPE.name(),
                     esql,
                     TransportUpdateAction.NAME,

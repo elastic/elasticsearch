@@ -14,6 +14,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -29,6 +30,7 @@ import org.elasticsearch.compute.spill.FramedRunLayout;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.compute.test.MockBlockFactory;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
@@ -57,6 +59,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.compute.operator.topn.TopNEncoder.DEFAULT_UNSORTABLE;
 import static org.hamcrest.Matchers.equalTo;
@@ -208,6 +211,172 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The values of a heap of more rows than a segment takes records go to the lane over as many segments as that
+     * takes, a segment's worth a page: the breaker has no room for an index entry past the ones a segment's writer
+     * does not check, so one more record in any segment would have failed its run, and the query with it.
+     */
+    public void testAHandOverOfMoreRowsThanASegmentTakes() throws Exception {
+        int segmentRecords = 64 << between(0, 2);
+        int rows = 2_000;
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 100, 400);
+        boolean asc = randomBoolean();
+        // every row is kept, and the heap holds 500 when its values are handed over, at the second page
+        SegmentRun run = runWithNoRoomForAnIndex(keys, values, rows, asc, 500, segmentRecords);
+        assertThat("more rows went to the lane than a segment takes", run.status.rowsSpilled(), greaterThan((long) segmentRecords));
+        assertThat("no segment took more than its records", run.status.rowsSpilled() % segmentRecords, equalTo(0L));
+        assertThat(
+            "a segment for every lot of them",
+            (long) run.status.spill().spillRuns(),
+            equalTo(run.status.rowsSpilled() / segmentRecords)
+        );
+        assertThat("no index entry asked for room", run.refused, equalTo(0));
+    }
+
+    /**
+     * The segment a compaction writes takes every live value, more than a lane's segment takes records: its index past
+     * those is a charge that can be refused, and is here. The compaction fails, the rows keep their pointers, the
+     * operator goes on and the output is exact.
+     */
+    public void testACompactionRefusedItsIndexLeavesTheRowsWhereTheyWere() throws Exception {
+        int segmentRecords = 64 << between(0, 2);
+        int topCount = 1_000;
+        int rows = 2_300;
+        long[] keys = new long[rows];
+        for (int i = 0; i < rows; i++) {
+            keys[i] = rows - i;
+        }
+        // ascending over descending keys: every row evicts one, and past two thousand rows the dead values outgrow
+        // the live ones, a few hundred of which have gone to the lane, a segment's worth a page
+        SegmentRun run = runWithNoRoomForAnIndex(keys, randomValues(rows, 300, 300), topCount, true, 100, segmentRecords);
+        assertThat("the compaction was refused", run.compactionsFailed, equalTo(1));
+        assertThat("by the breaker, at its index", run.refused, equalTo(1));
+        assertThat(run.status.compactions(), equalTo(0));
+        assertThat("rows went to the lane after it", run.status.rowsSpilled(), greaterThan((long) segmentRecords));
+    }
+
+    /**
+     * What {@link #runWithNoRoomForAnIndex} saw.
+     *
+     * @param refused the charges for a run's index the breaker refused
+     */
+    private record SegmentRun(TopNOperatorStatus status, int compactionsFailed, int refused) {}
+
+    /**
+     * Runs the operator under a budget of one byte with segments of {@code segmentRecords} records, over a breaker
+     * that refuses every checked charge for the index of a run, and checks the output against the resident run's.
+     */
+    private SegmentRun runWithNoRoomForAnIndex(
+        long[] keys,
+        BytesRef[] values,
+        int topCount,
+        boolean asc,
+        int inputPageRows,
+        int segmentRecords
+    ) throws Exception {
+        List<Page> expected = runResident(keys, values, topCount, asc, 50, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking();
+        NoRoomForAnIndex breaker = new NoRoomForAnIndex(bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST));
+        MockBlockFactory node = new MockBlockFactory(BlockFactory.builder(bigArrays).breaker(breaker));
+        try {
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            TopNOperator op = factory(topCount, asc, 50, null).get(ctx);
+            op.valueSegmentRecords(segmentRecords);
+            List<Page> actual = new TestDriverRunner().builder(ctx).input(input(ctx.blockFactory(), keys, values, inputPageRows)).run(op);
+            try {
+                assertRows(expected, actual);
+                return new SegmentRun((TopNOperatorStatus) op.status(), op.valueStore().compactionsFailed(), breaker.refused.get());
+            } finally {
+                Releasables.close(actual);
+            }
+        } finally {
+            Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+            node.ensureAllBlocksAreReleased();
+            assertThat("everything went back", breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
+     * A breaker with no room for the index of a run: every charge for one that asks is refused, as it is on a node at
+     * its limit, where what other charges give back meanwhile is taken by other queries. A run's writer asks only for
+     * the entries past the ones it does not check, see {@link org.elasticsearch.compute.spill.FramedRunWriter}. Every
+     * other charge goes to the breaker of the test.
+     */
+    private static final class NoRoomForAnIndex implements CircuitBreaker {
+        private final CircuitBreaker delegate;
+        final AtomicInteger refused = new AtomicInteger();
+
+        NoRoomForAnIndex(CircuitBreaker delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            delegate.circuitBreak(fieldName, bytesNeeded);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (bytes > 0 && label.startsWith("spill run index")) {
+                refused.incrementAndGet();
+                throw new CircuitBreakingException("no room for [" + label + "]", bytes, getLimit(), getDurability());
+            }
+            delegate.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            delegate.addWithoutBreaking(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return delegate.getUsed();
+        }
+
+        @Override
+        public long getLimit() {
+            return delegate.getLimit();
+        }
+
+        @Override
+        public double getOverhead() {
+            return delegate.getOverhead();
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return delegate.getTrippedCount();
+        }
+
+        @Override
+        public String getName() {
+            return delegate.getName();
+        }
+
+        @Override
+        public Durability getDurability() {
+            return delegate.getDurability();
+        }
+
+        @Override
+        public void setLimitAndOverhead(long limit, double overhead) {
+            delegate.setLimitAndOverhead(limit, overhead);
         }
     }
 

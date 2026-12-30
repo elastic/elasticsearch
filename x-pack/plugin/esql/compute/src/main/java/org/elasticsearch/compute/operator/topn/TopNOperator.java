@@ -491,6 +491,15 @@ public class TopNOperator implements Operator, Accountable {
         return valueStore == null ? null : valueStore.created();
     }
 
+    /**
+     * The records a segment of the value store takes, see {@link TopNValueStore#SEGMENT_RECORDS}, for a test that fills
+     * segments with a heap it can afford. Before the first page: the store is made by the page that arms a run.
+     */
+    void valueSegmentRecords(int segmentRecords) {
+        assert valueStore.created() == null : "the store exists";
+        valueStore.segmentRecords = segmentRecords;
+    }
+
     @Override
     public void addInput(Page page) {
         long start = System.nanoTime();
@@ -918,9 +927,9 @@ public class TopNOperator implements Operator, Accountable {
          * The row loop of the second regime, from {@code from}: {@link #addInput}'s, but for the rows, which are
          * {@link SpillableTopNRow}s, and for a row that is admitted, whose values go through its builder into the lane's
          * segment, the builder going to the codec and the row keeping a pointer. A row still stays resident while the
-         * lane has no writer, between a seal and the next writer, or has too much queued, and goes to the lane at the
-         * next page. A row that trips the breaker before it enters the heap {@link #park}s the rest of the page. Returns
-         * whether the heap changed.
+         * lane has no writer, between a seal and the next writer, has too much queued or a segment full of records,
+         * and goes to the lane at the next page. A row that trips the breaker before it enters the heap {@link #park}s
+         * the rest of the page. Returns whether the heap changed.
          */
         boolean addRows(Page page, RowFiller rowFiller, int from) {
             boolean modified = false;
@@ -1002,6 +1011,7 @@ public class TopNOperator implements Operator, Accountable {
                     // they go once the compaction or the next writer has landed
                     freeing = true;
                 } else if (lane.ready()) {
+                    // as many as the segment takes; it rolls for the rest when the page is taken up again
                     spillResident();
                     freeing = true;
                 }
@@ -1079,7 +1089,7 @@ public class TopNOperator implements Operator, Accountable {
 
         private void admit(RowFiller rowFiller, int position, SpillableTopNRow row) {
             rowFiller.writeValues(position, row);
-            if (lane.ready() && lane.appendsBlocked().listener().isDone()) {
+            if (lane.ready() && lane.hasRoom() && lane.appendsBlocked().listener().isDone()) {
                 spillValues(row);
                 return;
             }
@@ -1110,13 +1120,18 @@ public class TopNOperator implements Operator, Accountable {
          * Sends the values of the rows that are resident after the switch to the lane; the heap is walked only while it
          * holds some. A plain row is replaced in its slot by a row that can point into a segment, which takes a few
          * bytes more. Neither those nor the values on their way are checked against the breaker's limit, so the walk
-         * frees what the heap's values hold whatever room is left, which after a trip is none.
+         * frees what the heap's values hold whatever room is left, which after a trip is none. It stops where the
+         * lane's segment is full of records, short of the first whose index entry the segment's writer would charge
+         * with a check: the rows it did not reach stay resident until the segment has rolled.
          */
         private void spillResident() {
             if (residentRows == 0) {
                 return;
             }
             for (int i = 1, size = inputQueue.size(); i <= size; i++) {
+                if (lane.hasRoom() == false) {
+                    return;
+                }
                 TopNRow row = inputQueue.slot(i);
                 SpillableTopNRow spillable;
                 if (row instanceof SpillableTopNRow already) {
@@ -1319,6 +1334,8 @@ public class TopNOperator implements Operator, Accountable {
         private final QueryScope scope;
         @Nullable
         private volatile TopNValueStore store;
+        /** The records a segment of the store takes; a test sets fewer before the store is made. */
+        private int segmentRecords = TopNValueStore.SEGMENT_RECORDS;
         private boolean closed;
 
         LazyValueStore(DriverContext driverContext, QueryScope scope) {
@@ -1329,7 +1346,7 @@ public class TopNOperator implements Operator, Accountable {
         synchronized TopNValueStore get() {
             TopNValueStore created = store;
             if (created == null) {
-                created = new TopNValueStore(driverContext, scope, "top-n-values");
+                created = new TopNValueStore(driverContext, scope, "top-n-values", TopNValueStore.SEGMENT_BYTES, segmentRecords);
                 if (closed) {
                     // the owner closed with a worker still running, as on a failure: what the worker writes goes as it lands
                     created.close();

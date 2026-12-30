@@ -51,7 +51,8 @@ import static org.elasticsearch.compute.operator.Operator.NOT_BLOCKED;
  * {@link FramedRunLayout#KIND_VALUE}, plus one active writer per {@link Lane}. A row holds a pointer, segment, offset
  * and length, into the segment its values went to; the segment and the length are set as the append is queued, the
  * offset once the codec reports where the value landed, which every reader of pointers waits for by taking the lane's
- * appends to be quiescent first. The segment a lane writes rolls at {@link #SEGMENT_BYTES}; at the operator's finish
+ * appends to be quiescent first. The segment a lane writes rolls at {@link #SEGMENT_BYTES} or once it holds
+ * {@link #SEGMENT_RECORDS} records, and takes none past those; at the operator's finish
  * every lane is sealed, and the gather of an output page reads its rows' values in physical order, segment by segment
  * and offset by offset, and hands them back in the page's order.
  * <p>
@@ -62,7 +63,9 @@ import static org.elasticsearch.compute.operator.Operator.NOT_BLOCKED;
  * values into a fresh segment when the dead bytes of evicted rows outgrow them, as a transaction: the live values are
  * copied in physical order with a bounded number of append bytes in flight, the new pointers are published only once
  * the new segment is sealed, and the old segments go afterwards; a failure aborts the new segment and leaves every
- * pointer as it was.
+ * pointer as it was. The fresh segment takes every live value of the lane, so it is the one segment that may hold more
+ * than {@link #SEGMENT_RECORDS} records, which a heap of that many rows makes it: its index past them is charged with a
+ * check, see {@link FramedRunWriter}, and a refusal is a compaction that failed, like any other.
  */
 final class TopNValueStore implements Releasable {
 
@@ -72,25 +75,26 @@ final class TopNValueStore implements Releasable {
     static final int CHUNK_BYTES = 256 * 1024;
     /** A lane's active segment is sealed and a new one started past this many value bytes. */
     static final long SEGMENT_BYTES = 64L * 1024 * 1024;
-    /** Records a lane's active segment takes before it rolls: each costs an index entry charged while the segment is open. */
-    static final long SEGMENT_RECORDS = 1L << 20;
+    /**
+     * Records a lane's active segment takes, after which it rolls: as many as the run writer indexes without a check,
+     * see {@link FramedRunWriter.Options#uncheckedIndexEntries}. The values of a heap go to the lane when the breaker
+     * has no room left, so no charge on their way may be one that can be refused; the rows that find the segment full
+     * keep their values until the next one is open.
+     */
+    static final int SEGMENT_RECORDS = FramedRunWriter.Options.UNCHECKED_INDEX_ENTRIES;
     /**
      * Value bytes the store's lanes together may have queued for the codec before an appender is told to wait. Shared
      * by the lanes rather than given to each: a node runs a Top-N per driver and the parallel operator a lane per
      * worker, and the queued bytes of every lane sit on the root view until the codec takes them.
      */
     static final long MAX_APPEND_BYTES_IN_FLIGHT = 4L * 1024 * 1024;
-    private static final FramedRunWriter.Options RUN_OPTIONS = new FramedRunWriter.Options(
-        FramedRunLayout.KIND_VALUE,
-        CHUNK_BYTES,
-        2,
-        FramedRunMaxima.DEFAULT
-    );
-
     private final DriverContext driverContext;
     private final QueryScope scope;
     private final String namePrefix;
     private final long segmentBytes;
+    private final int segmentRecords;
+    /** The options of every segment's writer: its index is not checked up to the records a lane's segment takes. */
+    private final FramedRunWriter.Options runOptions;
     /** Guards the store's queued bytes and the wait on them, which the codec's completions update. */
     private final Object queueLock = new Object();
     private long queuedBytes;
@@ -115,10 +119,23 @@ final class TopNValueStore implements Releasable {
      * @param segmentBytes where a lane's active segment rolls; tests roll small
      */
     TopNValueStore(DriverContext driverContext, QueryScope scope, String namePrefix, long segmentBytes) {
+        this(driverContext, scope, namePrefix, segmentBytes, SEGMENT_RECORDS);
+    }
+
+    /**
+     * @param segmentBytes where a lane's active segment rolls; tests roll small
+     * @param segmentRecords the records a lane's active segment takes, and the ones its writer indexes without a check;
+     *                       tests take few. A power of two, as the capacity of the writer's index is: the two bounds
+     *                       then meet at the same record
+     */
+    TopNValueStore(DriverContext driverContext, QueryScope scope, String namePrefix, long segmentBytes, int segmentRecords) {
+        assert segmentRecords >= 64 && Integer.bitCount(segmentRecords) == 1 : segmentRecords;
         this.driverContext = driverContext;
         this.scope = scope;
         this.namePrefix = namePrefix;
         this.segmentBytes = segmentBytes;
+        this.segmentRecords = segmentRecords;
+        this.runOptions = new FramedRunWriter.Options(FramedRunLayout.KIND_VALUE, CHUNK_BYTES, 2, FramedRunMaxima.DEFAULT, segmentRecords);
     }
 
     /**
@@ -289,7 +306,7 @@ final class TopNValueStore implements Releasable {
                     next.name,
                     scope.rootView(),
                     scope.codecExecutor(),
-                    RUN_OPTIONS,
+                    runOptions,
                     ActionListener.runBefore(l, () -> spillNanos.addAndGet(System.nanoTime() - started))
                 )
             );
@@ -362,6 +379,7 @@ final class TopNValueStore implements Releasable {
          */
         void append(SpillableTopNRow row, BreakingBytesRefBuilder source) {
             assert writer != null : "lane is not ready";
+            assert hasRoom() : "the segment is full of records";
             assert row.values == source : "the source is the row's builder";
             BytesRef bytes = source.bytesRefView();
             int length = bytes.length;
@@ -502,10 +520,20 @@ final class TopNValueStore implements Releasable {
 
         /**
          * Whether the active segment is full, in bytes or in records, each of which costs an index entry while the
-         * segment is open; the appender then {@link #roll()}s between pages.
+         * segment is open; the appender then {@link #roll()}s between pages, and appends nothing to a segment that is
+         * full of records meanwhile, see {@link #hasRoom()}.
          */
         boolean needsRoll() {
-            return writer != null && (this.segmentBytes >= TopNValueStore.this.segmentBytes || segmentRecords >= SEGMENT_RECORDS);
+            return writer != null && (this.segmentBytes >= TopNValueStore.this.segmentBytes || hasRoom() == false);
+        }
+
+        /**
+         * Whether the active segment takes another record. One that holds {@link #SEGMENT_RECORDS} takes none, even
+         * within a page or a walk of the heap, where no roll can come in between: the next record's index entry would
+         * be the first its writer may be refused.
+         */
+        boolean hasRoom() {
+            return segmentRecords < TopNValueStore.this.segmentRecords;
         }
 
         /**
@@ -774,7 +802,7 @@ final class TopNValueStore implements Releasable {
                 target.name,
                 scope.rootView(),
                 scope.codecExecutor(),
-                RUN_OPTIONS,
+                runOptions,
                 ActionListener.wrap(writer -> {
                     into = writer;
                     if (cancelled) {

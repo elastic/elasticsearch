@@ -15,7 +15,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class UnfinishedSlicesTests extends ESTestCase {
 
     /**
-     * A shard whose segments need no split has work in all its windows as long as a slice is left.
+     * A shard without windows has work in all its windows as long as a slice is left.
      */
     public void testWithoutWindowsAllWindowsHaveWork() {
         UnfinishedSlices slices = new UnfinishedSlices();

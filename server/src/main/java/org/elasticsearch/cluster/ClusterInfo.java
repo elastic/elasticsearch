@@ -101,7 +101,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     // the total search demand for a shard
     final Map<ShardId, SearchCopyDemand> perShardDemands;
     final Map<Index, SearchCopyDemand> coordinatorDemands;
-    // the search demand of each load window of a search copy, for the shards that split their load between windows
+    // the search demand of each load window of a search copy, for the shards with windows
     final Map<NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands;
     // max heap size per node ID
     final Map<String, ByteSizeValue> maxHeapSizePerNode;
@@ -734,8 +734,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     }
 
     /**
-     * Returns the demand of each load window of a search copy, by window name, for the shards that split their load between windows
-     * (see {@code SearchLoadWindows}). A copy that is absent, like every copy of a shard without windows, has no windows.
+     * Returns the demand of each load window of a search copy, by window name, for the shards of indices with windows (see
+     * {@code SearchLoadWindows}). A copy that is absent, like every copy of a shard without windows, has no windows.
      */
     public Map<NodeAndShard, Map<String, SearchCopyDemand>> getSearchCopyWindowDemands() {
         return searchCopyWindowDemands;

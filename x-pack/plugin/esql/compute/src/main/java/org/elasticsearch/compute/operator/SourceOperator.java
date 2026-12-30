@@ -59,8 +59,8 @@ public abstract class SourceOperator implements Operator {
     }
 
     /**
-     * @param windowNanos the time spent on each window of a shard whose segments span several windows, {@code null} for the others,
-     *                    see {@link ShardSearchStats#splitWindowOf}
+     * @param windowNanos the time spent on each window of a shard with windows, {@code null} for the others,
+     *                    see {@link ShardSearchStats#windowOf}
      */
     public record ShardLoad(ShardContext context, long processTimeNanos, long rowsEmitted, @Nullable long[] windowNanos) {
         public ShardLoad(ShardContext context, long processTimeNanos, long rowsEmitted) {

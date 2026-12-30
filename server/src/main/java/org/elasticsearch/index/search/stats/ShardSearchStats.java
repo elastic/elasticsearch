@@ -11,6 +11,8 @@ package org.elasticsearch.index.search.stats;
 
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SegmentReader;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.metrics.CounterMetric;
 import org.elasticsearch.common.metrics.ExponentiallyWeightedMovingRate;
 import org.elasticsearch.common.metrics.MeanMetric;
@@ -23,6 +25,7 @@ import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -210,11 +213,11 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
-     * The window of {@code leaf} when the segments of this shard span several windows, or -1 when there is nothing to split.
+     * The window of {@code leaf}, or -1 if this shard has no windows.
      */
-    public int splitWindowOf(LeafReaderContext leaf) {
+    public int windowOf(LeafReaderContext leaf) {
         Windows windows = this.windows;
-        return windows == null ? -1 : windows.splitWindowOf(leaf);
+        return windows == null ? -1 : windows.windowOf(leaf);
     }
 
     /**
@@ -380,8 +383,8 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
-     * Like {@link #accumulateSearchLoad(long, long, long)}. On a shard whose segments span several windows, splits the load by
-     * {@code windowWeights}, or else by the documents of each window.
+     * Like {@link #accumulateSearchLoad(long, long, long)}, and splits the load between the windows by {@code windowWeights}, or
+     * else by the bytes of the segments in each window.
      *
      * @param windowWeights what the search read from each window, indexed by window, or {@code null} if unknown
      */
@@ -409,8 +412,8 @@ public final class ShardSearchStats implements SearchOperationListener {
     public static final long ALL_WINDOWS = -1L;
 
     /**
-     * Like {@link #accumulateSearchWaiting(long, long)}. On a shard whose segments span several windows, each window the waiting
-     * work reads gets all of the waiting, since each of them waited.
+     * Like {@link #accumulateSearchWaiting(long, long)}. Each window the waiting work reads gets all of the waiting, since each of
+     * them waited.
      *
      * @param windowsWaiting the windows the waiting work reads, bit {@code w} for window {@code w}, or {@link #ALL_WINDOWS}
      *                       when the work does not know yet which segments it reads
@@ -424,8 +427,9 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
-     * Notes the windows of the segments of {@code reader}, which a search of this shard is about to read, unless they were noted
-     * for the same reader less than {@link #WINDOWS_MAX_AGE_NANOS} ago: a segment changes window as it ages.
+     * Notes the bytes of the segments of {@code reader} in each window, unless they were noted less than
+     * {@link #WINDOWS_MAX_AGE_NANOS} ago, since a segment changes window as it ages. The load that no segment accounts for is split
+     * by them.
      */
     public void observeReader(IndexReader reader) {
         if (windows != null) {
@@ -452,17 +456,14 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
-     * How long the windows of the segments of a reader stay valid.
+     * How long the bytes noted for each window stay valid.
      */
     static final long WINDOWS_MAX_AGE_NANOS = TimeUnit.MINUTES.toNanos(1);
 
     /**
-     * The windows of the segments of the reader a search of the shard read last: the single window they are all in, or else the
-     * documents in each window.
-     *
-     * @param window the window of all the segments, or -1 if they span several
+     * The bytes of the segments of a reader in each window, as of {@code notedAtNanos}.
      */
-    private record SegmentWindows(Object readerKey, long notedAtNanos, int window, long[] documents) {}
+    private record SegmentWindows(long notedAtNanos, long[] bytes) {}
 
     /**
      * The load, CPU and waiting rates of each window of a shard.
@@ -496,22 +497,34 @@ public final class ShardSearchStats implements SearchOperationListener {
         }
 
         void observe(IndexReader reader, long nowInNanos) {
-            // wrapped readers share the cache key of the reader they wrap, so the windows are noted once per refresh
-            IndexReader.CacheHelper cacheHelper = reader.getReaderCacheHelper();
-            Object readerKey = cacheHelper == null ? reader : cacheHelper.getKey();
             SegmentWindows noted = segmentWindows;
-            if (noted != null && noted.readerKey == readerKey && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS) {
+            if (noted != null && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS) {
                 return;
             }
-            long[] documents = new long[load.length];
-            int window = -1;
+            long[] bytes = new long[load.length];
             for (LeafReaderContext leaf : reader.leaves()) {
-                int leafWindow = loadWindows.windowOf(leaf);
-                assert leafWindow >= 0 && leafWindow < load.length : leafWindow + " of " + load.length + " windows";
-                documents[leafWindow] += leaf.reader().maxDoc();
-                window = window == -1 || window == leafWindow ? leafWindow : -2;
+                bytes[windowOf(leaf)] += sizeInBytes(leaf);
             }
-            segmentWindows = new SegmentWindows(readerKey, nowInNanos, Math.max(window, -1), documents);
+            segmentWindows = new SegmentWindows(nowInNanos, bytes);
+        }
+
+        /**
+         * The size of the files of the segment, or 0 if it is not known.
+         */
+        private static long sizeInBytes(LeafReaderContext leaf) {
+            SegmentReader segment = Lucene.tryUnwrapSegmentReader(leaf.reader());
+            try {
+                return segment == null ? 0L : segment.getSegmentInfo().sizeInBytes();
+            } catch (IOException e) {
+                // a size that cannot be read must not fail a search
+                return 0L;
+            }
+        }
+
+        int windowOf(LeafReaderContext leaf) {
+            int window = loadWindows.windowOf(leaf);
+            assert window >= 0 && window < load.length : window + " of " + load.length + " windows";
+            return window;
         }
 
         void addSearchLoad(long nanos, long cpuNanos, long nowInNanos, @Nullable long[] weights) {
@@ -522,11 +535,6 @@ public final class ShardSearchStats implements SearchOperationListener {
                     cpu[window].addIncrement(cpuShare, nowInNanos);
                 }
             });
-        }
-
-        int splitWindowOf(LeafReaderContext leaf) {
-            SegmentWindows noted = segmentWindows;
-            return noted == null || noted.window >= 0 ? -1 : loadWindows.windowOf(leaf);
         }
 
         void addToWindow(int window, long nanos, long cpuNanos, long nowInNanos) {
@@ -541,46 +549,28 @@ public final class ShardSearchStats implements SearchOperationListener {
             if (noted == null) {
                 return;
             }
-            if (noted.window >= 0) {
-                waiting[noted.window].addIncrement(nanos, nowInNanos);
-                return;
-            }
-            boolean charged = false;
             for (int w = 0; w < waiting.length; w++) {
-                if (noted.documents[w] > 0 && (windowsWaiting & (1L << w)) != 0) {
+                boolean waits = windowsWaiting == ALL_WINDOWS ? noted.bytes[w] > 0 : (windowsWaiting & (1L << w)) != 0;
+                if (waits) {
                     waiting[w].addIncrement(nanos, nowInNanos);
-                    charged = true;
-                }
-            }
-            if (charged == false) {
-                // the windows the work reads hold no segments anymore, so it waits on all of them
-                for (int w = 0; w < waiting.length; w++) {
-                    if (noted.documents[w] > 0) {
-                        waiting[w].addIncrement(nanos, nowInNanos);
-                    }
                 }
             }
         }
 
         /**
-         * Gives all of {@code nanos} to the window of the shard's segments, or splits it by {@code weights}, or else by the documents
-         * in each window, when they span several.
+         * Splits {@code nanos} by {@code weights}, or else by the bytes of the segments in each window.
          */
         private void split(@Nullable long[] weights, long nanos, long cpuNanos, Share consumer) {
             SegmentWindows noted = segmentWindows;
             if (noted == null) {
                 return;
             }
-            if (noted.window >= 0) {
-                consumer.accept(noted.window, nanos, cpuNanos);
-            } else {
-                long[] by = hasWeight(weights) ? weights : noted.documents;
-                if (hasWeight(by) == false) {
-                    // no documents in any window: nothing to charge
-                    return;
-                }
-                ShardSearchStats.split(by.length, i -> by[i], nanos, cpuNanos, consumer);
+            long[] by = hasWeight(weights) ? weights : noted.bytes;
+            if (hasWeight(by) == false) {
+                // no segments in any window: nothing to charge
+                return;
             }
+            ShardSearchStats.split(by.length, i -> by[i], nanos, cpuNanos, consumer);
         }
 
         List<SearchStats.WindowStats> stats(long nowInNanos) {

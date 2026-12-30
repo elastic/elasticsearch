@@ -12,8 +12,8 @@ package org.elasticsearch.index.search.stats;
 import org.apache.lucene.index.LeafReaderContext;
 
 /**
- * Splits the search load of the shards of an index between a fixed set of windows, by the segment a search reads. The shard
- * stats report the load, CPU and waiting of each window next to the totals.
+ * Splits the search load of the shards of an index between a fixed set of windows by the segment a search reads. The shard stats
+ * report the load, CPU and waiting of each window next to the totals.
  */
 public interface SearchLoadWindows {
 
@@ -36,7 +36,7 @@ public interface SearchLoadWindows {
 
     /**
      * The window of {@code leaf} at the time of the call, from 0 to {@link #count()} - 1. A segment can change window as it ages.
-     * Called often, so it should be cheap.
+     * Called for every segment a search reads, so it should be cheap.
      */
     int windowOf(LeafReaderContext leaf);
 }

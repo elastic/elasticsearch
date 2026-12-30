@@ -262,8 +262,8 @@ public class DriverTests extends ESTestCase {
     }
 
     /**
-     * A source that reads a shard whose segments span several windows splits its share of the time between the windows by the
-     * time it spent on each, while a shard without windows takes its share as usual.
+     * A source that reads a shard with windows splits its share of the time between the windows by the time it spent on each,
+     * while a shard without windows takes its share as usual.
      */
     public void testSourceSplitsTheShareOfAShardAcrossWindowsByWindowTime() throws IOException {
         try (Directory dir = newDirectory()) {

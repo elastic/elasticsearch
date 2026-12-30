@@ -51,9 +51,8 @@ public class EsqlSearchLoadWindowsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * On a shard whose segments span several windows, the time a driver spends on a segment goes to the segment's window, so the
-     * window the query reads gets more than its share of the documents. Here a tenth of the documents, in window 2, match, and
-     * the segment of window 0 is skipped.
+     * The time a driver spends on a segment goes to the segment's window, so the window the query reads gets more than its share
+     * of the bytes. Here a tenth of the documents, in window 2, match, and the segment of window 0 is skipped.
      */
     public void testAQueryAcrossWindowsChargesTheWindowItReads() {
         internalCluster().startNode();
@@ -65,7 +64,7 @@ public class EsqlSearchLoadWindowsIT extends AbstractEsqlIntegTestCase {
         List<SearchStats.WindowStats> windows = windows();
         double read = windows.get(2).recentSearchLoad();
         double skipped = windows.get(0).recentSearchLoad();
-        // split by the documents alone, the window read would get exactly a tenth
+        // split by the segment bytes alone, the window read would get about a tenth
         assertThat(read / (read + skipped), greaterThan(0.1 + 1e-6));
     }
 
@@ -107,7 +106,7 @@ public class EsqlSearchLoadWindowsIT extends AbstractEsqlIntegTestCase {
 
         SearchStats.Stats total = indicesAdmin().prepareStats(INDEX).setSearch(true).get().getPrimaries().getSearch().getTotal();
         assertThat(total.getSearchWaitingRate(), greaterThan(0.0));
-        // split by the documents, window 0 would get nine times what window 2 gets
+        // the waiting isn't split: each window with work gets all of it
         assertThat(
             total.getWindows().get(0).recentSearchWaiting(),
             closeTo(total.getSearchWaitingRate(), total.getSearchWaitingRate() * 1e-9)

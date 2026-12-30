@@ -317,8 +317,8 @@ public class LuceneSliceQueueTests extends ESTestCase {
     }
 
     /**
-     * On a shard whose segments span several windows, each slice counts the windows it reads until it is read, the same windows
-     * when it is read as when it was queued, even if its segments changed window in between.
+     * Each slice counts the windows it reads until it is read, the same windows when it is read as when it was queued, even if
+     * its segments changed window in between.
      */
     public void testUnfinishedSlicesPerWindow() throws IOException {
         try (Directory dir = newDirectory()) {

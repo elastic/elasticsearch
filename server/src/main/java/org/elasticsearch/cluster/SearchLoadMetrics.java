@@ -18,7 +18,7 @@ import java.util.Map;
 /**
  * The search demand of a specific search copy, the search demand of a shard (the sum of all search copies),
  * the demand of the coordination work of the queries of an index, the demand of each load window of a search copy for the shards
- * that split their load between windows, and the search capacity of each node
+ * with windows, and the search capacity of each node
  */
 public record SearchLoadMetrics(
     Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,

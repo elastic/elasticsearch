@@ -15,8 +15,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /**
- * The slices of a shard not read yet, in all and per window when the segments of the shard span several windows, see
- * {@link ShardContext#addUnfinishedSlices(int, long)}. Called from several drivers at once.
+ * The slices of a shard not read yet, in all and per window, see {@link ShardContext#addUnfinishedSlices(int, long)}. Called from
+ * several drivers at once.
  */
 public final class UnfinishedSlices {
     private final AtomicInteger total = new AtomicInteger();
@@ -30,8 +30,7 @@ public final class UnfinishedSlices {
     private final AtomicInteger windowsRead = new AtomicInteger();
 
     /**
-     * Adds {@code delta} slices that read {@code windows}, bit {@code w} for window {@code w}, or 0 when the segments of the shard
-     * need no split.
+     * Adds {@code delta} slices that read {@code windows}, bit {@code w} for window {@code w}, or 0 when the shard has no windows.
      */
     public void add(int delta, long windows) {
         total.addAndGet(delta);
@@ -65,7 +64,7 @@ public final class UnfinishedSlices {
     }
 
     /**
-     * The windows with a slice not read yet, or {@link ShardSearchStats#ALL_WINDOWS} when the segments of the shard need no split.
+     * The windows with a slice not read yet, or {@link ShardSearchStats#ALL_WINDOWS} when the shard has no windows.
      */
     public LongSupplier windows() {
         return () -> {

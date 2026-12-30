@@ -90,7 +90,7 @@ public interface ShardContext extends RefCounted {
 
     /**
      * Like {@link #addUnfinishedSlices(int)}, for slices that read {@code windows}, bit {@code w} for window {@code w}, or 0 when
-     * the segments of the shard need no split, see {@link ShardSearchStats#splitWindowOf}.
+     * the shard has no windows, see {@link ShardSearchStats#windowOf}.
      */
     default void addUnfinishedSlices(int delta, long windows) {
         addUnfinishedSlices(delta);

@@ -256,7 +256,7 @@ public final class LuceneSliceQueue {
     }
 
     /**
-     * The windows the segments of {@code slice} are in when the segments of its shard span several windows, or 0.
+     * The windows the segments of {@code slice} are in, or 0 if its shard has no windows.
      */
     private static long windowsOf(LuceneSlice slice) {
         ShardSearchStats stats = slice.shardContext().stats();
@@ -265,7 +265,7 @@ public final class LuceneSliceQueue {
         }
         long windows = 0;
         for (PartialLeafReaderContext leaf : slice.leaves()) {
-            int window = stats.splitWindowOf(leaf.leafReaderContext());
+            int window = stats.windowOf(leaf.leafReaderContext());
             if (window >= 0) {
                 windows |= 1L << window;
             }

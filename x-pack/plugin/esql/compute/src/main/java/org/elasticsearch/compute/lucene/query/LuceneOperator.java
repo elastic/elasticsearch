@@ -123,7 +123,7 @@ public abstract class LuceneOperator extends SourceOperator {
     final long[] shardProcessNanos;
     final long[] shardRowsEmitted;
     /**
-     * Time spent per window of each shard whose segments span several windows since the last {@link #shardLoadDelta(long)} call,
+     * Time spent per window of each shard with windows since the last {@link #shardLoadDelta(long)} call,
      * indexed by {@link ShardContext#index()} then window, {@code null} for the others.
      */
     final long[][] shardWindowNanos;
@@ -139,7 +139,7 @@ public abstract class LuceneOperator extends SourceOperator {
      */
     private int shardClockShardIndex = -1;
     /**
-     * Window of the shard currently being timed, or -1 if its segments need no split.
+     * Window of the shard currently being timed, or -1 if it has no windows.
      */
     private int shardClockWindow = -1;
 
@@ -545,7 +545,7 @@ public abstract class LuceneOperator extends SourceOperator {
 
         private BulkScorer bulkScorer;
         /**
-         * The window of the segment when the shard's segments span several windows, see {@link ShardSearchStats#splitWindowOf}.
+         * The window of the segment, or -1 if its shard has no windows, see {@link ShardSearchStats#windowOf}.
          */
         private final int window;
         private int position;
@@ -559,7 +559,7 @@ public abstract class LuceneOperator extends SourceOperator {
             this.leafReaderContext = leafReaderContext;
             this.bulkScorer = NOT_INITIALIZED_BULK_SCORER;
             ShardSearchStats stats = shardContext.stats();
-            this.window = stats == null ? -1 : stats.splitWindowOf(leafReaderContext);
+            this.window = stats == null ? -1 : stats.windowOf(leafReaderContext);
         }
 
         int window() {

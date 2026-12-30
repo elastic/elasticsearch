@@ -14,6 +14,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.InlineArrayReader;
@@ -422,7 +423,9 @@ final class EscfUnionColumn extends EscfColumn {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         return new EscfUnionColumn(
             count,
             windowValidity(validity, from, count),

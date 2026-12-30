@@ -35,6 +35,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.sourcebatch.LeafSink;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
@@ -546,7 +547,7 @@ public class BatchModeRouterTests extends ESTestCase {
         }
 
         @Override
-        public SourceBatch slice(int from, int to) {
+        public Slicer<SourceBatch> slicer() {
             throw new UnsupportedOperationException();
         }
 

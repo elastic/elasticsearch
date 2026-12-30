@@ -79,6 +79,11 @@ final class ChunkRangeSkip implements PlainSkipKind {
     private ChunkRangeSkip() {}
 
     @Override
+    public boolean serves(PlainSkipQuery query) {
+        return query.terms() == null;
+    }
+
+    @Override
     public byte id() {
         return ID;
     }

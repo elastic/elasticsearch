@@ -77,7 +77,12 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
             IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
         );
-        assertWriteVersion(FormatVersion.VERSION_PLAIN_CHUNK_RANGES, IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP, IndexVersion.current());
+        assertWriteVersion(
+            FormatVersion.VERSION_PLAIN_CHUNK_RANGES,
+            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_LIST)
+        );
+        assertWriteVersion(FormatVersion.VERSION_PLAIN_SKIP_LIST, IndexVersions.COLUMNAR_PLAIN_SKIP_LIST, IndexVersion.current());
     }
 
     private static void assertWriteVersion(FormatVersion expected, IndexVersion first, IndexVersion last) {

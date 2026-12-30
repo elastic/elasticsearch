@@ -44,10 +44,10 @@ sourceCommand
     | showCommand
     | timeSeriesCommand
     | promqlCommand
+    | eqlCommand
     // in development
     | {this.isDevVersion()}? explainCommand
     | {EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled()}? externalCommand
-    | {EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()}? eqlCommand
     ;
 
 processingCommand
@@ -81,6 +81,7 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | decisionCommand
     | describeCommand
     | fillNullCommand
     // in development
@@ -88,7 +89,6 @@ processingCommand
     | dedupCommand
     | {this.isDevVersion()}? intoCommand
     | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
-    | {this.isDevVersion()}? decisionCommand
     ;
 
 whereCommand
@@ -124,7 +124,7 @@ externalCommand
     ;
 
 eqlCommand
-    : DEV_EQL indexPattern (COMMA indexPattern)* stringOrParameter metadata? commandNamedParameters
+    : EQL indexPattern (COMMA indexPattern)* stringOrParameter metadata? commandNamedParameters
     ;
 
 indexPatternAndMetadataFields
@@ -144,7 +144,7 @@ subquerySourceCommand
     : fromCommand
     | rowCommand
     | timeSeriesCommand
-    | {EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()}? eqlCommand
+    | eqlCommand
     ;
 
 indexPattern
@@ -371,7 +371,7 @@ rerankCommand
     ;
 
 decisionCommand
-    : DEV_DECISION decisions=fields ON inputFields=fields commandNamedParameters
+    : DECISION decisions=fields ON inputFields=fields commandNamedParameters
     ;
 
 completionCommand

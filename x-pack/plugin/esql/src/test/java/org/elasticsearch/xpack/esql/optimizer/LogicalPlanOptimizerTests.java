@@ -6746,6 +6746,31 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         return randomFrom(EsqlBinaryComparison.BinaryComparisonOperation.values()).symbol();
     }
 
+    /** Typed nulls introduced after FoldNull must survive arithmetic simplification until the next pass. */
+    public void testSimplifyComparisonArithmeticWithNullLiteral() {
+        for (String query : List.of(
+            "FROM types | EVAL n = null::integer | WHERE integer * 2 > n",
+            "FROM types | EVAL n = null::integer | WHERE integer * n > 4",
+            "FROM types | EVAL n = null::integer | WHERE float * 2 > n"
+        )) {
+            var local = as(planTypes(query), LocalRelation.class);
+            assertThat(query, local.supplier(), equalTo(EmptyLocalSupplier.EMPTY));
+        }
+        doTestSimplifyComparisonArithmetics("integer * 3 > 12", "integer", GT, 4);
+    }
+
+    /** A failed fold must retain its warning even when the filter eliminates all rows. */
+    public void testSimplifyComparisonArithmeticWithFailedFold() {
+        var query = "FROM types | WHERE integer * 2 > 1/0";
+        var local = as(planTypes(query), LocalRelation.class);
+        assertThat(local.supplier(), equalTo(EmptyLocalSupplier.EMPTY));
+        var column = query.indexOf("1/0") + 1;
+        assertWarnings(
+            "Line 1:" + column + ": evaluation of [1/0] failed, treating result as null. Only first 20 failures recorded.",
+            "Line 1:" + column + ": java.lang.ArithmeticException: / by zero"
+        );
+    }
+
     public void testSimplifyComparisonArithmeticCommutativeVsNonCommutativeOps() {
         doTestSimplifyComparisonArithmetics("integer + 2 > 3", "integer", GT, 1);
         doTestSimplifyComparisonArithmetics("2 + integer > 3", "integer", GT, 1);
@@ -10250,6 +10275,23 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
             equalTo(InferenceSettings.DECISION_ROW_LIMIT_SETTING.getDefault(Settings.EMPTY))
         );
         as(limit.child(), Filter.class);
+    }
+
+    public void testDecisionRowLimitBoundsAnAggregationAfterIt() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | stats c = count(*) by p
+            """;
+
+        var aggregate = as(as(planDecision(query), Limit.class).child(), Aggregate.class);
+        var decision = as(aggregate.child(), Decision.class);
+        var limit = as(decision.child(), Limit.class);
+        assertThat(
+            limit.limit().fold(FoldContext.small()),
+            equalTo(InferenceSettings.DECISION_ROW_LIMIT_SETTING.getDefault(Settings.EMPTY))
+        );
     }
 
     public void testDecisionKeepsASmallerLimitAfterIt() {

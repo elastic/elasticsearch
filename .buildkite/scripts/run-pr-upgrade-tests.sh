@@ -25,6 +25,9 @@ VERSION=$(sed -n 's/^elasticsearch[[:space:]]*=[[:space:]]*\(.*\)/\1/p' build-to
 
 echo "Running PR upgrade tests from $BUILDKITE_PULL_REQUEST_BASE_BRANCH [$BASE_COMMIT] to $BUILDKITE_BRANCH [$BUILDKITE_COMMIT]."
 
+# One job per bc-upgrade part; the count is `parts` in .ci/test-parts/bc-upgrade.json.
+BC_UPGRADE_PARTS=$(jq -c 'if (.parts | type) == "number" and .parts >= 1 then [range(1; .parts + 1) | tostring] else error("no parts") end' .ci/test-parts/bc-upgrade.json)
+
 cat << EOF | buildkite-agent pipeline upload
 steps:
     - group: "pr-upgrade $BUILDKITE_PULL_REQUEST_BASE_BRANCH -> $BUILDKITE_BRANCH"
@@ -52,5 +55,5 @@ steps:
             spotZones: '${GCP_SPOT_16_ZONES?}'
           matrix:
             setup:
-              PART: ["1", "2", "3", "4", "5", "6"]
+              PART: ${BC_UPGRADE_PARTS}
 EOF

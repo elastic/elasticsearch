@@ -78,7 +78,7 @@ public class PlainSkipWritersStagingTests extends ESTestCase {
                     IndexOutput skipIndex = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)
                 ) {
                     writer.add(0, 0, 0, value(kind, 0), false);
-                    expectThrows(IllegalStateException.class, kind.name(), () -> writer.finish(skipIndex));
+                    expectThrows(IllegalStateException.class, kind.name(), () -> writer.finish(skipIndex, true));
                 }
                 assertEquals(kind.name(), Set.of(SKIP_FILE), files(directory));
             }
@@ -126,7 +126,7 @@ public class PlainSkipWritersStagingTests extends ESTestCase {
                         }
                     }
                 ) {
-                    expectThrows(IOException.class, kind.name(), () -> writer.finish(skipIndex));
+                    expectThrows(IOException.class, kind.name(), () -> writer.finish(skipIndex, true));
                 }
                 assertEquals(kind.name(), Set.of(SKIP_FILE), files(directory));
             }
@@ -141,7 +141,7 @@ public class PlainSkipWritersStagingTests extends ESTestCase {
                     IndexOutput skipIndex = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)
                 ) {
                     fill(writer, kind, CHUNKS);
-                    assertNotNull(kind.name(), writer.finish(skipIndex));
+                    assertNotNull(kind.name(), writer.finish(skipIndex, true));
                 }
                 assertEquals(kind.name(), Set.of(SKIP_FILE), files(directory));
             }

@@ -12,6 +12,7 @@ package org.elasticsearch.escf;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.sourcebatch.SliceTestUtils;
 import org.elasticsearch.sourcebatch.SourceRow;
 import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
@@ -66,7 +67,7 @@ public class EscfRowCursorTests extends ESTestCase {
         try (EscfBatch batch = EscfEncoder.encode(docs, XContentType.JSON)) {
             final int from = between(0, docs.size() - 1);
             final int to = between(from + 1, docs.size());
-            final EscfBatch slice = (EscfBatch) batch.slice(from, to);
+            final EscfBatch slice = (EscfBatch) SliceTestUtils.slice(batch, from, to);
             final SourceRowCursor rows = slice.rowCursor();
             for (int row = 0; row < slice.docCount(); row++) {
                 assertRow(docs, from + row, slice, rows.advanceTo(row));

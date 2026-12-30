@@ -46,6 +46,7 @@ import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -210,7 +211,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         if (ccsCheckCompatibility) {
             checkCCSVersionCompatibility(request);
         }
-        final Executor singleThreadedExecutor = buildSingleThreadedExecutor();
+        final Executor singleThreadedExecutor = buildSingleThreadedExecutor(searchCoordinationExecutor, threadPool.getThreadContext());
         assert task instanceof CancellableTask;
         final CancellableTask fieldCapTask = (CancellableTask) task;
         // retrieve the initial timestamp in case the action is a cross-cluster search
@@ -567,27 +568,32 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         );
     }
 
-    private Executor buildSingleThreadedExecutor() {
-        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("field_caps", 1, searchCoordinationExecutor);
-        return r -> throttledTaskRunner.enqueueTask(new ActionListener<>() {
-            @Override
-            public void onResponse(Releasable releasable) {
-                try (releasable) {
-                    r.run();
+    static Executor buildSingleThreadedExecutor(Executor executor, ThreadContext threadContext) {
+        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("field_caps", 1, executor);
+        return command -> {
+            // preserve the enqueuing thread's context, otherwise a task waiting for the slot gets the context of the thread freeing it
+            // TODO: drop this preserveContext once ThrottledTaskRunner preserves the submitter's context
+            final Runnable r = threadContext.preserveContext(command);
+            throttledTaskRunner.enqueueTask(new ActionListener<>() {
+                @Override
+                public void onResponse(Releasable releasable) {
+                    try (releasable) {
+                        r.run();
+                    }
                 }
-            }
 
-            @Override
-            public void onFailure(Exception e) {
-                if (r instanceof AbstractRunnable abstractRunnable) {
-                    abstractRunnable.onFailure(e);
-                } else {
-                    // should be impossible, we should always submit an AbstractRunnable
-                    logger.error("unexpected failure running " + r, e);
-                    assert false : new AssertionError("unexpected failure running " + r, e);
+                @Override
+                public void onFailure(Exception e) {
+                    if (r instanceof AbstractRunnable abstractRunnable) {
+                        abstractRunnable.onFailure(e);
+                    } else {
+                        // should be impossible, we should always submit an AbstractRunnable
+                        LOGGER.error(() -> "unexpected failure running " + r, e);
+                        assert false : new AssertionError("unexpected failure running " + r, e);
+                    }
                 }
-            }
-        });
+            });
+        };
     }
 
     public interface LinkedRequestExecutor<R extends ActionResponse> {

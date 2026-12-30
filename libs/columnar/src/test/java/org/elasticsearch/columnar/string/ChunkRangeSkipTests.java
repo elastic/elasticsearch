@@ -299,7 +299,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             }
             final StringColumnMetadata.Plain.Skipper skipper;
             try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
-                skipper = writer.finish(out);
+                skipper = writer.finish(out, true);
             }
             try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
                 final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
@@ -462,7 +462,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             assertEquals("a large column is staged in a directory file and a payload file", 2, files(directory).size());
             final StringColumnMetadata.Plain.Skipper skipper;
             try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
-                skipper = large.finish(out);
+                skipper = large.finish(out, true);
             }
             assertEquals(Set.of(SKIP_FILE), files(directory));
             try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
@@ -489,7 +489,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
                     }
                     if (finish) {
                         try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
-                            assertEquals(ascending, writer.finish(out) == null);
+                            assertEquals(ascending, writer.finish(out, true) == null);
                         }
                         assertEquals(Set.of(SKIP_FILE), files(directory));
                     } else {
@@ -540,7 +540,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
                     throw new IOException("injected");
                 }
             }) {
-                expectThrows(IOException.class, () -> writer.finish(skipIndex));
+                expectThrows(IOException.class, () -> writer.finish(skipIndex, true));
             }
             assertEquals(Set.of(SKIP_FILE), files(directory));
         }
@@ -579,7 +579,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             writer.add(0, 0, 3, new BytesRef("a"), false);
             expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));
             expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
-            expectThrows(IllegalStateException.class, () -> writer.finish(out));
+            expectThrows(IllegalStateException.class, () -> writer.finish(out, true));
         }
     }
 

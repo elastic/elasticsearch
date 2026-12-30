@@ -99,7 +99,7 @@ public class SlotDirectoryReaderTests extends ESTestCase {
                     final int rank = kind.ascending() ? slot : ENTRIES - slot;
                     writer.add(slot, slot, slot, new BytesRef(String.format(Locale.ROOT, "value-%04d", rank)), false);
                 }
-                skipper = writer.finish(out);
+                skipper = writer.finish(out, true);
             }
             assertNotNull(kind.name(), skipper);
             final byte[] file;

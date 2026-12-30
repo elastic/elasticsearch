@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/v_magnitude.svg
-:alt: Embedded
+:alt: Syntax diagram for the V_MAGNITUDE function
 :class: text-center
 :::
+
+```esql
+V_MAGNITUDE(input)
+```
 
 
 :::{include} ../parameters/v_magnitude.md

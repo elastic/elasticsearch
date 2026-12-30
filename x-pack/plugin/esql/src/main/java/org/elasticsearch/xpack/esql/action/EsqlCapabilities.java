@@ -5627,6 +5627,13 @@ public class EsqlCapabilities {
         NESTED_READS_PUSHED_INTO_MERGES(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} after a {@code LIMIT} or a {@code SORT} and {@code LIMIT} that runs on the coordinator, of an index's
+         * rows, of a merge's rows, or in a {@code FORK} branch, reads the objects of each row from the value of its nested column.
+         * Nodes without this refuse it.
+         */
+        NESTED_EXPAND_FROM_VALUE(NESTED_EXPAND.isEnabled()),
+
+        /**
          * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
          * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
          */

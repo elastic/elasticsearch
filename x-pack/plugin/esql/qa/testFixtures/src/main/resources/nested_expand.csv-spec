@@ -2148,3 +2148,118 @@ m1         | 2020-01-01T00:00:00.000Z       | 2020-01-01T00:00:00Z
 m1         | 2021-06-01T12:30:45.123Z       | 2021-06-01T12:30:45.123Z
 n1         | 2020-01-01T00:00:00.123456789Z | 2020-01-01T00:00:00.123456789Z
 ;
+
+expandAfterALimitReadsTheValue
+required_capability: nested_expand
+required_capability: nested_expand_from_value
+
+FROM nested_orders
+| WHERE id != "3"
+| LIMIT 5
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.qty
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items.qty:long
+1          | a                 | 1
+1          | b                 | 2
+2          | null              | null
+;
+
+expandAfterASortAndLimitReadsTheValueAndKeepsIt
+required_capability: nested_expand
+required_capability: nested_expand_from_value
+required_capability: nested_collection_value
+
+FROM nested_orders
+| SORT id DESC
+| LIMIT 2
+| NESTED_EXPAND items
+| KEEP id, items.sku, items
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items:nested
+2          | null              | null
+3          | c                 | "[{""qty"":5,""sku"":""c""}]"
+;
+
+expandAfterForkAndALimitReadsTheValue
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+required_capability: nested_expand_from_value
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| LIMIT 10
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku, items.qty
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword | items.qty:long
+fork1         | 1          | a                 | 1
+fork1         | 1          | b                 | 2
+fork2         | 2          | null              | null
+fork2         | 3          | c                 | 5
+;
+
+expandAfterAForkBranchEndingInALimitReadsTheValue
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+required_capability: nested_expand_from_value
+
+FROM nested_orders
+| FORK (WHERE id == "1" | LIMIT 5) (WHERE id != "1")
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword
+fork1         | 1          | a
+fork1         | 1          | b
+fork2         | 2          | null
+fork2         | 3          | c
+;
+
+expandAfterASubqueryAndASortAndLimitReadsTheValue
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+required_capability: nested_expand_from_value
+
+FROM nested_orders, (FROM nested_orders | WHERE id == "3")
+| SORT id
+| LIMIT 3
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+expandBetweenTwoLimitsReadsTheValue
+required_capability: nested_expand
+required_capability: nested_expand_from_value
+
+FROM nested_orders
+| WHERE id == "1"
+| LIMIT 5
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| LIMIT 5
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+;

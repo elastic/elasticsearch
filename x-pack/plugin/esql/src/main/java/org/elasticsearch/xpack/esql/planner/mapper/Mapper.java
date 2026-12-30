@@ -45,6 +45,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.ValueNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -62,6 +63,7 @@ import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
@@ -147,8 +149,9 @@ public class Mapper {
                 mappedChild = addExchangeForFragment(enrich.child(), mappedChild);
                 return MapperUtils.mapUnary(unary, mappedChild);
             }
-            // in case of a fragment, push to it any current streaming operator
-            if (unary instanceof PipelineBreaker == false
+            // in case of a fragment, push to it any current streaming operator but an expansion of a value, which runs on the
+            // coordinator even where the limit before it became local to the data nodes
+            if ((unary instanceof PipelineBreaker == false && unary instanceof ValueNestedExpand == false)
                 || (unary instanceof Limit limit && limit.local())
                 || (unary instanceof TopN topN && topN.local())) {
                 return new FragmentExec(unary);
@@ -236,6 +239,20 @@ public class Mapper {
         if (unary instanceof TsInfo tsInfo) {
             mappedChild = addExchangeForFragment(tsInfo, mappedChild);
             return new TsInfoExec(tsInfo.source(), mappedChild, tsInfo.output(), tsInfo.output(), TsInfoExec.Mode.FINAL, tsInfo.limit());
+        }
+
+        // The coordinator has no child documents, so it reads the objects from the value of the nested column.
+        if (unary instanceof ValueNestedExpand expand) {
+            mappedChild = addExchangeForFragment(expand.child(), mappedChild);
+            return new NestedExpandExec(
+                expand.source(),
+                mappedChild,
+                expand.column().name(),
+                expand.expanded(),
+                expand.paths(),
+                null,
+                expand.column()
+            );
         }
 
         // Child documents are read from the parent row, so the command has to stay inside the data-node fragment.

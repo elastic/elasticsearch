@@ -69,6 +69,16 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
         }
     }
 
+    /** An expansion of a value runs on the coordinator, after a command no data node runs, so nothing sends it. */
+    public void testWriteToRefusesAnExpansionOfAValue() throws IOException {
+        Attribute value = randomReferenceAttribute(false);
+        NestedExpandExec instance = new NestedExpandExec(Source.EMPTY, randomChild(0), "items", List.of(), List.of(), null, value);
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> instance.writeTo(out));
+            assertThat(e.getMessage(), equalTo("NESTED_EXPAND of the value of [" + value.name() + "] runs on the coordinator"));
+        }
+    }
+
     public void testEstimatedRowSizeIsNotSent() throws IOException {
         PhysicalPlan child = randomChild(0);
         NestedExpandExec instance = new NestedExpandExec(Source.EMPTY, child, "items", List.of(), List.of(), between(1, 1000));

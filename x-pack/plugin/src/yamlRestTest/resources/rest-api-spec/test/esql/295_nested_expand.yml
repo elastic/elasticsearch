@@ -316,38 +316,59 @@ setup:
           query: 'FROM nested_expand | NESTED_EXPAND id'
 
 ---
-"NESTED_EXPAND cannot follow a coordinator pipeline breaker":
-  - do:
-      catch: /must run on the data nodes/
-      esql.query:
-        body:
-          query: 'FROM nested_expand | LIMIT 1 | NESTED_EXPAND items'
-
----
-"NESTED_EXPAND cannot follow a LIMIT of the rows of a FORK, a subquery or a branch":
+"NESTED_EXPAND after a coordinator LIMIT reads the value of the nested column":
   - requires:
       test_runner_features: [capabilities]
       capabilities:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [nested_reads_pushed_into_merges, fork_v9, subquery_in_from_command]
-      reason: "the optimizer moves nested reads into the branches of a FORK or a subquery"
+          capabilities: [nested_expand_from_value]
+      reason: "the coordinator reads the objects of each row from the value of its nested column"
   - do:
-      catch: /NESTED_EXPAND reads each row.s nested documents, so it cannot follow \[LIMIT 10\]/
       esql.query:
         body:
-          query: 'FROM nested_expand | FORK (WHERE id == "1") (WHERE id == "2") | LIMIT 10 | NESTED_EXPAND items | KEEP id, items.sku'
+          query: 'FROM nested_expand | SORT id | LIMIT 2 | NESTED_EXPAND items | KEEP id, items.sku, items.qty | SORT id, items.sku'
+  - length: { values: 3 }
+  - match: { values.0: ["1", "a", 1] }
+  - match: { values.1: ["1", "b", 2] }
+  - match: { values.2: ["2", null, null] }
+
+---
+"NESTED_EXPAND after a LIMIT of the rows of a FORK, a subquery or a branch reads the value of the nested column":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_from_value, nested_reads_pushed_into_merges, fork_v9, subquery_in_from_command]
+      reason: "the coordinator reads the objects of each row from the value of its nested column"
   - do:
-      catch: /NESTED_EXPAND reads each row.s nested documents, so it cannot follow \[SORT id \| LIMIT 10\]/
       esql.query:
         body:
-          query: 'FROM nested_expand, (FROM nested_expand) | SORT id | LIMIT 10 | NESTED_EXPAND items | KEEP id, items.sku'
+          query: 'FROM nested_expand | FORK (WHERE id == "1") (WHERE id == "2") | LIMIT 10 | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku'
+  - length: { values: 3 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["2", null] }
   - do:
-      catch: /NESTED_EXPAND must run on the data nodes, so it cannot follow \[LIMIT 5\]/
       esql.query:
         body:
-          query: 'FROM nested_expand | FORK (WHERE id == "1" | LIMIT 5) (WHERE id == "2") | NESTED_EXPAND items | KEEP id, items.sku'
+          query: 'FROM nested_expand, (FROM nested_expand) | SORT id | LIMIT 2 | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku'
+  - length: { values: 4 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "a"] }
+  - match: { values.2: ["1", "b"] }
+  - match: { values.3: ["1", "b"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nested_expand | FORK (WHERE id == "1" | LIMIT 5) (WHERE id == "2") | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku'
+  - length: { values: 3 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["2", null] }
 
 ---
 "NESTED_EXPAND cannot read a collection owned by a LOOKUP JOIN index":

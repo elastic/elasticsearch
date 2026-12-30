@@ -42,9 +42,16 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.ValueNestedExpand;
+import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.session.Versioned;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -180,7 +187,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     public void testLimitAfterDoesNotMergeWithLimitBefore() {
         LogicalPlan plan = nestedPlan("FROM ne | LIMIT 1 | NESTED_EXPAND items | LIMIT 20" + KEEP);
         var limit = asLimit(as(plan, Project.class).child(), 20, true);
-        var expand = as(limit.child(), NestedExpand.class);
+        var expand = as(limit.child(), AbstractNestedExpand.class);
         var before = asLimit(expand.child(), 1);
         as(before.child(), EsRelation.class);
     }
@@ -591,19 +598,118 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     /** An expansion repeats the rows, so it cannot move below a LIMIT of the merged rows. */
-    public void testExpansionAfterAMergeAndALimitIsRefused() {
+    /**
+     * The rows reach a {@code NESTED_EXPAND} after a {@code LIMIT} on the coordinator, which has no child documents, so it reads the
+     * objects from the value of the nested column, which the data node packs.
+     * {@snippet lang="text" :
+     * ProjectExec[[id, items.sku, items.qty]]
+     * \_LimitExec[1000[INTEGER]]
+     *   \_NestedExpandExec[items, value=items]
+     *     \_LimitExec[10[INTEGER]]
+     *       \_ExchangeExec[...]
+     *         \_FragmentExec[...]
+     * }
+     */
+    public void testExpansionAfterALimitReadsTheValueOfTheNestedColumn() {
+        for (String query : List.of(
+            "FROM ne | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "FROM ne | SORT id | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "FROM ne | LIMIT 10 | WHERE id == \"1\" | EVAL n = id | NESTED_EXPAND items" + KEEP,
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "FROM ne, (FROM ne) | SORT id | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "FROM ne | LIMIT 10 | NESTED_EXPAND items | LIMIT 5" + KEEP,
+            "FROM ne | LIMIT 10 | NESTED_EXPAND items | LIMIT 10" + KEEP,
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | NESTED_EXPAND items | LIMIT 3" + KEEP
+        )) {
+            LogicalPlan optimized = optimize(analyze(query, NestedEsField.ESQL_NESTED_VALUE));
+            List<ValueNestedExpand> reads = optimized.collect(ValueNestedExpand.class);
+            assertThat(query, reads, hasSize(1));
+            assertThat(query, reads.getFirst().column().name(), equalTo("items"));
+            assertThat(query, names(reads.getFirst().expanded()), hasItem("items.qty"));
+            assertThat(query, optimized.collect(NestedExpand.class), empty());
+            assertThat(query, optimized.collect(MergedNestedExpand.class), empty());
+            NestedExpandExec exec = coordinatorExpansion(optimized);
+            assertThat(query, exec.value(), equalTo(reads.getFirst().column()));
+        }
+    }
+
+    /** A {@code FORK} branch ending in its own {@code LIMIT} reads its rows' objects from their value too. */
+    public void testExpansionAfterAForkBranchEndingInALimitReadsTheValueInThatBranch() {
+        String query = "FROM ne | FORK (WHERE id == \"1\" | LIMIT 5) (WHERE id == \"2\") | NESTED_EXPAND items" + KEEP;
+        LogicalPlan optimized = optimize(analyze(query, NestedEsField.ESQL_NESTED_VALUE));
+        MergePlan merge = merge(optimized);
+        assertThat(merge.children().get(0).collect(ValueNestedExpand.class), hasSize(1));
+        assertThat(merge.children().get(0).collect(NestedExpand.class), empty());
+        assertThat(merge.children().get(1).collect(ValueNestedExpand.class), empty());
+        assertThat(merge.children().get(1).collect(NestedExpand.class), hasSize(1));
+        PhysicalPlan physical = new Mapper().map(new Versioned<>(optimized, NestedEsField.ESQL_NESTED_VALUE));
+        List<NestedExpandExec> coordinator = physical.collect(NestedExpandExec.class);
+        assertThat(physical.toString(), coordinator, hasSize(1));
+        assertThat(coordinator.getFirst().value().name(), equalTo("items"));
+    }
+
+    /** Without a coordinator pipeline breaker before it, the expansion reads the child documents on the data node. */
+    public void testExpansionWithoutALimitBeforeReadsTheChildDocuments() {
+        for (String query : List.of(
+            "FROM ne | NESTED_EXPAND items" + KEEP,
+            "FROM ne | NESTED_EXPAND items | LIMIT 10" + KEEP,
+            "FROM ne | WHERE id == \"1\" | NESTED_EXPAND items | SORT id | LIMIT 3" + KEEP
+        )) {
+            LogicalPlan optimized = optimize(analyze(query, NestedEsField.ESQL_NESTED_VALUE));
+            assertThat(query, optimized.collect(ValueNestedExpand.class), empty());
+            assertThat(query, optimized.collect(NestedExpand.class), hasSize(1));
+            PhysicalPlan physical = new Mapper().map(new Versioned<>(optimized, NestedEsField.ESQL_NESTED_VALUE));
+            assertThat(query, physical.collect(NestedExpandExec.class), empty());
+            assertThat(query, physical.collect(FragmentExec.class), hasSize(1));
+        }
+    }
+
+    /** Where a node can't read the value of a nested column, an expansion after a {@code LIMIT} has nothing to read. */
+    public void testExpansionAfterALimitIsRefusedWhereANodeCannotReadTheValue() {
         Map<String, String> queries = Map.of(
+            "FROM ne | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "NESTED_EXPAND must run on the data nodes, so it cannot follow [LIMIT 10]",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | NESTED_EXPAND items" + KEEP,
             "NESTED_EXPAND reads each row's nested documents, so it cannot follow [LIMIT 10]",
             "FROM ne, (FROM ne) | SORT id | LIMIT 10 | NESTED_EXPAND items" + KEEP,
             "NESTED_EXPAND reads each row's nested documents, so it cannot follow [SORT id | LIMIT 10]"
         );
         for (Map.Entry<String, String> query : queries.entrySet()) {
-            LogicalPlan analyzed = analyze(query.getKey());
-            VerificationException e = expectThrows(VerificationException.class, () -> optimize(analyzed));
+            LogicalPlan analyzed = nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE).query(query.getKey());
+            VerificationException e = expectThrows(VerificationException.class, () -> {
+                LogicalPlan optimized = optimize(analyzed);
+                new Mapper().map(new Versioned<>(optimized, DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE));
+            });
             assertThat(query.getKey(), e.getMessage(), containsString(query.getValue()));
             assertThat(query.getKey(), e.status(), equalTo(RestStatus.BAD_REQUEST));
         }
+    }
+
+    /** A value holds each child as its index maps it, so a child converted from the types of several indices is not read from it. */
+    public void testExpansionAfterALimitConvertingAChildIsRefused() {
+        String query = "FROM ne_types | LIMIT 10 | NESTED_EXPAND items | EVAL p = TO_LONG(items.v) | KEEP p";
+        LogicalPlan optimized = optimize(analyze(query, NestedEsField.ESQL_NESTED_VALUE));
+        assertThat(optimized.collect(ValueNestedExpand.class), empty());
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> new Mapper().map(new Versioned<>(optimized, NestedEsField.ESQL_NESTED_VALUE))
+        );
+        assertThat(e.getMessage(), containsString("NESTED_EXPAND must run on the data nodes, so it cannot follow [LIMIT 10]"));
+    }
+
+    /** The objects of a value are no documents, so a full-text search of one of their fields is refused. */
+    public void testSearchOfAChildOfAValueReadIsRefused() {
+        String query = "FROM ne | LIMIT 10 | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\")" + KEEP;
+        VerificationException e = expectThrows(VerificationException.class, () -> analyze(query, NestedEsField.ESQL_NESTED_VALUE));
+        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after LIMIT when it targets an indexed field"));
+    }
+
+    /** The one expansion of {@code optimized} once mapped, which runs on the coordinator as no fragment holds it. */
+    private static NestedExpandExec coordinatorExpansion(LogicalPlan optimized) {
+        PhysicalPlan physical = new Mapper().map(new Versioned<>(optimized, NestedEsField.ESQL_NESTED_VALUE));
+        List<NestedExpandExec> expansions = physical.collect(NestedExpandExec.class);
+        assertThat(physical.toString(), expansions, hasSize(1));
+        return expansions.getFirst();
     }
 
     public void testLocalOptimizerKeepsAnOrdinaryChild() {

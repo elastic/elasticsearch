@@ -492,7 +492,7 @@ public final class NestedChildren implements Releasable {
         }
     }
 
-    final class Expansion implements Releasable {
+    final class Expansion implements ChildRows {
         private DocVector parents;
         private final int maxRows;
         private final boolean appendChildDocs;
@@ -533,14 +533,16 @@ public final class NestedChildren implements Releasable {
             this.docs = buffers.docs;
         }
 
-        boolean hasNext() {
+        @Override
+        public boolean hasNext() {
             return closed == false && (nextRow < rows || parent < parents.getPositionCount());
         }
 
         /**
          * The next rows, at most {@code maxRows} of them, fewer when the reader splits the children it loaded into several pages.
          */
-        Rows next() {
+        @Override
+        public Rows next() {
             context.checkForEarlyTermination();
             if (nextRow == rows) {
                 fill();

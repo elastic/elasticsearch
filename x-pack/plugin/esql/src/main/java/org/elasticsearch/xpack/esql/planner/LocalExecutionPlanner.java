@@ -3895,6 +3895,18 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
+        if (expand.value() != null) {
+            return source.with(
+                new NestedExpandOperator.ValueFactory(
+                    source.layout.get(expand.value().id()).channel(),
+                    expand.paths(),
+                    expand.expanded().stream().map(Attribute::dataType).toList(),
+                    expand.path(),
+                    context.pageSize(expand, expand.estimatedRowSize())
+                ),
+                source.layout.builder().append(expand.expanded()).build()
+            );
+        }
         ReferenceAttribute childDocs = context.childDocsByExpansion().get(expand);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {

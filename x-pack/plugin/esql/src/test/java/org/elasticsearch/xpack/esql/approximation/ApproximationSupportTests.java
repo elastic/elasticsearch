@@ -101,6 +101,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopNPreFilter;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.ValueNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
@@ -215,6 +216,7 @@ public class ApproximationSupportTests extends ESTestCase {
         NestedExpand.class,
         DatasetNestedExpand.class,
         MergedNestedExpand.class,
+        ValueNestedExpand.class,
 
         // These source commands makes no sense for approximation.
         Explain.class,

@@ -9,13 +9,16 @@ package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
@@ -46,6 +49,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
@@ -796,6 +800,136 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         }
         closeSpillingScopes();
         assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * One worker and one page of output, the shape a small budget leaves: the worker emits a partition, finds the output
+     * full and parks on it until the driver drains it. Subscribed while the worker held its lock, a drain landing in
+     * between ran the subscription there and then: the task it scheduled found the worker locked and gave up, the driver
+     * found it locked too and waited on the empty output, and nothing woke either of them. The executors widen those
+     * windows. The worker that wakes the driver lingers a few random microseconds, so that the driver's drain falls where
+     * the worker parks. A task that a worker schedules from its own thread runs to its end at once, and the worker then
+     * waits a millisecond, so that the driver tries it meanwhile.
+     */
+    public void testParkingOnAFullOutputLosesNoWake() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        TestThreadPool pools = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "driver", 1, 1024, "driver", EsExecutors.TaskTrackingConfig.DEFAULT),
+            new FixedExecutorBuilder(Settings.EMPTY, "worker", 2, 1024, "worker", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            ThreadLocal<Boolean> onWorker = new ThreadLocal<>();
+            // drawn here: the pools' threads have no test randomness
+            long[] lingers = new long[1024];
+            for (int i = 0; i < lingers.length; i++) {
+                lingers[i] = between(0, 20_000);
+            }
+            AtomicInteger nextLinger = new AtomicInteger();
+            Executor driverPool = pools.executor("driver");
+            Executor workerPool = pools.executor("worker");
+            Executor drivers = command -> {
+                driverPool.execute(command);
+                if (onWorker.get() != null) {
+                    long until = System.nanoTime() + lingers[nextLinger.getAndIncrement() & (lingers.length - 1)];
+                    while (System.nanoTime() < until) {
+                        Thread.onSpinWait();
+                    }
+                }
+            };
+            Executor workers = new Executor() {
+                @Override
+                public void execute(Runnable command) {
+                    Runnable task = () -> {
+                        onWorker.set(true);
+                        try {
+                            command.run();
+                        } finally {
+                            onWorker.remove();
+                        }
+                    };
+                    if (onWorker.get() == null) {
+                        workerPool.execute(task);
+                        return;
+                    }
+                    Thread thread = new Thread(task, "nested-worker");
+                    thread.start();
+                    try {
+                        thread.join();
+                        Thread.sleep(1);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+            };
+            var config = new HashAggregationOperator.ParallelConfig(workers, 1, 1, 1024);
+            // a hundred runs of 256 parks each: the old order lost a wake in about one run in twenty
+            for (int run = 0; run < 100; run++) {
+                assertParkingOnAFullOutputLosesNoWake(pools.getThreadContext(), drivers, config);
+            }
+        } finally {
+            ThreadPool.terminate(pools, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    private void assertParkingOnAFullOutputLosesNoWake(
+        ThreadContext threadContext,
+        Executor drivers,
+        HashAggregationOperator.ParallelConfig config
+    ) {
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        // enough keys that every partition emits a page, each filling the output
+        int rows = 8192;
+        int rowsPerPage = 512;
+        List<Page> input = new ArrayList<>();
+        for (int first = 0; first < rows; first += rowsPerPage) {
+            try (LongBlock.Builder keys = blockFactory.newLongBlockBuilder(rowsPerPage)) {
+                for (int r = first; r < first + rowsPerPage; r++) {
+                    keys.appendLong(r);
+                }
+                input.add(new Page(keys.build(), blockFactory.newConstantIntBlockWith(1, rowsPerPage)));
+            }
+        }
+        HashAggregationOperator hash = new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(1))),
+            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 1024, false),
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
+        List<Page> results = new ArrayList<>();
+        try (
+            Driver driver = TestDriverFactory.create(
+                driverContext,
+                new CannedSourceOperator(input.iterator()),
+                List.of(hash),
+                new TestResultPageSinkOperator(results::add)
+            )
+        ) {
+            PlainActionFuture<Void> done = new PlainActionFuture<>();
+            Driver.start(threadContext, drivers, driver, between(1, 10_000), done);
+            try {
+                done.actionGet(TimeValue.timeValueSeconds(10));
+            } catch (ElasticsearchTimeoutException e) {
+                throw new AssertionError("a wake was lost: " + Strings.toString(driver.status()), e);
+            }
+        }
+        try {
+            long positions = 0;
+            for (Page page : results) {
+                positions += page.getPositionCount();
+            }
+            assertThat(positions, equalTo((long) rows));
+        } finally {
+            Releasables.close(results);
+        }
     }
 
     private HashAggregationOperator.ParallelConfig spillingConfig() {

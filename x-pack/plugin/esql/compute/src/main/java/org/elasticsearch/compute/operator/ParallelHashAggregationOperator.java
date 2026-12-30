@@ -583,20 +583,30 @@ public final class ParallelHashAggregationOperator implements Operator {
                 if (worker.tryLock() == false) {
                     return;
                 }
-                Worker.Step step;
+                Worker.Step step = null;
+                SubscribableListener<Void> outFull = null;
                 try {
                     if (worker.emitter.inProgress() == false) {
+                        // a partition is claimed only with room for its output; one in progress carries on
                         SubscribableListener<Void> outListener = out.waitForWriting().listener();
                         if (outListener.isDone() == false) {
-                            outListener.addListener(ActionListener.running(() -> scheduleWorker(worker)));
-                            return;
+                            outFull = outListener;
                         }
                     }
-                    // TODO: we should check for every page
-                    step = driverContext.<Worker.Step, RuntimeException>meteredCpu(worker::advance);
+                    if (outFull == null) {
+                        // TODO: we should check for every page
+                        step = driverContext.<Worker.Step, RuntimeException>meteredCpu(worker::advance);
+                    }
                 } finally {
                     // Outside the measurement, as in processInputPages.
                     worker.unlock();
+                }
+                if (outFull != null) {
+                    // Subscribed once the lock is released: the output may have drained meanwhile, and the listener then
+                    // runs here and schedules a task that must find the worker unlocked, or the wake is lost while the
+                    // driver, which drained it and found the worker locked too, waits on the empty output.
+                    outFull.addListener(ActionListener.running(() -> scheduleWorker(worker)));
+                    return;
                 }
                 if (step == null) {
                     return;

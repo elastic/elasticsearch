@@ -56,7 +56,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.startsWith;
 
 @LuceneTestCase.SuppressFileSystems("ExtrasFS") // TODO: fix test to allow extras
 public class NodeEnvironmentTests extends ESTestCase {
@@ -484,62 +483,22 @@ public class NodeEnvironmentTests extends ESTestCase {
         }
     }
 
-    public void testEnsureNoShardDataOrIndexMetadata() throws IOException {
+    public void testNoRoleBasedChecksForShardDataOrIndexMetadata() throws IOException {
         Settings settings = buildEnvSettings(Settings.EMPTY);
         Index index = new Index("test", "testUUID");
+        String shardDataDirName = Integer.toString(randomInt(10));
 
-        // build settings using same path.data as original but without data and master roles
-        Settings noDataNoMasterSettings = Settings.builder()
-            .put(settings)
-            .put(NodeRoles.removeRoles(nonDataNode(settings), Set.of(DiscoveryNodeRole.MASTER_ROLE)))
-            .build();
-
-        // test that we can create data=false and master=false with no meta information
-        newNodeEnvironment(noDataNoMasterSettings).close();
-
-        Path indexPath;
         try (NodeEnvironment env = newNodeEnvironment(settings)) {
             for (Path path : env.indexPaths(index)) {
                 Files.createDirectories(path.resolve(MetadataStateFormat.STATE_DIR_NAME));
-            }
-            indexPath = env.indexPaths(index)[0];
-        }
-
-        verifyFailsOnMetadata(noDataNoMasterSettings, indexPath);
-
-        // build settings using same path.data as original but without data role
-        Settings noDataSettings = nonDataNode(settings);
-
-        String shardDataDirName = Integer.toString(randomInt(10));
-
-        // test that we can create data=false env with only meta information. Also create shard data for following asserts
-        try (NodeEnvironment env = newNodeEnvironment(noDataSettings)) {
-            for (Path path : env.indexPaths(index)) {
                 Files.createDirectories(path.resolve(shardDataDirName));
             }
         }
 
-        verifyFailsOnShardData(noDataSettings, indexPath, shardDataDirName);
-
-        // assert that we get the stricter message on meta-data when both conditions fail
-        verifyFailsOnMetadata(noDataNoMasterSettings, indexPath);
-
-        // build settings using same path.data as original but without master role
-        Settings noMasterSettings = nonMasterNode(settings);
-
-        // test that we can create master=false env regardless of data.
-        newNodeEnvironment(noMasterSettings).close();
-
-        // test that we can create data=true, master=true env. Also remove state dir to leave only shard data for following asserts
-        try (NodeEnvironment env = newNodeEnvironment(settings)) {
-            for (Path path : env.indexPaths(index)) {
-                Files.delete(path.resolve(MetadataStateFormat.STATE_DIR_NAME));
-            }
-        }
-
-        // assert that we fail on shard data even without the metadata dir.
-        verifyFailsOnShardData(noDataSettings, indexPath, shardDataDirName);
-        verifyFailsOnShardData(noDataNoMasterSettings, indexPath, shardDataDirName);
+        // nodes without the data and/or master roles can start up on top of leftover shard data and index metadata
+        newNodeEnvironment(nonDataNode(settings)).close();
+        newNodeEnvironment(nonMasterNode(settings)).close();
+        newNodeEnvironment(NodeRoles.removeRoles(nonDataNode(settings), Set.of(DiscoveryNodeRole.MASTER_ROLE))).close();
     }
 
     public void testBlocksDowngradeToVersionWithMultipleNodesInDataPath() throws IOException {
@@ -599,28 +558,6 @@ public class NodeEnvironmentTests extends ESTestCase {
 
         assertTrue(Files.exists(symLinkPath));
         env.close();
-    }
-
-    private void verifyFailsOnShardData(Settings settings, Path indexPath, String shardDataDirName) {
-        IllegalStateException ex = expectThrows(
-            IllegalStateException.class,
-            "Must fail creating NodeEnvironment on a data path that has shard data if node does not have data role",
-            () -> newNodeEnvironment(settings).close()
-        );
-
-        assertThat(ex.getMessage(), containsString(indexPath.resolve(shardDataDirName).toAbsolutePath().toString()));
-        assertThat(ex.getMessage(), startsWith("node does not have the data role but has shard data"));
-    }
-
-    private void verifyFailsOnMetadata(Settings settings, Path indexPath) {
-        IllegalStateException ex = expectThrows(
-            IllegalStateException.class,
-            "Must fail creating NodeEnvironment on a data path that has index metadata if node does not have data and master roles",
-            () -> newNodeEnvironment(settings).close()
-        );
-
-        assertThat(ex.getMessage(), containsString(indexPath.resolve(MetadataStateFormat.STATE_DIR_NAME).toAbsolutePath().toString()));
-        assertThat(ex.getMessage(), startsWith("node does not have the data and master roles but has index metadata"));
     }
 
     /**

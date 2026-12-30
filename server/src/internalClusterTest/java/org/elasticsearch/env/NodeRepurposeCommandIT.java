@@ -60,14 +60,6 @@ public class NodeRepurposeCommandIT extends ESIntegTestCase {
 
         internalCluster().stopRandomDataNode();
 
-        // verify test setup
-        logger.info("--> restarting node with node.data=false and node.master=false");
-        IllegalStateException ex = expectThrows(
-            IllegalStateException.class,
-            "Node started with node.data=false and node.master=false while having existing index metadata must fail",
-            () -> internalCluster().startCoordinatingOnlyNode(dataNodeDataPathSettings)
-        );
-
         logger.info("--> Repurposing node 1");
         executeRepurposeCommand(noMasterNoDataSettingsForDataNode, 1, 1);
 

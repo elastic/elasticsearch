@@ -202,11 +202,9 @@ public class GatewayMetaState implements Closeable {
         final var persistedState = new LucenePersistedState(persistedClusterStateService, onDiskState.currentTerm, clusterState);
         boolean success = false;
         try {
-            if (DiscoveryNode.canContainData(settings)) {
-                metaStateService.unreferenceAll(); // unreference legacy files (only keep them for dangling indices functionality)
-            } else {
-                metaStateService.deleteAll(); // delete legacy files
-            }
+            // Unreference legacy files, but keep the index metadata since it is also used for dangling indices functionality and this node
+            // may be only temporarily reconfigured. This may leak index data if the node remains in this role for a while, see #74149.
+            metaStateService.unreferenceAll();
             persistedClusterStateService.writeLegacyNodeMetadata(clusterState);
             success = true;
         } finally {
@@ -291,8 +289,9 @@ public class GatewayMetaState implements Closeable {
             compatibilityVersions
         );
         if (persistedClusterStateService.getDataPaths().length > 0) {
-            // delete legacy cluster state files
-            metaStateService.deleteAll();
+            // Unreference legacy files, but keep the index metadata since it is also used for dangling indices functionality and this node
+            // may be only temporarily reconfigured. This may leak index data if the node remains in this role for a while, see #74149.
+            metaStateService.unreferenceAll();
             final var onDiskState = persistedClusterStateService.loadBestOnDiskState();
             if (onDiskState.empty()) {
                 // A fresh node needs an on-disk state to retain its persistent node ID.

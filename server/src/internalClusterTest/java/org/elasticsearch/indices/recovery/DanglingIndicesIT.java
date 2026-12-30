@@ -20,18 +20,25 @@ import org.elasticsearch.action.admin.indices.dangling.list.ListDanglingIndicesR
 import org.elasticsearch.action.admin.indices.dangling.list.NodeListDanglingIndicesResponse;
 import org.elasticsearch.action.admin.indices.dangling.list.TransportListDanglingIndicesAction;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.gateway.MetadataStateFormat;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.ESIntegTestCase.ClusterScope;
 import org.elasticsearch.test.InternalTestCluster;
+import org.elasticsearch.test.NodeRoles;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -118,6 +125,57 @@ public class DanglingIndicesIT extends ESIntegTestCase {
                 assertThat("Expected node that was never stopped to have no dangling indices", nodeResponse.getDanglingIndices(), empty());
             }
         }
+    }
+
+    /**
+     * Dangling index metadata must survive a node being temporarily reconfigured to a role set that does not need it (e.g. by mistake):
+     * once the data role is restored the index is still listed as dangling, and can still be imported.
+     */
+    public void testDanglingIndicesPersistAcrossRestartAsMasterOnlyNode() throws Exception {
+        runDanglingIndicesPersistAcrossRoleChange(NodeRoles.masterOnlyNode());
+    }
+
+    public void testDanglingIndicesPersistAcrossRestartAsCoordinatingOnlyNode() throws Exception {
+        runDanglingIndicesPersistAcrossRoleChange(NodeRoles.noRoles());
+    }
+
+    private void runDanglingIndicesPersistAcrossRoleChange(Settings temporaryRoles) throws Exception {
+        internalCluster().startNodes(3, buildSettings(0, true));
+
+        final String nodeName = createDanglingIndices(INDEX_NAME);
+        final String danglingIndexUUID = findDanglingIndexForNode(nodeName, INDEX_NAME);
+
+        logger.info("--> restarting [{}] with roles {}", nodeName, temporaryRoles);
+        internalCluster().restartNode(nodeName, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String stoppedNodeName) {
+                return temporaryRoles;
+            }
+        });
+        ensureStableCluster(3);
+
+        final Index danglingIndex = new Index(INDEX_NAME, danglingIndexUUID);
+        for (Path indexPath : internalCluster().getInstance(NodeEnvironment.class, nodeName).indexPaths(danglingIndex)) {
+            assertTrue(
+                "index metadata for dangling index should not have been removed from " + indexPath,
+                Files.isDirectory(indexPath.resolve(MetadataStateFormat.STATE_DIR_NAME))
+            );
+        }
+
+        logger.info("--> restarting [{}] with the data role restored", nodeName);
+        internalCluster().restartNode(nodeName, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String stoppedNodeName) {
+                return NodeRoles.onlyRoles(Set.of(DiscoveryNodeRole.DATA_ROLE, DiscoveryNodeRole.MASTER_ROLE));
+            }
+        });
+        ensureStableCluster(3);
+        ensurePendingDanglingIndicesWritten();
+
+        assertThat(findDanglingIndexForNode(nodeName, INDEX_NAME), equalTo(danglingIndexUUID));
+
+        importDanglingIndex(new ImportDanglingIndexRequest(danglingIndexUUID, true));
+        assertTrue("Expected dangling index " + INDEX_NAME + " to be recovered", indexExists(INDEX_NAME));
     }
 
     /**

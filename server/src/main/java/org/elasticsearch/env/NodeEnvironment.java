@@ -24,8 +24,6 @@ import org.apache.lucene.store.NativeFSLockFactory;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.UUIDs;
@@ -298,14 +296,6 @@ public final class NodeEnvironment implements Closeable {
                     IOUtils.fsync(legacyNodesPath, false);
                     IOUtils.fsync(dataPath, true);
                 }
-            }
-
-            if (DiscoveryNode.canContainData(settings) == false) {
-                if (DiscoveryNode.isMasterNode(settings) == false) {
-                    ensureNoIndexMetadata(dataPaths);
-                }
-
-                ensureNoShardData(dataPaths);
             }
 
             this.nodeMetadata = loadNodeMetadata(settings, logger, dataPaths);
@@ -1102,33 +1092,6 @@ public final class NodeEnvironment implements Closeable {
                     Files.deleteIfExists(target);
                 }
             }
-        }
-    }
-
-    private static void ensureNoShardData(final DataPath[] dataPaths) throws IOException {
-        List<Path> shardDataPaths = collectShardDataPaths(dataPaths);
-        if (shardDataPaths.isEmpty() == false) {
-            final String message = String.format(
-                Locale.ROOT,
-                "node does not have the %s role but has shard data: %s. Use 'elasticsearch-node repurpose' tool to clean up",
-                DiscoveryNodeRole.DATA_ROLE.roleName(),
-                shardDataPaths
-            );
-            throw new IllegalStateException(message);
-        }
-    }
-
-    private static void ensureNoIndexMetadata(final DataPath[] dataPaths) throws IOException {
-        List<Path> indexMetadataPaths = collectIndexMetadataPaths(dataPaths);
-        if (indexMetadataPaths.isEmpty() == false) {
-            final String message = String.format(
-                Locale.ROOT,
-                "node does not have the %s and %s roles but has index metadata: %s. Use 'elasticsearch-node repurpose' tool to clean up",
-                DiscoveryNodeRole.DATA_ROLE.roleName(),
-                DiscoveryNodeRole.MASTER_ROLE.roleName(),
-                indexMetadataPaths
-            );
-            throw new IllegalStateException(message);
         }
     }
 

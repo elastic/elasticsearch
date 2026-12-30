@@ -284,8 +284,6 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         assertClean();
     }
 
-    // the LIMIT BY freeze is re-landed on RowKeyHash after the catch-up with main
-    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/pull/165130")
     public void testLimitBySpillsOnTheReduce() throws Exception {
         String query = "FROM " + INDEX + " | LIMIT 3 BY group | STATS rows = COUNT(*), groups = COUNT_DISTINCT(group)";
         try (EsqlQueryResponse spilled = run(query, spilling()); EsqlQueryResponse expected = run(query, reference())) {

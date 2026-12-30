@@ -86,8 +86,6 @@ public class EsqlSpillIT extends AbstractEsqlIntegTestCase {
         return settings.build();
     }
 
-    // the LIMIT BY freeze is re-landed on RowKeyHash after the catch-up with main
-    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/pull/165130")
     public void testLimitBySpillsOnEveryStageAndCleansUp() throws Exception {
         assumeTrue("the spill flag is on in snapshot builds", SpillSettings.ESQL_SPILL_FEATURE_FLAG.isEnabled());
         String index = "spill_limit_by";

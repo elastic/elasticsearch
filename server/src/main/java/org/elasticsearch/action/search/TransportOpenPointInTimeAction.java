@@ -164,12 +164,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
         final ResolvedIndexExpressions localResolvedIndexExpressions = request.getResolvedIndexExpressions();
 
         RemoteClusterService remoteClusterService = searchTransportService.getRemoteClusterService();
-        final Map<String, OriginalIndices> indicesPerCluster = groupIndicesForCrossProjectFanout(
-            remoteClusterService,
-            originalIndicesOptions,
-            indices,
-            true
-        );
+        final Map<String, OriginalIndices> indicesPerCluster = groupIndicesForCrossProjectFanout(remoteClusterService, request, true);
         // local indices resolution was already taken care of by the Security Action Filter
         indicesPerCluster.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 

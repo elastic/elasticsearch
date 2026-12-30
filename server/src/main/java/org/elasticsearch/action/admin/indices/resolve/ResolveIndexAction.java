@@ -675,7 +675,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             final IndicesOptions originalIndicesOptions = request.indicesOptions();
             final boolean resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
             final Map<String, OriginalIndices> remoteClusterIndices = resolveCrossProject
-                ? groupIndicesForCrossProjectFanout(remoteClusterService, originalIndicesOptions, request.indices(), true)
+                ? groupIndicesForCrossProjectFanout(remoteClusterService, request, true)
                 : remoteClusterService.groupIndices(originalIndicesOptions, request.indices());
             final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             List<ResolvedIndex> indices = new ArrayList<>();

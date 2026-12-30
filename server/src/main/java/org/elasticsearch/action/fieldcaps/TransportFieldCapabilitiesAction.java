@@ -223,7 +223,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         final boolean resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
         final var remoteClusterService = transportService.getRemoteClusterService();
         final Map<String, OriginalIndices> remoteClusterIndices = resolveCrossProject
-            ? groupIndicesForCrossProjectFanout(remoteClusterService, originalIndicesOptions, request.indices(), request.returnLocalAll())
+            ? groupIndicesForCrossProjectFanout(remoteClusterService, request, request.returnLocalAll())
             : remoteClusterService.groupIndices(originalIndicesOptions, request.indices(), request.returnLocalAll());
         final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 

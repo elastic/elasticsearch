@@ -13,6 +13,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
@@ -339,19 +340,38 @@ public class CrossProjectIndexResolutionValidator {
     }
 
     /**
-     * Groups indices with relaxed resolution options for CPS fan-out and validates the selection with the original options.
+     * Groups indices with relaxed resolution options for CPS fan-out. When the request has resolution metadata,
+     * the caller must validate it with the original options even if no groups remain.
      */
     public static Map<String, OriginalIndices> groupIndicesForCrossProjectFanout(
         RemoteClusterService remoteClusterService,
-        IndicesOptions originalOptions,
-        String[] indices,
+        IndicesRequest.Replaceable request,
         boolean returnLocalAll
     ) {
+        return groupIndicesForCrossProjectFanout(
+            remoteClusterService,
+            request,
+            indicesOptionsForCrossProjectFanout(request.indicesOptions()),
+            returnLocalAll
+        );
+    }
+
+    /**
+     * Groups indices for CPS fan-out using already relaxed resolution options.
+     */
+    public static Map<String, OriginalIndices> groupIndicesForCrossProjectFanout(
+        RemoteClusterService remoteClusterService,
+        IndicesRequest.Replaceable request,
+        IndicesOptions resolutionOptions,
+        boolean returnLocalAll
+    ) {
+        // Grouping sees only the rewritten targets, not failures recorded during security resolution.
+        // Let the CPS validator give those failures precedence over an empty selection.
         return remoteClusterService.groupIndices(
-            indicesOptionsForCrossProjectFanout(originalOptions),
-            indices,
+            resolutionOptions,
+            request.indices(),
             returnLocalAll,
-            originalOptions
+            request.getResolvedIndexExpressions() == null ? request.indicesOptions() : resolutionOptions
         );
     }
 
@@ -379,11 +399,7 @@ public class CrossProjectIndexResolutionValidator {
                     .anyMatch(e -> e.remoteExpressions().stream().anyMatch(Strings.format("-%s:*", projectAlias)::equals))
                     : Strings.format("Expected cluster exclusion for %s", projectAlias);
 
-                if (indicesOptions.allowNoIndices() == false) {
-                    return new ResolutionFailure.NotFound(remoteExpression);
-                } else {
-                    return null;
-                }
+                return indicesOptions.allowNoIndices() ? null : new ResolutionFailure.NotFound(remoteExpression);
             }
         }
 
@@ -393,11 +409,7 @@ public class CrossProjectIndexResolutionValidator {
             assert hasProjectExclusionPrefix(localResolvedExpressions, projectAlias)
                 : Strings.format("Could not find matching project exclusion for missing remote expression %s", remoteExpression);
 
-            if (indicesOptions.allowNoIndices() == false) {
-                return new ResolutionFailure.NotFound(remoteExpression);
-            } else {
-                return null;
-            }
+            return indicesOptions.allowNoIndices() ? null : new ResolutionFailure.NotFound(remoteExpression);
         }
 
         return checkResolutionFailure(matchingExpression, remoteExpression, resolvedExpressionsInProject.authorizationFailureTemplate());
@@ -476,7 +488,7 @@ public class CrossProjectIndexResolutionValidator {
 
             var remoteFailure = checkSingleRemoteExpression(projectAlias, resource, remoteExpression);
             if (remoteFailure == null) {
-                // found flat expression somewhere
+                // A match or a permitted exclusion satisfies validation for this unqualified expression.
                 return new UnqualifiedRemoteExpressionResult(null, null, null, true);
             }
             if (result.failure == null) {

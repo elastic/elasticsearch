@@ -14,6 +14,8 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.LatchedActionListener;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.ResolvedIndexExpressions;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -495,19 +497,22 @@ public class RemoteClusterServiceTests extends ESTestCase {
             for (String[] expressions : emptyRemoteIndexExpressions(Set.of())) {
                 String pattern = String.join(",", expressions);
                 expectThrows(IndexNotFoundException.class, pattern, () -> service.groupIndices(relaxed, expressions, true, strict));
-                expectThrows(
-                    IndexNotFoundException.class,
-                    pattern,
-                    () -> groupIndicesForCrossProjectFanout(service, strict, expressions, true)
-                );
+                var request = new SearchRequest(expressions).indicesOptions(strict);
+                expectThrows(IndexNotFoundException.class, pattern, () -> groupIndicesForCrossProjectFanout(service, request, true));
+
+                request.setResolvedIndexExpressions(ResolvedIndexExpressions.builder().build());
+                assertMutableEmptyGroups(groupIndicesForCrossProjectFanout(service, request, true), expressions);
+                assertEquals(strict, request.indicesOptions());
             }
             assertOnlyGroup(
-                groupIndicesForCrossProjectFanout(service, strict, new String[] { "local" }, true),
+                groupIndicesForCrossProjectFanout(service, new SearchRequest("local").indicesOptions(strict), true),
                 RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
                 relaxed,
                 "local"
             );
-            assertMutableEmptyGroups(groupIndicesForCrossProjectFanout(service, strict, MATCH_NONE, true));
+            assertMutableEmptyGroups(
+                groupIndicesForCrossProjectFanout(service, new SearchRequest(MATCH_NONE).indicesOptions(strict), true)
+            );
         }
     }
 

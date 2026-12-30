@@ -570,7 +570,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
 
             this.resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
             this.remoteClusterIndices = resolveCrossProject
-                ? groupIndicesForCrossProjectFanout(remoteClusterService, request.indicesOptions(), request.indices(), true)
+                ? groupIndicesForCrossProjectFanout(remoteClusterService, request, true)
                 : remoteClusterService.groupIndices(request.indicesOptions(), request.indices());
             this.localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 

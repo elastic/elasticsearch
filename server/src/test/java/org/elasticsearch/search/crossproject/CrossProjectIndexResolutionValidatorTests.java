@@ -1704,6 +1704,29 @@ public class CrossProjectIndexResolutionValidatorTests extends ESTestCase {
         assertThat(ex.getMessage(), equalTo("no such index [-shared-index-1,-shared-index-2]"));
     }
 
+    public void testUnqualifiedOriginAuthorizationFailureWithExcludedLinkedProject() {
+        var local = new ResolvedIndexExpressions(
+            List.of(
+                new ResolvedIndexExpression(
+                    "logs",
+                    new ResolvedIndexExpression.LocalExpressions(
+                        Set.of(),
+                        ResolvedIndexExpression.LocalIndexResolutionResult.CONCRETE_RESOURCE_UNAUTHORIZED
+                    ),
+                    Set.of("P1:logs")
+                ),
+                new ResolvedIndexExpression("-P1:*", ResolvedIndexExpression.LocalExpressions.NONE, Set.of("-P1:*"))
+            ),
+            "action is unauthorized for indices [-*]"
+        );
+
+        var routing = useProjectRouting ? "_alias:*" : null;
+        var failure = CrossProjectIndexResolutionValidator.validate(getIndicesOptions(false, false), routing, local, Map.of(), Map.of());
+        assertThat(failure, instanceOf(ElasticsearchSecurityException.class));
+        assertThat(failure.getMessage(), equalTo("action is unauthorized for indices [logs]"));
+        assertNull(CrossProjectIndexResolutionValidator.validate(getStrictIgnoreUnavailable(), routing, local, Map.of(), Map.of()));
+    }
+
     public void testExplicitProjectInclusionWithProjectExclusionExpressionAndLenientAllowNoIndices() {
         var local = new ResolvedIndexExpressions(
             List.of(

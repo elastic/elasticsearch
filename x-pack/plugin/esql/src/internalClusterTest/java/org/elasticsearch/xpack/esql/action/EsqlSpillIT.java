@@ -335,11 +335,13 @@ public class EsqlSpillIT extends AbstractEsqlIntegTestCase {
         }
         assertFalse(bulk.get().hasFailures());
 
-        // a budget every operator crosses at its first page and no own-state minimum
+        // a budget every operator crosses at its first page and no own-state minimum. The values are sorted where they
+        // are wide, at the final sort, which gets no more than the limit's rows: the pages are small enough for it to
+        // get them in more than the two it takes to arm a run, the switch coming with the page after
         Settings pragmas = Settings.builder()
             .put(QueryPragmas.SPILL_BUDGET.getKey(), "1kb")
             .put(QueryPragmas.SPILL_MIN_BYTES.getKey(), "0b")
-            .put(QueryPragmas.PAGE_SIZE.getKey(), between(50, 500))
+            .put(QueryPragmas.PAGE_SIZE.getKey(), between(50, 150))
             .build();
         EsqlQueryRequest request = new EsqlQueryRequest();
         request.query("FROM " + index + " | SORT key DESC | LIMIT " + limit + " | KEEP key, value");

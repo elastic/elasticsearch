@@ -20,7 +20,7 @@ import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 final class SpillableTopNRow extends TopNRow {
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(SpillableTopNRow.class);
     /** What this row charges on top of a {@link TopNRow}. */
-    private static final long EXTRA_SHALLOW_SIZE = SHALLOW_SIZE - RamUsageEstimator.shallowSizeOfInstance(TopNRow.class);
+    static final long EXTRA_SHALLOW_SIZE = SHALLOW_SIZE - RamUsageEstimator.shallowSizeOfInstance(TopNRow.class);
 
     /**
      * Where the values went when they no longer fit in memory: the segment of the operator's value store, or -1 while

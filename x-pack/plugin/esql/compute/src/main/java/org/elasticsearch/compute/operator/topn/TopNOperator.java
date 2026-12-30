@@ -694,8 +694,10 @@ public class TopNOperator implements Operator, Accountable {
 
     // ---- the value run
 
-    /** Rows of the heap the policy samples to size it: enough for an estimate, too few for a page to notice. */
+    /** Rows of the heap the policy samples to weigh it: enough for an estimate, too few for a page to notice. */
     private static final int POLICY_SAMPLE_ROWS = 16;
+    /** A value run has to free one part in this many of the heap to be worth its writes and its gathers. */
+    private static final int WORTHWHILE_SHARE = 3;
 
     /**
      * The spill policy, read once per page and only by an operator whose query may spill. Without a value run it is one
@@ -720,29 +722,35 @@ public class TopNOperator implements Operator, Accountable {
     }
 
     /**
-     * Whether the heap holds at least {@code minBytes}, the own-state minimum below which an operator never spills,
-     * going by a sample of its rows: the heap is not accounted for row by row, which every row would pay for.
+     * Whether a value run would pay, going by a sample of the heap's rows: the heap is not accounted for row by row,
+     * which every row would pay for. The heap has to hold {@code minBytes}, the own-state minimum below which an
+     * operator never spills, and the run has to free a third of it. A run frees a row's values builder and adds a
+     * pointer to the row, and the keys stay: with narrow values, such as the document reference a fetch plan sorts
+     * with, that leaves the heap about as large as it was, at the price of a write per row and a gather per page of
+     * output.
      */
     private boolean heapWorthSpilling(long minBytes) {
-        if (minBytes <= 0) {
-            return true;
-        }
         int size = inputQueue.size();
         int step = Math.max(1, size / POLICY_SAMPLE_ROWS);
         long rowBytes = 0;
+        long freedBytes = 0;
         int sampled = 0;
         for (int i = 1; i <= size; i += step) {
-            rowBytes += inputQueue.slot(i).ramBytesUsed();
+            TopNRow row = inputQueue.slot(i);
+            rowBytes += row.ramBytesUsed();
+            if (row.values != null) {
+                freedBytes += row.values.ramBytesUsed() - SpillableTopNRow.EXTRA_SHALLOW_SIZE;
+            }
             sampled++;
         }
-        return sampled > 0 && rowBytes / sampled * size >= minBytes;
+        return sampled > 0 && freedBytes * WORTHWHILE_SHARE >= rowBytes && rowBytes / sampled * size >= minBytes;
     }
 
     /**
      * The backstop of the policy, which is read between pages only: a row's values tripped the breaker. With a value
-     * run armed and its headroom in hand the heap's values go to the lane now and the page's rows from this one on after
-     * them; without, the failure is the query's, as it is for an operator that never spills. Returns whether the heap
-     * changed.
+     * run armed and its headroom in hand the heap's values go to the lane now, whatever they free, and the page's rows
+     * from this one on after them; without, the failure is the query's, as it is for an operator that never spills.
+     * Returns whether the heap changed.
      */
     private boolean spillAfterTrip(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
         if (run == null || run.canSwitch() == false) {
@@ -824,8 +832,8 @@ public class TopNOperator implements Operator, Accountable {
                 return false;
             }
             QueryScope scope = valueStore.scope;
-            // the own state was weighed when the run was armed: what is left of the policy is the query's budget
-            if (scope.wouldCrossBudget(page.ramBytesUsedByBlocks()) == false) {
+            // the query's side of the policy first, as when the run was armed; the heap may have changed since then
+            if (scope.wouldCrossBudget(page.ramBytesUsedByBlocks()) == false || heapWorthSpilling(scope.minSpillBytes()) == false) {
                 return false;
             }
             switchToValueRun();

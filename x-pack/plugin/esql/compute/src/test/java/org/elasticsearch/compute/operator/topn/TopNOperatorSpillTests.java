@@ -27,6 +27,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
@@ -114,6 +115,20 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         TopNOperatorStatus status = runAndCompare(keys, values, between(100, 1_000), true, between(10, 500), null);
         // the policy is read between pages: the rows the first page pushed out again never saw the lane
         assertThat("every row entered the heap", status.rowsSpilled(), greaterThanOrEqualTo((long) rows - MAX_INPUT_PAGE_ROWS));
+    }
+
+    /**
+     * Values a value run would free too little of the heap by taking, as narrow as the document reference a fetch plan
+     * sorts with: under a budget every page crosses the operator arms no run, asks the store for nothing and answers as
+     * the resident run does.
+     */
+    public void testNarrowValuesStayResident() throws Exception {
+        int rows = between(2_000, 5_000);
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 0, 12);
+        TopNOperatorStatus status = runAndCompare(keys, values, between(10, 2_000), randomBoolean(), between(10, 500), null, equalTo(0));
+        assertThat(status.rowsSpilled(), equalTo(0L));
+        assertThat(status.spill().spillRuns(), equalTo(0));
     }
 
     /**
@@ -485,8 +500,8 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
     // ---- the runs
 
     /**
-     * Runs the operator over the rows resident and under a budget of one byte, with an in-memory store that completes
-     * inline, and checks the two outputs match row for row; returns the spilling run's status.
+     * As {@link #runAndCompare(long[], BytesRef[], int, boolean, int, TopNOperator.ParallelWorkerConfig, Matcher)}, for
+     * a run that has to spill.
      */
     private TopNOperatorStatus runAndCompare(
         long[] keys,
@@ -495,6 +510,24 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         boolean asc,
         int pageRows,
         @Nullable TopNOperator.ParallelWorkerConfig parallel
+    ) throws Exception {
+        return runAndCompare(keys, values, topCount, asc, pageRows, parallel, greaterThan(0));
+    }
+
+    /**
+     * Runs the operator over the rows resident and under a budget of one byte, with an in-memory store that completes
+     * inline, and checks the two outputs match row for row; returns the spilling run's status.
+     *
+     * @param storeOperations what the spilling run is to have asked of the store
+     */
+    private TopNOperatorStatus runAndCompare(
+        long[] keys,
+        BytesRef[] values,
+        int topCount,
+        boolean asc,
+        int pageRows,
+        @Nullable TopNOperator.ParallelWorkerConfig parallel,
+        Matcher<Integer> storeOperations
     ) throws Exception {
         List<Page> expected = runResident(keys, values, topCount, asc, pageRows, parallel);
         MemorySpillStore store = new MemorySpillStore(
@@ -511,7 +544,7 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
                 .input(input(ctx.blockFactory(), keys, values, inputPageRows(keys.length)))
                 .run(op);
             try {
-                assertThat("the run spilled", store.operationsAccepted(), greaterThan(0));
+                assertThat("what the run asked of the store", store.operationsAccepted(), storeOperations);
                 assertRows(expected, actual);
                 return (TopNOperatorStatus) op.status();
             } finally {

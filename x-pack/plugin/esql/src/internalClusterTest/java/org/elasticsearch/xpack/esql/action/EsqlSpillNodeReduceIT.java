@@ -78,7 +78,8 @@ import static org.hamcrest.Matchers.notNullValue;
 /**
  * Spilling across the stages of a query on a cluster with two data nodes, ten shards and late materialization in the
  * node-level reduction, over the disk store behind the failure-injecting provider: the reduce stage spills on both
- * aggregation routes, on the Top-N and on {@code LIMIT BY}, with the results of a run that fits; the data drivers'
+ * aggregation routes and on {@code LIMIT BY}, with the results of a run that fits; the Top-N spills where its rows are
+ * wide, on the coordinator, and not the keys and document references of the reduce; the data drivers'
  * aggregations never spill; the same query trips the breaker without the feature; cancellation, the disk cap, a
  * failing store, a node restart and the kill switch leave every node clean; and turning node reduce off moves the
  * spill to the coordinator rather than losing it. The invariants of every exit path are checked by {@link #assertClean}:
@@ -269,12 +270,14 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
      * The sort cannot run without spilling under this breaker, which is the point of {@link #testWithoutSpillTheSameQueryTrips},
      * so its expected rows are computed from the documents rather than taken from a reference run.
      */
-    public void testReduceTopNSpillsWithTheRaisedLimit() throws Exception {
+    public void testTopNSpillsWhereItsRowsAreWide() throws Exception {
         try (EsqlQueryResponse spilled = run(SORT_QUERY, spilling())) {
             assertSameRows(spilled, expectedSortRows(), false);
-            // keys and document references only under late materialization, the full rows on the coordinator
-            assertThat(spilledBytes(spilled, "node_reduce"), greaterThan(0L));
-            assertThat(spilledBytes(spilled, "final"), greaterThan(0L));
+            String stages = "spilled " + spilledByStage(spilled);
+            // keys and document references only under late materialization: values too narrow for a run to free much of
+            // the heap, so the reduce keeps them in memory; the full rows are on the coordinator
+            assertThat(stages, spilledBytes(spilled, "node_reduce"), equalTo(0L));
+            assertThat(stages, spilledBytes(spilled, "final"), greaterThan(0L));
         }
         assertClean();
     }
@@ -317,12 +320,12 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         assertClean();
     }
 
-    public void testCancelWhileTheReduceSpills() throws Exception {
+    public void testCancelWhileTheSortSpills() throws Exception {
         // held back enough that the sort is still running when the cancellation comes
         slowStore(50);
         try {
             ActionFuture<EsqlQueryResponse> response = client().execute(EsqlQueryAction.INSTANCE, request(SORT_QUERY, spilling()));
-            assertBusy(() -> assertThat(runningSpilledBytes("node_reduce"), greaterThan(0L)), 1, TimeUnit.MINUTES);
+            assertBusy(() -> assertThat(runningSpilledBytes("final"), greaterThan(0L)), 1, TimeUnit.MINUTES);
             cancelQuery();
             Exception e = expectThrows(Exception.class, response);
             assertThat(
@@ -395,7 +398,7 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         slowStore(2);
         try {
             ActionFuture<EsqlQueryResponse> inFlight = client().execute(EsqlQueryAction.INSTANCE, request(SORT_QUERY, spilling()));
-            assertBusy(() -> assertThat(runningSpilledBytes("node_reduce"), greaterThan(0L)), 1, TimeUnit.MINUTES);
+            assertBusy(() -> assertThat(runningSpilledBytes("final"), greaterThan(0L)), 1, TimeUnit.MINUTES);
             updateClusterSettings(Settings.builder().put(SpillSettings.ENABLED.getKey(), false));
             try {
                 try (EsqlQueryResponse response = inFlight.actionGet(5, TimeUnit.MINUTES)) {
@@ -424,17 +427,18 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
     public void testANodeRestartSweepsItsRuns() throws Exception {
         // held back enough that the sort is still spilling when the node goes
         slowStore(50);
-        String dataNode = null;
+        String spillingNode = null;
         try {
             ActionFuture<EsqlQueryResponse> response = client().execute(EsqlQueryAction.INSTANCE, request(SORT_QUERY, spilling()));
             Map<String, Long> spilledByNode = new HashMap<>();
             assertBusy(() -> {
                 spilledByNode.clear();
-                runningDrivers("node_reduce", (node, status) -> spilledByNode.merge(node, spilledBytes(status), Long::sum));
+                runningDrivers("final", (node, status) -> spilledByNode.merge(node, spilledBytes(status), Long::sum));
                 assertThat(spilledByNode.values().stream().mapToLong(Long::longValue).sum(), greaterThan(0L));
             }, 1, TimeUnit.MINUTES);
-            dataNode = spilledByNode.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
-            internalCluster().restartNode(dataNode);
+            // the coordinator, where the sort's rows are wide
+            spillingNode = spilledByNode.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
+            internalCluster().restartNode(spillingNode);
             // the node's going ends the query; one still running after the restart is cancelled, and the sweep of the
             // restarted node's directory is what the clean check then proves
             if (response.isDone() == false) {

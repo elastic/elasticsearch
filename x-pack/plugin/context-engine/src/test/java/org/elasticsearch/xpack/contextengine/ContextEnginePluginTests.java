@@ -75,6 +75,8 @@ public class ContextEnginePluginTests extends ESTestCase {
                 "session_id",
                 "turn_id",
                 "user_id",
+                "principal_type",
+                "principal_id",
                 "type",
                 "content",
                 "tool_name",
@@ -84,6 +86,8 @@ public class ContextEnginePluginTests extends ESTestCase {
         );
         assertThat(asMap(asMap(properties.get("content")).get("fields")), hasEntry("semantic_text", Map.of("type", "semantic_text")));
         assertThat(properties, hasEntry("raw", Map.of("type", "object", "enabled", false)));
+        assertThat(properties, hasEntry("principal_type", Map.of("type", "keyword")));
+        assertThat(properties, hasEntry("principal_id", Map.of("type", "keyword")));
     }
 
     /**
@@ -101,6 +105,8 @@ public class ContextEnginePluginTests extends ESTestCase {
                 "ai_index_id",
                 "session_id",
                 "user_id",
+                "principal_type",
+                "principal_id",
                 "content",
                 "attributes",
                 "occurred_at",
@@ -109,6 +115,8 @@ public class ContextEnginePluginTests extends ESTestCase {
         );
         assertThat(asMap(asMap(properties.get("content")).get("fields")), hasEntry("semantic_text", Map.of("type", "semantic_text")));
         assertThat(properties, hasEntry("occurred_at", Map.of("type", "date")));
+        assertThat(properties, hasEntry("principal_type", Map.of("type", "keyword")));
+        assertThat(properties, hasEntry("principal_id", Map.of("type", "keyword")));
     }
 
     private static Map<String, Object> mappedProperties(String dataStreamName) {

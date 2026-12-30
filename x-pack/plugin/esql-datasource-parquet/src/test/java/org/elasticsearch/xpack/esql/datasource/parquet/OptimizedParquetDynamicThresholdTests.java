@@ -35,6 +35,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
@@ -1385,6 +1386,69 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
     }
 
     /**
+     * A dictionary-encoded column with nulls across non-adjacent selected ranges of two row groups, next to a list column or
+     * not: every row holds the values of its own key. A top-N fetches no offset index for a list column, so with one every
+     * column is read whole.
+     */
+    public void testPageLevelSkipKeepsFlatAndListColumnsAligned() throws Exception {
+        IntToLongFunction key = i -> i >= 300 && i < 303 ? i - 300
+            : i >= 700 && i < 703 ? i - 697
+            : i >= 1500 && i < 1504 ? i - 1494
+            : 1_000_000L + i;
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("k")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("v")
+            .optionalList()
+            .optionalElement(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("l")
+            .named("mixed");
+        byte[] data = writeKeyedParquet(schema, 1000, true, (row, i) -> {
+            long k = key.applyAsLong(i);
+            row.append("k", k);
+            if (k % 5 != 0) {
+                row.append("v", "v" + k % 7);
+            }
+            if (k % 3 != 0) {
+                Group list = row.addGroup("l");
+                list.addGroup("list").append("element", k);
+                list.addGroup("list").append("element", -k);
+            }
+        });
+        for (List<String> projection : List.of(List.of("k", "v"), List.of("k", "v", "l"))) {
+            DynamicThreshold threshold = keyThreshold();
+            List<Long> keys = new ArrayList<>();
+            try (
+                threshold;
+                CloseableIterator<Page> iterator = reader(threshold).read(storageObject(data), FormatReadContext.of(projection, 100))
+            ) {
+                while (iterator.hasNext()) {
+                    Page page = iterator.next();
+                    try {
+                        for (int p = 0; p < page.getPositionCount(); p++) {
+                            long k = ((LongBlock) page.getBlock(0)).getLong(p);
+                            String msg = "row of key " + k;
+                            assertEquals(msg, k % 5 == 0 ? null : new BytesRef("v" + k % 7), BlockUtils.toJavaObject(page.getBlock(1), p));
+                            if (projection.size() > 2) {
+                                assertEquals(msg, k % 3 == 0 ? null : List.of(k, -k), BlockUtils.toJavaObject(page.getBlock(2), p));
+                            }
+                            keys.add(k);
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+            if (projection.size() == 2) {
+                assertThat(keys.size(), lessThan(KEY_VALUE_ROWS));
+            }
+            assertTrue(keys.containsAll(LongStream.range(0, 10).boxed().toList()));
+        }
+    }
+
+    /**
      * Under {@code skip_row}, a date that fails to parse in the second run of selected rows of a batch drops its own row:
      * each run of a sparse read reports its failures from the run's first row.
      */
@@ -1439,6 +1503,15 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
             .as(LogicalTypeAnnotation.stringType())
             .named("v")
             .named("key_value");
+        return writeKeyedParquet(schema, groupRows, false, (row, i) -> row.append("k", key.applyAsLong(i)).append("v", value.apply(i)));
+    }
+
+    /**
+     * {@link #KEY_VALUE_ROWS} rows filled by {@code fill}, in ~1KB pages and row groups of {@code groupRows}; only {@code v} may
+     * be dictionary-encoded.
+     */
+    private byte[] writeKeyedParquet(MessageType schema, int groupRows, boolean dictionaryV, ObjIntConsumer<Group> fill)
+        throws IOException {
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
         SimpleGroupFactory factory = new SimpleGroupFactory(schema);
         try (
@@ -1452,11 +1525,14 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
                 .withMinRowCountForPageSizeCheck(1)
                 .withMaxRowCountForPageSizeCheck(1)
                 .withDictionaryEncoding(false)
+                .withDictionaryEncoding("v", dictionaryV)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
                 .build()
         ) {
             for (int i = 0; i < KEY_VALUE_ROWS; i++) {
-                writer.write(factory.newGroup().append("k", key.applyAsLong(i)).append("v", value.apply(i)));
+                Group row = factory.newGroup();
+                fill.accept(row, i);
+                writer.write(row);
             }
         }
         return outputStream.toByteArray();

@@ -23,7 +23,7 @@ import java.nio.channels.FileChannel;
 /**
  * One channel over one range, one read outstanding. The buffer a read returns is charged to the scope's breaker before
  * the I/O is scheduled and released when the caller closes the reference. A failed read poisons the reader, except a
- * breaker trip, which leaves it where it was.
+ * breaker trip, which leaves it where it was. A delete of the object closes the channel under the reader.
  */
 final class DiskSpillReader implements SpillReader {
 
@@ -45,7 +45,7 @@ final class DiskSpillReader implements SpillReader {
     }
 
     /**
-     * The channel, for tests that check a close let go of it.
+     * The channel, for the object's delete, which closes it, and for tests that check a close let go of it.
      */
     FileChannel channel() {
         return channel;
@@ -140,6 +140,7 @@ final class DiskSpillReader implements SpillReader {
             listener.onResponse(null);
             return;
         }
+        object.readerClosed(this);
         object.scope().ioUncancellable(listener, () -> {
             IOUtils.close(channel);
             return null;

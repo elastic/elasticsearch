@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.spill.disk;
 
 import org.apache.lucene.tests.mockfile.FilterFileChannel;
+import org.apache.lucene.tests.mockfile.WindowsFS;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -63,10 +64,10 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 /**
  * What only a disk can show: the startup sweep, the path validation, a rejecting pool, a file that vanishes or is cut
  * under a reader, an abort that meets an append in flight, a write that fails part way through its chunk, the cap raced
- * by several scopes and the ledger behind it, a
- * lowered cap, a delete that fails and is retried, cancellation of a queued write, a closing scope succeeded by one
- * with its id, and the shutdown. The entitlement policy is not exercised here: the test framework resolves neither a
- * data directory nor the path setting for it, so only a real node checks the grants.
+ * by several scopes and the ledger behind it, a lowered cap, a delete that fails and is retried, a delete under open
+ * readers, cancellation of a queued write, a closing scope succeeded by one with its id, and the shutdown. The
+ * entitlement policy is not exercised here: the test framework resolves neither a data directory nor the path setting
+ * for it, so only a real node checks the grants.
  */
 public class DiskSpillStoreSpecificTests extends ComputeTestCase {
 
@@ -584,6 +585,44 @@ public class DiskSpillStoreSpecificTests extends ComputeTestCase {
         await(scope::close);
         assertThat("the close retried the debt", store.cleanupDebtBytes(), equalTo(0L));
         assertThat(store.bytesInUse(), equalTo(0L));
+        await(store::shutdown);
+    }
+
+    /**
+     * A delete, and the scope's close, close the channels of the readers still open before removing the file: Windows
+     * refuses to delete an open file, which left its bytes counted in the debt until a later scope's close, and other
+     * systems keep an unlinked file's space until its last channel closes. The spill path is on the mock Windows file
+     * system whatever the seed, which the conformance suite gets on some seeds only.
+     */
+    public void testADeleteClosesTheReadersStillOpen() throws IOException {
+        Path data = createTempDir();
+        Path windowsData = new WindowsFS(data.getFileSystem()).wrapPath(data);
+        DiskSpillStore store = (DiskSpillStore) new DiskSpillPlugin().create(
+            DiskSpillStoreTests.services(createTempDir(), windowsData, 1 << 20, io())
+        );
+        assertSame("the spill path is on the mock Windows file system", windowsData.getFileSystem(), store.root().getFileSystem());
+        DiskSpillScope scope = (DiskSpillScope) store.newScope("q", breaker);
+        int bytes = between(100, 1000);
+        DiskSpillObject deleted = (DiskSpillObject) write(scope, bytes);
+        DiskSpillObject closed = (DiskSpillObject) write(scope, bytes);
+        DiskSpillReader onDeleted = (DiskSpillReader) this.<SpillReader>await(l -> deleted.openRange(0, bytes, l));
+        DiskSpillReader onClosed = (DiskSpillReader) this.<SpillReader>await(l -> closed.openRange(0, bytes, l));
+        DiskSpillReader closedFirst = (DiskSpillReader) this.<SpillReader>await(l -> closed.openRange(0, bytes, l));
+        this.<Void>await(closedFirst::close);
+        await(deleted::delete);
+        assertFalse("the delete closed the reader's channel", onDeleted.channel().isOpen());
+        assertFalse("the file is gone", Files.exists(deleted.path()));
+        assertThat(store.cleanupDebtBytes(), equalTo(0L));
+        assertThat("the deleted file's bytes are returned", store.bytesInUse(), equalTo((long) bytes));
+        await(scope::close);
+        assertFalse("the close closed the reader's channel", onClosed.channel().isOpen());
+        assertThat(store.cleanupDebtBytes(), equalTo(0L));
+        assertThat(store.bytesInUse(), equalTo(0L));
+        assertFalse("the directory is gone", Files.exists(scope.directory()));
+        assertThat(this.<SpillRead>awaitFailure(l -> onDeleted.read(16, l)), instanceOf(IllegalStateException.class));
+        this.<Void>await(onDeleted::close);
+        this.<Void>await(onClosed::close);
+        assertThat(breaker.getUsed(), equalTo(0L));
         await(store::shutdown);
     }
 

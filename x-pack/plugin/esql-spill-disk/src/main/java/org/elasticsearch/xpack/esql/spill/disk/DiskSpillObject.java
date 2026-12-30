@@ -10,16 +10,23 @@ package org.elasticsearch.xpack.esql.spill.disk;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.spill.spi.SpillObject;
 import org.elasticsearch.compute.spill.spi.SpillReader;
+import org.elasticsearch.core.IOUtils;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
- * A finished file. Readers open channels of their own; a delete removes the file and returns its bytes once it is gone,
- * and fails every read issued afterwards.
+ * A finished file. Readers open channels of their own; a delete closes the channels of the readers still open, removes
+ * the file and returns its bytes once it is gone, and fails every read issued afterwards. The channels go first since
+ * an open file is not gone: Windows refuses to delete it, which would leave its bytes in the cleanup debt, and other
+ * systems keep its space taken, uncounted, until its last channel closes.
  */
 final class DiskSpillObject implements SpillObject {
 
@@ -27,6 +34,8 @@ final class DiskSpillObject implements SpillObject {
     private final Path path;
     private final long size;
     private volatile boolean deleted;
+    // the readers not yet closed, guarded by this; a delete closes their channels
+    private final Set<DiskSpillReader> readers = new HashSet<>();
 
     DiskSpillObject(DiskSpillScope scope, Path path, long size) {
         this.scope = scope;
@@ -68,8 +77,21 @@ final class DiskSpillObject implements SpillObject {
                 throw new IllegalStateException("object is deleted");
             }
             FileChannel channel = FileChannel.open(path, StandardOpenOption.READ);
-            return new DiskSpillReader(this, channel, offset, offset + length, scope.breaker());
+            DiskSpillReader reader = new DiskSpillReader(this, channel, offset, offset + length, scope.breaker());
+            synchronized (this) {
+                if (deleted == false) {
+                    readers.add(reader);
+                    return reader;
+                }
+            }
+            // a delete ran since the check above; on Windows the file it could not delete is in the debt
+            IOUtils.close(channel);
+            throw new IllegalStateException("object is deleted");
         });
+    }
+
+    synchronized void readerClosed(DiskSpillReader reader) {
+        readers.remove(reader);
     }
 
     @Override
@@ -81,16 +103,21 @@ final class DiskSpillObject implements SpillObject {
     }
 
     /**
-     * Deletes the file once; runs on the I/O pool.
+     * Closes the channels of the open readers and deletes the file, once; runs on the I/O pool. A read in flight on
+     * one of those channels fails.
      */
     void discard() {
-        boolean first;
+        List<DiskSpillReader> open;
         synchronized (this) {
-            first = deleted == false;
+            if (deleted) {
+                return;
+            }
             deleted = true;
+            open = new ArrayList<>(readers);
+            readers.clear();
         }
-        if (first == false) {
-            return;
+        for (DiskSpillReader reader : open) {
+            IOUtils.closeWhileHandlingException(reader.channel());
         }
         IOException failure = null;
         try {

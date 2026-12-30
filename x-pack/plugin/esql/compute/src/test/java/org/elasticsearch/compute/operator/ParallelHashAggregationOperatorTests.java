@@ -17,6 +17,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
@@ -37,6 +38,7 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
+import org.elasticsearch.compute.spill.FramedRunLayout;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.FakeCpuClock;
@@ -723,6 +725,34 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * A slice run's chunk is the power of two that holds one partition's slice, a 256th of its generation, within 4kb
+     * and 64kb; its reader's window is two chunks, and one of the largest.
+     */
+    public void testSliceChunkFollowsTheGeneration() {
+        long slices = PartitionedHashTable.NUM_PARTITIONS;
+        assertThat(PartitionedHashAggregations.sliceChunkBytes(0), equalTo(4096));
+        assertThat(PartitionedHashAggregations.sliceChunkBytes(slices * 4096), equalTo(4096));
+        assertThat(PartitionedHashAggregations.sliceChunkBytes(slices * 4097), equalTo(8192));
+        // four workers under half of a 5% breaker on a 1gb heap split at 839kb, slices of 3.3kb
+        long smallHeap = PartitionedHashAggregations.spillSplitThreshold(ByteSizeValue.ofGb(1).getBytes() / 20 / 2, 4);
+        assertThat(PartitionedHashAggregations.sliceChunkBytes(smallHeap), equalTo(4096));
+        assertThat(PartitionedHashAggregations.sliceChunkBytes(slices * 20_000), equalTo(32768));
+        // the configured threshold and anything larger: the chunk as it was
+        assertThat(
+            PartitionedHashAggregations.sliceChunkBytes(HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD),
+            equalTo(PartitionedHashAggregations.CHUNK_BYTES)
+        );
+        assertThat(PartitionedHashAggregations.sliceChunkBytes(Long.MAX_VALUE), equalTo(PartitionedHashAggregations.CHUNK_BYTES));
+        int trailer = FramedRunLayout.CHUNK_TRAILER_BYTES;
+        assertThat(PartitionedHashAggregations.sliceWindowBytes(4096), equalTo(2 * (4096 + trailer)));
+        assertThat(PartitionedHashAggregations.sliceWindowBytes(32768), equalTo(2 * (32768 + trailer)));
+        assertThat(
+            PartitionedHashAggregations.sliceWindowBytes(PartitionedHashAggregations.CHUNK_BYTES),
+            equalTo(PartitionedHashAggregations.CHUNK_BYTES)
+        );
+    }
+
+    /**
      * Generations admitted before the first spill stay resident, up to the whole budget, with the workers' batches, the
      * writes and the spilled generations' metadata on top. While the query is still past its budget each admission
      * sends one of them out after its own generation; a query back under its budget keeps the rest for phase two.
@@ -774,8 +804,9 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     public void testCombinersBoundedByTheLargestPartition() throws Exception {
         assertThat("resident generations combine as without a scope", combiners(ByteSizeValue.ofMb(64), false), equalTo(16));
         assertThat("a budget with room for none", combiners(ByteSizeValue.ofBytes(1), true), equalTo(1));
-        // a partition of a thousand keys is a few hundred bytes: a combiner is the 256kb its two slices read ahead take
-        assertThat("a budget with room for three", combiners(ByteSizeValue.ofMb(2), true), equalTo(3));
+        // a partition of a thousand keys is a few hundred bytes: a combiner is the 33kb its two slices read ahead take,
+        // each a window of two 4kb chunks that is held twice while it is read
+        assertThat("a budget with room for three", combiners(ByteSizeValue.ofKb(232), true), equalTo(3));
         assertThat("a budget with room for all", combiners(ByteSizeValue.ofMb(64), true), equalTo(16));
     }
 

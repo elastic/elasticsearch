@@ -71,8 +71,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
     /** Returned by {@link #claimPartition()} when every partition has been claimed. */
     static final int NO_MORE_PARTITION = Integer.MAX_VALUE;
-    /** Payload bytes per chunk of a slice run, and the reader's window. */
+    /** The most payload bytes per chunk of a slice run, and the reader's window over such a run. */
     static final int CHUNK_BYTES = 64 * 1024;
+    /** The fewest payload bytes per chunk of a slice run. */
+    static final int MIN_CHUNK_BYTES = 4 * 1024;
     /** Slices of one partition a worker keeps in flight ahead of its combine. */
     static final int READ_AHEAD = 2;
     /**
@@ -87,12 +89,6 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     static final int MAX_SPILLED_GENERATIONS = 4096;
     /** The split threshold under spill never exceeds this, which keeps a partition far from its paged form. */
     static final long MAX_SPILL_SPLIT_THRESHOLD = 256L * 1024 * 1024;
-    private static final FramedRunWriter.Options RUN_OPTIONS = new FramedRunWriter.Options(
-        FramedRunLayout.KIND_SLICE,
-        CHUNK_BYTES,
-        2,
-        FramedRunMaxima.DEFAULT
-    );
 
     /**
      * What the operator hears from the registry's asynchronous work: a generation published, or a write or a restore
@@ -181,6 +177,27 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     static long spillSplitThreshold(long budgetBytes, int workers) {
         int w = Math.clamp(workers, 1, ParallelHashAggregationOperator.MAX_WORKERS);
         return Math.min(MAX_SPILL_SPLIT_THRESHOLD, Math.max(1, budgetBytes / (4L * (w + MAX_WRITES_IN_FLIGHT))));
+    }
+
+    /**
+     * The chunk of the slice run of a generation of about {@code generationBytes}: the power of two that holds one
+     * partition's slice, a 256th of the generation, within {@link #MIN_CHUNK_BYTES} and {@link #CHUNK_BYTES}. A slice
+     * is read alone and in whole chunks, each verified whole, once for every partition of every generation. Under a
+     * small budget the generations are small, and a chunk many times the slice would be read, copied and verified
+     * for the few kilobytes it is read for; a chunk per slice costs the write as many appends as it has partitions,
+     * which is what a generation of 16mb pays with the largest chunk.
+     */
+    static int sliceChunkBytes(long generationBytes) {
+        int slice = Math.clamp(generationBytes / PartitionedHashTable.NUM_PARTITIONS, MIN_CHUNK_BYTES, CHUNK_BYTES);
+        return Integer.highestOneBit(2 * slice - 1);
+    }
+
+    /**
+     * The reader's window over a run of {@code chunkBytes} chunks: two of them, which a slice of about a chunk
+     * straddles more often than not, and one of the largest, as large as two of the next.
+     */
+    static int sliceWindowBytes(int chunkBytes) {
+        return chunkBytes < CHUNK_BYTES ? 2 * (chunkBytes + FramedRunLayout.CHUNK_TRAILER_BYTES) : CHUNK_BYTES;
     }
 
     /**
@@ -313,13 +330,16 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
         long estimate = spill == null ? 0 : op.estimatedBytesForPartitioning();
         if (spill != null && spill.shouldSpill(estimate)) {
+            // what the run will hold: the estimate counts the keys and the states that vary in size, and a state of a
+            // fixed size is a word or two for each key
+            long written = estimate + (long) op.blockHash.numKeys() * Long.BYTES * op.aggregators.size();
             // charged to the root view, so that the codec pool may release the arrays as it serializes them
             PartitionedKeyAndAggs partitioned = splitKeysAndAggs(spill.scope.rootView(), op);
             // handed over before the batch is cleared, as the resident path registers first: the replacement aggregators
             // the clear builds may trip the breaker, and a generation nobody owns by then would keep its charge for good
-            spill.write(partitioned, spill.scope.rootView(), false);
+            spill.write(partitioned, spill.scope.rootView(), false, written);
             op.clearCurrentBatch();
-            spill.relieve(estimate);
+            spill.relieve(estimate, written);
             return;
         }
         if (spill == null) {
@@ -457,8 +477,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         var generation = new PartitionedKeyAndAggs(block.takeKeys(), new MultiAggsPartitionedState(block.takeAggs()));
         if (write) {
             // released through the global breaker, the thread-safe account the block was charged against
-            spill.write(generation, globalBreaker, true);
-            spill.relieve(block.ramBytesUsed());
+            spill.write(generation, globalBreaker, true, block.ramBytesUsed());
+            spill.relieve(block.ramBytesUsed(), block.ramBytesUsed());
             return;
         }
         addResident(generation, block.ramBytesUsed());
@@ -694,6 +714,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         PartitionedKeyAndAggs generation,
         CircuitBreaker breaker,
         boolean received,
+        int chunkBytes,
         long startedNanos,
         AtomicInteger outstandingReleases
     ) {
@@ -805,7 +826,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             long[] residentKeys = new long[PartitionedHashTable.NUM_PARTITIONS];
             long spilledBytes = 0;
             long spilledKeys = 0;
+            int window = 0;
             for (Generation generation : all) {
+                if (generation instanceof Spilled spilled) {
+                    window = Math.max(window, sliceWindowBytes(spilled.reader.reader().header().chunkSize()));
+                }
                 for (int p = 0; p < bytes.length; p++) {
                     switch (generation) {
                         case Spilled spilled -> {
@@ -822,7 +847,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             for (int p = 0; p < bytes.length; p++) {
                 largest = Math.max(largest, bytes[p] + residentKeys[p] * keyBytes);
             }
-            long each = 3 * largest + READ_AHEAD * 2L * CHUNK_BYTES;
+            long each = 3 * largest + READ_AHEAD * 2L * window;
             combiners = Math.clamp(scope.budgetBytes() / 2 / each, 1, Integer.MAX_VALUE);
         }
 
@@ -870,8 +895,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * spilled ones and what the workers hold grow on top of them: they are what is left to give back, so the
          * budget stays the line the query returns to rather than the one it started spilling at. One per admission,
          * the oldest first; a query back under its budget keeps the rest for phase two.
+         *
+         * @param estimate what the admission added, as the admission rule counts it
+         * @param written about what the admitted generation's run holds: a resident one is a batch of the same
+         *                workers, and its run gets the same chunks
          */
-        void relieve(long estimate) {
+        void relieve(long estimate, long written) {
             if (residentLeft == false || scope.wouldCrossBudget(estimate) == false) {
                 return;
             }
@@ -890,7 +919,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 return;
             }
             // released through the global breaker: the worker whose breaker charged it may be splitting elsewhere
-            write(resident, globalBreaker, false);
+            write(resident, globalBreaker, false, written);
         }
 
         synchronized int pendingReceivedWrites() {
@@ -923,8 +952,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * Writes a generation to a slice run of its own and publishes it, or queues it when {@link #MAX_WRITES_IN_FLIGHT}
          * are being written. The generation's arrays are released, through {@code breaker}, as the codec serializes
          * them; {@code breaker} must be safe to use from the codec pool.
+         *
+         * @param written about what the generation's run will hold, which sizes its chunks, see {@link #sliceChunkBytes}
          */
-        void write(PartitionedKeyAndAggs generation, CircuitBreaker breaker, boolean received) {
+        void write(PartitionedKeyAndAggs generation, CircuitBreaker breaker, boolean received, long written) {
             try {
                 // a driver that has finished refuses: a worker may still be splitting when the operator closes
                 driverContext.addAsyncAction();
@@ -949,7 +980,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 beginReceived();
             }
             mustIncRef();
-            PendingWrite pending = new PendingWrite(generation, breaker, received, System.nanoTime(), new AtomicInteger(1));
+            PendingWrite pending = new PendingWrite(
+                generation,
+                breaker,
+                received,
+                sliceChunkBytes(written),
+                System.nanoTime(),
+                new AtomicInteger(1)
+            );
             boolean start;
             synchronized (this) {
                 start = writesInFlight < MAX_WRITES_IN_FLIGHT;
@@ -974,10 +1012,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
         private void start(PendingWrite pending) {
             String name = "aggregation-" + runNames.getAndIncrement();
+            var options = new FramedRunWriter.Options(FramedRunLayout.KIND_SLICE, pending.chunkBytes(), 2, FramedRunMaxima.DEFAULT);
             SubscribableListener.<FramedRunWriter>newForked(
-                l -> FramedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), RUN_OPTIONS, l)
+                l -> FramedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), options, l)
             ).<SliceRunWriter.SliceRun>andThen((l, writer) -> appendAll(writer, pending, l))
-                .<Spilled>andThen((l, run) -> open(run, l))
+                .<Spilled>andThen((l, run) -> open(run, pending.chunkBytes(), l))
                 .addListener(ActionListener.runAfter(ActionListener.wrap(spilled -> {
                     spillRuns.incrementAndGet();
                     spilledBytes.addAndGet(spilled.run().run().footer().logicalBytes());
@@ -1104,7 +1143,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         /**
          * Charges the generation's metadata and opens the run for reading; a failure lets the published run go.
          */
-        private void open(SliceRunWriter.SliceRun run, ActionListener<Spilled> listener) {
+        private void open(SliceRunWriter.SliceRun run, int chunkBytes, ActionListener<Spilled> listener) {
             long metadataBytes = Spilled.metadataBytes(run);
             try {
                 scope.rootView().addEstimateBytesAndMaybeBreak(metadataBytes, "spilled generation");
@@ -1118,7 +1157,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 run.run().object(),
                 scope.rootView(),
                 FramedRunMaxima.DEFAULT,
-                CHUNK_BYTES,
+                sliceWindowBytes(chunkBytes),
                 ActionListener.wrap(
                     reader -> listener.onResponse(
                         new Spilled(run, new SliceRunReader(reader, codec.hash, codec.functions, scope.rootView()))

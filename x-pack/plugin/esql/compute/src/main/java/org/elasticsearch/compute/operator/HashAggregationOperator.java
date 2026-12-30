@@ -377,7 +377,7 @@ public class HashAggregationOperator implements Operator {
 
     protected final DriverContext driverContext;
     private final boolean supportPartitioning;
-    private final int partitioningRowThreshold;
+    private int partitioningRowThreshold;
     private long partitioningMemoryThreshold;
     private final ParallelConfig parallelConfig;
 
@@ -975,12 +975,15 @@ public class HashAggregationOperator implements Operator {
     }
 
     /**
-     * Raises the memory threshold a worker splits at, never lowering it: the parallel operator calls it once its
-     * registry spills, so that generations grow with the query's budget rather than with its input.
+     * Raises the memory threshold a worker splits at, never lowering it, and the key count threshold in proportion:
+     * the parallel operator calls it once its registry spills, so that generations grow with the query's budget rather
+     * than with its input, which bounds how many there are.
      */
-    void raisePartitioningMemoryThreshold(long threshold) {
-        if (threshold > partitioningMemoryThreshold) {
-            partitioningMemoryThreshold = threshold;
+    void raiseSplitThresholds(long memoryThreshold) {
+        if (memoryThreshold > partitioningMemoryThreshold) {
+            double factor = (double) memoryThreshold / partitioningMemoryThreshold;
+            partitioningRowThreshold = (int) Math.min(Integer.MAX_VALUE, partitioningRowThreshold * factor);
+            partitioningMemoryThreshold = memoryThreshold;
         }
     }
 
@@ -1081,38 +1084,37 @@ public class HashAggregationOperator implements Operator {
             }
             spill.maybeAcquireHeadroom();
             spill.resolveHeadroom();
-            // what a page may add: its keys and their states, about the page itself again
-            long estimate = 2 * page.ramBytesUsedByBlocks();
-            if (spill.shouldFreeze(estimate)) {
-                freeze("the query would cross its budget");
-                handedOver = true;
-                routeOrHold(page);
-                return;
-            }
-            // the reservation before the page is the backstop at a safe point: it fails here, with the hash and the
-            // states untouched, rather than in the middle of the page; with headroom in hand that failure is the
-            // freeze, without it the query fails as it does today
-            CreditBreaker view = driverContext.queryView();
-            boolean reserved = false;
-            if (view != null) {
-                try {
-                    view.reserve(estimate, "hash aggregation page");
-                    reserved = true;
-                } catch (CircuitBreakingException e) {
-                    if (spill.mayFreeze()) {
+            CreditBreaker view = null;
+            // until headroom is in hand the operator could not freeze, so the page goes in as it does without a scope:
+            // no estimate, no reservation, and a trip fails the query as it does today
+            if (spill.mayFreeze()) {
+                // what a page may add: its keys and their states, about the page itself again
+                long estimate = 2 * page.ramBytesUsedByBlocks();
+                if (spill.shouldFreeze(estimate)) {
+                    freeze("the query would cross its budget");
+                    handedOver = true;
+                    routeOrHold(page);
+                    return;
+                }
+                // the reservation before the page is the backstop at a safe point: it fails here, with the hash and
+                // the states untouched, rather than in the middle of the page, and that failure is the freeze
+                view = driverContext.queryView();
+                if (view != null) {
+                    try {
+                        view.reserve(estimate, "hash aggregation page");
+                    } catch (CircuitBreakingException e) {
                         freeze("the reservation before the page failed");
                         handedOver = true;
                         routeOrHold(page);
                         return;
                     }
-                    throw e;
                 }
             }
             try {
                 handedOver = true;
                 addInputResident(page);
             } finally {
-                if (reserved) {
+                if (view != null) {
                     view.releaseReserve();
                 }
             }

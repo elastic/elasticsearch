@@ -342,10 +342,7 @@ public final class ParallelHashAggregationOperator implements Operator {
      * again from {@link #getOutput()} while phase two has not started, so that a rejecting pool does not stall it.
      */
     private void helpPhaseOne() {
-        SubscribableListener<Void> progressBefore;
-        synchronized (this) {
-            progressBefore = progress;
-        }
+        SubscribableListener<Void> progressBefore = progressSnapshot();
         for (Worker worker : workers) {
             if (worker.tryLock()) {
                 try {
@@ -364,6 +361,12 @@ public final class ParallelHashAggregationOperator implements Operator {
                 // unfortunately, we have to reschedule as we might have taken over the background task turn
                 scheduleWorker(worker);
             }
+        }
+        if (progressBefore == null) {
+            // nothing is written or restored: the driver waits for the splits, and finishes in finish() what the pool
+            // rejected
+            blocked = new IsBlockedResult(splitsDone, "Waiting for splits");
+            return;
         }
         // either way the driver also wakes on progress: a worker's task the pool rejected is for this thread to finish
         blocked = partitions.writesBacklogged()
@@ -411,10 +414,7 @@ public final class ParallelHashAggregationOperator implements Operator {
      */
     private void tryEmitOnePartitionInline() {
         final long startNanos = System.nanoTime();
-        SubscribableListener<Void> progressBefore;
-        synchronized (this) {
-            progressBefore = progress;
-        }
+        SubscribableListener<Void> progressBefore = progressSnapshot();
         boolean emitted = false;
         for (Worker worker : workers) {
             if (worker.tryLock() == false) {
@@ -447,7 +447,24 @@ public final class ParallelHashAggregationOperator implements Operator {
         inlineEmitNanos += (System.nanoTime() - startNanos);
     }
 
+    /**
+     * The progress signal as it stands, or null when the registry cannot spill: then no worker waits on a write or a
+     * restore, and the driver waits as it does without a query scope, with no signal to take or to listen to.
+     */
+    @Nullable
+    private SubscribableListener<Void> progressSnapshot() {
+        if (partitions.maySpill() == false) {
+            return null;
+        }
+        synchronized (this) {
+            return progress;
+        }
+    }
+
     private void signalProgress() {
+        if (partitions.maySpill() == false) {
+            return;
+        }
         SubscribableListener<Void> signalled;
         synchronized (this) {
             signalled = progress;
@@ -460,8 +477,8 @@ public final class ParallelHashAggregationOperator implements Operator {
      * Output, or {@code progress} as it stood when the caller started looking: done already when something was
      * signalled meanwhile, so that the driver looks again rather than sleeping past it.
      */
-    private IsBlockedResult waitForOutputOrProgress(SubscribableListener<Void> progress) {
-        return anyOf(out.waitForReading(), progress);
+    private IsBlockedResult waitForOutputOrProgress(@Nullable SubscribableListener<Void> progress) {
+        return progress == null ? out.waitForReading() : anyOf(out.waitForReading(), progress);
     }
 
     /**
@@ -683,7 +700,7 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             if (partitions.spilling()) {
                 // generations grow with the budget once they go to disk, which bounds their count and metadata
-                op.raisePartitioningMemoryThreshold(partitions.spillSplitThreshold());
+                op.raiseSplitThresholds(partitions.spillSplitThreshold());
             }
             op.addInput(page);
             if (op.partitioningThresholdReached()) {

@@ -39,7 +39,8 @@ public class PartitionedAggregationBlock implements Block {
     private Releasable attachedReleasable = null;
 
     /**
-     * @param ramBytesUsed what the keys and states hold, as the split that produced them charged it
+     * @param ramBytesUsed what the keys and states hold, as the split that produced them charged it; a nominal 1 when
+     *                     the query does not spill and nothing reads the size
      */
     @SuppressWarnings("this-escape")
     public PartitionedAggregationBlock(

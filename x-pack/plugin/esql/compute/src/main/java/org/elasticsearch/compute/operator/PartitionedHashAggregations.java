@@ -107,6 +107,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
     private final CircuitBreaker globalBreaker;
     private final List<Generation> generations = new ArrayList<>();
+    /** The generations as phase two combines them, taken once; null until then. */
+    private volatile List<Generation> combined;
     @Nullable
     private final Spill spill;
 
@@ -158,6 +160,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     boolean completePartition() {
         return completedPartitions.incrementAndGet() == PartitionedHashTable.NUM_PARTITIONS;
+    }
+
+    /**
+     * Whether the registry may spill at all: without a spill every generation stays resident, nothing is written or
+     * restored, and the operator waits as it does without a query scope.
+     */
+    boolean maySpill() {
+        return spill != null;
     }
 
     /**
@@ -230,19 +240,42 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             op.clearCurrentBatch();
             return;
         }
-        MeteredBreaker metered = new MeteredBreaker(breaker);
-        PartitionedKeyAndAggs partitioned = splitKeysAndAggs(metered, op);
-        addResident(partitioned, metered.bytes());
+        if (spill == null) {
+            addResident(splitKeysAndAggs(breaker, op), 0);
+        } else {
+            // the admission rule counts what the resident generations hold
+            MeteredBreaker metered = new MeteredBreaker(breaker);
+            PartitionedKeyAndAggs partitioned = splitKeysAndAggs(metered, op);
+            addResident(partitioned, metered.bytes());
+        }
         op.clearCurrentBatch();
     }
 
     private void addResident(PartitionedKeyAndAggs partitioned, long bytes) {
         synchronized (generations) {
+            assert combined == null : "a generation admitted after phase two started";
             generations.add(partitioned);
         }
         if (spill != null) {
             spill.residentBytes.addAndGet(bytes);
         }
+    }
+
+    /**
+     * The generations to combine: taken once, by the first partition of phase two, when no more can be admitted.
+     */
+    private List<Generation> combined() {
+        List<Generation> all = combined;
+        if (all == null) {
+            synchronized (generations) {
+                all = combined;
+                if (all == null) {
+                    all = List.copyOf(generations);
+                    combined = all;
+                }
+            }
+        }
+        return all;
     }
 
     /**
@@ -278,15 +311,17 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
     static PartitionedAggregationBlock splitToPartitionedBlock(CircuitBreaker breaker, HashAggregationOperator op) {
         int numKeys = op.blockHash.numKeys();
-        MeteredBreaker metered = new MeteredBreaker(breaker);
-        PartitionedKeyAndAggs keysAndAggs = splitKeysAndAggs(metered, op);
+        // the block's size only matters to a receiver that may spill, which one of a query that does not never is
+        QueryScope scope = op.driverContext.queryScope();
+        MeteredBreaker metered = scope != null && scope.spillEnabled() ? new MeteredBreaker(breaker) : null;
+        PartitionedKeyAndAggs keysAndAggs = splitKeysAndAggs(metered == null ? breaker : metered, op);
         try {
             var block = new PartitionedAggregationBlock(
                 op.driverContext.blockFactory(),
                 numKeys,
                 keysAndAggs.keys,
                 keysAndAggs.aggs.states,
-                metered.bytes()
+                metered == null ? 1 : metered.bytes()
             );
             keysAndAggs = null;
             return block;
@@ -363,9 +398,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          */
         void begin(int p) {
             assert partition == -1 : "partition [" + partition + "] still in progress";
-            synchronized (generations) {
-                frozen = List.copyOf(generations);
-            }
+            frozen = combined();
             op.clearCurrentBatch();
             List<GroupingAggregator> aggregators = op.aggregators;
             // If some group in any generation is missing a value we need to track groupIds

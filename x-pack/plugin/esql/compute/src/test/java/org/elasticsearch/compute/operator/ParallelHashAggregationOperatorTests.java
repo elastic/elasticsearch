@@ -74,11 +74,13 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 
 public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     private static final String ESQL_TEST_EXECUTOR = "esql_test_executor";
@@ -683,6 +685,44 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             assertWideKeysSpillWithinTheBreaker(budget, config, 5000, between(60_000, 80_000));
         } finally {
             ThreadPool.terminate(sixteen, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The claim the sizing makes, against a breaker that refuses at twice the budget: from the smallest budget that fits
+     * one worker with one page up, an aggregation of three budgets of wide keys in small pages spills and completes.
+     * Under that budget nothing is promised: a generation's fixed costs, of its split and of its metadata, are then most
+     * of what the query may hold.
+     */
+    public void testSpillsWithinTwiceTheBudgetFromTheFloorUp() {
+        int rowsPerPage = 64;
+        // four 120-byte keys with their offsets
+        long rowBytes = 4 * 124;
+        long pageBytes = rowsPerPage * rowBytes;
+        long threshold = HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD;
+        long floor = pageBytes;
+        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes, threshold) == false) {
+            floor += pageBytes;
+        }
+        assertThat("a megabyte or so for pages of 32kb", floor, both(greaterThan(1L << 20)).and(lessThan(2L << 20)));
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            var config = new HashAggregationOperator.ParallelConfig(
+                four.executor("four"),
+                4,
+                ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                1024,
+                threshold
+            );
+            for (int i = 0; i < 8; i++) {
+                long budget = (long) (floor * Math.pow(4, i / 7.0));
+                assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, (int) (3 * budget / rowBytes));
+            }
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
         }
     }
 

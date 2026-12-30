@@ -90,6 +90,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     static final int MAX_SPILLED_GENERATIONS = 4096;
     /** The split threshold under spill never exceeds this, which keeps a partition far from its paged form. */
     static final long MAX_SPILL_SPLIT_THRESHOLD = 256L * 1024 * 1024;
+    /**
+     * What a split's copy takes beyond its batch however small the batch: a generation is 256 partitions with blocks of
+     * their own, about 23kb for the generation and 0.4kb for every partition that has a key.
+     */
+    static final long SPLIT_FIXED_BYTES = 128 * 1024;
 
     /**
      * What the operator hears from the registry's asynchronous work: a generation published, or a write or a restore
@@ -173,7 +178,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * A spilled generation keeps about 7.5kb whatever its size, its metadata and its reader's directory of 256
      * partitions, so the smaller the share the more an input keeps: {@code 30kb * (workers + 4)} for every budget's
      * worth of it. The aggregation stays within twice the budget while that is within the budget, which under a
-     * budget of a few megabytes is an input of a few times the budget, and past it the breaker fails the query.
+     * budget of a few megabytes is an input of a few times the budget, and past it the breaker fails the query. Nor is
+     * the bound promised under a budget that the smallest shape in flight does not fit, see {@link InFlight#fits}.
      */
     static long spillSplitThreshold(long budgetBytes, int workers) {
         int w = Math.clamp(workers, 1, ParallelHashAggregationOperator.MAX_WORKERS);
@@ -218,7 +224,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * How many workers hash at once and how many input pages wait for each, so that what is in flight beyond the
      * resident generations stays within three quarters of the budget of a query that may spill, the margin a budget at
      * half the breaker leaves. A budget large for its pages and batches leaves the configured shape, and bounds nothing;
-     * a small one first shortens the input's queue, then lets fewer workers hash.
+     * a small one first shortens the input's queue, then lets fewer workers hash. One worker and one page is the
+     * smallest shape, taken also under a budget it does not fit, where nothing is promised and the breaker decides.
      *
      * @param bounded whether the budget bounded the shape
      */
@@ -249,13 +256,23 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
 
         /**
+         * Whether the smallest shape, one worker with one page waiting, fits {@code budgetBytes}: the floor under
+         * which the aggregation is not promised to stay within twice its budget.
+         */
+        static boolean fits(long budgetBytes, long pageBytes, long configuredThreshold) {
+            return inFlightBytes(budgetBytes, pageBytes, configuredThreshold, 1, 1) <= budgetBytes / 4 * 3;
+        }
+
+        /**
          * What {@code workers} hashing hold with {@code pages} queued for each: the queued pages and the one being hashed,
          * at about twice their keys; the hash, at about twice its batch, which is at least a page; the split's copy of
-         * the batch; and a copy for every write in flight.
+         * the batch; and a copy for every write in flight. A copy is its batch and {@link #SPLIT_FIXED_BYTES}, which
+         * the generous factors above cover for a batch of megabytes and not for one of a few kilobytes.
          */
         static long inFlightBytes(long budgetBytes, long pageBytes, long configuredThreshold, int workers, int pages) {
             long batch = Math.max(pageBytes, Math.min(configuredThreshold, spillSplitThreshold(budgetBytes, workers)));
-            return workers * ((pages + 1) * 2 * pageBytes + 3 * batch) + MAX_WRITES_IN_FLIGHT * batch;
+            long copy = batch + SPLIT_FIXED_BYTES;
+            return workers * ((pages + 1) * 2 * pageBytes + 2 * batch + copy) + MAX_WRITES_IN_FLIGHT * copy;
         }
     }
 

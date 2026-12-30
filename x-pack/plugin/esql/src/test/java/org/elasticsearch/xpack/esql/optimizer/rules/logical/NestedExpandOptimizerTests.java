@@ -493,6 +493,16 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(plan.collect(AbstractNestedExpand.class), everyItem(instanceOf(NestedExpand.class)));
     }
 
+    /** A subquery whose rows come from a FORK passes the expansion on to that FORK, so every branch of both expands its own rows. */
+    public void testExpansionAfterAMergeOfAMergeMovesIntoEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne, (FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items) | NESTED_EXPAND items | KEEP id, items.sku"
+        );
+        assertThat(names(plan.output()), contains("id", "items.sku"));
+        assertThat(plan.collect(AbstractNestedExpand.class), hasSize(3));
+        assertThat(plan.collect(AbstractNestedExpand.class), everyItem(instanceOf(NestedExpand.class)));
+    }
+
     /** Each branch filters its own rows with the predicate, so each can run it as a search of its child documents. */
     public void testPredicateAfterForkFiltersEveryBranch() {
         for (String query : List.of(
@@ -552,6 +562,17 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         LogicalPlan plan = nestedPlan("FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id");
         assertThat(names(plan.output()), contains("id"));
         assertThat(predicates(plan), hasSize(1));
+        assertThat(predicates(plan), everyItem(instanceOf(NestedPredicate.class)));
+        assertThat(plan.collect(EsRelation.class).stream().map(EsRelation::indexPattern).toList(), contains("ne"));
+    }
+
+    /** A subquery whose rows come from a FORK passes the predicate on to that FORK, so every branch of both reads its own rows. */
+    public void testPredicateAfterAMergeOfAMergeFiltersEveryBranch() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne, (FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items) | WHERE NESTED_ANY(items.qty > 1) | KEEP id"
+        );
+        assertThat(names(plan.output()), contains("id"));
+        assertThat(predicates(plan), hasSize(3));
         assertThat(predicates(plan), everyItem(instanceOf(NestedPredicate.class)));
     }
 

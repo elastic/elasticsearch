@@ -22,7 +22,6 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -31,7 +30,6 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergedNestedExpand;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 
@@ -47,10 +45,11 @@ import java.util.function.Predicate;
 import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
 
 /**
- * Moves a read of the nested documents of a merge's rows, {@link MergedNestedExpand} or {@link MergedNestedPredicate}, into each
- * branch of the merge, where those documents are. In each branch the read reads what analysis bound there, see
- * {@link MergedNestedReads.BranchCollection}, and gives the merge its columns: the child columns of an expansion, a branch without
- * one of them giving nulls, and the value of a predicate.
+ * Moves a read of the collection of a merge's rows, {@link MergedNestedExpand} or {@link MergedNestedPredicate}, into each branch of
+ * the merge, where the objects of each row are. This rule decides where the read goes and what the merge gets back: the child
+ * columns of an expansion, a branch without one of them giving nulls, and the value of a predicate, a field a branch lacks reading
+ * {@code null} and a search of one {@code false}. The collection analysis bound in each branch builds the read of its own objects
+ * there, see {@link MergedNestedReads.BranchCollection}.
  * <p>
  * An expansion, and a condition that reads the merge's columns only, through renames and copies, move past the plans between them
  * and the merge that are the same for the rows of each branch as for the merged rows, see {@link MergedNestedReads#movesPast}. The
@@ -58,8 +57,8 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * each branch computes, past the plans that keep each row tied to its document, see {@link MergedNestedReads#keepsDocuments}. A read
  * that cannot move stays, and fails verification.
  */
-public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRule<LogicalPlan> {
-    public PushNestedReadsIntoMerges() {
+public final class PushCollectionReadsIntoMerges extends OptimizerRules.OptimizerRule<LogicalPlan> {
+    public PushCollectionReadsIntoMerges() {
         super(OptimizerRules.TransformDirection.DOWN);
     }
 
@@ -87,24 +86,11 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
         List<LogicalPlan> branches = new ArrayList<>();
         for (int i = 0; i < chain.merge().children().size(); i++) {
             LogicalPlan branch = chain.merge().children().get(i);
-            branches.add(withChildren(read, branch, expansion(read.source(), branch, merged.in(branch), read.branches().get(i))));
+            AbstractNestedExpand own = read.branches().get(i).expansion(read.source(), branch, merged.in(branch));
+            branches.add(withChildren(read, branch, own));
         }
         MergePlan merge = chain.merge().replaceSubPlansAndOutput(branches, combine(chain.merge().output(), read.expanded()));
         return new Project(read.source(), chain.over(merge, read.expanded()), read.output());
-    }
-
-    /** The expansion of the rows of {@code branch} that analysis bound for it, or {@code null} where they have no objects. */
-    @Nullable
-    private static AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column, BranchCollection read) {
-        List<Attribute> children = List.copyOf(read.fields().values());
-        List<String> paths = List.copyOf(read.fields().keySet());
-        if (read.path() != null) {
-            return new NestedExpand(source, branch, null, read.path(), children, paths);
-        }
-        if (read.isMerged() && column != null) {
-            return new MergedNestedExpand(source, branch, column, children, paths, read.branches());
-        }
-        return null;
     }
 
     /**
@@ -252,9 +238,6 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
         BranchCollection read = predicate.branches().get(index);
         MergedColumn merged = MergedNestedReads.of(input, predicate.column());
         Attribute column = merged == null ? null : merged.in(branch);
-        if (read.path() == null && (read.isMerged() == false || column == null)) {
-            return Literal.FALSE;
-        }
         Map<NameId, Expression> fields = new HashMap<>();
         List<Attribute> inputs = new ArrayList<>();
         List<String> paths = new ArrayList<>();
@@ -273,19 +256,7 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
             predicate.body(),
             field -> field instanceof Attribute attribute && fields.get(attribute.id()) instanceof Literal
         ).transformUp(Attribute.class, attribute -> fields.getOrDefault(attribute.id(), attribute));
-        if (read.path() != null) {
-            return new NestedPredicate(predicate.source(), read.path(), body, inputs, paths, null, predicate.configuration());
-        }
-        return new MergedNestedPredicate(
-            predicate.source(),
-            predicate.path(),
-            body,
-            inputs,
-            paths,
-            column,
-            read.branches(),
-            predicate.configuration()
-        );
+        return read.predicate(predicate.source(), predicate.path(), body, inputs, paths, column, predicate.configuration());
     }
 
     /** The plans between a read and a merge, top first, each of which the read moves past. */

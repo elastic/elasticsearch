@@ -24,6 +24,9 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -38,6 +41,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -169,36 +173,49 @@ public final class MergedNestedReads {
     }
 
     /**
-     * What a read of a merged collection reads in one branch of the merge, as analysis binds it there. The children a collection
-     * column carries are gone once the plan is analyzed, see {@link CollectionColumnBoundary}, so the optimizer moves the read into
-     * the branch with this.
-     *
-     * @param path the path of the branch's collection where it is a collection of the branch's rows, else {@code null}
-     * @param fields the fields of an object the read reads, by their path below it: the branch's own, or those of every branch
-     *               of the merge in the branch, which {@code branches} describes
-     * @param branches what the read reads in each branch of the merge in the branch, where the collection is a column of one
+     * The collection a read of a merged collection reads in one branch of the merge, as analysis binds it there. The children a
+     * collection column carries are gone once the plan is analyzed, see {@link CollectionColumnBoundary}, so the optimizer moves the
+     * read into the branch with this, and each kind of collection builds the read of its own objects there.
      */
-    public record BranchCollection(@Nullable String path, Map<String, Attribute> fields, List<BranchCollection> branches) {
+    public sealed interface BranchCollection {
         /** A branch whose rows have no objects of the collection. */
-        public static final BranchCollection NONE = new BranchCollection(null, Map.of(), List.of());
+        BranchCollection NONE = new NoCollection();
 
-        public BranchCollection {
-            fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
-            branches = List.copyOf(branches);
+        /** The fields of an object the read reads, by their path below it. */
+        Map<String, Attribute> fields();
+
+        /**
+         * The predicate {@code body} over one object of this collection, whose fields {@code inputs} at {@code paths} it reads, in a
+         * branch whose column of the merged collection {@code path} is {@code column}, {@code null} where it has none.
+         */
+        Expression predicate(
+            Source source,
+            String path,
+            Expression body,
+            List<Attribute> inputs,
+            List<String> paths,
+            @Nullable Attribute column,
+            Configuration configuration
+        );
+
+        /**
+         * The expansion of the rows of {@code branch} into the objects of this collection, with a column per field, or {@code null}
+         * where they have none. {@code column} is the branch's column of the merged collection, {@code null} where it has none.
+         */
+        @Nullable
+        AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column);
+
+        /**
+         * An index's nested field at {@code path}, a collection of the branch's own rows, with the fields {@code inputs} at
+         * {@code paths}.
+         */
+        static BranchCollection own(String path, List<Attribute> inputs, List<String> paths) {
+            return new IndexCollection(path, byPath(inputs, paths));
         }
 
-        /** A collection of the branch's own rows, with the fields {@code inputs} at {@code paths}. */
-        public static BranchCollection own(String path, List<Attribute> inputs, List<String> paths) {
-            return new BranchCollection(path, byPath(inputs, paths), List.of());
-        }
-
-        /** A column of a merge in the branch, read as {@code read} of every branch of that merge. */
-        public static BranchCollection merged(List<Attribute> inputs, List<String> paths, List<BranchCollection> branches) {
-            return new BranchCollection(null, byPath(inputs, paths), branches);
-        }
-
-        public boolean isMerged() {
-            return path == null && branches.isEmpty() == false;
+        /** A column of a merge in the branch, with the fields {@code inputs} at {@code paths}, read as {@code branches} say. */
+        static BranchCollection merged(List<Attribute> inputs, List<String> paths, List<BranchCollection> branches) {
+            return new MergeCollection(byPath(inputs, paths), branches);
         }
 
         private static Map<String, Attribute> byPath(List<Attribute> inputs, List<String> paths) {
@@ -207,6 +224,90 @@ public final class MergedNestedReads {
                 fields.put(paths.get(i), inputs.get(i));
             }
             return fields;
+        }
+    }
+
+    /** The nested field at {@code path} of the index the branch's rows come from: each row's objects are its child documents. */
+    public record IndexCollection(String path, Map<String, Attribute> fields) implements BranchCollection {
+        public IndexCollection {
+            fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
+        }
+
+        @Override
+        public Expression predicate(
+            Source source,
+            String mergedPath,
+            Expression body,
+            List<Attribute> inputs,
+            List<String> paths,
+            @Nullable Attribute column,
+            Configuration configuration
+        ) {
+            return new NestedPredicate(source, path, body, inputs, paths, null, configuration);
+        }
+
+        @Override
+        public AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column) {
+            return new NestedExpand(source, branch, null, path, List.copyOf(fields.values()), List.copyOf(fields.keySet()));
+        }
+    }
+
+    /**
+     * A collection column of a merge in the branch, which {@code branches} read in each branch of that merge. The read stays a read
+     * of a merged collection, which the optimizer moves into that merge in turn.
+     */
+    public record MergeCollection(Map<String, Attribute> fields, List<BranchCollection> branches) implements BranchCollection {
+        public MergeCollection {
+            fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
+            branches = List.copyOf(branches);
+        }
+
+        @Override
+        public Expression predicate(
+            Source source,
+            String path,
+            Expression body,
+            List<Attribute> inputs,
+            List<String> paths,
+            @Nullable Attribute column,
+            Configuration configuration
+        ) {
+            return column == null
+                ? Literal.FALSE
+                : new MergedNestedPredicate(source, path, body, inputs, paths, column, branches, configuration);
+        }
+
+        @Override
+        public AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column) {
+            return column == null
+                ? null
+                : new MergedNestedExpand(source, branch, column, List.copyOf(fields.values()), List.copyOf(fields.keySet()), branches);
+        }
+    }
+
+    /** No collection: the branch's rows have no objects, so no object matches a predicate and an expansion has nothing to add. */
+    public record NoCollection() implements BranchCollection {
+        @Override
+        public Map<String, Attribute> fields() {
+            return Map.of();
+        }
+
+        @Override
+        public Expression predicate(
+            Source source,
+            String path,
+            Expression body,
+            List<Attribute> inputs,
+            List<String> paths,
+            @Nullable Attribute column,
+            Configuration configuration
+        ) {
+            return Literal.FALSE;
+        }
+
+        @Override
+        public AbstractNestedExpand expansion(Source source, LogicalPlan branch, @Nullable Attribute column) {
+            return null;
         }
     }
 

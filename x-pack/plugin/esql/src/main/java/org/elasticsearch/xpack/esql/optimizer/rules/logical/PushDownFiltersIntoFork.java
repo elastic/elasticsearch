@@ -33,7 +33,7 @@ public class PushDownFiltersIntoFork extends OptimizerRules.OptimizerRule<Filter
             return filter;
         }
         Fork fork = (Fork) filter.child();
-        // a condition that reads a merged collection is left to PushNestedReadsIntoMerges, which binds it to each branch's collection
+        // a condition that reads a merged collection is left to PushCollectionReadsIntoMerges, which binds it to each branch's collection
         if (AbstractNestedPredicate.usedBy(filter, MergedNestedPredicate.class)) {
             return filter;
         }

@@ -25,7 +25,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 /**
  * {@code NESTED_EXPAND} of a collection column of a merge's rows, a {@code FORK} or a subquery. The merged rows have no nested
  * documents of their own: those of each row are in the branch it comes from. So the expansion runs in each branch, where the
- * optimizer moves it, see {@code PushNestedReadsIntoMerges}. Its child columns are those of every branch.
+ * optimizer moves it, see {@code PushCollectionReadsIntoMerges}. Its child columns are those of every branch.
  */
 public final class MergedNestedExpand extends AbstractNestedExpand implements PostOptimizationVerificationAware {
     private final Attribute column;

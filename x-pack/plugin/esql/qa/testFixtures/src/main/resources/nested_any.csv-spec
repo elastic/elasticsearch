@@ -1093,6 +1093,24 @@ id:keyword | language_name:keyword
 3          | English
 ;
 
+anyAfterSubqueryOfAFork
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_orders | FORK (WHERE id == "1") (WHERE id == "2") | KEEP id, items)
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+1
+3
+;
+
 anyAfterForkAndMvExpand
 required_capability: fn_nested_any
 required_capability: fork_v9

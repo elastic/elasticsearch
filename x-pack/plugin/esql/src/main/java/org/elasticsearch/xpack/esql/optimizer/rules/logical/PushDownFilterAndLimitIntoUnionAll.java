@@ -103,7 +103,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
     private static LogicalPlan maybePushDownPastUnionAll(Filter filter, UnionAll unionAll) {
         AttributeSet unionAllOutputSet = unionAll.outputSet();
         // check ReferenceAttribute name and id to make sure it is from the UnionAll output. A condition that reads a merged collection
-        // is left to PushNestedReadsIntoMerges, which binds it to each branch's collection
+        // is left to PushCollectionReadsIntoMerges, which binds it to each branch's collection
         Tuple<List<Expression>, List<Expression>> pushablesAndNonPushables = splitPushableAndNonPushablePredicates(
             Predicates.splitAnd(filter.condition()),
             exp -> isSubset(exp.references(), unionAllOutputSet) == false || exp.anyMatch(MergedNestedPredicate.class::isInstance)

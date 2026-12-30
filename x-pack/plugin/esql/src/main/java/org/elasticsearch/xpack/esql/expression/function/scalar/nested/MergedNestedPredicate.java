@@ -31,7 +31,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 /**
  * A {@link NestedAny} over a collection column of a merge's rows, a {@code FORK} or a subquery. The merged rows have no nested
  * documents of their own: those of each row are in the branch it comes from. So the predicate runs in each branch, where the
- * optimizer moves it, see {@code PushNestedReadsIntoMerges}. Its inputs are the fields of every branch's nested objects that the
+ * optimizer moves it, see {@code PushCollectionReadsIntoMerges}. Its inputs are the fields of every branch's nested objects that the
  * body reads, by their path below an object.
  * <p>
  * The merged collection is its second child, so the rules that rename columns rename it too.

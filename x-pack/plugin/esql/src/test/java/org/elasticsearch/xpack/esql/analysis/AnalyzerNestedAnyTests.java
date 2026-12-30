@@ -194,7 +194,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicates, hasSize(1));
         assertThat(predicates.getFirst().relativePaths(), contains("start"));
         assertThat(
-            predicates.getFirst().branches().stream().map(MergedNestedReads.BranchCollection::path).toList(),
+            predicates.getFirst()
+                .branches()
+                .stream()
+                .map(read -> read instanceof MergedNestedReads.IndexCollection index ? index.path() : read.toString())
+                .toList(),
             contains("events", "events")
         );
     }

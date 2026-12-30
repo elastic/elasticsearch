@@ -187,6 +187,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * How many pages of output wait for the driver under a query that may spill: the configured count unless those
      * pages take more than a quarter of the budget, which pages of wide keys do under a small one. An output page is
      * a page size of groups whatever the input's pages were, so the count that bounds the input says nothing about it.
+     * The bound holds from the promotion on, before any spill too; an operator without a scope that may spill keeps the
+     * configured count, {@code numWorkers * pagesPerWorker}.
      *
      * @param pageBytes what a page of output takes, zero when not known
      */

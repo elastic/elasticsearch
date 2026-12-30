@@ -64,7 +64,6 @@ import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmingTask;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmSearchBlobRegionTask;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
@@ -143,11 +142,11 @@ import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.clusterStateInitializingSearchReplicaWithActivePeer;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.initializingSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.NO_RECOVERY_WAIT_TO_CANCEL;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_BCC_HEADER_PREWARM;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_EARLY;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_MERGE;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.SEARCH;
+import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING;
+import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING_BCC_HEADER_PREWARM;
+import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING_EARLY;
+import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING_MERGE;
+import static org.elasticsearch.xpack.stateless.cache.WarmingType.SEARCH;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -728,7 +727,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     "es_primary_shard",
                     true,
                     "es_prewarming_type",
-                    SharedBlobCacheWarmingService.Type.INDEXING_BCC_HEADER_PREWARM.name(),
+                    WarmingType.INDEXING_BCC_HEADER_PREWARM.name(),
                     SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY,
                     "region0PreWarm"
                 )
@@ -2426,7 +2425,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // region with a single range fetch (`[0, regionSize)`), and the other sees those gaps already claimed and
             // does not issue a second object-store read. Note that `readReferencedCompoundCommitsUsingCache` only waits
             // for commit-header bytes to be populated (see `CacheFile#populate`), whereas `ShardWarmer` uses
-            // `awaitPendingFills = true` for `Type.SEARCH` and waits for the full claimed region to finish filling.
+            // `awaitPendingFills = true` for `WarmingType.SEARCH` and waits for the full claimed region to finish filling.
             assertBusy(() -> assertThat(cacheFile.tryRead(testBuffer.clear(), 0), equalTo(true)));
             // check that position and length were set only once
             assertThat(actualRangeInputStreamPosition.get(), equalTo(0L));
@@ -2537,7 +2536,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 // Warm the cache and verify the range is fetched with minimization as expected
                 final PlainActionFuture<Void> future = new PlainActionFuture<>();
                 node.warmingService.warmCacheForShardOpen(
-                    randomFrom(Type.values()),
+                    randomFrom(WarmingType.values()),
                     indexShard,
                     commit,
                     node.indexingDirectory.getBlobStoreCacheDirectory(),
@@ -2602,7 +2601,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // Warm the cache and verify the range is fetched with minimization as expected
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
             node.warmingService.warmCacheForShardOpen(
-                randomValueOtherThanMany(t -> t.skipsWarmingForRegion0Locations, () -> randomFrom(Type.values())),
+                randomValueOtherThanMany(t -> t.skipsWarmingForRegion0Locations, () -> randomFrom(WarmingType.values())),
                 indexShard,
                 commit,
                 node.indexingDirectory.getBlobStoreCacheDirectory(),
@@ -2645,7 +2644,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         try (var node = createFakeNodeForMinimisingRange(rangeSize, stepSize)) {
             final IndexShard indexShard = mockIndexShard(node);
             final var termAndGen = new PrimaryTermAndGeneration(randomNonNegativeLong(), randomLongBetween(3, 42));
-            for (Type type : List.of(SEARCH, randomValueOtherThan(SEARCH, () -> randomFrom(Type.values())))) {
+            for (WarmingType type : List.of(SEARCH, randomValueOtherThan(SEARCH, () -> randomFrom(WarmingType.values())))) {
                 Mockito.clearInvocations(node.sharedCacheService);
                 node.sharedCacheService.forceEvict(ignore -> true);
                 // keep the location out of region 0 so that every warming type schedules work for it
@@ -3096,12 +3095,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             safeGet(warmListener);
             assertWarmingDurationMetricRecorded(
                 recordingMeterRegistry,
-                Map.of(
-                    "es_prewarming_type",
-                    SharedBlobCacheWarmingService.Type.SEARCH.name(),
-                    SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY,
-                    "offline"
-                )
+                Map.of("es_prewarming_type", WarmingType.SEARCH.name(), SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY, "offline")
             );
 
             final var cacheKey = new FileCacheKey(fakeNode.shardId, primaryTerm, vbcc.getBlobName());
@@ -3289,9 +3283,9 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     equalTo(
                         Map.of(
                             "prewarming_type",
-                            SharedBlobCacheWarmingService.Type.SEARCH.name(),
+                            WarmingType.SEARCH.name(),
                             "es_prewarming_type",
-                            SharedBlobCacheWarmingService.Type.SEARCH.name(),
+                            WarmingType.SEARCH.name(),
                             SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY,
                             "offline"
                         )
@@ -3578,7 +3572,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     "es_primary_shard",
                     true,
                     "es_prewarming_type",
-                    SharedBlobCacheWarmingService.Type.SEARCH.name(),
+                    WarmingType.SEARCH.name(),
                     SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY,
                     "headerFooter"
                 )
@@ -3853,7 +3847,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 recordingMeterRegistry,
                 Map.of(
                     "es_prewarming_type",
-                    SharedBlobCacheWarmingService.Type.INDEXING_MERGE.name(),
+                    WarmingType.INDEXING_MERGE.name(),
                     SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY,
                     "merge"
                 )
@@ -3872,9 +3866,9 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 equalTo(
                     Map.of(
                         "prewarming_type",
-                        SharedBlobCacheWarmingService.Type.INDEXING_MERGE.name(),
+                        WarmingType.INDEXING_MERGE.name(),
                         "es_prewarming_type",
-                        SharedBlobCacheWarmingService.Type.INDEXING_MERGE.name(),
+                        WarmingType.INDEXING_MERGE.name(),
                         SharedBlobCacheWarmingService.WARMING_TYPE_ATTRIBUTE_KEY,
                         "merge"
                     )
@@ -3884,9 +3878,9 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     public void testAbstractWarmingTaskComparison() {
-        var highPriorityTypes = Set.of(Type.INDEXING_BCC_HEADER_PREWARM, Type.INDEXING_EARLY, Type.INDEXING);
-        var normalPriorityTypes = Arrays.stream(Type.values()).collect(Collectors.toSet());
-        normalPriorityTypes.remove(Type.INDEXING_MERGE);
+        var highPriorityTypes = Set.of(WarmingType.INDEXING_BCC_HEADER_PREWARM, WarmingType.INDEXING_EARLY, WarmingType.INDEXING);
+        var normalPriorityTypes = Arrays.stream(WarmingType.values()).collect(Collectors.toSet());
+        normalPriorityTypes.remove(WarmingType.INDEXING_MERGE);
         normalPriorityTypes.removeAll(highPriorityTypes);
 
         var queue = new PriorityQueue<MyTask>();
@@ -3897,9 +3891,9 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         queue.add(task2);
         var task3 = new MyTask(randomFrom(normalPriorityTypes), randomLongBetween(501, Long.MAX_VALUE));
         queue.add(task3);
-        var task4 = new MyTask(Type.INDEXING_MERGE, randomLongBetween(1, Long.MAX_VALUE));
+        var task4 = new MyTask(WarmingType.INDEXING_MERGE, randomLongBetween(1, Long.MAX_VALUE));
         queue.add(task4);
-        var task5 = new MyTask(Type.INDEXING_MERGE, 0);
+        var task5 = new MyTask(WarmingType.INDEXING_MERGE, 0);
         queue.add(task5);
         // We don't explicitly handle overflow in position.
         var task6 = new MyTask(randomFrom(normalPriorityTypes), randomLongBetween(Long.MIN_VALUE, -1));
@@ -3915,7 +3909,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
-    private static WarmSearchBlobRegionTask regionFetch(Type type, long blobOffset, long position) {
+    private static WarmSearchBlobRegionTask regionFetch(WarmingType type, long blobOffset, long position) {
         return new WarmSearchBlobRegionTask(type, blobOffset, position, regionListener -> {}, ActionListener.noop());
     }
 
@@ -3925,13 +3919,13 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
      * interleave. The fetch of a higher priority type goes first whatever its blob offset.
      */
     public void testWarmByteRangeRegionFetchesAreOrderedByBlobOffsetThenSubmission() {
-        final var type = randomFrom(Type.SEARCH, Type.INDEXING_MERGE);
+        final var type = randomFrom(WarmingType.SEARCH, WarmingType.INDEXING_MERGE);
         final var fetches = List.of(
             regionFetch(type, 4096, 1),
             regionFetch(type, 0, 2),
             regionFetch(type, 0, 3),
             regionFetch(type, 1024, 4),
-            regionFetch(Type.INDEXING, Long.MAX_VALUE, 5)
+            regionFetch(WarmingType.INDEXING, Long.MAX_VALUE, 5)
         );
         final var queue = new PriorityQueue<>(shuffledList(fetches));
 
@@ -3944,7 +3938,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     /// A task that does not override the blob offset has a blob offset of 0, so it ties with a region fetch at the start of its blob,
     /// and they are then ordered by position, while a region fetch deeper in a blob goes after it whatever its position.
     public void testDefaultBlobOffsetOfWarmingTaskTiesWithRegionFetchAtBlobStart() {
-        final var type = randomFrom(Type.SEARCH, Type.INDEXING_MERGE);
+        final var type = randomFrom(WarmingType.SEARCH, WarmingType.INDEXING_MERGE);
         final var task = new MyTask(type, 2);
         final var earlierRegionFetch = regionFetch(type, 0, 1);
         final var laterRegionFetch = regionFetch(type, 0, 3);
@@ -3960,7 +3954,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
     private static WarmSearchBlobRegionTask recordingFetch(List<String> events, Consumer<ActionListener<Boolean>> regionFetch) {
         return new WarmSearchBlobRegionTask(
-            randomFrom(Type.values()),
+            randomFrom(WarmingType.values()),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             regionFetch,
@@ -4116,7 +4110,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             IndexShard indexShard = mockIndexShard(fakeNode);
             var nonMergeWarmListener = SubscribableListener.<Void>newForked(
                 l -> warmingService.warmCacheForShardOpen(
-                    randomValueOtherThanMany(t -> t == Type.INDEXING_MERGE || t == SEARCH, () -> randomFrom(Type.values())),
+                    randomValueOtherThanMany(t -> t == WarmingType.INDEXING_MERGE || t == SEARCH, () -> randomFrom(WarmingType.values())),
                     indexShard,
                     lastCommit,
                     fakeNode.indexingDirectory.getBlobStoreCacheDirectory(),
@@ -4527,7 +4521,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
         // test that interleaving between regions from merges and region-0 prewarmings can take place: to do so we store the execution order
         // of prewarmings and assert at the end that interleaving took place
-        List<Type> warmingTaskRunnerExecutionOrder = Collections.synchronizedList(new ArrayList<>());
+        List<WarmingType> warmingTaskRunnerExecutionOrder = Collections.synchronizedList(new ArrayList<>());
 
         // warmingTaskRunner executes at most 2 tasks at a time (see nodeSettings below), so we start with 2 merge-region tasks that start
         // and block
@@ -4741,7 +4735,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     private class MyTask extends AbstractWarmingTask {
-        MyTask(Type type, long position) {
+        MyTask(WarmingType type, long position) {
             super(type, position);
         }
 

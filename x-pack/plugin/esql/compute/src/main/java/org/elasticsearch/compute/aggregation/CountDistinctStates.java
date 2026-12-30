@@ -139,6 +139,7 @@ final class CountDistinctStates {
         private final int precision;
         private final int threshold;
 
+        private boolean closed = false;
         private int[] table;
         private int size;
         private byte[] registers;
@@ -251,7 +252,11 @@ final class CountDistinctStates {
 
         @Override
         public void close() {
-            breaker.addWithoutBreaking(-(table != null ? ramOfInts(table.length) : ramOfBytes(registers.length)));
+            if (closed == false) {
+                closed = true;
+                final long reservedBytes = table != null ? ramOfInts(table.length) : ramOfBytes(registers.length);
+                breaker.addWithoutBreaking(-reservedBytes);
+            }
         }
     }
 
@@ -614,6 +619,7 @@ final class CountDistinctStates {
         @Override
         public void close() {
             breaker.addWithoutBreaking(-reservedBytes);
+            reservedBytes = 0;
         }
     }
 }

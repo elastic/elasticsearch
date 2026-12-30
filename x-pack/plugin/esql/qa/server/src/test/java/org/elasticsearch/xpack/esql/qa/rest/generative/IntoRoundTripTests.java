@@ -18,9 +18,11 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -217,33 +219,35 @@ public class IntoRoundTripTests extends ESTestCase {
             IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(2.5)), IndexMode.STANDARD)),
             equalTo(false)
         );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(2.5)), IndexMode.STANDARD, true)),
+            equalTo(true)
+        );
+        assertThat(
+            IntoRoundTrip.refusalIsExplained(error, attempt(List.of(column("k", "keyword")), List.of(row("a")), IndexMode.STANDARD, true)),
+            equalTo(false)
+        );
     }
 
     public void testAllZeroDoublesExplainAZeroMagnitudeVectorRefusal() {
         String error = "[0:0] failed to parse: The [cosine] similarity does not support vectors with zero magnitude. "
             + "Preview of invalid vector: [0.0, 0.0, 0.0, 0.0, 0.0, ...]";
         List<Column> schema = List.of(column("d", "double"));
+        List<Double> zeros = Collections.nCopies(32, 0.0);
+        List<Double> oneNonZero = Stream.concat(zeros.stream().limit(31), Stream.of(1.5)).toList();
         assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(0.0, 0.0, 0.0))), IndexMode.VECTORDB_COLUMNAR)),
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros)), IndexMode.VECTORDB_COLUMNAR)),
             equalTo(true)
         );
         assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(0.0, 1.5, 0.0))), IndexMode.VECTORDB_COLUMNAR)),
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(oneNonZero)), IndexMode.VECTORDB_COLUMNAR)),
             equalTo(false)
         );
         assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(0.0)), IndexMode.VECTORDB_COLUMNAR)),
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros.subList(1, 32))), IndexMode.VECTORDB_COLUMNAR)),
             equalTo(false)
         );
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(List.of(1.5, 2.5))), IndexMode.VECTORDB_COLUMNAR, true)),
-            equalTo(true)
-        );
-        List<Column> keyword = List.of(column("k", "keyword"));
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(keyword, List.of(row("a")), IndexMode.VECTORDB_COLUMNAR, true)),
-            equalTo(false)
-        );
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros)), IndexMode.STANDARD)), equalTo(false));
     }
 
     public void testAFlattenedColumnExplainsAParseFailure() {

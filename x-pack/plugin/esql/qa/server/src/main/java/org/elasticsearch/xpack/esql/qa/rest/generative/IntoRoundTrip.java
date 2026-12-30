@@ -44,6 +44,9 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MAX_DIMS_COUNT;
+import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
+import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING_VECTORDB;
 import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.junit.Assert.assertEquals;
@@ -167,10 +170,13 @@ final class IntoRoundTrip {
         // Dynamic mapping types a whole number as long, which cannot take an unsigned long above Long.MAX_VALUE.
         Refusal.ofField("failed to parse field \\[([^\\]]+)] of type \\[long]", IntoRoundTrip::hasUnsignedLongOutOfLongRange),
         // Dynamic mapping types a fraction as float, which cannot take a double that is out of its range.
-        new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", IntoRoundTrip::hasDoubleOutOfFloatRange),
-        // A double column of enough values is dynamically mapped as a dense_vector, which cannot take a vector of only zeros when it
-        // compares by cosine similarity.
-        new Refusal("similarity does not support vectors with zero magnitude", IntoRoundTrip::hasZeroMagnitudeDoubles),
+        new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", attempt -> hasDouble(attempt, IntoRoundTrip::outOfFloatRange)),
+        // A double multi-value of 32 (vectordb) or 128 values or more is dynamically mapped as a dense_vector, whose default cosine
+        // similarity cannot take an all-zero vector.
+        new Refusal(
+            "similarity does not support vectors with zero magnitude",
+            attempt -> hasDouble(attempt, value -> isZeroVector(value, attempt.mode()))
+        ),
         // A flattened value is written as an object, and dynamic mapping types each of its keys by the first row that has it. A later
         // row can hold an object under a key that was mapped as a value, or the other way around.
         new Refusal(
@@ -610,38 +616,24 @@ final class IntoRoundTrip {
         return written.stream().anyMatch(column -> dataType(column) == DataType.FLATTENED);
     }
 
-    /** Whether a double column holds a value that is not finite as a float, or may hold one in a row that a limit cut. */
-    private static boolean hasDoubleOutOfFloatRange(Attempt attempt) {
+    /** Whether a written double column exists and a row of it satisfies {@code explains}, or a limit may have cut such a row. */
+    private static boolean hasDouble(Attempt attempt, Predicate<Object> explains) {
         List<Column> schema = attempt.ref().outputSchema();
         List<Integer> doubles = IntStream.range(0, schema.size())
             .filter(i -> attempt.written().contains(schema.get(i)) && dataType(schema.get(i)) == DataType.DOUBLE)
             .boxed()
             .toList();
-        if (doubles.isEmpty()) {
-            return false;
-        }
-        return attempt.mayBeCut()
-            || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
+        return doubles.isEmpty() == false
+            && (attempt.mayBeCut()
+                || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> explains.test(row.get(i)))));
     }
 
-    /** Whether a double column holds a multi-value of only zeros, or may hold one in a row that a limit cut. */
-    private static boolean hasZeroMagnitudeDoubles(Attempt attempt) {
-        List<Column> schema = attempt.ref().outputSchema();
-        List<Integer> doubles = IntStream.range(0, schema.size())
-            .filter(i -> attempt.written().contains(schema.get(i)) && dataType(schema.get(i)) == DataType.DOUBLE)
-            .boxed()
-            .toList();
-        if (doubles.isEmpty()) {
-            return false;
-        }
-        return attempt.mayBeCut()
-            || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> isOnlyZeros(row.get(i))));
-    }
-
-    private static boolean isOnlyZeros(Object value) {
+    private static boolean isZeroVector(Object value, IndexMode mode) {
+        int minDims = mode.isVectorDb() ? MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING_VECTORDB : MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
         return value instanceof List<?> values
-            && values.isEmpty() == false
-            && values.stream().allMatch(v -> v instanceof Number number && number.doubleValue() == 0.0);
+            && values.size() >= minDims
+            && values.size() <= MAX_DIMS_COUNT
+            && values.stream().allMatch(v -> v instanceof Number number && (float) number.doubleValue() == 0f);
     }
 
     private static boolean outOfFloatRange(Object value) {

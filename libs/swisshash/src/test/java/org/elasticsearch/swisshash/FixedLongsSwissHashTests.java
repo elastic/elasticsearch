@@ -212,7 +212,7 @@ public class FixedLongsSwissHashTests extends ESTestCase {
         );
         assertThat(tiny.getUsed(), equalTo(0L));
 
-        // Grow failure leaves existing table consistent and breaker balanced on close.
+        // Key-capacity failure leaves existing table consistent and breaker balanced on close.
         final LimitedBreaker limited = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofKb(64));
         try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, limited, 2, false)) {
             final int id0 = hash.add2(10L, 20L, 0L);
@@ -223,6 +223,85 @@ public class FixedLongsSwissHashTests extends ESTestCase {
             assertThat(hash.add2(10L, 20L, 0L), lessThan(0));
         }
         assertThat(limited.getUsed(), equalTo(0L));
+    }
+
+    public void testSmallCoreToBigCoreFailureRollsBack() {
+        final FailingLabelBreaker breaker = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+        try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker, 2, false)) {
+            final int initialCount = 100;
+            for (int i = 0; i < initialCount; i++) {
+                assertThat(hash.add2(i, i * 3L, 0L), equalTo(i));
+            }
+            // Key pages fit inside the 16 MiB breaker; force the failure specifically on BigCore allocation.
+            breaker.failOnLabel = "FixedLongsSwissHash#controlData";
+            expectThrows(CircuitBreakingException.class, () -> hash.ensureCapacity(20_000));
+            assertThat(breaker.trippedLabel, equalTo("FixedLongsSwissHash#controlData"));
+
+            // Existing SmallCore entries remain intact and duplicates still hit.
+            assertThat(hash.size(), equalTo((long) initialCount));
+            for (int i = 0; i < initialCount; i++) {
+                assertThat(hash.find2(i, i * 3L, 0L), equalTo(i));
+                assertThat(hash.add2(i, i * 3L, 0L), lessThan(0));
+            }
+
+            // Clearing the fault lets the rolled-back tracking transition cleanly to BigCore.
+            breaker.failOnLabel = null;
+            hash.ensureCapacity(20_000);
+            for (int i = 0; i < initialCount; i++) {
+                assertThat(hash.find2(i, i * 3L, 0L), equalTo(i));
+            }
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testBigCoreGrowFailureRollsBack() {
+        final FailingLabelBreaker breaker = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+        try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker, 2, false)) {
+            // Transition cleanly into BigCore first.
+            final int initialCount = 5_000;
+            hash.ensureCapacity(initialCount);
+            for (int i = 0; i < initialCount; i++) {
+                assertThat(hash.add2(i, i * 7L, 0L), equalTo(i));
+            }
+            // Pre-allocate key pages beyond the failing growth target so ensureKeyCapacity succeeds and BigCore.grow trips.
+            breaker.failOnLabel = "FixedLongsSwissHash#controlData";
+            expectThrows(CircuitBreakingException.class, () -> hash.ensureCapacity(100_000));
+            assertThat(breaker.trippedLabel, equalTo("FixedLongsSwissHash#controlData"));
+
+            // Existing BigCore entries remain intact and duplicates still hit.
+            assertThat(hash.size(), equalTo((long) initialCount));
+            for (int i = 0; i < initialCount; i++) {
+                assertThat(hash.find2(i, i * 7L, 0L), equalTo(i));
+            }
+            assertThat(hash.add2(42L, 42L * 7L, 0L), lessThan(0));
+
+            // Clearing the fault lets BigCore grow cleanly.
+            breaker.failOnLabel = null;
+            hash.ensureCapacity(100_000);
+            for (int i = 0; i < initialCount; i++) {
+                assertThat(hash.find2(i, i * 7L, 0L), equalTo(i));
+            }
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** Wraps {@link LimitedBreaker} to deterministically fail a single allocation label. */
+    private static final class FailingLabelBreaker extends LimitedBreaker {
+        String failOnLabel;
+        String trippedLabel;
+
+        FailingLabelBreaker(ByteSizeValue max) {
+            super(CircuitBreaker.REQUEST, max);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (label != null && label.equals(failOnLabel)) {
+                trippedLabel = label;
+                throw new CircuitBreakingException("injected failure for " + label, bytes, 0L, Durability.TRANSIENT);
+            }
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
     }
 
     public void testInvalidWordCountRejected() {

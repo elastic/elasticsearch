@@ -24,6 +24,7 @@ import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
@@ -32,15 +33,23 @@ import java.util.concurrent.TimeUnit;
  * shared by the benchmarks that show those regimes cost what the operator costs without spilling: {@link #NONE}, the
  * operator outside any driver context, as before spilling existed; {@link #CONTEXT}, a driver context without a query
  * scope, which is the operator when spilling is off; {@link #SCOPE_MIN_16MB}, a query scope whose budget is never
- * crossed, with the production own-state minimum; {@link #SCOPE_MIN_0}, the same with no minimum, so the operator holds
- * headroom from the first page and checks the query's budget against its estimate of every page. The breakers are the
- * node's, real-memory parent included, so a reservation costs what it costs in production.
+ * crossed, with the production own-state minimum; {@link #SCOPE_MIN_0}, the same with no minimum. In those an operator
+ * never arms, since neither the query nor the node gets half way to its limit: it holds what it holds without spilling
+ * and pays a comparison per page. {@link #SCOPE_ARMED}, measured for what it holds only, is a query whose other drivers
+ * hold half its budget, so the operator arms at its first page: it acquires its headroom and checks the budget against
+ * its estimate of every page, and never crosses it. The breakers are the node's, real-memory parent included, so a
+ * reservation costs what it costs in production.
  */
 final class SpillRegimeHarness {
     static final String NONE = "none";
     static final String CONTEXT = "context";
     static final String SCOPE_MIN_16MB = "scope_min16mb";
     static final String SCOPE_MIN_0 = "scope_min0";
+    static final String SCOPE_ARMED = "scope_armed";
+    /** The regimes {@link #checkPeaks} compares. */
+    static final List<String> PEAK_MODES = List.of(NONE, CONTEXT, SCOPE_MIN_16MB, SCOPE_MIN_0, SCOPE_ARMED);
+    /** What the other drivers of an armed query hold: half its budget. */
+    private static final long OTHER_DRIVERS_BYTES = 128L * 1024 * 1024;
 
     /** The own-state minimum spilling applies in production, below which an operator never spills. */
     private static final long PRODUCTION_MIN_SPILL_BYTES = 16L * 1024 * 1024;
@@ -49,6 +58,8 @@ final class SpillRegimeHarness {
     private final String mode;
     private final LocalCircuitBreaker localBreaker;
     private final DriverContext driverContext;
+    /** The node's request breaker, which every regime's charges reach. */
+    private final CircuitBreaker nodeBreaker;
     private final MemorySpillStore store;
     private final QueryScope scope;
     private final QueryScope.Lease lease;
@@ -65,6 +76,7 @@ final class SpillRegimeHarness {
         PageCacheRecycler recycler = new PageCacheRecycler(Settings.EMPTY);
         BigArrays bigArrays = new BigArrays(recycler, breakerService, "request");
         CircuitBreaker breaker = breakerService.getBreaker("request");
+        this.nodeBreaker = breaker;
         BlockFactory nodeFactory = BlockFactory.builder(bigArrays).breaker(breaker).build();
         LocalCircuitBreaker.SizeSettings sizes = new LocalCircuitBreaker.SizeSettings(
             BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_SIZE.getBytes(),
@@ -79,20 +91,24 @@ final class SpillRegimeHarness {
                 lease = null;
                 allocation = null;
             }
-            case SCOPE_MIN_16MB, SCOPE_MIN_0 -> {
+            case SCOPE_MIN_16MB, SCOPE_MIN_0, SCOPE_ARMED -> {
                 localBreaker = null;
                 store = new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "benchmark", new Random(seed));
                 long minSpillBytes = mode.equals(SCOPE_MIN_16MB) ? PRODUCTION_MIN_SPILL_BYTES : 0;
                 // a budget the operator never crosses: the regime of a query that fits
+                long budget = mode.equals(SCOPE_ARMED) ? 2 * OTHER_DRIVERS_BYTES : Long.MAX_VALUE / 4;
                 scope = QueryScope.create(
                     "benchmark",
                     nodeFactory,
-                    Long.MAX_VALUE / 4,
+                    budget,
                     minSpillBytes,
                     store,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE,
                     s -> {}
                 );
+                if (mode.equals(SCOPE_ARMED)) {
+                    scope.breaker().addEstimateBytesAndMaybeBreak(OTHER_DRIVERS_BYTES, "other drivers");
+                }
                 lease = scope.tryAcquire();
                 allocation = scope.newDriverAllocation(sizes);
                 driverContext = new DriverContext(allocation.bigArrays(), allocation.blockFactory(), sizes, "benchmark", scope);
@@ -106,6 +122,73 @@ final class SpillRegimeHarness {
         return mode.equals(NONE);
     }
 
+    /**
+     * A probe of the most the node's request breaker holds while it runs, reservations of the driver's local breaker
+     * included; for runs outside the measured ones, as each probe reads the breaker.
+     */
+    Peak peak() {
+        return new Peak(nodeBreaker, mode.equals(SCOPE_ARMED) ? OTHER_DRIVERS_BYTES : 0);
+    }
+
+    static final class Peak implements Runnable {
+        private final CircuitBreaker breaker;
+        private final long others;
+        private long max;
+
+        private Peak(CircuitBreaker breaker, long others) {
+            this.breaker = breaker;
+            this.others = others;
+        }
+
+        @Override
+        public void run() {
+            max = Math.max(max, breaker.getUsed() - others);
+        }
+
+        long max() {
+            return max;
+        }
+    }
+
+    /** What the driver's local breaker may hold over what it hands out, in every regime: the bound of a peak's noise. */
+    static long localOverReserve() {
+        return BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_MAX_SIZE.getBytes();
+    }
+
+    /**
+     * The headroom an operator acquires once it holds the own-state minimum: the run writer's two chunk buffers of
+     * 256 KB, each with its 8-byte trailer. Nothing else is held ahead of a freeze.
+     */
+    static final long HEADROOM_BYTES = 2L * (256 * 1024 + 8);
+
+    /**
+     * Checks the peaks of {@link Peak} per regime against the operator's outside any driver context: a regime that
+     * never arms holds what that one holds, and the armed one the headroom more, each give or take what the local
+     * breakers keep in reserve. The armed regime's peak leaves out what its other drivers hold.
+     */
+    static void checkPeaks(String what, Map<String, Long> peaks) {
+        long resident = peaks.get(NONE);
+        for (Map.Entry<String, Long> e : peaks.entrySet()) {
+            long allowed = 2 * localOverReserve() + (e.getKey().equals(SCOPE_ARMED) ? HEADROOM_BYTES : 0);
+            if (Math.abs(e.getValue() - resident) > allowed) {
+                throw new AssertionError(
+                    what
+                        + " in ["
+                        + e.getKey()
+                        + "] held ["
+                        + e.getValue()
+                        + "] bytes at its peak, against ["
+                        + resident
+                        + "] in ["
+                        + NONE
+                        + "]: more than ["
+                        + allowed
+                        + "] apart"
+                );
+            }
+        }
+    }
+
     DriverContext driverContext() {
         return driverContext;
     }
@@ -117,6 +200,9 @@ final class SpillRegimeHarness {
         }
         // the driver's allocation holds a reservation until it closes, so the account is checked once it is closed
         allocation.close();
+        if (mode.equals(SCOPE_ARMED)) {
+            scope.breaker().addWithoutBreaking(-OTHER_DRIVERS_BYTES);
+        }
         long used = scope.usedBytes();
         if (used != 0) {
             throw new IllegalStateException("the query's account holds [" + used + "] bytes after the invocations: a leak");

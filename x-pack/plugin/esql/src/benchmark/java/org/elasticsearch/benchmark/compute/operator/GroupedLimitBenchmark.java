@@ -39,7 +39,9 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.SplittableRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -67,6 +69,8 @@ public class GroupedLimitBenchmark {
     private static final int PAGES = 256;
     private static final int SELF_TEST_PAGES = 4;
     private static final long SEED = 42;
+    /** The probe of the measured runs: none. */
+    private static final Runnable NO_PROBE = () -> {};
 
     private static final String LONG = "long";
     private static final String KEYWORD = "keyword";
@@ -96,7 +100,7 @@ public class GroupedLimitBenchmark {
                     for (String mode : Utils.possibleValues(GroupedLimitBenchmark.class, "mode")) {
                         SpillRegimeHarness harness = new SpillRegimeHarness(mode, SEED);
                         try {
-                            long positions = run(harness, keys, 3, pages);
+                            long positions = run(harness, keys, 3, pages, NO_PROBE);
                             if (expected >= 0 && positions != expected) {
                                 throw new AssertionError(
                                     "[" + keys + "] in [" + mode + "] emitted [" + positions + "] rows, expected [" + expected + "]"
@@ -110,6 +114,7 @@ public class GroupedLimitBenchmark {
                     if (expected <= 0) {
                         throw new AssertionError("[" + keys + "] emitted nothing");
                     }
+                    SpillRegimeHarness.checkPeaks("[" + keys + "]", peaks(keys, 3, pages));
                 } finally {
                     Releasables.close(pages);
                 }
@@ -153,7 +158,7 @@ public class GroupedLimitBenchmark {
     @Benchmark
     @OperationsPerInvocation(PAGES * ROWS_PER_PAGE)
     public long run() {
-        long positions = run(harness, keys, limitPerGroup, pages);
+        long positions = run(harness, keys, limitPerGroup, pages, NO_PROBE);
         if (expected < 0) {
             expected = positions;
         } else if (positions != expected) {
@@ -162,7 +167,34 @@ public class GroupedLimitBenchmark {
         return positions;
     }
 
-    private static long run(SpillRegimeHarness harness, String keys, int limitPerGroup, List<Page> pages) {
+    /**
+     * The most the node's breaker held over a run of the operator, per regime: what the regimes hold, as against what
+     * they cost in time.
+     */
+    static Map<String, Long> peaks(String keys, int limitPerGroup, List<Page> pages) {
+        Map<String, Long> peaks = new LinkedHashMap<>();
+        for (String mode : SpillRegimeHarness.PEAK_MODES) {
+            SpillRegimeHarness harness = new SpillRegimeHarness(mode, SEED);
+            try {
+                SpillRegimeHarness.Peak peak = harness.peak();
+                run(harness, keys, limitPerGroup, pages, peak);
+                peaks.put(mode, peak.max());
+            } finally {
+                harness.close();
+            }
+        }
+        return peaks;
+    }
+
+    /**
+     * Builds the input of {@link #peaks}: {@code pageCount} pages over {@code groups} groups; the caller releases them.
+     */
+    static List<Page> peakInput(String keys, int groups, int pageCount) {
+        return pages(keys, groups, 0, pageCount);
+    }
+
+    /** @param probe called after each call that may change what the operator holds */
+    private static long run(SpillRegimeHarness harness, String keys, int limitPerGroup, List<Page> pages, Runnable probe) {
         int keyColumns = keyColumns(keys);
         List<Integer> channels = new ArrayList<>(keyColumns);
         for (int c = 0; c < keyColumns; c++) {
@@ -174,16 +206,20 @@ public class GroupedLimitBenchmark {
             for (Page page : pages) {
                 while (operator.needsInput() == false) {
                     Page out = operator.getOutput();
+                    probe.run();
                     if (out != null) {
                         positions += out.getPositionCount();
                         out.releaseBlocks();
                     }
                 }
                 operator.addInput(page.shallowCopy());
+                probe.run();
             }
             operator.finish();
+            probe.run();
             while (operator.isFinished() == false) {
                 Page out = operator.getOutput();
+                probe.run();
                 if (out != null) {
                     positions += out.getPositionCount();
                     out.releaseBlocks();

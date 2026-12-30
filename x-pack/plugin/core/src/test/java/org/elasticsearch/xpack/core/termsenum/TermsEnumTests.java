@@ -182,6 +182,23 @@ public class TermsEnumTests extends ESSingleNodeTestCase {
             ).get();
             expectMatches(response, "205.0.1.2", "2001:db8::1:0:0:1");
         }
+        {
+            TermsEnumResponse response = client().execute(
+                TermsEnumAction.INSTANCE,
+                new TermsEnumRequest(indexName).field("ip_addr").searchAfter("205.0.1.2")
+            ).get();
+            expectMatches(response, "2001:db8::1:0:0:1");
+        }
+        for (String hostname : List.of("localhost", "example.com")) {
+            TermsEnumResponse response = client().execute(
+                TermsEnumAction.INSTANCE,
+                new TermsEnumRequest(indexName).field("ip_addr").searchAfter(hostname)
+            ).get();
+            assertFalse(response.isComplete());
+            assertTrue(response.getTerms().isEmpty());
+            assertEquals(1, response.getFailedShards());
+            assertThat(response.getShardFailures().get(0).reason(), containsString("is not an IP string literal."));
+        }
     }
 
     private static void expectMatches(TermsEnumResponse response, String... expectedTerms) {

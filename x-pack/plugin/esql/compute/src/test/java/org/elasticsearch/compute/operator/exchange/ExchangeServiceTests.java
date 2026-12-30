@@ -38,6 +38,7 @@ import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.DriverRunner;
@@ -1093,6 +1094,74 @@ public class ExchangeServiceTests extends ESTestCase {
         return fetched;
     }
 
+    /**
+     * A tracker whose clock moves on every read, so any measurement that opens and closes counts, and the test does not depend on
+     * the real thread CPU clock.
+     */
+    private static CpuTracker steppingTracker() {
+        AtomicLong clock = new AtomicLong();
+        return new CpuTracker(() -> clock.addAndGet(1_000L)) {};
+    }
+
+    /**
+     * The CPU time that serving a fetch and reading its page use runs on handler threads outside any driver. The batch exchange gives
+     * the sink handler and the remote sink a tracker so that its owner can bill it; an exchange without one measures nothing.
+     */
+    public void testServingAndReadingPagesAreCountedInTheirTrackers() throws Exception {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        try (exchange0; exchange1; node0; node1) {
+            CpuTracker serving = steppingTracker();
+            CpuTracker reading = steppingTracker();
+            Task task = new Task(1, "", "", "", null, Collections.emptyMap());
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+
+            // An exchange that nobody bills has no tracker on either side, and its page still arrives
+            String plainId = "plain-" + randomAlphaOfLength(8);
+            ExchangeSinkHandler plainHandler = exchange1.createSinkHandler(plainId, 2);
+            ExchangeSink plainSink = plainHandler.createExchangeSink(() -> {});
+            plainSink.addPage(intPage(blockFactory(), 3));
+            PlainActionFuture<Integer> plainFetched = new PlainActionFuture<>();
+            RemoteSink plainRemoteSink = exchange0.newRemoteSink(task, plainId, node0, connection);
+            assertNull(plainHandler.cpuTracker());
+            assertNull(((ExchangeService.TransportRemoteSink) plainRemoteSink).cpuTracker);
+            plainRemoteSink.fetchPageAsync(false, plainFetched.map(response -> {
+                Page page = response.takePage();
+                int positions = page.getPositionCount();
+                page.releaseBlocks();
+                return positions;
+            }));
+            assertThat(plainFetched.get(30, TimeUnit.SECONDS), equalTo(3));
+            plainSink.finish();
+            exchange1.finishSinkHandler(plainId, null);
+
+            // With trackers, the server counts serving the fetch and the client counts reading the page
+            String exchangeId = "metered-" + randomAlphaOfLength(8);
+            ExchangeSinkHandler sinkHandler = exchange1.createSinkHandler(exchangeId, 2);
+            sinkHandler.setCpuTracker(serving);
+            ExchangeSink sink = sinkHandler.createExchangeSink(() -> {});
+            sink.addPage(intPage(blockFactory(), 3));
+            PlainActionFuture<Integer> fetched = new PlainActionFuture<>();
+            exchange0.newRemoteSink(task, exchangeId, node0, connection, reading).fetchPageAsync(false, fetched.map(response -> {
+                Page page = response.takePage();
+                int positions = page.getPositionCount();
+                page.releaseBlocks();
+                return positions;
+            }));
+            assertThat(fetched.get(30, TimeUnit.SECONDS), equalTo(3));
+            // The response can reach the client before the serving measurement closes
+            assertBusy(() -> assertThat("serving the fetch", serving.cpuNanos(), greaterThan(0L)));
+            assertThat("reading the page and the callback", reading.cpuNanos(), greaterThan(0L));
+            sink.finish();
+            exchange1.finishSinkHandler(exchangeId, null);
+        }
+    }
+
     private static Page intPage(BlockFactory blockFactory, int positions) {
         try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(positions)) {
             for (int i = 0; i < positions; i++) {
@@ -1283,6 +1352,46 @@ public class ExchangeServiceTests extends ESTestCase {
             exchange1.finishSinkHandler(exchangeId, null);
             exchange1.finishSinkHandler(lateId, null);
         }
+    }
+
+    /**
+     * A sink that stopped a driver can be gone when it is asked again, with what the driver finished with still on its way. The
+     * second ask must not say that nothing was stopped, as its caller would then close the exchange and lose that.
+     */
+    public void testStopInputsAgainTellsWhatTheSinksSaidTheFirstTime() {
+        var sourceHandler = new ExchangeSourceHandler(randomExchangeBuffer(), threadPool.executor(ESQL_TEST_EXECUTOR));
+        AtomicInteger asked = new AtomicInteger();
+        // The sink is fetched from on another thread
+        PlainActionFuture<ActionListener<ExchangeResponse>> fetch = new PlainActionFuture<>();
+        PlainActionFuture<Void> sinkDone = new PlainActionFuture<>();
+        sourceHandler.addRemoteSink(new RemoteSink() {
+            @Override
+            public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> listener) {
+                if (allSourcesFinished) {
+                    listener.onResponse(new ExchangeResponse(null, true));
+                } else {
+                    // The sink stays open until the end of the test
+                    fetch.onResponse(listener);
+                }
+            }
+
+            @Override
+            public void stopInputs(ActionListener<Boolean> listener) {
+                // Only the first ask finds a driver to stop
+                listener.onResponse(asked.incrementAndGet() == 1);
+            }
+        }, true, () -> {}, 1, sinkDone);
+
+        PlainActionFuture<Boolean> first = new PlainActionFuture<>();
+        sourceHandler.stopInputs(first);
+        assertTrue(first.actionGet(10, TimeUnit.SECONDS));
+        PlainActionFuture<Boolean> second = new PlainActionFuture<>();
+        sourceHandler.stopInputs(second);
+        assertTrue(second.actionGet(10, TimeUnit.SECONDS));
+        assertThat("the sink is asked once", asked.get(), equalTo(1));
+
+        fetch.actionGet(10, TimeUnit.SECONDS).onResponse(new ExchangeResponse(null, true));
+        sinkDone.actionGet(10, TimeUnit.SECONDS);
     }
 
     private static boolean stopInputs(RemoteSink remoteSink) {

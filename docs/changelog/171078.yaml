@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 170860
+pr: 171078
+summary: Keep fixed-width intervals groups per combination
+type: bug

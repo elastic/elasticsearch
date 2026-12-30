@@ -46,6 +46,20 @@ It includes detailed steps, tooling, and resources to help you transition to sup
 ### Deprecations [connectors-9.6.0-deprecations]
 * The Outlook connector is deprecated and receives no new features. Outlook Cloud mode depends on EWS, which Exchange Online shuts down permanently on April 1, 2027. Until then it requires `EWSEnabled` and `EWSAllowedAppIDs`. Use `exchange_server` for on-premises Exchange. [#4595](https://github.com/elastic/connectors/pull/4595), [#4348](https://github.com/elastic/connectors/issues/4348)
 
+## 9.5.9 [connectors-9.5.9-release-notes]
+
+### Fixes [connectors-9.5.9-fixes]
+* Fix the MySQL, PostgreSQL, Microsoft SQL Server, Oracle, and MongoDB connectors deleting indexed documents when a table or query was only partly read. The sync now fails and keeps the existing documents. An advanced sync rule for MySQL, Microsoft SQL Server, or PostgreSQL whose query does not return its id columns now fails the sync instead of being skipped. [#5191](https://github.com/elastic/connectors/pull/5191)
+* Fix the Confluence connector finishing a sync successfully and deleting documents when a page of spaces, pages, blog posts, attachments, or advanced sync rule results was cut off. The sync now fails and keeps the existing documents. [#5186](https://github.com/elastic/connectors/pull/5186)
+* Fix the OneDrive connector finishing a sync with missing documents, and deleting them from the index, when a page of users, files, groups, or permissions could not be listed after retries. The sync now fails. A listing whose first page returns a 403 or 404 is still skipped, except the users listing, which now fails the sync. [#5185](https://github.com/elastic/connectors/pull/5185)
+* Fix the Zoom connector finishing a sync with missing documents, and deleting them from the index, when a page of users, meetings, recordings, channels, chat messages, or participants could not be listed after retries. The sync now fails. A listing whose first page returns a 400, 403, or 404 is still skipped. [#5163](https://github.com/elastic/connectors/pull/5163)
+* Fix Salesforce SOQL advanced sync rules that use `FIELDS()` and an `OFFSET` without a `LIMIT` failing with an invalid query. The connector now inserts the default `LIMIT 200` before the `OFFSET`. [#5154](https://github.com/elastic/connectors/pull/5154)
+* Fix the Azure Blob Storage connector finishing a sync with missing documents, and deleting them from the index, when listing containers or blobs failed after retries. The sync now fails. Containers that return a 403 or 404 are still skipped. [#5140](https://github.com/elastic/connectors/pull/5140)
+* Fix the Google Cloud Storage connector finishing a sync with missing documents, and deleting them from the index, when listing the blobs of a bucket failed after retries. The sync now fails. Buckets that return a 403 or 404 are still skipped. [#5139](https://github.com/elastic/connectors/pull/5139)
+* Fix the Dropbox connector reading only the first page of file and folder members when DLS is on, which left users and groups past the first page without access. The connector now reads every page. [#5137](https://github.com/elastic/connectors/pull/5137)
+* Fix Salesforce SOQL advanced sync rules that use `FIELDS()` skipping or repeating records when the rule has its own `LIMIT` or `OFFSET`. Each page now starts after the records returned by the previous one. [#5135](https://github.com/elastic/connectors/pull/5135)
+* Fix the Salesforce connector indexing only the first batch of a subquery result, such as the files linked to a record with many attachments or the comments of a case. The connector now reads every page. [#5127](https://github.com/elastic/connectors/pull/5127)
+
 ## 9.5.8 [connectors-9.5.8-release-notes]
 
 ### Features and enhancements [connectors-9.5.8-features-enhancements]

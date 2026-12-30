@@ -122,14 +122,22 @@ FROM index
 | WHERE first_name == "Georgi"
 ```
 
-If the literal string itself contains quotes, these need to be escaped (`\"`). {{esql}} also supports the triple-quotes (`"""`) delimiter, for convenience:
+If the literal string itself contains quotes, these need to be escaped (`\"`). In a string delimited by single double quotes, the special characters CR, LF and TAB can be provided with the usual escaping: `\r`, `\n`, `\t`, respectively. Such a string cannot contain a raw line break.
+
+{{esql}} also supports the triple-quotes (`"""`) delimiter, for convenience:
 
 ```esql
 ROW name = """Indiana "Indy" Jones"""
 ```
 
-The special characters CR, LF and TAB can be provided with the usual escaping: `\r`, `\n`, `\t`, respectively.
+Triple-quoted strings are raw: backslashes are not interpreted as escapes, so `\n` stays a backslash followed by an `n`.
 
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They can span several lines, and the line breaks become part of the string. This is convenient for multi-line patterns, scripts or prompts.
+
+```esql
+ROW pattern = """first line
+second line"""
+```
 
 #### Numerical literals [esql-numeric-literals]
 
@@ -239,3 +247,40 @@ FROM library
 ```
 % TEST[setup:library]
 
+## Syntax conventions [esql-syntax-conventions]
+
+The reference pages for [commands](/reference/query-languages/esql/esql-commands.md) and [functions and operators](/reference/query-languages/esql/esql-functions-operators.md) describe syntax with the following notation.
+
+| Notation | Meaning |
+| --- | --- |
+| `UPPERCASE` | A keyword or a function name. Type it as shown. Keywords are case-insensitive. |
+| `lowercase` or `<name>` | A placeholder. Replace it with your own value, such as a column name or a literal. |
+| `[ ]` | An optional part. Don't type the brackets. |
+| `/` | A choice between alternatives, such as `[ASC/DESC]`. Type one of them. |
+| `...` or `[ ]*` | The preceding item can repeat. Don't type the dots or the asterisk. |
+| A leading `...` | The commands that come earlier in the query. |
+
+For example, this is the syntax of the [`ROUND`](/reference/query-languages/esql/functions-operators/math-functions/round.md) function:
+
+```esql
+ROUND(number[, decimals])
+```
+
+`number` is required and `decimals` is optional, so you can call `ROUND` with one or two arguments:
+
+```esql
+ROW height = 1.756
+| EVAL rounded = ROUND(height), one_decimal = ROUND(height, 1)
+```
+
+:::{note}
+Type other punctuation as shown, such as parentheses, commas, quotes, and curly braces.
+Some syntax also uses literal square brackets.
+For example, [`ROW`](/reference/query-languages/esql/commands/row.md) uses them to create a column with multiple values.
+The page says so when brackets are part of the syntax.
+:::
+
+Function and operator pages also show a syntax diagram.
+Read it from left to right.
+A path that bypasses an item means the item is optional.
+A path that loops back means the item can repeat.

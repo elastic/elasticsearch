@@ -799,8 +799,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         //
         // A bound schema is used as given. It must NOT be supplemented by inferring here: this method is
         // handed storage that may be a single-use stream, and opening it again for inference both breaks
-        // that contract and re-reads the file on every chunk. Whoever owns the file's leading bytes resolves
-        // any facts the projection does not carry before the read starts.
+        // that contract and re-reads the file on every chunk. Non-empty planner-bound reads skip per-file
+        // inference altogether, and only the projected columns are decoded.
         List<DatasetField> effectiveSchema = context.readSchema() == null
             ? inferSchemaIfNeeded(
                 resolvedSchema,

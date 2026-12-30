@@ -1,7 +1,7 @@
 {
   "indices.put_data_stream_mappings": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-data-stream-mappings",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-data-stream-mappings",
       "description": "Update data stream mappings"
     },
     "stability": "stable",

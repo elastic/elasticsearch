@@ -262,6 +262,44 @@ public class EsqlTestUtilsTests extends ESTestCase {
              | KEEP Y, M, D, h, m, s, msg, ip"""));
     }
 
+    public void testEqlQueryWithPipes() {
+        assertThat(
+            EsqlTestUtils.addRemoteIndices("EQL eql_test \"process where true | head 6\" WITH {\"size\": 10} | KEEP name", Set.of(), false),
+            equalTo("EQL *:eql_test,eql_test \"process where true | head 6\" WITH {\"size\": 10} | KEEP name")
+        );
+    }
+
+    public void testEqlSeveralIndices() {
+        assertThat(
+            EsqlTestUtils.addRemoteIndices("eql sample1, \"sample2\",sample3 \"any where true\"", Set.of(), true),
+            equalTo("eql *:sample1, \"*:sample2\",*:sample3 \"any where true\"")
+        );
+    }
+
+    public void testEqlWithSet() {
+        assertThat(EsqlTestUtils.addRemoteIndices("""
+            SET unmapped_fields="nullify";
+            EQL eql_test "any where true"
+            | KEEP name""", Set.of(), false), equalTo("""
+            SET unmapped_fields="nullify";
+            EQL *:eql_test,eql_test "any where true"
+            | KEEP name"""));
+    }
+
+    public void testEqlAlreadyConverted() {
+        assertThat(
+            EsqlTestUtils.addRemoteIndices("EQL *:eql_test,eql_test \"any where true\"", Set.of(), false),
+            equalTo("EQL *:eql_test,eql_test \"any where true\"")
+        );
+    }
+
+    public void testEqlOnAnIndexInBothClustersUsesOnlyRemotes() {
+        assertThat(
+            EsqlTestUtils.addRemoteIndices("EQL languages_lookup \"any where true\"", Set.of("languages_lookup"), false),
+            equalTo("EQL *:languages_lookup \"any where true\"")
+        );
+    }
+
     public void testOverlap() {
         assertThat(
             EsqlTestUtils.addRemoteIndices("FROM sample_data_ts_nanos, sample_data", Set.of(), false),

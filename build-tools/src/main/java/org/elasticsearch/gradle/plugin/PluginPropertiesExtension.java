@@ -14,6 +14,8 @@ import org.gradle.api.file.CopySpec;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.plugins.BasePluginExtension;
 import org.gradle.api.plugins.ExtraPropertiesExtension;
+import org.gradle.api.provider.ListProperty;
+import org.gradle.api.provider.Property;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -23,17 +25,12 @@ import java.util.List;
  * A container for plugin properties that will be written to the plugin descriptor, for easy
  * manipulation in the gradle DSL.
  */
-public class PluginPropertiesExtension {
-    private String name;
-
+public abstract class PluginPropertiesExtension {
     private String version;
 
     private String description;
 
     private String classname;
-
-    /** Other plugins this plugin extends through SPI */
-    private List<String> extendedPlugins = new ArrayList<>();
 
     private boolean hasNativeController;
 
@@ -63,16 +60,15 @@ public class PluginPropertiesExtension {
 
     public PluginPropertiesExtension(Project project) {
         this.project = project;
+        getName().convention(project.getName());
+        project.getExtensions().getByType(BasePluginExtension.class).getArchivesName().convention(getName());
     }
 
-    public String getName() {
-        return name == null ? project.getName() : name;
-    }
+    /** The plugin name; defaults to the project name. Also drives the archives name. */
+    public abstract Property<String> getName();
 
-    public void setName(String name) {
-        this.project.getExtensions().getByType(BasePluginExtension.class).getArchivesName().set(name);
-        this.name = name;
-    }
+    /** Other plugins this plugin extends through SPI */
+    public abstract ListProperty<String> getExtendedPlugins();
 
     public String getVersion() {
         return version == null ? project.getVersion().toString() : version;
@@ -97,10 +93,6 @@ public class PluginPropertiesExtension {
 
     public void setClassname(String classname) {
         this.classname = classname;
-    }
-
-    public List<String> getExtendedPlugins() {
-        return this.extendedPlugins;
     }
 
     public boolean isHasNativeController() {
@@ -171,10 +163,6 @@ public class PluginPropertiesExtension {
 
     public Project getProject() {
         return project;
-    }
-
-    public void setExtendedPlugins(List<String> extendedPlugins) {
-        this.extendedPlugins = extendedPlugins;
     }
 
     public void setBundleSpec(CopySpec bundleSpec) {

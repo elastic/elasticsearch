@@ -1,7 +1,7 @@
 {
   "ingest.put_geoip_database": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-put-geoip-database",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-put-geoip-database",
       "description": "Create or update a GeoIP database configuration"
     },
     "stability": "stable",

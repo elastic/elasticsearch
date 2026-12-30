@@ -63,7 +63,7 @@ public class SharedMinCompetitive extends SideChannel {
      * The breaker reservation is refunded only when the last reference drops to zero, so retired
      * snapshots stay charged for as long as any concurrent reader still holds them.
      */
-    private static final class BoundSnapshot {
+    static final class BoundSnapshot {
         final byte[] bytes;
         private final AtomicInteger refs = new AtomicInteger(1);
 
@@ -195,7 +195,7 @@ public class SharedMinCompetitive extends SideChannel {
     }
 
     @Nullable
-    private BoundSnapshot retainBound() {
+    BoundSnapshot retainBound() {
         while (true) {
             BoundSnapshot snap = publishedBound;
             if (snap == null || snap.bytes.length == 0) {
@@ -205,6 +205,10 @@ public class SharedMinCompetitive extends SideChannel {
                 return snap;
             }
         }
+    }
+
+    void releaseBound(BoundSnapshot snap) {
+        snap.release(breaker);
     }
 
     /**

@@ -28,6 +28,7 @@ import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.tasks.TaskResult;
 import org.elasticsearch.tasks.TaskResultsService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -48,10 +49,12 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -90,11 +93,14 @@ public class GetTaskRelocationIT extends ESIntegTestCase {
         shutdownAndRelocate(setup.reindexNodeName);
         final TaskId relocatedTaskId = readRelocatedTaskId(setup.originalTaskId);
 
-        // we have millisecond precision here, so leave space for 1ms because runningTimeInNanos has nanosecond resolution
-        final long minNanosElapsedSinceStart = TimeUnit.MILLISECONDS.toNanos(
-            System.currentTimeMillis() - setup.originalStartTimeMillis - 1
-        );
+        // Bound the followed running time with the relocated task's own info, read directly before and after the followed get.
+        // A direct get of the relocated task is unadjusted: it isn't rewritten to the original task's start time and running time.
+        final TaskInfo relocatedInfoBeforeGet = getTask(relocatedTaskId, false).getTask().getTask();
         final TaskResult runningResult = getTask(setup.originalTaskId, false).getTask();
+        final TaskInfo relocatedInfoAfterGet = getTask(relocatedTaskId, false).getTask().getTask();
+        assertThat("direct get before is the relocated task", relocatedInfoBeforeGet.taskId(), equalTo(relocatedTaskId));
+        assertThat("direct get after is the relocated task", relocatedInfoAfterGet.taskId(), equalTo(relocatedTaskId));
+        final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(relocatedInfoBeforeGet.startTime() - setup.originalStartTimeMillis);
 
         assertThat("should not be completed (relocated task is still running)", runningResult.isCompleted(), is(false));
         assertThat("should be a reindex action", runningResult.getTask().action(), equalTo(ReindexAction.NAME));
@@ -114,7 +120,10 @@ public class GetTaskRelocationIT extends ESIntegTestCase {
         assertThat(
             "running time should cover time since original start",
             runningResult.getTask().runningTimeNanos(),
-            greaterThanOrEqualTo(minNanosElapsedSinceStart)
+            allOf(
+                greaterThanOrEqualTo(relocatedInfoBeforeGet.runningTimeNanos() + relocationGapNanos),
+                lessThanOrEqualTo(relocatedInfoAfterGet.runningTimeNanos() + relocationGapNanos)
+            )
         );
         assertThat("status should be present", runningResult.getTask().status(), is(notNullValue()));
         assertThat("no error on running task", runningResult.getError(), is(nullValue()));

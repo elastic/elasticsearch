@@ -22,12 +22,14 @@ import org.elasticsearch.watcher.ResourceWatcherService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderServices;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -91,10 +93,11 @@ public class S3DataSourcePlugin extends Plugin implements DataSourcePlugin {
                 checkEndpointAgainstCurrentAllowlist(cfg, allowedByOperator);
                 return new S3StorageProvider(cfg, sources.webIdentity(), sources.containerCredentials(), maxConnections);
             },
-            services.credentialPolicy()
+            services.credentialPolicy(),
+            S3Configuration.queryFieldNames()
         );
         StorageProviderFactory s3Factory = StorageProviderFactory.withTestConnection(s3Base, config -> {
-            S3Configuration cfg = S3Configuration.fromQueryConfig(config).value();
+            S3Configuration cfg = probeConfiguration(config);
             checkEndpointAgainstCurrentAllowlist(cfg, allowedByOperator);
             S3StorageProvider p = new S3StorageProvider(cfg, sources.webIdentity(), sources.containerCredentials(), maxConnections);
             try {
@@ -106,6 +109,23 @@ public class S3DataSourcePlugin extends Plugin implements DataSourcePlugin {
             }
         });
         return Map.of("s3", s3Factory, "s3a", s3Factory, "s3n", s3Factory);
+    }
+
+    /**
+     * The configuration the connection test probes with. A data-source-level {@code region} is ignored by queries, so for
+     * {@code federated_identity} it is dropped here: otherwise the probe would assume the role through a Security Token
+     * Service region that queries never use, and a source could pass the test and fail every query. For the other auth modes
+     * the {@code region} only picks the Security Token Service region for {@code GetCallerIdentity}, which lets credentials
+     * from other AWS partitions (GovCloud, China) be verified.
+     */
+    static S3Configuration probeConfiguration(Map<String, Object> config) {
+        S3Configuration cfg = S3Configuration.fromQueryConfig(config).value();
+        if (cfg.region() != null && cfg.resolveAuthMode() == FileDataSourceConfiguration.AuthMode.FEDERATED_IDENTITY) {
+            Map<String, Object> withoutRegion = new HashMap<>(config);
+            withoutRegion.remove("region");
+            return S3Configuration.fromQueryConfig(withoutRegion).value();
+        }
+        return cfg;
     }
 
     /**

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Objects;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
+import static org.elasticsearch.xpack.core.security.action.service.ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_COLOR;
 import static org.elasticsearch.xpack.core.security.action.service.ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_DESCRIPTION;
 import static org.elasticsearch.xpack.core.security.action.service.ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME;
 
@@ -33,7 +34,7 @@ import static org.elasticsearch.xpack.core.security.action.service.ServiceAccoun
  * of a name that still has leftover tokens is refused. A replacement is not a partial update: an account whose
  * {@code enabled} was set to false and is then written again without the field comes back enabled, because the default
  * applies to every write rather than only to the first. Likewise a write without {@code description},
- * {@code full_name} or {@code initials} leaves the account without that field, whatever it held before.
+ * {@code full_name}, {@code initials} or {@code color} leaves the account without that field, whatever it held before.
  */
 public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
 
@@ -42,6 +43,7 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
     private static final ParseField DESCRIPTION = new ParseField("description");
     private static final ParseField FULL_NAME = new ParseField("full_name");
     private static final ParseField INITIALS = new ParseField("initials");
+    private static final ParseField COLOR = new ParseField("color");
 
     /**
      * The request body on its own. The account a request names comes from the path, so parsing produces this and the
@@ -52,14 +54,22 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         boolean enabled,
         @Nullable String description,
         @Nullable String fullName,
-        @Nullable String initials
+        @Nullable String initials,
+        @Nullable String color
     ) {}
 
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<Body, Void> PARSER = new ConstructingObjectParser<>(
         "put_user_managed_service_account_request",
         false,
-        args -> new Body((List<String>) args[0], args[1] == null || (Boolean) args[1], (String) args[2], (String) args[3], (String) args[4])
+        args -> new Body(
+            (List<String>) args[0],
+            args[1] == null || (Boolean) args[1],
+            (String) args[2],
+            (String) args[3],
+            (String) args[4],
+            (String) args[5]
+        )
     );
 
     static {
@@ -69,6 +79,7 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), DESCRIPTION);
         PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), FULL_NAME);
         PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), INITIALS);
+        PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), COLOR);
     }
 
     private final String namespace;
@@ -81,6 +92,8 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
     private final String fullName;
     @Nullable
     private final String initials;
+    @Nullable
+    private final String color;
     private final WriteRequest.RefreshPolicy refreshPolicy;
 
     public PutUserManagedServiceAccountRequest(
@@ -90,9 +103,10 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         boolean enabled,
         @Nullable String description,
         @Nullable String fullName,
-        @Nullable String initials
+        @Nullable String initials,
+        @Nullable String color
     ) {
-        this(namespace, serviceName, roles, enabled, description, fullName, initials, WriteRequest.RefreshPolicy.WAIT_UNTIL);
+        this(namespace, serviceName, roles, enabled, description, fullName, initials, color, WriteRequest.RefreshPolicy.WAIT_UNTIL);
     }
 
     public PutUserManagedServiceAccountRequest(
@@ -103,6 +117,7 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         @Nullable String description,
         @Nullable String fullName,
         @Nullable String initials,
+        @Nullable String color,
         WriteRequest.RefreshPolicy refreshPolicy
     ) {
         this.namespace = Objects.requireNonNull(namespace, "namespace cannot be null");
@@ -112,6 +127,7 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         this.description = description;
         this.fullName = fullName;
         this.initials = initials;
+        this.color = color;
         this.refreshPolicy = Objects.requireNonNull(refreshPolicy, "refresh policy may not be null");
     }
 
@@ -130,6 +146,7 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
             this.fullName = null;
             this.initials = null;
         }
+        this.color = in.getTransportVersion().supports(USER_MANAGED_SERVICE_ACCOUNT_COLOR) ? in.readOptionalString() : null;
     }
 
     /**
@@ -152,6 +169,7 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
             body.description(),
             body.fullName(),
             body.initials(),
+            body.color(),
             refreshPolicy
         );
     }
@@ -187,6 +205,11 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         return initials;
     }
 
+    @Nullable
+    public String getColor() {
+        return color;
+    }
+
     public WriteRequest.RefreshPolicy getRefreshPolicy() {
         return refreshPolicy;
     }
@@ -207,12 +230,13 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
             && Objects.equals(description, that.description)
             && Objects.equals(fullName, that.fullName)
             && Objects.equals(initials, that.initials)
+            && Objects.equals(color, that.color)
             && refreshPolicy == that.refreshPolicy;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(namespace, serviceName, roles, enabled, description, fullName, initials, refreshPolicy);
+        return Objects.hash(namespace, serviceName, roles, enabled, description, fullName, initials, color, refreshPolicy);
     }
 
     @Override
@@ -230,12 +254,15 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
             out.writeOptionalString(fullName);
             out.writeOptionalString(initials);
         }
+        if (out.getTransportVersion().supports(USER_MANAGED_SERVICE_ACCOUNT_COLOR)) {
+            out.writeOptionalString(color);
+        }
     }
 
     /**
-     * Reports every problem with the account's name, roles, description, full name and initials at once, so that a caller correcting a
-     * request does not have to submit it again to find the next fault. The account store validates the same things for
-     * callers that do not arrive through this request.
+     * Reports every problem with the account's name, roles, description, full name, initials and color at once, so that
+     * a caller correcting a request does not have to submit it again to find the next fault. The account store
+     * validates the same things for callers that do not arrive through this request.
      */
     @Override
     public ActionRequestValidationException validate() {
@@ -269,6 +296,10 @@ public class PutUserManagedServiceAccountRequest extends UntypedActionRequest {
         final Validation.Error initialsError = Validation.UserManagedServiceAccounts.validateInitials(initials);
         if (initialsError != null) {
             validationException = addValidationError(initialsError.toString(), validationException);
+        }
+        final Validation.Error colorError = Validation.UserManagedServiceAccounts.validateColor(color);
+        if (colorError != null) {
+            validationException = addValidationError(colorError.toString(), validationException);
         }
         return validationException;
     }

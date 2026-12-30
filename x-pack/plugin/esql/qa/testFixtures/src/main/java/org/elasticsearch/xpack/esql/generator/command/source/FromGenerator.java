@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.QueryExecutor;
 import org.elasticsearch.xpack.esql.generator.SubqueryGenerator;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.InlineStatsGenerator;
 
 import java.util.HashMap;
 import java.util.List;
@@ -43,12 +44,20 @@ public class FromGenerator implements CommandGenerator {
      */
     public static final String HAS_UNION_ALL = "hasUnionAll";
 
+    /** A concrete index matched by the first source, so a JOIN can sample keys with overlapping values. */
+    public static final String FIRST_INDEX = "firstIndex";
+
     /**
      * Context key for a {@code Map<String, Boolean>} that maps column names produced by any subquery in the FROM clause to their
      * {@code indexMapped} flag. When the same column name appears in multiple subqueries the flags are AND-ed together. Only present
      * when at least one subquery was generated; absent when FROM references only plain index patterns.
      */
     public static final String SUBQUERY_COLUMNS = "subqueryColumns";
+
+    /**
+     * Context key set to {@code true} when a subquery in the FROM clause contains an {@code INLINE STATS}.
+     */
+    public static final String SUBQUERY_HAS_INLINE_STATS = "subqueryHasInlineStats";
 
     public static final String SET_UNMAPPED_FIELDS_PREFIX = "SET unmapped_fields=\"nullify\";";
 
@@ -133,13 +142,19 @@ public class FromGenerator implements CommandGenerator {
             }
             if (canHaveSubquery && hasViewInFrom == false && (i == 0 || randomDouble() < SUBQUERY_PROBABILITY)) {
                 SubqueryGenerator.SubqueryResult subResult = SubqueryGenerator.build(context, schema, executor);
-                result.append(subResult.queryText());
+                result.append('(').append(subResult.queryText()).append(')');
                 for (Column col : subResult.outputSchema()) {
                     subqueryColumns.merge(col.name(), col.indexMapped(), Boolean::logicalAnd);
+                }
+                if (subResult.commands().stream().anyMatch(cmd -> InlineStatsGenerator.INLINE_STATS.equals(cmd.commandName()))) {
+                    commandContext.put(SUBQUERY_HAS_INLINE_STATS, true);
                 }
                 hasSubquery = true;
             } else {
                 String idxName = availableIndices.get(randomIntBetween(0, availableIndices.size() - 1));
+                if (i == 0) {
+                    commandContext.put(FIRST_INDEX, idxName);
+                }
                 String pattern = indexPattern(idxName);
                 if (pattern.endsWith("*")) {
                     String prefix = pattern.substring(0, pattern.length() - 1);

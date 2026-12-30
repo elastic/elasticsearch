@@ -16,7 +16,6 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
@@ -40,12 +39,8 @@ import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.XContentType;
 import org.hamcrest.Matchers;
 
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -55,9 +50,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
-import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.readTaskResultFromTasksIndex;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -228,6 +224,9 @@ public class ReindexCancelRelocationIT extends ESIntegTestCase {
             taskInfoBeforeCancel.taskId(),
             equalTo(relocatedTaskId)
         );
+        assertThat("original task ID is kept", taskInfoBeforeCancel.originalTaskId(), equalTo(originalTaskId));
+        assertThat("original start time is kept", taskInfoBeforeCancel.originalStartTimeMillis(), equalTo(originalStartTimeMillis));
+        assertThat("relocated task started after the original", taskInfoBeforeCancel.startTime(), greaterThan(originalStartTimeMillis));
         final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeCancel.startTime() - originalStartTimeMillis);
 
         // Speed up the resumed task so the synchronous cancel doesn't time out waiting for the throttled work to finish cancelling.
@@ -271,19 +270,7 @@ public class ReindexCancelRelocationIT extends ESIntegTestCase {
      */
     private TaskId readRelocatedTaskIdFromTasksIndex(final TaskId originalTaskId) {
         ensureYellowAndNoInitializingShards(TaskResultsService.TASK_INDEX);
-        assertNoFailures(indicesAdmin().prepareRefresh(TaskResultsService.TASK_INDEX).get());
-
-        final GetResponse response = client().prepareGet(TaskResultsService.TASK_INDEX, originalTaskId.toString()).get();
-        assertThat("original task should be recorded in .tasks", response.isExists(), is(true));
-        final TaskResult result;
-        try (
-            XContentParser parser = XContentType.JSON.xContent()
-                .createParser(XContentParserConfiguration.EMPTY, response.getSourceAsString())
-        ) {
-            result = TaskResult.PARSER.apply(parser, null);
-        } catch (IOException e) {
-            throw new AssertionError("failed to parse task result from .tasks index", e);
-        }
+        final TaskResult result = readTaskResultFromTasksIndex(client(), originalTaskId);
         assertThat("original task should be marked completed (relocated)", result.isCompleted(), is(true));
         final Map<String, Object> errorMap = result.getErrorAsMap();
         assertThat("error map carries the relocation marker", errorMap.get("type"), equalTo("task_relocated_exception"));

@@ -9,7 +9,6 @@
 
 package org.elasticsearch.reindex.management;
 
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
@@ -31,9 +30,6 @@ import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.ObjectPath;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -45,8 +41,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.readTaskResultFromTasksIndex;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
@@ -218,6 +216,9 @@ public class ReindexGetRelocationIT extends ESIntegTestCase {
         assertThat("original task ID node preserved", responseMap.get("id"), equalTo(originalTaskId.toString()));
         assertThat("original start time still preserved", responseMap.get("start_time_in_millis"), equalTo(originalStartTimeMillis));
         final long runningTimeNanos = ((Number) responseMap.get("running_time_in_nanos")).longValue();
+        assertThat("original task ID is kept", taskInfoBeforeUnthrottle.originalTaskId(), equalTo(originalTaskId));
+        assertThat("original start time is kept", taskInfoBeforeUnthrottle.originalStartTimeMillis(), equalTo(originalStartTimeMillis));
+        assertThat("relocated task started after the original", taskInfoBeforeUnthrottle.startTime(), greaterThan(originalStartTimeMillis));
         final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeUnthrottle.startTime() - originalStartTimeMillis);
         assertThat(
             "running time accounts for relocation gap",
@@ -260,20 +261,7 @@ public class ReindexGetRelocationIT extends ESIntegTestCase {
 
     private TaskId getRelocatedTaskIdFromTasksIndex(TaskId originalTaskId, String expectedNodeId) {
         ensureYellowAndNoInitializingShards(TaskResultsService.TASK_INDEX);
-        assertNoFailures(indicesAdmin().prepareRefresh(TaskResultsService.TASK_INDEX).get());
-
-        final GetResponse getResponse = client().prepareGet(TaskResultsService.TASK_INDEX, originalTaskId.toString()).get();
-        assertThat("task exists in .tasks index", getResponse.isExists(), is(true));
-
-        final TaskResult result;
-        try (
-            XContentParser parser = XContentType.JSON.xContent()
-                .createParser(XContentParserConfiguration.EMPTY, getResponse.getSourceAsString())
-        ) {
-            result = TaskResult.PARSER.apply(parser, null);
-        } catch (IOException e) {
-            throw new AssertionError("failed to parse task result from .tasks index", e);
-        }
+        final TaskResult result = readTaskResultFromTasksIndex(client(), originalTaskId);
         assertThat("original task should be completed", result.isCompleted(), is(true));
 
         final Map<String, Object> errorMap = result.getErrorAsMap();

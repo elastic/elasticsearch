@@ -9,14 +9,25 @@
 
 package org.elasticsearch.reindex.management;
 
+import org.elasticsearch.action.get.GetResponse;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ClusterAdminClient;
 import org.elasticsearch.index.reindex.ReindexAction;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskInfo;
+import org.elasticsearch.tasks.TaskResult;
+import org.elasticsearch.tasks.TaskResultsService;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
+import java.io.IOException;
 import java.util.List;
 
 import static org.elasticsearch.test.ESTestCase.assertThat;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 
 final class ReindexRelocationTestUtils {
 
@@ -34,5 +45,21 @@ final class ReindexRelocationTestUtils {
             .toList();
         assertThat("exactly one reindex task running", tasks, hasSize(1));
         return tasks.getFirst();
+    }
+
+    /// Refreshes the `.tasks` index and reads the task result recorded there for `taskId`. Callers must make sure the index's
+    /// primary shard is allocated first.
+    static TaskResult readTaskResultFromTasksIndex(Client client, TaskId taskId) {
+        assertNoFailures(client.admin().indices().prepareRefresh(TaskResultsService.TASK_INDEX).get());
+        final GetResponse response = client.prepareGet(TaskResultsService.TASK_INDEX, taskId.toString()).get();
+        assertThat("task [" + taskId + "] should be recorded in .tasks", response.isExists(), is(true));
+        try (
+            XContentParser parser = XContentType.JSON.xContent()
+                .createParser(XContentParserConfiguration.EMPTY, response.getSourceAsString())
+        ) {
+            return TaskResult.PARSER.apply(parser, null);
+        } catch (IOException e) {
+            throw new AssertionError("failed to parse task result from .tasks index", e);
+        }
     }
 }

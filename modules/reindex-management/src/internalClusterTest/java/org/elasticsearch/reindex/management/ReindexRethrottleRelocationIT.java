@@ -100,6 +100,17 @@ public class ReindexRethrottleRelocationIT extends ESIntegTestCase {
         final Map<String, Object> rethrottleBody = rethrottleReindex(setup.originalTaskId, newRps);
         final TaskInfo taskInfoAfterFirstRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         assertThat("both are the same task", taskInfoAfterFirstRethrottle.taskId(), equalTo(taskInfoBeforeFirstRethrottle.taskId()));
+        assertThat("original task ID is kept", taskInfoBeforeFirstRethrottle.originalTaskId(), equalTo(setup.originalTaskId));
+        assertThat(
+            "original start time is kept",
+            taskInfoBeforeFirstRethrottle.originalStartTimeMillis(),
+            equalTo(setup.originalStartTimeMillis)
+        );
+        assertThat(
+            "relocated task started after the original",
+            taskInfoBeforeFirstRethrottle.startTime(),
+            greaterThan(setup.originalStartTimeMillis)
+        );
         final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(
             taskInfoBeforeFirstRethrottle.startTime() - setup.originalStartTimeMillis
         );

@@ -9,7 +9,6 @@
 
 package org.elasticsearch.reindex.management;
 
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
@@ -30,9 +29,6 @@ import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.ObjectPath;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.XContentType;
 import org.hamcrest.Matcher;
 
 import java.io.IOException;
@@ -44,11 +40,12 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
-import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.readTaskResultFromTasksIndex;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -149,6 +146,9 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         final Map<String, Object> rethrottleBody = rethrottleReindex(originalTaskId, newRps);
         final TaskInfo taskInfoAfterRethrottle = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         assertThat("both are the same task", taskInfoAfterRethrottle.taskId(), equalTo(taskInfoBeforeRethrottle.taskId()));
+        assertThat("original task ID is kept", taskInfoBeforeRethrottle.originalTaskId(), equalTo(originalTaskId));
+        assertThat("original start time is kept", taskInfoBeforeRethrottle.originalStartTimeMillis(), equalTo(originalStartTimeMillis));
+        assertThat("relocated task started after the original", taskInfoBeforeRethrottle.startTime(), greaterThan(originalStartTimeMillis));
         final long relocationGapNanos = TimeUnit.MILLISECONDS.toNanos(taskInfoBeforeRethrottle.startTime() - originalStartTimeMillis);
         assertRethrottleHasTasksAndNoFailures(
             rethrottleBody,
@@ -227,21 +227,17 @@ public class ReindexDoubleRelocationIT extends ESIntegTestCase {
         ).actionGet();
     }
 
-    /// Reads the task info that a relocated-away task stored in the `.tasks` index when it handed off to the next node.
+    /// Reads the unadjusted task info recorded in `.tasks` for a task that relocated away, captured at handoff.
     private TaskInfo readStoredTaskInfoFromTasksIndex(final TaskId taskId) {
         ensureYellowAndNoInitializingShards(TaskResultsService.TASK_INDEX);
-        assertNoFailures(indicesAdmin().prepareRefresh(TaskResultsService.TASK_INDEX).get());
-
-        final GetResponse response = client().prepareGet(TaskResultsService.TASK_INDEX, taskId.toString()).get();
-        assertThat("task should be recorded in .tasks", response.isExists(), is(true));
-        try (
-            XContentParser parser = XContentType.JSON.xContent()
-                .createParser(XContentParserConfiguration.EMPTY, response.getSourceAsString())
-        ) {
-            return TaskResult.PARSER.apply(parser, null).getTask();
-        } catch (IOException e) {
-            throw new AssertionError("failed to parse task result from .tasks index", e);
-        }
+        final TaskResult result = readTaskResultFromTasksIndex(client(), taskId);
+        assertThat("relocated-away task should be completed", result.isCompleted(), is(true));
+        assertThat(
+            "stored result should be the relocation handoff record",
+            result.getErrorAsMap().get("type"),
+            equalTo("task_relocated_exception")
+        );
+        return result.getTask();
     }
 
     private List<Map<String, Object>> getRunningReindexes() throws IOException {

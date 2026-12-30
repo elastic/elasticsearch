@@ -418,9 +418,27 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
     }
 
-    /** Drops all entries and releases null-mask pages while keeping allocated key pages for reuse. */
+    /** Drops all entries and releases null-mask pages and extra key pages beyond the initial one. */
     public void clear() {
         size = 0;
+        if (allocatedKeyPages > 1) {
+            final long releasedPages = (long) (allocatedKeyPages - 1) * pageBytes;
+            for (int p = 1; p < allocatedKeyPages; p++) {
+                keyPages[p] = null;
+            }
+            allocatedKeyPages = 1;
+            keyPagesUsedBytes -= releasedPages;
+            breaker.addWithoutBreaking(-releasedPages);
+        }
+        if (keyPages.length > 1) {
+            final long oldOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) keyPages.length
+                * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            final long newOuterBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            keyPages = new long[][] { keyPages[0] };
+            final long delta = oldOuterBytes - newOuterBytes;
+            keyPagesUsedBytes -= delta;
+            breaker.addWithoutBreaking(-delta);
+        }
         if (nullPagesUsedBytes != 0) {
             breaker.addWithoutBreaking(-nullPagesUsedBytes);
             nullPagesUsedBytes = 0;
@@ -649,6 +667,16 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
     /** Package-private for tests asserting incremental null page allocation tracking. */
     int allocatedNullPages() {
         return allocatedNullPages;
+    }
+
+    /** Package-private for tests asserting breaker accounting of key pages. */
+    long keyPagesUsedBytes() {
+        return keyPagesUsedBytes;
+    }
+
+    /** Package-private for tests asserting breaker accounting of null-mask pages. */
+    long nullPagesUsedBytes() {
+        return nullPagesUsedBytes;
     }
 
     private void ensureKeyCapacity(int minEntries) {

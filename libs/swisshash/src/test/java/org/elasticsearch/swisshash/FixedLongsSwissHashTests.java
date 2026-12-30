@@ -332,7 +332,52 @@ public class FixedLongsSwissHashTests extends ESTestCase {
                 assertThat(hash.allocatedKeyPages(), equalTo(expectedPages));
                 assertThat(hash.allocatedNullPages(), equalTo(expectedPages));
                 hash.clear();
+                assertThat(hash.allocatedKeyPages(), equalTo(1));
                 assertThat(hash.allocatedNullPages(), equalTo(0));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testClearReleasesExtraKeyAndNullPagesAndIsReusable() {
+        for (boolean useLongNulls : new boolean[] { false, true }) {
+            final LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(16));
+            try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker, 2, useLongNulls)) {
+                final long freshKeyPageBytes = hash.keyPagesUsedBytes();
+                assertThat(hash.allocatedKeyPages(), equalTo(1));
+                assertThat(hash.nullPagesUsedBytes(), equalTo(0L));
+
+                // Fill across many key pages with null tracking enabled.
+                final int many = FixedLongsSwissHash.ENTRIES_PER_PAGE * 8 + 13;
+                for (int i = 0; i < many; i++) {
+                    final long nm = (i % 5 == 0) ? (useLongNulls ? 1L << 40 : 1L << 2) : 0L;
+                    hash.add2(i, i * 3L, nm);
+                }
+                assertThat(hash.allocatedKeyPages(), equalTo(9));
+                assertThat(hash.allocatedNullPages(), equalTo(9));
+                final long beforeClearBreaker = breaker.getUsed();
+                final long expectedReleased = (hash.keyPagesUsedBytes() - freshKeyPageBytes) + hash.nullPagesUsedBytes();
+                assertThat(expectedReleased, greaterThan(0L));
+
+                // Clear drops extra key pages and all null pages, returning their exact breaker charge.
+                hash.clear();
+                assertThat(hash.size(), equalTo(0L));
+                assertThat(hash.seenNull(), is(false));
+                assertThat(hash.allocatedKeyPages(), equalTo(1));
+                assertThat(hash.allocatedNullPages(), equalTo(0));
+                assertThat(hash.keyPagesUsedBytes(), equalTo(freshKeyPageBytes));
+                assertThat(hash.nullPagesUsedBytes(), equalTo(0L));
+                assertThat(breaker.getUsed(), equalTo(beforeClearBreaker - expectedReleased));
+
+                // Reusable after clear (both smaller and larger refills, with and without nulls).
+                final int refill = FixedLongsSwissHash.ENTRIES_PER_PAGE * 2 + 7;
+                for (int i = 0; i < refill; i++) {
+                    final long nm = (i % 3 == 0) ? 1L : 0L;
+                    assertThat(hash.add2(100_000L + i, i, nm), equalTo(i));
+                }
+                assertThat(hash.size(), equalTo((long) refill));
+                assertThat(hash.find2(100_000L, 0L, 1L), equalTo(0));
+                assertThat(hash.find2(0L, 0L, 0L), equalTo(-1));
             }
             assertThat(breaker.getUsed(), equalTo(0L));
         }

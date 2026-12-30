@@ -291,7 +291,10 @@ public abstract class SpatialPushDownShapeTestCase extends SpatialPushDownTestCa
 
     private record QueryResult(List<List<Object>> rows, List<String> warnings) {}
 
-    /** Runs an ES|QL query on a known coordinating node, and returns its rows with the warnings that it gave, which are in the response headers. */
+    /**
+     * Runs an ES|QL query on a known coordinating node, and returns its rows with the warnings that it gave, which are in the
+     * response headers of that node.
+     */
     private QueryResult runWithWarnings(String query) throws Exception {
         final DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
         final AtomicReference<QueryResult> result = new AtomicReference<>();

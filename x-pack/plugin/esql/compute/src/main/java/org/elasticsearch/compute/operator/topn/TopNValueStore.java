@@ -8,9 +8,12 @@
 package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -334,11 +337,24 @@ final class TopNValueStore implements Releasable {
         }
 
         /**
-         * Queues the row's values, held in {@code source}, whose charge moves to the query's root view here and goes
-         * back from the codec's thread once the bytes are in the stream; the builder's accounting ends now, its array
-         * living on until then. The charge moves without a limit check, the builder's going first: the bytes are the
-         * same ones, and a check would refuse them to an operator that hands its values over because the breaker has
-         * just tripped, which could then free nothing. The row's segment and length are set now, its offset once the
+         * Queues the row's values, held in {@code source}, whose charge is handed over to the query's root view here
+         * and goes back from the codec's thread once the bytes are in the stream; the builder's accounting ends now,
+         * its array living on until then. The hand-over is one of {@link CircuitBreaker#handOver}: the driver's local
+         * breaker charges the root view, which counts the bytes already, so its usage does not move and the local
+         * reserve takes none of them. An operator that hands its values over because the breaker has just tripped
+         * needs no room to do so, and no other charge sees the breaker higher than the trip left it on their account.
+         * <p>
+         * What a hand-over of {@code N} rows does add without a check, with {@code F} the room the trip left and
+         * {@code D} the bytes of values the codec has landed so far: the breaker stands over its limit by at most
+         * {@code (24 + 32) * N - F - D}. The 24 bytes are those by which a row that can point into a segment is larger
+         * than the plain row it replaces in the heap, see {@link SpillableTopNRow#EXTRA_SHALLOW_SIZE}; the 32 are the
+         * row's entry in the run's index right after its arrays doubled, 16 otherwise, see {@link FramedRunWriter}.
+         * Both are gone once the codec has landed that many bytes, which the values of the first rows are. Not on any
+         * breaker until the codec takes them: the queue's entry for the record, about 110 bytes a row. A builder whose
+         * breaker keeps an account apart from the root view's, which no driver's does, is released and its bytes added
+         * to the root view, and the breaker dips by one row's values in between.
+         * <p>
+         * The row's segment and length are set now, its offset once the
          * codec reports it, before the append counts as done, and the row holds no builder from here on; a row evicted
          * and appended again meanwhile keeps the later append's pointer, the earlier completion landing on nothing. The
          * driver holds an action while appends are in flight, so that it never completes with a record still on the
@@ -362,8 +378,7 @@ final class TopNValueStore implements Releasable {
             synchronized (queueLock) {
                 queuedBytes += length;
             }
-            source.close();
-            scope.rootView().addWithoutBreaking(charge);
+            source.handOver(scope.rootView());
             row.values = null;
             row.valueSegment = segment.id;
             row.valueOffset = -1;
@@ -406,9 +421,20 @@ final class TopNValueStore implements Releasable {
             }
         }
 
+        /**
+         * Notes the lane's failure, the first of them: the codec's thread and the appender's may both bring one. A
+         * breaker's refusal is kept as itself, out of what wraps it, such as the failure a writer hands to the records
+         * that were queued behind the one that failed: the query then fails as one that found no memory, not as one
+         * that hit a fault.
+         */
         private void fail(Exception e) {
-            if (failure == null) {
-                failure = e;
+            if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException trip) {
+                e = trip;
+            }
+            synchronized (lock) {
+                if (failure == null) {
+                    failure = e;
+                }
             }
         }
 

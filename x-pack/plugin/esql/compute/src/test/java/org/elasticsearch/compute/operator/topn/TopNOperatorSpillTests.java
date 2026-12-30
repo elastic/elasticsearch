@@ -9,6 +9,8 @@ package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -19,6 +21,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.spill.FramedRunLayout;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
@@ -829,6 +832,65 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * The hand-over is net zero on the node's breaker while it runs: with a codec that has not landed a byte of it, the
+     * breaker stands over its limit by no more than the few bytes a row that the hand-over adds without a check, the
+     * larger row and its entry in the run's index, and not by what the driver's local breaker would keep in reserve of
+     * the values released, half a megabyte to four with the planner's settings.
+     */
+    public void testTheHandOverLeavesTheBreakerWhereItWas() throws Exception {
+        long[] reserve = LOCAL_RESERVES[between(2, LOCAL_RESERVES.length - 1)];
+        TripRun run = runTrip(Codec.BETWEEN_PAGES, reserve[0], reserve[1], AtTheFirstWait.GO_ON);
+        // every row of the run, though the heap held some 1,900 of them at the trip
+        long unchecked = 2_500 * (SpillableTopNRow.EXTRA_SHALLOW_SIZE + 2 * FramedRunLayout.INDEX_ENTRY_BYTES);
+        assertThat("over the limit after the page that tripped", run.peakOverLimit, lessThanOrEqualTo(unchecked));
+    }
+
+    /**
+     * The backstop with the codec on the driver's thread, under a driver: the values are landed as they are handed
+     * over, and the query answers whatever the local breaker keeps in reserve.
+     */
+    public void testATripWithAnInlineCodecUnderTheLocalReserves() throws Exception {
+        long[] reserve = randomFrom(LOCAL_RESERVES);
+        runTrip(Codec.INLINE, reserve[0], reserve[1], AtTheFirstWait.GO_ON);
+    }
+
+    /**
+     * A breaker's refusal that reaches the lane from the store's side fails the query as itself, a rejection the
+     * client may retry, whether it is the failure of the record that met it or comes wrapped, as the failure of a
+     * record that was queued behind that one or of a chunk the writer could not append.
+     */
+    public void testABreakerRefusalInTheStoreFailsTheQueryAsOne() throws Exception {
+        int rows = between(2_000, 4_000);
+        long[] keys = uniqueKeys(rows);
+        // wide enough for the chunks of the lane's segment to reach the store while the pages come in
+        BytesRef[] values = randomValues(rows, 1024, 2048);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        store.setFailureInjection(
+            op -> op.equals("append") ? new CircuitBreakingException("no room for a chunk", CircuitBreaker.Durability.TRANSIENT) : null
+        );
+        try {
+            Executor codec = randomBoolean() ? EsExecutors.DIRECT_EXECUTOR_SERVICE : threadPool.generic();
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec);
+            TopNOperator op = factory(rows, true, 50, null).get(ctx);
+            List<Page> input = input(ctx.blockFactory(), keys, values, inputPageRows(rows));
+            Exception e = expectThrows(Exception.class, () -> Releasables.close(new TestDriverRunner().builder(ctx).input(input).run(op)));
+            assertThat(e, instanceOf(CircuitBreakingException.class));
+            assertThat(e.getMessage(), equalTo("no room for a chunk"));
+        } finally {
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * The backstop with the codec on a thread of its own, under a driver, which has to be woken when the codec has
      * landed what a parked page waits for.
      */
@@ -857,6 +919,8 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
     }
 
     private enum Codec {
+        /** On the driver's thread, under a driver. */
+        INLINE,
         /** On the test's thread and only between pages, the operator being fed by hand as a driver feeds it. */
         BETWEEN_PAGES,
         /** On a thread of its own, under a driver. */
@@ -900,6 +964,7 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         );
         ArrayDeque<Runnable> codecTasks = new ArrayDeque<>();
         Executor codec = switch (codecMode) {
+            case INLINE -> EsExecutors.DIRECT_EXECUTOR_SERVICE;
             case BETWEEN_PAGES -> codecTasks::add;
             case OWN_THREAD -> threadPool.generic();
         };
@@ -974,7 +1039,7 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
                             quiet.get(30, TimeUnit.SECONDS);
                         }
                     }
-                    case OWN_THREAD -> {
+                    case INLINE, OWN_THREAD -> {
                         fed = rows;
                         actual.addAll(new TestDriverRunner().builder(ctx).input(input).run(op));
                     }

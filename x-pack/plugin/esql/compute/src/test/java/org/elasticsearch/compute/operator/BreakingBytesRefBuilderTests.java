@@ -23,6 +23,7 @@ import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.ObjectArray;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
@@ -136,6 +137,30 @@ public class BreakingBytesRefBuilderTests extends ESTestCase {
         } finally {
             Releasables.closeExpectNoException(builderA, builderB);
         }
+    }
+
+    /**
+     * A builder handed over to the breaker that its own, a driver's local one, charges: the usage of that breaker does
+     * not move, and whoever holds the array from then on releases the builder's bytes against it.
+     */
+    public void testHandOverToTheBreakerThatCountsItsBytes() {
+        CircuitBreaker root = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofBytes(4096)).breakerService()
+            .getBreaker(CircuitBreaker.REQUEST);
+        // a reserve that would take all of a release, as a driver's does for the first of them
+        LocalCircuitBreaker local = new LocalCircuitBreaker(root, 0, 4096);
+        BreakingBytesRefBuilder builder = new BreakingBytesRefBuilder(local, "test", between(1, 1024));
+        builder.append(randomByteArrayOfLength(between(1, 512)), 0, 1);
+        long held = builder.ramBytesUsed();
+        assertThat(root.getUsed(), equalTo(held));
+        // room for nothing more: a hand-over that charged before it released would not fit
+        root.addEstimateBytesAndMaybeBreak(4096 - held, "the rest of the query");
+        builder.handOver(root);
+        assertThat(root.getUsed(), equalTo(4096L));
+        assertThat(root.getTrippedCount(), equalTo(0L));
+        root.addWithoutBreaking(-held);
+        root.addWithoutBreaking(held - 4096);
+        local.close();
+        assertThat(root.getUsed(), equalTo(0L));
     }
 
     public void testGrow() {

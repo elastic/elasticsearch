@@ -1683,17 +1683,16 @@ public class GoogleVertexAiServiceTests extends InferenceServiceTestCase {
     }
 
     private static UnifiedCompletionRequest completionRequestWithModel(@Nullable String model) {
-        return UnifiedCompletionRequest.streaming(
-            new UnifiedCompletionRequestBody(
-                List.of(new Message(new ContentString("Hello"), "user", null, null)),
-                model,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null
-            )
+        return new UnifiedCompletionRequest(
+            List.of(new Message(new ContentString("Hello"), "user", null, null)),
+            model,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
         );
     }
 

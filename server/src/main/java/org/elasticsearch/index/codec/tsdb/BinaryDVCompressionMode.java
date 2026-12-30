@@ -15,7 +15,13 @@ import org.elasticsearch.index.codec.zstd.ZstdCompressionMode;
 public enum BinaryDVCompressionMode {
 
     NO_COMPRESS((byte) 0, null),
-    COMPRESSED_ZSTD_LEVEL_1((byte) 1, new ZstdCompressionMode(1));
+    COMPRESSED_ZSTD_LEVEL_1((byte) 1, new ZstdCompressionMode(1)),
+    /**
+     * Level 1 with a match window that spans the whole block. Blocks up to 512KB compress exactly as with
+     * {@link #COMPRESSED_ZSTD_LEVEL_1}; larger blocks also find repeats that are further than 512KB apart.
+     * Every block reads back through the same decompressor.
+     */
+    COMPRESSED_ZSTD_LEVEL_1_FULL_REACH((byte) 2, new ZstdCompressionMode(1, true));
 
     public final byte code;
     private final CompressionMode compressionMode;

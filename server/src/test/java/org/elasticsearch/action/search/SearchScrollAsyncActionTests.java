@@ -1103,8 +1103,8 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
 
     /**
      * A one shard scroll queries and fetches a page in a single request, and the shard moves its scroll cursor past the page when it
-     * starts to fetch it. If the response then trips a circuit breaker, for instance on a cross-cluster gateway, a retry with the same scroll
-     * id would continue after the page and skip it without an error, as for a failed fetch of a scroll over several shards. So the
+     * starts to fetch it. If the response then trips a circuit breaker, for instance on a cross-cluster gateway, a retry with the same
+     * scroll id would continue after the page and skip it without an error, as for a failed fetch of a scroll over several shards. So the
      * context must be freed, and the failure reported only once it is, so that a retry cannot overtake the free.
      */
     public void testSingleShardScrollTrippingTheBreakerFreesTheScrollContextBeforeFailing() {

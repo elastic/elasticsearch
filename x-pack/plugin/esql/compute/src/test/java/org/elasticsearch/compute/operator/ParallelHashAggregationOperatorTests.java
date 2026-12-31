@@ -2640,6 +2640,39 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * Under a budget of a byte, which a test's pragma may give, an eighth of the budget is nothing: the point a
+     * refused decoder is asked for again must still lie past what the registry held, or every page asks for it and
+     * trips the breaker although nothing has grown. The same question a hundred times asks for the decoder once, and
+     * a byte more asks again. What the registry holds is the pages that wait; the operator is there for the query to
+     * hold something, and so be past half of its budget.
+     */
+    public void testARefusedDecoderIsNotAskedForAgainUnderAByteOfBudget() throws Exception {
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        AtomicInteger asked = new AtomicInteger();
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, () -> {
+            asked.incrementAndGet();
+            throw new CircuitBreakingException("no room for the decoder", CircuitBreaker.Durability.TRANSIENT);
+        }, 1);
+        try {
+            long waiting = between(1, 1 << 20);
+            for (int page = 0; page < 100; page++) {
+                assertNull("refused its decoder, the registry is not armed", registry.armIfDue(0, 0, waiting));
+            }
+            assertThat("asked for once while it holds what it held", asked.get(), equalTo(1));
+            assertNull(registry.armIfDue(0, 0, waiting + 1));
+            assertThat("and again with a byte more", asked.get(), equalTo(2));
+        } finally {
+            registry.close();
+            op.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
      * A decoder refused late, with half the budget held, is asked for again an eighth of the budget later, and the
      * operator is armed there when the node has room again: not at twice what it held, the whole budget in pages and
      * batches that are not split yet. The breaker is at twice the budget and has no room left for the one page that

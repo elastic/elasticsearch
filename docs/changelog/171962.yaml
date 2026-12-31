@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171962
+summary: Wrap date math overflow in a parse exception
+type: bug-fix

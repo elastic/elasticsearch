@@ -117,9 +117,10 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
                 safeAwait(releaseRefresh);
                 handler.messageReceived(request, channel, task);
             });
+        final var refreshPolicy = randomFrom(WriteRequest.RefreshPolicy.IMMEDIATE, WriteRequest.RefreshPolicy.WAIT_UNTIL);
         final var bulkFuture = client().prepareBulk()
             .add(client().prepareIndex(indexName).setSource("field", "value"))
-            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .setRefreshPolicy(refreshPolicy)
             .execute();
         safeAwait(refreshReachedSearchNode);
 
@@ -132,7 +133,10 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
         releaseRefresh.countDown();
         final var bulkResponse = safeGet(bulkFuture);
         assertNoFailures(bulkResponse);
-        assertTrue(bulkResponse.getItems()[0].getResponse().forcedRefresh());
+        assertThat(
+            bulkResponse.getItems()[0].getResponse().forcedRefresh(),
+            equalTo(refreshPolicy == WriteRequest.RefreshPolicy.IMMEDIATE)
+        );
         assertHitCount(prepareSearch(indexName).setTrackTotalHits(true), 1);
     }
 
@@ -154,7 +158,7 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
             });
         final var bulkFuture = client().prepareBulk()
             .add(client().prepareIndex(indexName).setSource("field", "value"))
-            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .setRefreshPolicy(randomFrom(WriteRequest.RefreshPolicy.IMMEDIATE, WriteRequest.RefreshPolicy.WAIT_UNTIL))
             .execute();
         safeAwait(refreshReachedSearchNode);
 
@@ -202,7 +206,7 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
             });
         final var bulkFuture = client(searchNode).prepareBulk()
             .add(client(searchNode).prepareIndex(indexName).setId("1").setOpType(DocWriteRequest.OpType.CREATE).setSource("field", "value"))
-            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .setRefreshPolicy(randomFrom(WriteRequest.RefreshPolicy.IMMEDIATE, WriteRequest.RefreshPolicy.WAIT_UNTIL))
             .execute();
         safeAwait(refreshReachedSearchNode);
 

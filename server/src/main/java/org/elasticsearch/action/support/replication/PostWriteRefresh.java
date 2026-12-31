@@ -42,7 +42,7 @@ public class PostWriteRefresh {
     }
 
     // `forced` is set if the write caused a refresh
-    // `pendingRefresh` is not null for a `refresh=true` write that refreshes search shards and completes once they are refreshed
+    // `pendingRefresh` is not null if the write refreshes search shards and completes once they are refreshed
     record RefreshShardResult(boolean forced, @Nullable SubscribableListener<Void> pendingRefresh) {}
 
     public void refreshShard(
@@ -54,24 +54,13 @@ public class PostWriteRefresh {
     ) {
         switch (policy) {
             case NONE -> listener.onResponse(new RefreshShardResult(false, null));
-            case WAIT_UNTIL -> {
-                final ActionListener<Boolean> forcedListener = listener.map(forced -> new RefreshShardResult(forced, null));
-                waitUntil(indexShard, location, new ActionListener<>() {
-                    @Override
-                    public void onResponse(Boolean forced) {
-                        if (location != null && indexShard.routingEntry().isSearchable() == false) {
-                            refreshUnpromotables(indexShard, location, forcedListener, forced, postWriteRefreshTimeout);
-                        } else {
-                            forcedListener.onResponse(forced);
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        forcedListener.onFailure(e);
-                    }
-                });
-            }
+            case WAIT_UNTIL -> waitUntil(indexShard, location, listener.delegateFailureAndWrap((l, forced) -> {
+                if (location != null && indexShard.routingEntry().isSearchable() == false) {
+                    refreshUnpromotables(indexShard, location, l, forced, postWriteRefreshTimeout);
+                } else {
+                    l.onResponse(new RefreshShardResult(forced, null));
+                }
+            }));
             case IMMEDIATE -> immediate(indexShard, listener.map(refreshResult -> {
                 if (indexShard.getReplicationGroup().getRoutingTable().unpromotableShards().size() > 0) {
                     // sent while we hold the primary permit because `getReplicationGroup` requires primary mode
@@ -115,7 +104,7 @@ public class PostWriteRefresh {
     private void refreshUnpromotables(
         IndexShard indexShard,
         Translog.Location location,
-        ActionListener<Boolean> listener,
+        ActionListener<RefreshShardResult> listener,
         boolean forced,
         @Nullable TimeValue postWriteRefreshTimeout
     ) {
@@ -125,13 +114,16 @@ public class PostWriteRefresh {
             return;
         }
 
-        engineOrNull.addFlushListener(location, listener.delegateFailureAndWrap((l, generation) -> {
+        engineOrNull.addFlushListener(location, listener.map(generation -> {
             try (
                 ThreadContext.StoredContext ignore = transportService.getThreadPool()
                     .getThreadContext()
                     .stashWithOrigin(POST_WRITE_REFRESH_ORIGIN)
             ) {
-                sendUnpromotableRequests(indexShard, generation, l.map(ignored -> forced), postWriteRefreshTimeout);
+                // sent while we hold the primary permit because `getReplicationGroup` requires primary mode
+                final var pendingRefresh = new SubscribableListener<Void>();
+                sendUnpromotableRequests(indexShard, generation, pendingRefresh, postWriteRefreshTimeout);
+                return new RefreshShardResult(forced, pendingRefresh);
             }
         }));
     }

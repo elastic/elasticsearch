@@ -396,7 +396,7 @@ public abstract class TransportWriteAction<
         /**
          * Called on successful processing of all post write actions
          * @param forcedRefresh <code>true</code> iff this write has caused a refresh
-         * @param pendingRefresh the pending refresh of the search shards for a write with `refresh=true`, otherwise it's null
+         * @param pendingRefresh the pending refresh of the search shards if the write refreshes them, otherwise it's null
          */
         void onSuccess(boolean forcedRefresh, @Nullable SubscribableListener<Void> pendingRefresh);
 

@@ -98,8 +98,9 @@ public class SecurityIndexReaderWrapper implements CheckedFunction<DirectoryRead
             }
 
             var searchContext = searchExecutionContextProvider.apply(shardId);
+            var mappingLookup = searchContext.getMappingLookup();
             return permissions.getFieldPermissions()
-                .filter(wrappedReader, searchContext.getIndexSettings(), isMapped(searchContext.getMappingLookup()));
+                .filter(wrappedReader, searchContext.getIndexSettings(), isMapped(mappingLookup), mappingLookup.flattenedFields());
         } catch (IOException e) {
             logger.error("Unable to apply field level security");
             throw ExceptionsHelper.convertToElastic(e);

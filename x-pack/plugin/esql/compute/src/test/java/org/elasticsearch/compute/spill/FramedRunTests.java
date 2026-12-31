@@ -290,6 +290,8 @@ public class FramedRunTests extends ComputeTestCase {
         assertThat(this.<FramedRun>awaitFailure(writer::finish), instanceOf(IllegalStateException.class));
         await(writer::abort);
         assertThat("the aborted run returned its bytes", scope.bytesInUse(), equalTo(0L));
+        // the abort does not wait for a chunk already with the store, which holds it until that append completes
+        awaitStoreIdle();
         assertThat(breaker.getUsed(), equalTo(0L));
         await(scope::close);
     }
@@ -310,6 +312,8 @@ public class FramedRunTests extends ComputeTestCase {
             containsString("the maximum")
         );
         await(writer::abort);
+        // as above: a chunk of the records before may still be with the store
+        awaitStoreIdle();
         assertThat(breaker.getUsed(), equalTo(0L));
         await(scope::close);
     }

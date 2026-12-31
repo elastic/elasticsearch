@@ -255,6 +255,20 @@ public class Netty4HttpHeaderValidatorTests extends ESTestCase {
         assertFalse(channel.hasPendingTasks());
     }
 
+    public void testBufferedDecoderFailureTakesPrecedenceOverValidationFailure() {
+        channel.writeInbound(newHttpRequest());
+        final var chunk = newLastHttpContent();
+        final var failure = DecoderResult.failure(new IllegalArgumentException("invalid chunk size"));
+        chunk.setDecoderResult(failure);
+        channel.writeInbound(chunk);
+        validatorRequestQueue.remove().listener().onFailure(new Exception("simulated validation failure"));
+        channel.runPendingTasks();
+        final var request = asInstanceOf(HttpRequest.class, channel.readInbound());
+        assertSame(failure, request.decoderResult());
+        assertEquals(0, chunk.refCnt());
+        assertNull(channel.readInbound());
+    }
+
     public void testDropChunksOnValidationFailure() {
         // write an incomplete request which will be marked as invalid
         channel.writeInbound(newHttpRequest());

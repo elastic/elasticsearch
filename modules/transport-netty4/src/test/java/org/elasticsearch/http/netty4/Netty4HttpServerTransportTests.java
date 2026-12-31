@@ -97,6 +97,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -297,6 +298,47 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
             ) {
                 BindHttpException bindHttpException = expectThrows(BindHttpException.class, otherTransport::start);
                 assertEquals("Failed to bind to " + NetworkAddress.format(remoteAddress.address()), bindHttpException.getMessage());
+            }
+        }
+    }
+
+    public void testDecoderFailureClosesConnection() throws IOException {
+        final var dispatcher = new AggregatingDispatcher() {
+            @Override
+            public void dispatchAggregatedRequest(RestRequest request, RestChannel channel, ThreadContext threadContext) {
+                fail("malformed request was aggregated");
+            }
+
+            @Override
+            public void dispatchBadRequest(RestChannel channel, ThreadContext threadContext, Throwable cause) {
+                channel.sendResponse(new RestResponse(BAD_REQUEST, "bad request"));
+            }
+        };
+        try (
+            var transport = getTestNetty4HttpServerTransport(
+                dispatcher,
+                randomFrom((request, channel, listener) -> listener.onResponse(null), null),
+                (request, context) -> {}
+            )
+        ) {
+            transport.start();
+            final var address = randomFrom(transport.boundAddress().boundAddresses()).address();
+            for (String request : List.of(
+                "POST / HTTP/1.1\r\nContent-Length: invalid\r\n\r\n",
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\ninvalid\r\n",
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\ninvalid\r\n",
+                "POST / HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\ninvalid\r\n",
+                "POST / HTTP/1.1\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\ninvalid\r\n"
+            )) {
+                try (var socket = new Socket(address.getAddress(), address.getPort())) {
+                    socket.setSoTimeout(10000);
+                    socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                    // Reading to EOF also verifies that the server closes the connection without a Connection: close request header.
+                    final var response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+                    final String expectedPrefix = request.contains("Expect:") ? "HTTP/1.1 100 Continue\r\n\r\n" : "";
+                    assertTrue(response, response.startsWith(expectedPrefix + "HTTP/1.1 400 Bad Request"));
+                    assertEquals(response, expectedPrefix.length(), response.lastIndexOf("HTTP/1.1"));
+                }
             }
         }
     }

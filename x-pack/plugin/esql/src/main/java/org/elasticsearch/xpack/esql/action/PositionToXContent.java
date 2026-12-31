@@ -305,8 +305,7 @@ public abstract class PositionToXContent {
                     throws IOException {
                     BytesRef val = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
                     BytesArray bytes = new BytesArray(val);
-                    XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
-                    if (sourceType == null) {
+                    if (XContentHelper.xContentTypeOfSource(bytes) == null) {
                         // Not recognisable as xcontent, even as YAML stored without its leading "---", e.g. a compressed
                         // _source. Leave it to the general-purpose parser factory.
                         try {
@@ -317,26 +316,10 @@ public abstract class PositionToXContent {
                             return builder.nullValue();
                         }
                     }
-                    if (XContentHelper.xContentType(bytes) == null) {
-                        // Only the fallback recognised it: YAML stored without its leading "---", or JSON that starts with a
-                        // comment. Copying the bytes as they are could put a comment into the response, so write the tokens.
-                        try (
-                            XContentParser parser = XContentHelper.createParserNotCompressed(
-                                XContentParserConfiguration.EMPTY,
-                                bytes,
-                                sourceType
-                            )
-                        ) {
-                            parser.nextToken();
-                            return builder.copyCurrentStructure(parser);
-                        }
-                    }
-                    /*
-                     * _source is already serialised, so copy its bytes into the response instead of parsing and
-                     * re-emitting every token. rawValue only does the raw copy when the output is JSON of the same content
-                     * type, without pretty printing or filtering; otherwise it falls back to a token-by-token copy.
-                     */
-                    return builder.rawValue(bytes.streamInput(), sourceType);
+                    // _source is already serialised, so this copies its bytes into the response when it can, instead of parsing and
+                    // re-emitting every token.
+                    XContentHelper.writeRawSourceValue(bytes, builder);
+                    return builder;
                 }
             };
             case FLATTENED -> new PositionToXContent(block) {

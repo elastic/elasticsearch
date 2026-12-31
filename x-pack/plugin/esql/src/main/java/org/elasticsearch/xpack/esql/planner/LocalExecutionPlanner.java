@@ -106,6 +106,7 @@ import org.elasticsearch.compute.operator.topn.TopNOperator.TopNOperatorFactory;
 import org.elasticsearch.compute.operator.topn.TopNPreFilterOperator;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.grok.MatcherWatchdog;
@@ -428,9 +429,35 @@ public class LocalExecutionPlanner {
     }
 
     /**
+     * Request-scoped hook allowing a worker running a paged external TopN scan to hold a single
+     * reference to its local threshold side channel for cross-node bound relay.
+     */
+    public interface RemoteTopKBoundHook extends Releasable {
+        void attachNumeric(
+            SharedNumericThreshold.Supplier supplier,
+            String fieldName,
+            DataType dataType,
+            boolean ascending,
+            boolean nullsFirst
+        );
+
+        void attachMinCompetitive(
+            SharedMinCompetitive.Supplier supplier,
+            String fieldName,
+            DataType dataType,
+            boolean ascending,
+            boolean nullsFirst
+        );
+    }
+
+    /**
      * Pairs the serialized {@link DynamicSplitSourceRef} with the transport puller bound to this compute attempt.
      */
-    public record RemoteSplitSource(DynamicSplitSourceRef ref, RemoteSplitPuller puller) {}
+    public record RemoteSplitSource(DynamicSplitSourceRef ref, RemoteSplitPuller puller, @Nullable RemoteTopKBoundHook topKBoundHook) {
+        public RemoteSplitSource(DynamicSplitSourceRef ref, RemoteSplitPuller puller) {
+            this(ref, puller, null);
+        }
+    }
 
     /**
      * Per-compute identity and load targets for federated (external) source operators.
@@ -1606,6 +1633,7 @@ public class LocalExecutionPlanner {
             topNExec.child(),
             source,
             sortAttribute,
+            dataType,
             PlannerUtils.toElementType(dataType),
             order.direction() == Order.OrderDirection.ASC,
             order.nullsPosition() == Order.NullsPosition.FIRST,
@@ -1619,6 +1647,7 @@ public class LocalExecutionPlanner {
         PhysicalPlan child,
         PhysicalOperation source,
         Attribute leadingKey,
+        @Nullable DataType leadingDataType,
         ElementType leadingElementType,
         boolean asc,
         boolean nullsFirst,
@@ -1653,6 +1682,10 @@ public class LocalExecutionPlanner {
             : new SharedMinCompetitive.Supplier(blockFactory.breaker(), keyConfigs.get());
         externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceKey.name(), leadingElementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
+        RemoteSplitSource remoteSplitSource = externalCompute.remoteSplitSource();
+        if (leadingDataType != null && remoteSplitSource != null && remoteSplitSource.topKBoundHook() != null) {
+            remoteSplitSource.topKBoundHook().attachMinCompetitive(supplier, sourceKey.name(), leadingDataType, asc, nullsFirst);
+        }
         return supplier;
     }
 
@@ -1791,6 +1824,11 @@ public class LocalExecutionPlanner {
                 nullsFirst
             );
             externalSourceFactory.reorderSplitsForThreshold();
+            RemoteSplitSource remoteSplitSource = externalCompute.remoteSplitSource();
+            if (remoteSplitSource != null && remoteSplitSource.topKBoundHook() != null) {
+                remoteSplitSource.topKBoundHook()
+                    .attachNumeric(thresholdSupplier, sourceSortAttribute.name(), sortAttribute.dataType(), asc, nullsFirst);
+            }
         }
         return new NumericTopNOperator.NumericTopNOperatorFactory(limit, keyElementType, asc, nullsFirst, thresholdSupplier);
     }
@@ -4046,6 +4084,7 @@ public class LocalExecutionPlanner {
             preFilter.child(),
             source,
             preFilter.key(),
+            null,
             ElementType.LONG,
             preFilter.asc(),
             preFilter.nullsFirst(),

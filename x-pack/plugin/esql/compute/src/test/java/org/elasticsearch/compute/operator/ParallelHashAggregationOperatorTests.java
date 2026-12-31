@@ -917,8 +917,9 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     /**
      * A scope alone changes nothing. Under a budget the configured shape does not fit, an aggregation whose state
      * stays under the scope's own-state minimum is never armed: it emits its first partitioned output at the same page
-     * as without a scope, promotes at the same page, and its workers, queues and thresholds do the same work, counted
-     * by the splits, the tasks and the driver's own drains and emits of a run whose tasks run where they are scheduled.
+     * as without a scope, promotes at the same page, and its workers, queues and thresholds are the configured ones,
+     * read from the operator, and do the same work, counted by the splits, the tasks and the driver's own drains and
+     * emits of a run whose tasks run where they are scheduled.
      */
     public void testANeverArmedAggregationIsShapedAsWithoutAScope() throws Exception {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
@@ -937,6 +938,20 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         assertThat("partitioned output after a few pages", without.partitionedOutputAtPage(), greaterThan(4));
         assertThat("promoted after a few pages", without.promotedAtPage(), greaterThan(4));
         assertThat((Integer) without.counters().get("split_count"), greaterThan(4));
+        // four workers with four pages each, sixteen pages waiting for them and for the driver, the configured thresholds
+        assertThat(
+            without.shape(),
+            equalTo(
+                new ParallelHashAggregationOperator.Shape(
+                    4,
+                    4,
+                    16,
+                    16,
+                    Collections.nCopies(4, ByteSizeValue.ofKb(512).getBytes()),
+                    Collections.nCopies(4, 2048)
+                )
+            )
+        );
         MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
         DriverContext scoped = spillingDriverContext(budget, minimum, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         assertThat(workDone(scoped, config), equalTo(without));
@@ -944,10 +959,16 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
-     * Where a partial aggregation first emits partitioned output, where a final one is promoted, and the work the
-     * promoted one does over 6000 groups of wide keys, without its times.
+     * Where a partial aggregation first emits partitioned output, where a final one is promoted, the shape of the
+     * promoted one once it has all its input, and the work it does over 6000 groups of wide keys, without its times.
      */
-    private record WorkDone(int partitionedOutputAtPage, int promotedAtPage, Map<String, Object> counters, long groups) {}
+    private record WorkDone(
+        int partitionedOutputAtPage,
+        int promotedAtPage,
+        ParallelHashAggregationOperator.Shape shape,
+        Map<String, Object> counters,
+        long groups
+    ) {}
 
     private WorkDone workDone(DriverContext driverContext, HashAggregationOperator.ParallelConfig config) throws Exception {
         int rows = 6000;
@@ -984,6 +1005,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         ParallelHashAggregationOperator parallel = (ParallelHashAggregationOperator) promoted;
         long groups = 0;
         Map<String, Object> counters = new HashMap<>();
+        ParallelHashAggregationOperator.Shape shape;
         try {
             Page page;
             while ((page = source.getOutput()) != null) {
@@ -991,6 +1013,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 parallel.addInput(page);
                 assertNull("never armed", parallel.armed());
             }
+            shape = parallel.shape();
             parallel.finish();
             // the tasks run where they are scheduled: nothing to wait for
             for (int turns = 0; parallel.isFinished() == false; turns++) {
@@ -1011,7 +1034,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             parallel.close();
         }
         assertThat(groups, equalTo((long) rows));
-        return new WorkDone(partitionedOutputAtPage, promotedAtPage, counters, groups);
+        return new WorkDone(partitionedOutputAtPage, promotedAtPage, shape, counters, groups);
     }
 
     /**
@@ -1490,7 +1513,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     /**
      * A generation whose writer is not created, refused its buffers by the breaker or failed by the store, is whole: it
      * stays resident, the query lives, and a later admission sends it out. With the first writers failing the rest
-     * spill; with every writer failing nothing does and the aggregation ends as one that never spilled.
+     * spill; with every writer failing nothing does: the status shows no spill and the combiners are not bounded,
+     * while the registry stays in its spilling stage and goes on bounding the input.
      */
     public void testAGenerationWithoutAWriterStaysResident() {
         for (int failures : new int[] { 3, Integer.MAX_VALUE }) {

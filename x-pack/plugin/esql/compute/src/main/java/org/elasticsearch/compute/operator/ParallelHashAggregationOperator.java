@@ -228,6 +228,31 @@ public final class ParallelHashAggregationOperator implements Operator {
     }
 
     /**
+     * The shape in force, for tests: the workers that take input and the pages that wait for each, the pages that wait
+     * for the workers and for the driver, and the memory and the keys each worker splits at.
+     */
+    record Shape(
+        int workers,
+        int pagesPerWorker,
+        int inputPages,
+        int outputPages,
+        List<Long> splitThresholds,
+        List<Integer> keysThresholds
+    ) {}
+
+    Shape shape() {
+        List<Long> splitThresholds = new ArrayList<>(workers.length);
+        List<Integer> keysThresholds = new ArrayList<>(workers.length);
+        for (Worker worker : workers) {
+            splitThresholds.add(worker.op.partitioningMemoryThreshold());
+            keysThresholds.add(worker.op.partitioningRowThreshold());
+        }
+        // the output's own capacity is the configured count, which the pages per worker still are until the arming
+        int outputPages = armed == null ? workers.length * pagesPerWorker : armed.outputPages();
+        return new Shape(activeWorkers, pagesPerWorker, inputCapacity, outputPages, splitThresholds, keysThresholds);
+    }
+
+    /**
      * The driver's one question with a page under a query that spills, until the answer is yes: whether the registry
      * is to be armed. The bounds hold from then on: for the driver here, and for a worker when it hears, which is here
      * for one no task holds and before its next page for the others.
@@ -312,6 +337,10 @@ public final class ParallelHashAggregationOperator implements Operator {
         }
     }
 
+    /**
+     * The driver's question, and the driver's alone: once the registry is armed the answer has effects. It schedules
+     * the workers, may drain the input on the calling thread and sets what the driver waits on.
+     */
     @Override
     public boolean needsInput() {
         // a registry that is not armed bounds nothing: input is taken anytime, as without a query scope

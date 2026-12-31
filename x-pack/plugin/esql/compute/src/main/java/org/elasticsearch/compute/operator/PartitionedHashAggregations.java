@@ -314,6 +314,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * at about twice their keys; the hash, at about twice its batch, which is at least a page; the split's copy of
          * the batch; and a copy for every write in flight. A copy is its batch and {@link #SPLIT_FIXED_BYTES}, which
          * the generous factors above cover for a batch of megabytes and not for one of a few kilobytes.
+         * <p>
+         * Not counted: what each worker's local breaker keeps reserved beyond what the worker uses, up to its maximum
+         * over-reservation, so {@code workers * maxOverReserved} comes on top. That is 512kb a worker under a 4gb heap
+         * and 4mb above 8gb: little against the budgets of such heaps, and more than a budget of a few megabytes.
          */
         static long inFlightBytes(long budgetBytes, long pageBytes, long configuredThreshold, int workers, int pages) {
             long batch = Math.max(pageBytes, Math.min(configuredThreshold, spillSplitThreshold(budgetBytes, workers)));

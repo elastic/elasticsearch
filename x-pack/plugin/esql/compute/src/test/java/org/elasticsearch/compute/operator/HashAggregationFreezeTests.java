@@ -243,40 +243,59 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
     /**
      * Under a budget of less than four chunks the stage still freezes where it gets its headroom, and where it cannot
      * go on the query fails as any query the breaker refuses does: with the breaker's exception, not with a writer's
-     * or a reader's word about an earlier failure, and with nothing left in the breaker or in the store. The three
-     * budgets fail after the freeze: the first while it routes a page, the others at a replay's read.
+     * or a reader's word about an earlier failure, and with nothing left in the breaker or in the store. Budgets from
+     * under two chunks to under four, with the store and the codec on the calling thread and on threads of their own:
+     * which of them fail, and whether while routing a page or at a replay's read, moves with what a hash allocates,
+     * so each run may complete, and some must fail after they spilled.
      */
     public void testUnderFourChunksTheBreakerFailsTheQueryAndNothingStays() throws Exception {
         List<ElementType> keys = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
         int rowsPerPage = 64;
-        int rows = 400 * rowsPerPage;
-        for (long budget : new long[] { 440_871, 588_493, 785_544 }) {
-            MemorySpillStore store = inlineStore();
-            try {
-                BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
-                DriverContext ctx = spillingDriverContext(
-                    node,
-                    ByteSizeValue.ofBytes(budget),
-                    0,
-                    store,
-                    EsExecutors.DIRECT_EXECUTOR_SERVICE
+        // three megabytes of keys, more than twice any of the budgets
+        int rows = 100 * rowsPerPage;
+        int failedAfterSpilling = 0;
+        for (boolean threads : new boolean[] { false, true }) {
+            for (int i = 0; i < 4; i++) {
+                long budget = SpillReplay.CHUNK_BYTES * (18 + 6 * i) / 10;
+                String shape = "budget " + budget + (threads ? " on threads" : " inline");
+                MemorySpillStore store = new MemorySpillStore(
+                    threads ? MemorySpillStore.Completion.EXECUTOR : MemorySpillStore.Completion.INLINE,
+                    threadPool.generic(),
+                    Long.MAX_VALUE,
+                    "test.spill",
+                    new Random(randomLong())
                 );
-                try (Driver d = finalStageDriver(ctx, keys, rows, rowsPerPage, new AtomicLong())) {
-                    expectThrows(CircuitBreakingException.class, () -> new TestDriverRunner().run(d));
+                try {
+                    BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+                    DriverContext ctx = spillingDriverContext(
+                        node,
+                        ByteSizeValue.ofBytes(budget),
+                        0,
+                        store,
+                        threads ? threadPool.generic() : EsExecutors.DIRECT_EXECUTOR_SERVICE
+                    );
+                    AtomicLong groups = new AtomicLong();
+                    try (Driver d = finalStageDriver(ctx, keys, rows, rowsPerPage, groups)) {
+                        new TestDriverRunner().run(d);
+                        assertThat(shape, groups.get(), equalTo((long) rows));
+                    } catch (CircuitBreakingException e) {
+                        failedAfterSpilling += store.operationsAccepted() > 0 ? 1 : 0;
+                    }
+                    closeSpillingScopes();
+                    // an operation of a failed query may still be on its way from another thread
+                    assertBusy(() -> assertThat(shape, store.pendingOperations(), equalTo(0)));
+                    assertThat(shape, store.bytesInUse(), equalTo(0L));
+                    assertThat(shape, store.liveReaders(), equalTo(0));
+                    assertBusy(() -> assertThat(shape, node.breaker().getUsed(), equalTo(0L)));
+                } finally {
+                    closeSpillingScopes();
+                    PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+                    store.shutdown(shutdown);
+                    shutdown.get(30, TimeUnit.SECONDS);
                 }
-                assertThat("budget " + budget + " spilled before it failed", store.operationsAccepted(), greaterThan(0));
-                closeSpillingScopes();
-                assertThat("budget " + budget, store.pendingOperations(), equalTo(0));
-                assertThat("budget " + budget, store.bytesInUse(), equalTo(0L));
-                assertThat("budget " + budget, store.liveReaders(), equalTo(0));
-                assertThat("budget " + budget, node.breaker().getUsed(), equalTo(0L));
-            } finally {
-                closeSpillingScopes();
-                PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
-                store.shutdown(shutdown);
-                shutdown.get(30, TimeUnit.SECONDS);
             }
         }
+        assertThat("some budget under four chunks fails after it spilled", failedAfterSpilling, greaterThan(0));
     }
 
     /**

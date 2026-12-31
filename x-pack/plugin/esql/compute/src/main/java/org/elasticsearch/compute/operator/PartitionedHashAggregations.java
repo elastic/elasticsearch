@@ -136,9 +136,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * configured, so what it holds in flight when it arms is what the configured shape held at that moment: the pages
      * queued and every worker's batch, each under the configured thresholds. The driver asks with every page and the
      * scope arms an operator once the query is half way to its budget, so that is within half the budget, and each
-     * worker adds a page before it hears. An operator the scope does not arm then, because the generations it has
-     * admitted are under the scope's own-state minimum, arms when they reach it, with more than that in flight: under
-     * a budget that is not a few times that minimum the bounds below promise nothing, and the breaker decides.
+     * worker adds a page before it hears. An operator the scope does not arm then, because what it holds is under the
+     * scope's own-state minimum, arms when it reaches it: what it holds is what its generations hold, what its
+     * workers hash and what waits in its input, see {@link #armIfDue}, so that is within the minimum and a page a
+     * worker.
      */
     record Armed(int workers, int pagesPerWorker, int outputPages, long splitThreshold, long spillSplitThreshold, int batchKeys) {}
 
@@ -364,21 +365,34 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
     /**
      * The driver's question with every page, the only place a registry is armed: whether the scope arms an operator
-     * holding what this one's admitted generations hold. That is its own state, a count the admissions add to, read
-     * without a lock; what the workers hash and what waits for them is not the registry's until it is split. Under
-     * the scope's own-state minimum the question is that read and a comparison. Null when the answer is no, and when
-     * the breaker refuses the decoder. A no is asked again with the next page. A refusal is asked again only once the
-     * registry holds twice what it held: a query refused that little is at the breaker's limit, and a decoder asked
-     * for with every page would trip the breaker with every page.
+     * holding what this one holds. That is what its admitted generations hold, what its workers say the batches they
+     * hash hold, see {@link #batchChanged}, and what the driver says waits in the input: two counts read without a
+     * lock and two values the driver has at hand. Under the scope's own-state minimum the question is those reads and
+     * a comparison. Null when the answer is no, and when the breaker refuses the decoder. A no is asked again with
+     * the next page. A refusal is asked again only once the operator holds twice what it held: a query refused that
+     * little is at the breaker's limit, and a decoder asked for with every page would trip the breaker with every
+     * page.
      *
-     * @param unsplitBytes what the operator holds that no generation does yet: the promoted operator's batch before
-     *                     its split, or a received block before it is admitted
+     * @param unsplitBytes what the operator holds that no generation does yet and no worker either: the promoted
+     *                     operator's batch before its split, or a received block before it is admitted
      * @param unsplitKeys the keys of that batch or block
+     * @param waitingBytes about what the pages that wait in the input hold
      */
     @Nullable
-    Armed armIfDue(long unsplitBytes, long unsplitKeys) {
-        long own = spill.residentBytes.get() + unsplitBytes;
-        return own >= spill.askAgainAtBytes && spill.scope.mayArm(own) ? spill.arm(unsplitBytes, unsplitKeys) : null;
+    Armed armIfDue(long unsplitBytes, long unsplitKeys, long waitingBytes) {
+        long own = spill.residentBytes.get() + unsplitBytes + waitingBytes + spill.batchBytes.get();
+        return own >= spill.askAgainAtBytes && spill.scope.mayArm(own) ? spill.arm(own, unsplitBytes, unsplitKeys) : null;
+    }
+
+    /**
+     * A worker's word about the batch it hashes, while the registry is not armed: by how much its estimate has changed
+     * since it last said, the whole of it back when the batch is split. The registry counts a batch only once it is
+     * admitted, and the workers of an operator promoted with less than the scope's own-state minimum may each hold
+     * nearly a batch before the first of them splits: without their word the registry would not be armed until then,
+     * however far the query is past its budget.
+     */
+    void batchChanged(long delta) {
+        spill.batchBytes.addAndGet(delta);
     }
 
     /**
@@ -920,6 +934,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         int combiners = Integer.MAX_VALUE;
         final Events events;
         final AtomicLong residentBytes = new AtomicLong();
+        /** What the workers say their batches hold, see {@link #batchChanged}. */
+        final AtomicLong batchBytes = new AtomicLong();
         /** The keys of what {@link #residentBytes} counts: together they say what a key takes, see {@link #arm}. */
         final AtomicLong residentKeys = new AtomicLong();
         final AtomicInteger pendingWrites = new AtomicInteger();
@@ -1019,9 +1035,9 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * Arms the registry, once: builds the codec, whose decoder is an operator with a hash and aggregators of its
          * own, which a query that never arms does without, and cuts the bounds from the configured shape. Null when
          * the breaker refuses the decoder, which leaves the registry as it was: nothing has been written that needs
-         * it. The driver asks again once the registry holds twice as much, see {@link #armIfDue}, so that the query
-         * may still spill if room is made, at a trip for every doubling at most. Null also once the registry has
-         * closed: the decoder is an asynchronous action of a driver that may have finished by then.
+         * it. The driver asks again once the operator holds twice as much as {@code own}, see {@link #armIfDue}, so
+         * that the query may still spill if room is made, at a trip for every doubling at most. Null also once the
+         * registry has closed: the decoder is an asynchronous action of a driver that may have finished by then.
          * <p>
          * The bounds are sized from what a group takes and from the rows of a page. An operator promoted on groups of
          * its own knows both. One promoted by a received partitioned block has no group and may have seen no page: a
@@ -1030,7 +1046,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * to have an output page's rows.
          */
         @Nullable
-        synchronized Armed arm(long unsplitBytes, long unsplitKeys) {
+        synchronized Armed arm(long own, long unsplitBytes, long unsplitKeys) {
             if (armed != null || closed) {
                 return armed;
             }
@@ -1039,7 +1055,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 op = decoder.get();
             } catch (CircuitBreakingException e) {
                 logger.debug("no room for the decoder of a spilling aggregation; it is not armed", e);
-                askAgainAtBytes = Math.max(1, 2 * (residentBytes.get() + unsplitBytes));
+                askAgainAtBytes = Math.max(1, 2 * own);
                 return null;
             }
             codec = new Codec(

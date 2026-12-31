@@ -1039,6 +1039,90 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * An operator promoted with less than the scope's own-state minimum, whose workers do not split before the query
+     * is past its budget: batches larger than the breaker has room for, as a source faster than sixteen workers leaves
+     * each of them with nearly a batch before the first splits. The registry has admitted the promoted batch alone, under the minimum,
+     * and is armed all the same once what the workers hash and what waits for them reach the minimum: the workers
+     * then split at their share of the budget and the query completes under a breaker at twice its budget, three
+     * times the minimum, where it failed with nothing written.
+     */
+    public void testAnOperatorPromotedUnderTheMinimumArmsOnWhatItsWorkersHold() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long minimum = ByteSizeValue.ofMb(2).getBytes();
+        long budget = 3 * minimum;
+        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(
+            node,
+            ByteSizeValue.ofBytes(budget),
+            minimum,
+            store,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        // the pool holds its tasks: the driver hashes what its own drains take, into whichever worker it finds. A batch
+        // is twenty thousand keys, ten megabytes of them, or sixteen megabytes: neither is reached under the breaker
+        List<Runnable> tasks = new ArrayList<>();
+        var config = new HashAggregationOperator.ParallelConfig(
+            tasks::add,
+            4,
+            2,
+            20_000,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        int rowsPerPage = 64;
+        int pages = (int) (3 * budget / (4 * 124) / rowsPerPage);
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        long rows = 0;
+        ParallelHashAggregationOperator op;
+        try {
+            for (int page = 0; page < 8; page++) {
+                origin.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertThat("promoted under the minimum", origin.estimatedBytesForPartitioning(), lessThan(minimum));
+            op = new ParallelHashAggregationOperator(config, origin);
+        } finally {
+            origin.close();
+        }
+        long groups = 0;
+        try {
+            for (int page = 0; page < pages; page++) {
+                for (int turns = 0; op.needsInput() == false; turns++) {
+                    assertThat("the workers make room", turns, lessThan(100));
+                    assertNotNull("only an armed operator refuses input", op.armed());
+                    runAll(tasks);
+                }
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertNotNull("armed on what its workers held", op.armed());
+            op.finish();
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                runAll(tasks);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            var status = (HashAggregationOperator.Status) op.status();
+            assertSpilled((ParallelHashAggregationOperator.PartitioningStatus) status.extraFields().getLast());
+        } finally {
+            op.close();
+            runAll(tasks);
+        }
+        assertThat(groups, equalTo(rows));
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
      * A pool with one task in its queue and no room for another, under an armed registry whose input is full: the
      * driver's question has a worker's task rejected, which signals progress at once, and the driver has nothing to
      * do before the queued task runs. It waits for that, rather than being sent straight back turn after turn, and is
@@ -1725,10 +1809,10 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             assertThat(asked.get(), equalTo(0));
             query.addWithoutBreaking(budget);
             try {
-                assertNull("refused its decoder, the registry is not armed", registry.armIfDue(0, 0));
+                assertNull("refused its decoder, the registry is not armed", registry.armIfDue(0, 0, 0));
                 assertThat(asked.get(), equalTo(1));
                 for (int page = 0; page < 100; page++) {
-                    assertNull("a page that adds nothing to the registry does not arm it", registry.armIfDue(0, 0));
+                    assertNull("a page that adds nothing to the registry does not arm it", registry.armIfDue(0, 0, 0));
                 }
                 assertThat("nor does it ask for the decoder", asked.get(), equalTo(1));
                 assertThat("the generation stays", registry.spillStatus().spillRuns(), equalTo(0));
@@ -1753,9 +1837,9 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
 
     /**
      * The same through the operator, against a breaker with a limit and nothing left under it while a page is
-     * offered: the first page's question trips the breaker on the decoder's hash, and the ninety-nine that follow
-     * do not, since the registry holds what it held. The pool holds its tasks and the input takes every page, so
-     * nothing is hashed meanwhile.
+     * offered. The pool holds its tasks and the input takes every page, so what the operator holds is the pages that
+     * wait: the first page's question trips the breaker on the decoder's hash, and the next to trip it is the page
+     * that doubles what waits. Two hundred pages are eight trips, and none in the last seventy.
      */
     public void testARefusedDecoderIsNotAskedForWithEveryPage() throws Exception {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
@@ -1785,7 +1869,11 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, 64);
         try {
             long tripsBefore = breaker.getTrippedCount();
-            for (int page = 0; page < 100; page++) {
+            long tripsBeforeTheLastSeventy = -1;
+            for (int page = 0; page < 200; page++) {
+                if (page == 130) {
+                    tripsBeforeTheLastSeventy = breaker.getTrippedCount();
+                }
                 Page input = source.getOutput();
                 assertTrue("not armed, the operator takes every page", op.needsInput());
                 long squeeze = limit - breaker.getUsed();
@@ -1795,8 +1883,12 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 } finally {
                     breaker.addWithoutBreaking(-squeeze);
                 }
-                assertThat("tripped by the first page's question and by no other", breaker.getTrippedCount(), equalTo(tripsBefore + 1));
+                if (page == 0) {
+                    assertThat("tripped by the first page's question", breaker.getTrippedCount(), equalTo(tripsBefore + 1));
+                }
             }
+            assertThat("and by the pages that double what waits", breaker.getTrippedCount() - tripsBefore, lessThanOrEqualTo(8L));
+            assertThat("by none between two of them", breaker.getTrippedCount(), equalTo(tripsBeforeTheLastSeventy));
         } finally {
             op.close();
             runAll(workerTasks, none);
@@ -2006,7 +2098,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             }
             op.addInput(new Page(keys.build(), values.build()));
         }
-        registry.armIfDue(op.estimatedBytesForPartitioning(), op.blockHash.numKeys());
+        registry.armIfDue(op.estimatedBytesForPartitioning(), op.blockHash.numKeys(), 0);
         registry.split(driverContext.breaker(), op);
     }
 
@@ -2456,7 +2548,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             failReplacement.set(true);
             assertNotNull(
                 "a budget of one byte arms at once",
-                registry.armIfDue(op.estimatedBytesForPartitioning(), op.blockHash.numKeys())
+                registry.armIfDue(op.estimatedBytesForPartitioning(), op.blockHash.numKeys(), 0)
             );
             expectThrows(CircuitBreakingException.class, () -> registry.split(driverContext.breaker(), op));
             assertThat("the generation was written before the clear failed", registry.spillStatus().spillRuns(), equalTo(1));

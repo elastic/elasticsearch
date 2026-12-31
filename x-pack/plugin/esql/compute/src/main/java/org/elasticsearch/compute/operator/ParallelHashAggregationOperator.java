@@ -168,7 +168,7 @@ public final class ParallelHashAggregationOperator implements Operator {
                 long startNanos = System.nanoTime();
                 if (askToArm) {
                     // the promoted operator's batch is this one's own state until it is split
-                    armIfDue(operator.estimatedBytesForPartitioning(), operator.blockHash.numKeys());
+                    armIfDue(operator.estimatedBytesForPartitioning(), operator.blockHash.numKeys(), 0);
                 }
                 partitions.split(mainDriverContext.breaker(), operator);
                 long endNanos = System.nanoTime();
@@ -258,9 +258,10 @@ public final class ParallelHashAggregationOperator implements Operator {
      * for one no task holds and before its next page for the others.
      *
      * @param unsplitBytes what the operator holds that the registry does not yet, and {@code unsplitKeys} its keys
+     * @param waitingBytes about what the pages that wait in the input hold
      */
-    private void armIfDue(long unsplitBytes, long unsplitKeys) {
-        PartitionedHashAggregations.Armed armed = partitions.armIfDue(unsplitBytes, unsplitKeys);
+    private void armIfDue(long unsplitBytes, long unsplitKeys, long waitingBytes) {
+        PartitionedHashAggregations.Armed armed = partitions.armIfDue(unsplitBytes, unsplitKeys, waitingBytes);
         if (armed == null) {
             return;
         }
@@ -329,7 +330,7 @@ public final class ParallelHashAggregationOperator implements Operator {
     private void admitReceived(PartitionedAggregationBlock block) {
         partitionedBlocksReceived++;
         if (askToArm) {
-            armIfDue(block.ramBytesUsed(), block.getPositionCount());
+            armIfDue(block.ramBytesUsed(), block.getPositionCount(), 0);
         }
         partitions.addPartitionedBlock(block);
         if (partitions.pendingReceivedWrites() > 0) {
@@ -406,13 +407,15 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             return;
         }
+        // read while the page is this thread's: the pages that wait are taken to be as large as this one
+        final long pageBytes = askToArm ? page.ramBytesUsedByBlocks() : 0;
         page.allowPassingToDifferentDriver();
         in.addPage(page);
+        final int pendingPages = in.size();
         if (askToArm) {
             // after the page is queued: a failure while the workers take the bounds leaves it to the close
-            armIfDue(0, 0);
+            armIfDue(0, 0, pendingPages * pageBytes);
         }
-        final int pendingPages = in.size();
         // Avoid scheduling too many workers in quick succession to process only a few pages:
         // scale up when the backlog grows by half the pages-per-worker target, and reset the
         // baseline when it shrinks by a full target so scaling can resume.
@@ -880,6 +883,8 @@ public final class ParallelHashAggregationOperator implements Operator {
         private PartitionedHashAggregations.Armed bounds;
         /** Whether the armed registry lets fewer workers hash than this one's index: it then takes no more input. */
         private boolean retired;
+        /** What this worker last told the registry its batch holds; zero once the registry is armed and it has split. */
+        private long batchTold;
         private boolean closed = false;
         private final AtomicLong runsCount = new AtomicLong();
         final AtomicBoolean scheduled = new AtomicBoolean();
@@ -962,6 +967,17 @@ public final class ParallelHashAggregationOperator implements Operator {
             op.addInput(page);
             if (op.partitioningThresholdReached()) {
                 split();
+            } else if (bounds == null && partitions.maySpill()) {
+                // not armed as far as this worker knows: the driver's question counts what the batch holds
+                tellBatch(op.estimatedBytesForPartitioning());
+            }
+        }
+
+        /** Tells the registry what this worker's batch holds now, see {@link PartitionedHashAggregations#batchChanged}. */
+        private void tellBatch(long bytes) {
+            if (bytes != batchTold) {
+                partitions.batchChanged(bytes - batchTold);
+                batchTold = bytes;
             }
         }
 
@@ -971,6 +987,10 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             long startNanos = System.nanoTime();
             partitions.split(op.driverContext.breaker(), op);
+            if (batchTold != 0) {
+                // the batch is a generation of the registry's now
+                tellBatch(0);
+            }
             splitNanos += (System.nanoTime() - startNanos);
             splitCount++;
             updateStatus();

@@ -115,6 +115,8 @@ public final class SearchCapabilities {
     private static final String DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST = "distance_feature_no_doc_values_bad_request";
     /** The {@code intervals} query supports the {@code between} rule. */
     private static final String INTERVALS_BETWEEN_RULE = "intervals_between_rule";
+    /** A numeric {@code terms} aggregation is rejected with a 400 when another index holds keys that can't be merged with it. */
+    private static final String TERMS_REDUCE_REJECTS_INCOMPATIBLE_TYPES = "terms_reduce_rejects_incompatible_types";
 
     public static final Set<String> CAPABILITIES;
     static {
@@ -170,6 +172,7 @@ public final class SearchCapabilities {
         capabilities.add(SEARCH_PHASE_FAILURES);
         capabilities.add(DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST);
         capabilities.add(INTERVALS_BETWEEN_RULE);
+        capabilities.add(TERMS_REDUCE_REJECTS_INCOMPATIBLE_TYPES);
         CAPABILITIES = Set.copyOf(capabilities);
     }
 }

@@ -33,6 +33,6 @@ dependencies {
 
 restResources {
     restApi {
-        include '_common', 'bulk', 'indices', 'index', 'search', 'xpack'
+        include '_common', 'bulk', 'capabilities', 'indices', 'index', 'search', 'xpack'
     }
 }

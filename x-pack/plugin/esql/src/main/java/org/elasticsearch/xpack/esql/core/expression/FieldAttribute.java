@@ -357,7 +357,16 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
                 : "Cannot use field [" + name() + "] due to ambiguities being " + tcf.errorMessage();
             List<String> types = tcf.originalTypes();
             // Preserve the original NameId so downstream attribute-resolution stays consistent.
-            return new UnsupportedAttribute(source(), name(), new UnsupportedEsField(tcf.getName(), types), unresolvedMessage, id());
+            // A field with an unsupported type is null in every row, like one that is unsupported in every index.
+            return new UnsupportedAttribute(
+                source(),
+                null,
+                name(),
+                new UnsupportedEsField(tcf.getName(), types),
+                unresolvedMessage,
+                id(),
+                tcf.hasUnsupportedType()
+            );
         }
         return this;
     }

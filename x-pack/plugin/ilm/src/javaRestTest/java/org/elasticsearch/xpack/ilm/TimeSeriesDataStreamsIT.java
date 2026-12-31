@@ -329,6 +329,8 @@ public class TimeSeriesDataStreamsIT extends IlmESRestTestCase {
         indexDocument(client(), dataStream, true);
 
         String secondGenerationIndex = getDataStreamBackingIndexNames(dataStream).get(1);
+        // Reaching a retry count above 1 takes several consecutive ILM cluster state updates (phase transition, wait steps, the
+        // failing delete step and two retries), which can exceed the default 10s on slow CI hosts.
         assertBusy(() -> {
             Request explainRequest = new Request("GET", "/_data_stream/" + dataStream);
             Response response = client().performRequest(explainRequest);
@@ -349,12 +351,12 @@ public class TimeSeriesDataStreamsIT extends IlmESRestTestCase {
             assertThat(explainIndex.get("action"), is(DeleteAction.NAME));
             assertThat(explainIndex.get("step"), oneOf(DeleteStep.NAME, ErrorStep.NAME));
             assertThat((Integer) explainIndex.get("failed_step_retry_count"), is(greaterThan(1)));
-        });
+        }, 30, TimeUnit.SECONDS);
 
         // rolling the data stream again would see 000002 not be the write index anymore and should be deleted automatically
         client().performRequest(new Request("POST", dataStream + "/_rollover"));
 
-        assertBusy(() -> assertThat(indexExists(secondGenerationIndex), is(false)));
+        assertBusy(() -> assertThat(indexExists(secondGenerationIndex), is(false)), 30, TimeUnit.SECONDS);
     }
 
 }

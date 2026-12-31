@@ -16,12 +16,15 @@ import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.ResponseListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.common.CheckedSupplier;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
@@ -31,6 +34,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -56,7 +60,9 @@ import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
+import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
+import org.elasticsearch.xpack.esql.streaming.DeleteStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
@@ -92,6 +98,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -115,6 +122,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     private static final String RUN_AS_USER = "stream_run_as";
     /** Has the built-in {@code superuser} role. */
     private static final String SUPERUSER = "stream_superuser";
+    /** Has the {@code cancel_task} cluster privilege and no index privilege. */
+    private static final String CANCEL_TASK_USER = "stream_cancel_task";
 
     @BeforeClass
     public static void disableForReleaseBuilds() {
@@ -124,7 +133,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     @Override
     protected String configUsers() {
         StringBuilder users = new StringBuilder(super.configUsers());
-        for (String user : List.of(USER_1, USER_2, RUN_AS_USER, SUPERUSER)) {
+        for (String user : List.of(USER_1, USER_2, RUN_AS_USER, SUPERUSER, CANCEL_TASK_USER)) {
             users.append(user).append(':').append(SecuritySettingsSource.TEST_PASSWORD_HASHED).append('\n');
         }
         return users.toString();
@@ -143,6 +152,9 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             + "\n"
             + "superuser:"
             + SUPERUSER
+            + "\n"
+            + "stream_cancel_task:"
+            + CANCEL_TASK_USER
             + "\n";
     }
 
@@ -156,6 +168,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
                   privileges: [ 'read' ]
             stream_run_as:
               run_as: [ 'stream_user1' ]
+            stream_cancel_task:
+              cluster: [ 'cancel_task' ]
             """;
     }
 
@@ -439,14 +453,181 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
     }
 
-    public void testDeleteIsDeniedUntilItHasAnOwnerCheck() throws Exception {
-        // the engine denies before any stream is looked up, so the id does not have to exist
-        String streamId = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
-        for (String user : List.of(USER_1, USER_2)) {
-            Request delete = new Request("DELETE", "/_query/stream/" + streamId);
-            delete.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD)));
-            ResponseException denied = expectThrows(ResponseException.class, () -> getRestClient().performRequest(delete));
-            assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+    public void testDeleteRemovesTheStreamOfItsOwnerOnly() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStreamAndWait(USER_1);
+
+        // a user with the same role is not the owner: the stream is not found
+        assertDeleteStatus(404, USER_2, streamId);
+        // a user that may read no index and has no cancel_task is not authorized for the action, whatever the id
+        assertDeleteStatus(403, RUN_AS_USER, streamId);
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
+
+        assertDeleteStatus(200, USER_1, streamId);
+        assertGetStatus(404, USER_1, streamId);
+        assertDeleteStatus(404, USER_1, streamId);
+    }
+
+    public void testDeleteAsRunAs() throws Exception {
+        indexDocs();
+        Map<String, String> runAs = Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1);
+
+        String ownStream = storeStreamAndWait(USER_1);
+        assertDeleteStatusAs(200, basicAuthHeaderValue(RUN_AS_USER, PASSWORD), runAs, ownStream);
+        assertGetStatus(404, USER_1, ownStream);
+
+        String runAsStream = storeStreamAndWait(
+            Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD), AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1)
+        );
+        // without run-as, the authenticating user has no privilege for the action
+        assertDeleteStatus(403, RUN_AS_USER, runAsStream);
+        assertDeleteStatus(200, USER_1, runAsStream);
+    }
+
+    public void testDeleteWithCancelTaskPrivilege() throws Exception {
+        indexDocs();
+        // no index privilege: cancel_task does not let the user read the stream
+        String ofUser1 = storeStreamAndWait(USER_1);
+        assertGetStatus(403, CANCEL_TASK_USER, ofUser1);
+        assertDeleteStatus(200, CANCEL_TASK_USER, ofUser1);
+        assertGetStatus(404, USER_1, ofUser1);
+
+        // not the owner: cancel_task does not let the superuser read the stream
+        String another = storeStreamAndWait(USER_1);
+        assertGetStatus(404, SUPERUSER, another);
+        assertDeleteStatus(200, SUPERUSER, another);
+        assertGetStatus(404, USER_1, another);
+    }
+
+    public void testDeleteOfARunningStream() throws Exception {
+        assertDeleteStopsARunningStream(USER_1);
+    }
+
+    public void testDeleteOfARunningStreamWithCancelTaskPrivilege() throws Exception {
+        assertDeleteStopsARunningStream(CANCEL_TASK_USER);
+    }
+
+    private void assertDeleteStopsARunningStream(String deleter) throws Exception {
+        indexDocs();
+        AtomicReference<StreamId> running = new AtomicReference<>();
+        Map<String, Integer> statusOfOthers = new HashMap<>();
+        AtomicReference<Task> taskAfterOthers = new AtomicReference<>();
+        AtomicReference<Boolean> cancelledByOthers = new AtomicReference<>();
+        PlainActionFuture<Response> allowedDelete = new PlainActionFuture<>();
+        AtomicReference<Throwable> failureInCallback = new AtomicReference<>();
+        // The REST client is built on first use, with a nodes info request. Built here, that request is not made in the callback, where
+        // it would run as the user of the query.
+        getRestClient();
+        // The callback holds the query at its start, so the stream task is there for every delete that is sent from it. The delete that
+        // is allowed waits for the stream task to end, so it is only sent from the callback, and answered after it.
+        runStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)), started -> {
+            try {
+                String id = started.streamId().encoded();
+                running.set(started.streamId());
+                for (String user : List.of(USER_2, RUN_AS_USER)) {
+                    statusOfOthers.put(user, deleteStatus(basicAuthHeaderValue(user, PASSWORD), Map.of(), id));
+                }
+                Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                taskAfterOthers.set(task);
+                cancelledByOthers.set(task instanceof CancellableTask cancellable && cancellable.isCancelled());
+                Request delete = deleteRequest(basicAuthHeaderValue(deleter, PASSWORD), Map.of(), id);
+                getRestClient().performRequestAsync(delete, new ResponseListener() {
+                    @Override
+                    public void onSuccess(Response response) {
+                        allowedDelete.onResponse(response);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        allowedDelete.onFailure(e);
+                    }
+                });
+                // The query stays held until the delete has cancelled its task: let go earlier, it could end before the delete arrives,
+                // which would then find a stream that is stored and cancel nothing.
+                assertBusy(() -> assertTrue(allowedDelete.isDone() || as(task, CancellableTask.class).isCancelled()));
+            } catch (Exception | AssertionError e) {
+                // a failure here would only fail the query
+                failureInCallback.set(e);
+            }
+        });
+
+        assertNull(failureInCallback.get());
+        assertThat(statusOfOthers, equalTo(Map.of(USER_2, 404, RUN_AS_USER, 403)));
+        assertNotNull("the stream task runs while the others ask", taskAfterOthers.get());
+        assertThat("a caller who is not the owner cancels nothing", cancelledByOthers.get(), equalTo(false));
+
+        assertThat(safeGet(allowedDelete).getStatusLine().getStatusCode(), equalTo(200));
+        assertThat(as(taskAfterOthers.get(), CancellableTask.class).isCancelled(), equalTo(true));
+        assertGetStatus(404, USER_1, running.get().encoded());
+    }
+
+    public void testDeleteForwardedToTheNodeOfTheStream() throws Exception {
+        // coordinating only, so that stopping it loses no shard
+        String coordinatingNode = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        try {
+            indexDocs();
+            String streamId = storeStreamAndWait(USER_1);
+            String streamNodeId = StreamId.decode(streamId).taskId().getNodeId();
+            String otherNode = randomFrom(
+                List.of(internalCluster().getNodeNames()).stream().filter(name -> getNodeId(name).equals(streamNodeId) == false).toList()
+            );
+
+            expectThrows(ResourceNotFoundException.class, () -> deleteVia(otherNode, USER_2, streamId));
+            expectThrows(ElasticsearchSecurityException.class, () -> deleteVia(otherNode, RUN_AS_USER, streamId));
+            assertThat(deleteVia(otherNode, USER_1, streamId).isAcknowledged(), is(true));
+            assertGetStatus(404, USER_1, streamId);
+
+            String ofAnother = storeStreamAndWait(USER_2);
+            String via = randomFrom(
+                List.of(internalCluster().getNodeNames())
+                    .stream()
+                    .filter(name -> getNodeId(name).equals(StreamId.decode(ofAnother).taskId().getNodeId()) == false)
+                    .toList()
+            );
+            assertThat(deleteVia(via, CANCEL_TASK_USER, ofAnother).isAcknowledged(), is(true));
+        } finally {
+            internalCluster().stopNode(coordinatingNode);
+        }
+    }
+
+    public void testDeleteOfAnUnknownStreamIsNotFound() throws IOException {
+        String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
+        for (String user : List.of(USER_1, CANCEL_TASK_USER, SUPERUSER)) {
+            assertDeleteStatus(404, user, unknown);
+        }
+    }
+
+    public void testDeleteWithAnApiKey() throws Exception {
+        indexDocs();
+        List<ApiKey> keys = new ArrayList<>();
+        try {
+            ApiKey ownerKey = createApiKey(USER_1, "stream-owner-key", null);
+            keys.add(ownerKey);
+            ApiKey otherKey = createApiKey(USER_1, "stream-other-key", null);
+            keys.add(otherKey);
+            RoleDescriptor cancelTaskOnly = new RoleDescriptor("cancel-task-only", new String[] { "cancel_task" }, null, null);
+            ApiKey cancelTaskKey = createApiKey(SUPERUSER, "stream-cancel-task-key", List.of(cancelTaskOnly));
+            keys.add(cancelTaskKey);
+
+            String ofTheKey = storeStreamAndWait(Map.of("Authorization", ownerKey.authorization()));
+            for (String notOwner : List.of(otherKey.authorization(), basicAuthHeaderValue(USER_1, PASSWORD))) {
+                assertDeleteStatusAs(404, notOwner, Map.of(), ofTheKey);
+            }
+            assertDeleteStatusAs(200, ownerKey.authorization(), Map.of(), ofTheKey);
+            assertDeleteStatusAs(404, ownerKey.authorization(), Map.of(), ofTheKey);
+
+            // the role of the key is limited to cancel_task, so it has no index privilege, though the user who created it has
+            String ofAUser = storeStreamAndWait(USER_1);
+            assertDeleteStatusAs(200, cancelTaskKey.authorization(), Map.of(), ofAUser);
+            assertGetStatus(404, USER_1, ofAUser);
+        } finally {
+            // The cluster is shared by the tests of this class, so the keys are not left behind for the next one.
+            for (ApiKey key : keys) {
+                InvalidateApiKeyResponse invalidated = client().filterWithHeader(
+                    Map.of("Authorization", basicAuthHeaderValue(key.user(), PASSWORD))
+                ).execute(InvalidateApiKeyAction.INSTANCE, InvalidateApiKeyRequest.usingApiKeyId(key.id(), true)).actionGet();
+                assertThat(invalidated.getInvalidatedApiKeys(), equalTo(List.of(key.id())));
+            }
         }
     }
 
@@ -621,6 +802,59 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         return getRestClient().performRequest(request);
     }
 
+    private static Request deleteRequest(String authorization, Map<String, String> extraHeaders, String streamId) {
+        Request request = new Request("DELETE", "/_query/stream/" + streamId);
+        RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", authorization);
+        extraHeaders.forEach(options::addHeader);
+        request.setOptions(options);
+        return request;
+    }
+
+    private static int deleteStatus(String authorization, Map<String, String> extraHeaders, String streamId) throws IOException {
+        return statusOf(() -> getRestClient().performRequest(deleteRequest(authorization, extraHeaders, streamId)));
+    }
+
+    private static void assertDeleteStatus(int expected, String user, String streamId) throws IOException {
+        assertThat(user, deleteStatus(basicAuthHeaderValue(user, PASSWORD), Map.of(), streamId), equalTo(expected));
+    }
+
+    private static void assertDeleteStatusAs(int expected, String authorization, Map<String, String> extraHeaders, String streamId)
+        throws IOException {
+        assertThat(deleteStatus(authorization, extraHeaders, streamId), equalTo(expected));
+    }
+
+    private static void assertGetStatus(int expected, String user, String streamId) throws IOException {
+        assertThat(user, statusOf(() -> getStream(user, streamId)), equalTo(expected));
+    }
+
+    private static int statusOf(CheckedSupplier<Response, IOException> request) throws IOException {
+        try {
+            return request.get().getStatusLine().getStatusCode();
+        } catch (ResponseException e) {
+            return e.getResponse().getStatusLine().getStatusCode();
+        }
+    }
+
+    private record ApiKey(String user, String id, String authorization) {}
+
+    private static ApiKey createApiKey(String user, String name, @Nullable List<RoleDescriptor> roleDescriptors) {
+        CreateApiKeyRequest request = new CreateApiKeyRequest(name, roleDescriptors, null);
+        request.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        CreateApiKeyResponse created = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)))
+            .execute(CreateApiKeyAction.INSTANCE, request)
+            .actionGet();
+        String credentials = Base64.getEncoder()
+            .encodeToString((created.getId() + ":" + created.getKey()).getBytes(StandardCharsets.UTF_8));
+        return new ApiKey(user, created.getId(), "ApiKey " + credentials);
+    }
+
+    /** Sends the delete to this node over the transport layer, with the credentials of the user. */
+    private static AcknowledgedResponse deleteVia(String node, String user, String streamId) {
+        return client(node).filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)))
+            .execute(EsqlStreamDeleteAction.INSTANCE, new DeleteStreamResultRequest(streamId))
+            .actionGet(TEST_REQUEST_TIMEOUT);
+    }
+
     private static long storedExpiration(String streamId) {
         Client storeClient = new OriginSettingClient(internalCluster().getInstance(Client.class), ESQL_ORIGIN);
         var metadata = storeClient.prepareGet(INDEX, streamId).setRouting(streamId).get();
@@ -642,8 +876,25 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
      * @param onStreamStarted called with the stream when the query starts it, while the query still runs
      */
     private String storeStream(Map<String, String> requestHeaders, Consumer<StreamHeader> onStreamStarted) throws IOException {
+        List<String> lines = runStream(requestHeaders, onStreamStarted);
+        Map<String, Object> columnsLine = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
+        assertThat("the first line must carry the stream id: " + lines.getFirst(), columnsLine, hasKey(STREAM_ID_FIELD));
+        return (String) columnsLine.get(STREAM_ID_FIELD);
+    }
+
+    private String storeStreamAndWait(String user) throws Exception {
+        return storeStreamAndWait(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)));
+    }
+
+    private String storeStreamAndWait(Map<String, String> requestHeaders) throws Exception {
+        String streamId = storeStream(requestHeaders);
+        storedHeaders(streamId);
+        return streamId;
+    }
+
+    private List<String> runStream(Map<String, String> requestHeaders, Consumer<StreamHeader> onStreamStarted) throws IOException {
         Client nodeClient = internalCluster().getInstance(Client.class);
-        List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
+        return StreamQueryTestUtils.executeStreamRequestOverRest(
             nodeClient.filterWithHeader(requestHeaders),
             nodeClient,
             internalCluster().getInstance(EscfBulkService.class),
@@ -652,9 +903,6 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT),
             onStreamStarted
         );
-        Map<String, Object> columnsLine = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
-        assertThat("the first line must carry the stream id: " + lines.getFirst(), columnsLine, hasKey(STREAM_ID_FIELD));
-        return (String) columnsLine.get(STREAM_ID_FIELD);
     }
 
     private Authentication storedOwner(String streamId, Set<String> expectedHeaders) throws Exception {

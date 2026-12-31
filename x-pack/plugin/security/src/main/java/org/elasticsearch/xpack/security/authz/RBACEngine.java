@@ -401,14 +401,15 @@ public class RBACEngine implements AuthorizationEngine {
                     // the same as the user that submitted the original request so no additional checks are needed here.
                     return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
                 }
-            } else if (EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME.equals(action)) {
-                // The stream delete action has no owner check yet, so no caller may use it. Adding the check has to enable it here.
-                return SubscribableListener.newSucceeded(IndexAuthorizationResult.DENIED);
             } else if (isStreamRelatedAction(action)) {
-                // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
-                // other ES|QL actions; that it owns the stream is checked by the transport action.
+                // The request names no indices, so require the privilege on any index; the transport action checks stream ownership.
+                // Delete also accepts cancel_task, which lets a user with no index privilege delete the stream of another user, as in
+                // the async delete.
+                final boolean authorized = role.checkIndicesAction(action)
+                    || (EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME.equals(action)
+                        && role.grants(ClusterPrivilegeResolver.CANCEL_TASK));
                 return SubscribableListener.newSucceeded(
-                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                    authorized ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
                 );
             } else if (action.equals(TransportRenewPointInTimeAction.TYPE.name())) {
                 // The id holds concrete indices, which a user whose privileges come through an alias can't name. So the caller needs the
@@ -1188,7 +1189,8 @@ public class RBACEngine implements AuthorizationEngine {
     }
 
     private static boolean isStreamRelatedAction(String action) {
-        return action.equals(EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
+        return action.equals(EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME)
+            || action.equals(EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME);
     }
 
     static final class AuthorizedIndices implements AuthorizationEngine.AuthorizedIndices {

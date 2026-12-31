@@ -73,8 +73,7 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests {@link TransportEsqlStreamDeleteAction} on three nodes, with security off, so every caller owns every stream. That the owner is
- * checked is tested in {@code DeleteStreamResultsServiceIT}. With security on the action is not reachable yet, as
- * {@code EsqlStreamSecurityIT} shows: a test of the delete with security on comes with the {@code RBACEngine} change.
+ * checked is tested in {@code DeleteStreamResultsServiceIT}. The delete with security on is tested in {@code EsqlStreamSecurityIT}.
  * <ul>
  *   <li>Routing: the delete runs on the node of the stream task, and when that node has left the cluster it force deletes what is
  *   stored. A failure to forward the request reaches the caller. Streams are stored directly and stream tasks are registered by hand.</li>

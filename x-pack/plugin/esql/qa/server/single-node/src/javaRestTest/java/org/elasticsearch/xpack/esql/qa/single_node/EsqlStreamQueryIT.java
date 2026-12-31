@@ -20,6 +20,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.RestApiVersion;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -1362,6 +1364,35 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
             () -> client().performRequest(new Request("GET", "/_query/stream/an-id-that-is-not-a-stream"))
         );
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+    }
+
+    public void testStoredStreamCanBeDeleted() throws Exception {
+        String streamId = storeQueryResult().streamId();
+
+        Response deleted = client().performRequest(new Request("DELETE", "/_query/stream/" + streamId));
+        assertOK(deleted);
+        assertThat(entityAsMap(deleted).get("acknowledged"), equalTo(true));
+
+        ResponseException read = expectThrows(ResponseException.class, () -> getStoredStream(streamId));
+        assertThat(read.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+        ResponseException again = expectThrows(
+            ResponseException.class,
+            () -> client().performRequest(new Request("DELETE", "/_query/stream/" + streamId))
+        );
+        assertThat(again.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+    }
+
+    public void testDeleteOfAnUnknownStreamIsNotFound() throws IOException {
+        // an id that cannot be decoded, and a well-formed id of a node of the cluster under which nothing is stored
+        String nodeId = randomFrom(getNodesInfo(adminClient()).keySet());
+        String notStored = StreamId.newStreamId(new TaskId(nodeId, randomNonNegativeLong())).encoded();
+        for (String id : List.of("an-id-that-is-not-a-stream", notStored)) {
+            ResponseException e = expectThrows(
+                ResponseException.class,
+                () -> client().performRequest(new Request("DELETE", "/_query/stream/" + id))
+            );
+            assertThat(id, e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+        }
     }
 
     private void initBucketIndex() throws IOException {

@@ -82,8 +82,7 @@ public class GroupedQueueTests extends ESTestCase {
                 }
             }
             long walked = queue.ramBytesUsed();
-            int spacing = groups / GroupedQueue.SAMPLE_ROWS;
-            for (int turn = 0; turn < spacing; turn++) {
+            for (int turn = 0; turn < groups; turn++) {
                 reads[0] = 0;
                 long sampled = queue.sampledBytes(groups, turn);
                 assertThat(reads[0], equalTo(GroupedQueue.SAMPLE_ROWS));
@@ -91,8 +90,58 @@ public class GroupedQueueTests extends ESTestCase {
                 assertThat(sampled, lessThanOrEqualTo(walked));
                 assertThat(sampled, greaterThan(walked - 1024));
             }
-            assertThat("every group up to the last full spacing came up", read.size(), equalTo(spacing * GroupedQueue.SAMPLE_ROWS));
+            assertThat("every group came up, the last ones of a count the sample does not divide too", read.size(), equalTo(groups));
         }
+    }
+
+    /**
+     * A row that grows in place is seen wherever it is: in the last groups of a count the sample does not divide, in
+     * any row of its queue, among groups that have no queue or an empty one, with a single group, and with fewer rows
+     * than the sample reads. Each row in turn grows, and the samples of the turns in which every group has come up
+     * once for each of its rows add up to more than before.
+     */
+    public void testSampledBytesSeesEveryRowOfEveryGroup() {
+        for (int groups : new int[] { 1, 5, GroupedQueue.SAMPLE_ROWS, 17, 31, 32, 48 }) {
+            for (int topCount : new int[] { 1, 2, 4 }) {
+                try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, topCount)) {
+                    for (int group = 0; group < groups; group++) {
+                        if (group < groups - 1 && randomInt(9) == 0) {
+                            // no queue
+                            continue;
+                        }
+                        queue.getOrCreateQueue(group);
+                        // the last group's queue is full; of the others some are empty
+                        int rows = group == groups - 1 ? topCount : between(0, topCount);
+                        for (int row = 0; row < rows; row++) {
+                            addRow(queue, group, row);
+                        }
+                    }
+                    int turns = groups * topCount;
+                    long seen = sampledOverTurns(queue, groups, turns);
+                    for (int group = 0; group < groups; group++) {
+                        TopNQueue rows = queue.queueOrNull(group);
+                        for (int slot = 1; rows != null && slot <= rows.size(); slot++) {
+                            rows.slot(slot).values.grow(1024);
+                            long now = sampledOverTurns(queue, groups, turns);
+                            assertThat(
+                                "row [" + slot + "] of group [" + group + "] of [" + groups + "], top [" + topCount + "]",
+                                now,
+                                greaterThan(seen)
+                            );
+                            seen = now;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static long sampledOverTurns(GroupedQueue queue, int groups, int turns) {
+        long sum = 0;
+        for (int turn = 0; turn < turns; turn++) {
+            sum += queue.sampledBytes(groups, turn);
+        }
+        return sum;
     }
 
     /**

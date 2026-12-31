@@ -660,6 +660,65 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * Wide rows in the last groups only, of a count the sample of the operator's size does not divide: they take the
+     * place of narrow rows, and the groups before them stay narrow. The sample comes to those groups as to any
+     * other, and the operator arms as soon as it holds the minimum.
+     */
+    public void testWideRowsOfTheLastGroupsArmTheOperator() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        long min = ByteSizeValue.ofMb(1).getBytes();
+        DriverContext ctx = spillingDriverContext(BUDGET, min, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // half way to the budget: the pressure that arms an operator past the minimum
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        // one row a group; the wide rows are those of the groups past the last multiple of the sample's rows
+        int groups = between(1, 3) * GroupedQueue.SAMPLE_ROWS + between(8, GroupedQueue.SAMPLE_ROWS - 1);
+        int wideGroups = groups % GroupedQueue.SAMPLE_ROWS;
+        long sort = 1_000_000;
+        int pastTheMinimumAt = -1;
+        GroupedTopNOperator.GroupedTopNOperatorFactory factory = new GroupedTopNOperator.GroupedTopNOperatorFactory(
+            1,
+            List.of(ElementType.LONG, ElementType.LONG, ElementType.BYTES_REF),
+            List.of(TopNEncoder.DEFAULT_SORTABLE, TopNEncoder.DEFAULT_UNSORTABLE, TopNEncoder.DEFAULT_UNSORTABLE),
+            ASC,
+            List.of(1),
+            100,
+            Long.MAX_VALUE,
+            GroupedTopNOperator.OutputOrdering.NOT_SORTED
+        );
+        try (GroupedTopNOperator op = factory.get(ctx)) {
+            for (int p = 0; p < 40; p++) {
+                if (pastTheMinimumAt < 0 && op.ramBytesUsed() >= min) {
+                    pastTheMinimumAt = p;
+                }
+                // the first page gives every group a narrow row, in the order of the groups; each later row beats the
+                // row of one of the last groups and is wide
+                int rows = p == 0 ? groups : wideGroups;
+                byte[] payload = new byte[p == 0 ? 8 : 256 * 1024];
+                long[] sorts = new long[rows];
+                long[] keys = new long[rows];
+                try (BytesRefBlock.Builder payloads = blockFactory.newBytesRefBlockBuilder(rows)) {
+                    for (int i = 0; i < rows; i++) {
+                        sorts[i] = sort--;
+                        keys[i] = p == 0 ? i : groups - wideGroups + i;
+                        payloads.appendBytesRef(new BytesRef(payload));
+                    }
+                    Page page = page(blockFactory, sorts, keys);
+                    op.addInput(page.appendBlock(payloads.build()));
+                }
+                if (store.operationsAccepted() > 0) {
+                    assertThat("not armed below the minimum", pastTheMinimumAt, greaterThan(0));
+                    // whichever group a sample starts at, two or more of those it reads are among the last: enough
+                    // of these rows to put the estimate past the minimum
+                    assertThat("armed at once", p, equalTo(pastTheMinimumAt));
+                    return;
+                }
+            }
+            fail("never armed, holding [" + op.ramBytesUsed() + "] bytes with a minimum of [" + min + "]");
+        }
+    }
+
+    /**
      * The store's cap refuses a write of the partition runs after the freeze, the codec on a pool of its own: the
      * query fails with the store's exception as the driver's own, which has the status of a full store and names the
      * setting to raise, not with a server error two causes above it, and releases everything.

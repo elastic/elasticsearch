@@ -93,10 +93,14 @@ class GroupedQueue implements Accountable, Releasable {
      * An estimate of what the array of queues, the queues of the group ids below {@code groups} and their rows hold,
      * going by {@link #SAMPLE_ROWS} rows: of that many groups spread evenly over all of them, one row each, or of
      * every group with its share of the rows where there are fewer groups, and their mean for every group. It reads
-     * that many rows however many are held, where {@link #ramBytesUsed} reads them all. Every {@code turn} starts at
-     * other groups and at other rows of their queues, so over the turns every group comes up, a row that grew in
-     * place is seen, and none stays out of sight. Where a few groups hold much more than the rest, one turn misses
-     * them or takes them for all.
+     * that many rows however many are held, where {@link #ramBytesUsed} reads them all.
+     * <p>
+     * No group and no row stays out of sight, so a row that grew in place is seen wherever it is, as long as the
+     * {@code turn}s follow one another and the groups stay as many. Where every group is read at every turn, the rows
+     * read of a queue move on by one a turn. Where there are more groups than that, the first of the groups read goes
+     * round all of them, each once in as many turns, the others follow it at their distances, wrapping at the last
+     * group, and the rows read move on by one each time it has gone round. Where a few groups hold much more than the
+     * rest, one turn misses them or takes them for all.
      */
     long sampledBytes(int groups, long turn) {
         long bytes = slotBytes();
@@ -105,12 +109,14 @@ class GroupedQueue implements Accountable, Releasable {
         }
         int sampled = Math.min(groups, SAMPLE_ROWS);
         int rowsPerQueue = SAMPLE_ROWS / sampled;
-        int spacing = groups / sampled;
-        // every start below the spacing comes up once in as many turns, and not in the order of the groups
-        long start = Math.floorMod(turn * 0x9E3779B1L, spacing);
+        boolean everyGroup = sampled == groups;
+        // every group is the first once in as many turns as there are groups, and not in the order of the groups
+        long first = everyGroup ? 0 : Math.floorMod(turn * 0x9E3779B1L, groups);
+        // how often every group has come up, so that each time it reads other rows of its queue
+        long round = everyGroup ? turn : turn / groups;
         long queueBytes = 0;
         for (int i = 0; i < sampled; i++) {
-            TopNQueue queue = queueOrNull(start + (long) i * spacing);
+            TopNQueue queue = queueOrNull((first + (long) i * groups / sampled) % groups);
             if (queue == null) {
                 continue;
             }
@@ -119,7 +125,9 @@ class GroupedQueue implements Accountable, Releasable {
             int take = Math.min(size, rowsPerQueue);
             long rowBytes = 0;
             for (int k = 0; k < take; k++) {
-                rowBytes += queue.slot(1 + Math.floorMod(turn + (long) k * size / take, size)).ramBytesUsed();
+                // the groups of one turn read at different places of their queues, the rows of one queue evenly apart
+                long row = round + (long) i * size / sampled + (long) k * size / take;
+                rowBytes += queue.slot(1 + (int) Math.floorMod(row, (long) size)).ramBytesUsed();
             }
             if (take > 0) {
                 queueBytes += rowBytes / take * size;

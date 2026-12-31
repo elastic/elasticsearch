@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
@@ -182,15 +183,8 @@ public class EsqlSpillIT extends AbstractEsqlIntegTestCase {
         }
         assertFalse(bulk.get().hasFailures());
 
-        // a budget every driver crosses at its first page, no own-state minimum, and partitioning from a few hundred
-        // keys on, so that every stage runs the parallel operator and spills every generation; the functions are
-        // ones that partition, which SUM over longs does not
-        Settings pragmas = Settings.builder()
-            .put(QueryPragmas.SPILL_BUDGET.getKey(), "1kb")
-            .put(QueryPragmas.SPILL_MIN_BYTES.getKey(), "0b")
-            .put(QueryPragmas.PAGE_SIZE.getKey(), between(50, 500))
-            .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), between(100, 500))
-            .build();
+        // the functions are ones that partition, which SUM over longs does not
+        Settings pragmas = sliceRoutePragmas(true);
         EsqlQueryRequest request = new EsqlQueryRequest();
         request.query(
             "FROM "
@@ -208,33 +202,142 @@ public class EsqlSpillIT extends AbstractEsqlIntegTestCase {
             assertThat("every row is counted", values.get(0).get(1), equalTo((long) keys * rowsPerKey));
             assertThat(values.get(0).get(2), equalTo((long) rowsPerKey));
             assertThat("the largest value survives", values.get(0).get(3), equalTo((long) keys * rowsPerKey - 1));
+            assertEverySliceStageSpilled(response);
+        }
+        assertSpillDirectoriesEmpty();
+    }
 
-            // the data node's partial aggregation emits partitioned blocks rather than promoting itself: the parallel
-            // operator runs where those blocks land, the node reduce, and on the coordinator's final aggregation
-            Map<String, List<ParallelHashAggregationOperator.PartitioningStatus>> byStage = new HashMap<>();
-            for (DriverProfile driver : response.profile().drivers()) {
-                for (OperatorStatus operator : driver.operators()) {
-                    if (operator.status() instanceof HashAggregationOperator.Status status) {
-                        for (Operator.Status.ExtraStatus extra : status.extraFields()) {
-                            if (extra instanceof ParallelHashAggregationOperator.PartitioningStatus partitioning) {
-                                byStage.computeIfAbsent(driver.description(), k -> new ArrayList<>()).add(partitioning);
-                            }
+    /**
+     * Two keys of a fixed width, which the packed hash keeps in a table of fixed-width keys: {@code STATS ... BY a, b}
+     * over more pairs than the budget holds, on the slice route. Every generation's pairs go to a slice run and come
+     * back through that table's codec; the results are those of a run that fits.
+     */
+    public void testStatsByTwoFixedWidthKeysSpillsAndCleansUp() throws Exception {
+        assumeTrue("the spill flag is on in snapshot builds", SpillSettings.ESQL_SPILL_FEATURE_FLAG.isEnabled());
+        String index = "spill_stats_two_keys";
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate(index)
+                .setSettings(Settings.builder().put("index.number_of_shards", between(1, 3)).put("index.number_of_replicas", 0))
+                .setMapping("a", "type=long", "b", "type=long", "value", "type=long")
+        );
+        int keys = between(2_000, 5_000);
+        int rowsPerKey = 3;
+        // every pair is one key: neither half alone tells the pairs apart
+        int side = between(40, 80);
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int row = 0; row < keys * rowsPerKey; row++) {
+            int key = row % keys;
+            bulk.add(client().prepareIndex(index).setSource("a", key % side, "b", key / side, "value", row));
+        }
+        assertFalse(bulk.get().hasFailures());
+
+        EsqlQueryRequest request = new EsqlQueryRequest();
+        request.query(
+            "FROM "
+                + index
+                + " | STATS c = COUNT(*), m = MAX(value) BY a, b"
+                + " | STATS keys = COUNT(*), rows = SUM(c), most = MAX(c), top = MAX(m)"
+        );
+        request.pragmas(new QueryPragmas(sliceRoutePragmas(true)));
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        try (EsqlQueryResponse response = run(request, TimeValue.timeValueMinutes(3))) {
+            List<List<Object>> values = getValuesList(response);
+            assertThat(values, hasSize(1));
+            assertThat("every pair survives", values.get(0).get(0), equalTo((long) keys));
+            assertThat("every row is counted", values.get(0).get(1), equalTo((long) keys * rowsPerKey));
+            assertThat(values.get(0).get(2), equalTo((long) rowsPerKey));
+            assertThat("the largest value survives", values.get(0).get(3), equalTo((long) keys * rowsPerKey - 1));
+            assertEverySliceStageSpilled(response);
+        }
+        assertSpillDirectoriesEmpty();
+    }
+
+    /**
+     * Keys alone: an exact count distinct without a grouping is planned as a grouping on the value with no function,
+     * under a count. That grouping holds every distinct value and its hash partitions, so it spills on the slice
+     * route as any other does, whether the partitioning threshold is low or the budget alone promotes the stages.
+     * The count is exact either way.
+     */
+    public void testUngroupedExactCountDistinctSpillsAndCleansUp() throws Exception {
+        assumeTrue("the spill flag is on in snapshot builds", SpillSettings.ESQL_SPILL_FEATURE_FLAG.isEnabled());
+        assumeTrue("COUNT_DISTINCT_EXACT is only registered in snapshot builds", Build.current().isSnapshot());
+        String index = "spill_count_distinct_exact";
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate(index)
+                .setSettings(Settings.builder().put("index.number_of_shards", between(1, 3)).put("index.number_of_replicas", 0))
+                .setMapping("key", "type=long")
+        );
+        int keys = between(2_000, 5_000);
+        int rowsPerKey = 3;
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int row = 0; row < keys * rowsPerKey; row++) {
+            bulk.add(client().prepareIndex(index).setSource("key", row % keys));
+        }
+        assertFalse(bulk.get().hasFailures());
+
+        EsqlQueryRequest request = new EsqlQueryRequest();
+        request.query("FROM " + index + " | STATS d = COUNT_DISTINCT_EXACT(key)");
+        request.pragmas(new QueryPragmas(sliceRoutePragmas(randomBoolean())));
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        try (EsqlQueryResponse response = run(request, TimeValue.timeValueMinutes(3))) {
+            List<List<Object>> values = getValuesList(response);
+            assertThat(values, hasSize(1));
+            assertThat("every distinct value is counted once", values.get(0).get(0), equalTo((long) keys));
+            assertEverySliceStageSpilled(response);
+        }
+        assertSpillDirectoriesEmpty();
+    }
+
+    /**
+     * A budget every driver crosses at its first page and no own-state minimum, so that a stage whose hash and
+     * functions partition spills every generation. With {@code lowThreshold} a stage partitions from a few hundred
+     * keys on, the data nodes' included; without, it does once it holds its share of the budget.
+     */
+    private static Settings sliceRoutePragmas(boolean lowThreshold) {
+        Settings.Builder pragmas = Settings.builder()
+            .put(QueryPragmas.SPILL_BUDGET.getKey(), "1kb")
+            .put(QueryPragmas.SPILL_MIN_BYTES.getKey(), "0b")
+            .put(QueryPragmas.PAGE_SIZE.getKey(), between(50, 500));
+        if (lowThreshold) {
+            pragmas.put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), between(100, 500));
+        }
+        return pragmas.build();
+    }
+
+    /**
+     * The slice route ran, every stage that ran it wrote runs, and what was written was read back.
+     */
+    private static void assertEverySliceStageSpilled(EsqlQueryResponse response) {
+        // the data node's partial aggregation emits partitioned blocks rather than promoting itself: the parallel
+        // operator runs where those blocks land, the node reduce, and on the coordinator's final aggregation
+        Map<String, List<ParallelHashAggregationOperator.PartitioningStatus>> byStage = new HashMap<>();
+        for (DriverProfile driver : response.profile().drivers()) {
+            for (OperatorStatus operator : driver.operators()) {
+                if (operator.status() instanceof HashAggregationOperator.Status status) {
+                    for (Operator.Status.ExtraStatus extra : status.extraFields()) {
+                        if (extra instanceof ParallelHashAggregationOperator.PartitioningStatus partitioning) {
+                            byStage.computeIfAbsent(driver.description(), k -> new ArrayList<>()).add(partitioning);
                         }
                     }
                 }
             }
-            // which stages promote depends on the plan: the coordinator's final aggregation always does here, the node
-            // reduce only when the data stage hands it partitioned blocks
-            assertThat("the parallel operator ran: " + byStage.keySet(), byStage.size(), greaterThan(0));
-            long readBack = 0;
-            for (Map.Entry<String, List<ParallelHashAggregationOperator.PartitioningStatus>> stage : byStage.entrySet()) {
-                int runs = stage.getValue().stream().mapToInt(s -> s.spill().spillRuns()).sum();
-                assertThat("stage [" + stage.getKey() + "] spilled: " + stage.getValue(), runs, greaterThan(0));
-                readBack += stage.getValue().stream().mapToLong(s -> s.spill().readBackBytes()).sum();
-            }
-            assertThat("what went to disk came back", readBack, greaterThan(0L));
         }
-        assertSpillDirectoriesEmpty();
+        // which stages promote depends on the plan: the coordinator's final aggregation always does here, the node
+        // reduce only when the data stage hands it partitioned blocks
+        assertThat("the parallel operator ran: " + byStage.keySet(), byStage.size(), greaterThan(0));
+        long readBack = 0;
+        for (Map.Entry<String, List<ParallelHashAggregationOperator.PartitioningStatus>> stage : byStage.entrySet()) {
+            int runs = stage.getValue().stream().mapToInt(s -> s.spill().spillRuns()).sum();
+            assertThat("stage [" + stage.getKey() + "] spilled: " + stage.getValue(), runs, greaterThan(0));
+            readBack += stage.getValue().stream().mapToLong(s -> s.spill().readBackBytes()).sum();
+        }
+        assertThat("what went to disk came back", readBack, greaterThan(0L));
     }
 
     /**

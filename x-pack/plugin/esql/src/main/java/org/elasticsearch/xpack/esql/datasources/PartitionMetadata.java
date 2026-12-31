@@ -477,6 +477,20 @@ public final class PartitionMetadata {
     }
 
     /**
+     * Upper-bound heap estimate for {@link #valuedOver(FileList, PartitionConfig)} before allocating
+     * the per-file columnar arrays (matches {@link #planningBytes()} when {@code rowCount == fileCount}).
+     */
+    static long estimatedValuedOverBytes(int colCount, int fileCount) {
+        if (colCount <= 0 || fileCount <= 0) {
+            return 0L;
+        }
+        return Math.addExact(
+            Math.addExact(64L, Math.multiplyExact((long) colCount, 24L)),
+            Math.multiplyExact(Math.multiplyExact((long) colCount, fileCount), 8L)
+        );
+    }
+
+    /**
      * Returns the names of partition columns that cannot be proven non-null across the matched
      * fileset. A column is in this set when at least one value row has {@code null} for it — typically
      * because the file lives under a {@code __HIVE_DEFAULT_PARTITION__} directory decoded by

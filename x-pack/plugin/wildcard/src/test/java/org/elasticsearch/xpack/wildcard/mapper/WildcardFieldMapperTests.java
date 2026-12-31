@@ -888,6 +888,29 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     }
 
     /**
+     * {@code ~} is read as complement only with the complement flag, and as a literal tilde without it, as the keyword field
+     * reads it. Each pattern has a complement match that the approximation must not lose.
+     */
+    public void testComplementSearchResultsVersusKeywordField() throws IOException {
+        int complementFlags = RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT;
+        List<String> values = List.of("abc", "adc", "a~bc", "ABC", "foobarbaz", "fooxbaz", "foobaz");
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (String regexp : List.of("a~bc", "foo~(bar)baz", "@&~(foo.*)", "(x|~b)baz", "~(abc)")) {
+                for (int syntaxFlags : new int[] { RegExp.ALL, complementFlags }) {
+                    for (int matchFlags : new int[] { 0, RegExp.CASE_INSENSITIVE }) {
+                        Query keywordQuery = kw.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
+                        if (syntaxFlags == complementFlags) {
+                            assertThat(regexp, searcher.count(keywordQuery), greaterThan(0));
+                        }
+                        assertSameHits(searcher, keywordQuery, wc.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT));
+                    }
+                }
+            }
+        });
+    }
+
+    /**
      * Index analysis folds a supplementary character that is not a letter or digit into two characters, so ngrams and short
      * fragments containing one have a different length than the characters they are made of.
      */
@@ -1335,6 +1358,19 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 regex + " was not a pure verify query " + formatQuery(wildcardFieldQuery),
                 approximationQuery instanceof MatchAllDocsQuery
             );
+        }
+
+        // A ~X tells nothing about the ngrams a match has, so it is accelerated like a .* in its place
+        String complementTests[][] = {
+            { "foo~(bar)baz", "foo.*baz" },
+            { "(foo|~b)bar", "(foo|.*)bar" },
+            { "@&~(abc.+)", "@" },
+            { "~(abc)", ".*" } };
+        for (String[] test : complementTests) {
+            Query complement = wc.regexpQuery(test[0], RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, 0, 20000, null, MOCK_CONTEXT);
+            Query anyString = wc.regexpQuery(test[1], RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+            Query expected = anyString instanceof BinaryDvConfirmedQuery q ? q.getApproximationQuery() : Queries.ALL_DOCS_INSTANCE;
+            testExpectedAccelerationQuery(test[0], complement, getSimplifiedApproximationQuery(expected));
         }
 
         // Documentation - regexes that do try accelerate but we would like to improve in future versions.

@@ -1,0 +1,6 @@
+area: Indices APIs
+issues:
+ - 143252
+pr: 171933
+summary: Skip rendering filtered mappings
+type: enhancement

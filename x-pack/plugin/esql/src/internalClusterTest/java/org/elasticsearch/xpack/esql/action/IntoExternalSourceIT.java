@@ -230,6 +230,9 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
         }
         String dataset = registerDataset("into_worker_lost", glob("worker_lost"), Map.of());
         List<String> started = internalCluster().startDataOnlyNodes(3);
+        // The destination stays off these nodes, so the victim holds none of its shards.
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", String.join(",", started)), DESTINATION);
+        ensureGreen(DESTINATION);
         String coordinator = started.get(0);
         List<String> workers = started.subList(1, started.size());
 

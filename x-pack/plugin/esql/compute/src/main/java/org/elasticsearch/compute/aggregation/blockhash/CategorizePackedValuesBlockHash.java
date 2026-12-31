@@ -46,7 +46,7 @@ public class CategorizePackedValuesBlockHash extends BlockHash {
     private final AggregatorMode aggregatorMode;
     private final Block[] blocks;
     private final CategorizeBlockHash categorizeBlockHash;
-    private final PackedValuesBlockHash packedValuesBlockHash;
+    final PackedValuesBlockHash packedValuesBlockHash;
 
     CategorizePackedValuesBlockHash(
         List<GroupSpec> specs,
@@ -54,6 +54,17 @@ public class CategorizePackedValuesBlockHash extends BlockHash {
         AggregatorMode aggregatorMode,
         AnalysisRegistry analysisRegistry,
         int emitBatchSize
+    ) {
+        this(specs, blockFactory, aggregatorMode, analysisRegistry, emitBatchSize, true);
+    }
+
+    CategorizePackedValuesBlockHash(
+        List<GroupSpec> specs,
+        BlockFactory blockFactory,
+        AggregatorMode aggregatorMode,
+        AnalysisRegistry analysisRegistry,
+        int emitBatchSize,
+        boolean runCombineEnabled
     ) {
         super(blockFactory);
         assert specs.get(0).categorizeDef() != null;
@@ -77,7 +88,7 @@ public class CategorizePackedValuesBlockHash extends BlockHash {
                 specs.get(0).categorizeDef(),
                 analysisRegistry
             );
-            packedValuesBlockHash = new PackedValuesBlockHash(delegateSpecs, blockFactory, emitBatchSize);
+            packedValuesBlockHash = new PackedValuesBlockHash(delegateSpecs, blockFactory, emitBatchSize, false, runCombineEnabled);
             success = true;
         } finally {
             if (success == false) {

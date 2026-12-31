@@ -59,6 +59,16 @@ public interface LongLongHashTable extends Releasable, Accountable {
     }
 
     /**
+     * Adds {@code length} key pairs in bulk, writing each entry's raw signed id into {@code rawIds}:
+     * non-negative when newly inserted, or {@code -1 - id} when already present (including intra-batch duplicates).
+     */
+    default void bulkAddRaw(long[] key1s, long[] key2s, int[] rawIds, int length) {
+        for (int i = 0; i < length; i++) {
+            rawIds[i] = Math.toIntExact(add(key1s[i], key2s[i]));
+        }
+    }
+
+    /**
      * Removes all entries, keeping the allocated structures for reuse. The hash will be empty after this call returns.
      */
     void clear();

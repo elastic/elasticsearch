@@ -13,10 +13,12 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -34,6 +36,7 @@ import java.util.Objects;
 public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryAware, PostAnalysisVerificationAware, DocPreserving {
 
     private final List<Attribute> keys;
+    private List<Attribute> lazyOutput;
 
     public Dedup(Source source, LogicalPlan child) {
         this(source, child, visibleColumns(source, child));
@@ -56,12 +59,31 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
             return List.of();
         }
         List<Attribute> columns = new ArrayList<>();
-        for (Attribute attr : child.output()) {
+        for (Attribute childAttr : child.output()) {
+            Attribute attr = flagUnsupported(childAttr);
             if (attr.dataType() != DataType.DOC_DATA_TYPE && attr.synthetic() == false && attr.isAlwaysNull() == false) {
                 columns.add(attr.withLocation(new Source(source.source(), attr.name(), source.viewName())));
             }
         }
         return columns;
+    }
+
+    /**
+     * A field with a type ES|QL doesn't support in some indices is unsupported from here on. A cast can read the values of its other
+     * types, but not after {@code DEDUP}, which didn't compare them: the values would be those of whichever duplicate row is kept.
+     */
+    private static Attribute flagUnsupported(Attribute attr) {
+        return attr instanceof FieldAttribute fa && fa.field() instanceof TypeConflictedField tcf && tcf.hasUnsupportedType()
+            ? fa.flagTypeConflicts()
+            : attr;
+    }
+
+    @Override
+    public List<Attribute> output() {
+        if (lazyOutput == null) {
+            lazyOutput = child().output().stream().map(Dedup::flagUnsupported).toList();
+        }
+        return lazyOutput;
     }
 
     /**

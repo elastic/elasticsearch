@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFu
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
@@ -31,7 +32,9 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldCapabilitiesIndexResponse;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldResponseMap;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.mergedResolution;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -380,6 +383,37 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
         List<Filter> filters = analyzer.query(query).collect(Filter.class);
         assertThat(filters, hasSize(1));
         return as(filters.getFirst().condition(), IsNotNull.class).translatable(LucenePushdownPredicates.DEFAULT);
+    }
+
+    /**
+     * A field with an unsupported type in some indices is {@code null} where nothing casts it, so {@code DEDUP} doesn't compare it.
+     */
+    public void testDedupIgnoresFieldWithUnsupportedTypeInSomeIndices() {
+        LogicalPlan plan = analyzerWithUnion("keyword", "ip_range").query("FROM foo, bar | DEDUP | LIMIT 1");
+        List<Dedup> dedups = plan.collect(Dedup.class);
+        assertThat(dedups, hasSize(1));
+        assertThat(dedups.getFirst().keys(), empty());
+    }
+
+    /**
+     * {@code TO_TEXT} with an analyzer isn't allowed on an index-mapped field, also when the field's union was resolved before the
+     * cast comes, as a union of dates or a type that is unmapped in some index is.
+     */
+    public void testAnalyzerIsStillRejectedOfAUnionResolvedBeforeTheCast() {
+        assumeTrue("the cast is lenient", lenient());
+        String cast = " | EVAL x = TO_TEXT(value, {\"analyzer\": \"whitespace\"}) | LIMIT 1";
+        Matcher<String> rejected = containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [value]");
+        analyzerWithUnion("date", "date_nanos").error("FROM foo, bar" + cast, rejected);
+
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("value", "ip")),
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword"))
+            ),
+            List.of()
+        );
+        analyzer().addIndex("foo,bar", mergedResolution("foo,bar", caps, true))
+            .statementError("SET unmapped_fields=\"load\"; FROM foo, bar" + cast, rejected);
     }
 
     /**

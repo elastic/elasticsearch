@@ -5486,6 +5486,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         );
                     }
                     if (lenient) {
+                        // The analyzer isn't allowed on an index-mapped field, and the post-analysis verifier can't see a cast that is
+                        // folded into the field, as this one is
+                        if (convert instanceof ToText toText && toText.valuesAnalyzer() != null) {
+                            return new UnresolvedAttribute(fa.source(), fa.name(), ToText.analyzerOnMappedFieldMessage(fa.name()));
+                        }
                         // The other arguments, like the options of TO_IP, are still checked: the conversion of a type it doesn't accept
                         // is null, and substituting its surrogate below would drop them
                         String invalidArguments = convertExpression.children().size() > 1

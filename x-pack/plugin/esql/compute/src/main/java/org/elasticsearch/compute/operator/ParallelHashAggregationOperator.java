@@ -408,8 +408,9 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             return;
         }
-        // read while the page is this thread's: the pages that wait are taken to be as large as this one
-        final long pageBytes = askToArm ? page.ramBytesUsedByBlocks() : 0;
+        // read while the page is this thread's: the pages that wait are taken to be as large as this one. Summed in a
+        // loop that allocates nothing: this is every page of an operator that is never armed
+        final long pageBytes = askToArm ? SpillReplay.blockBytes(page) : 0;
         page.allowPassingToDifferentDriver();
         in.addPage(page);
         final int pendingPages = in.size();

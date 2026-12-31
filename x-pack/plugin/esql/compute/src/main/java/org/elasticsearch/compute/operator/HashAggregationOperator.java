@@ -1423,7 +1423,7 @@ public class HashAggregationOperator implements Operator {
                 }
                 routed.add(new RoutedPage(page, partitions, positions));
                 kept = true;
-                routedBytes += page.ramBytesUsedByBlocks() + RamUsageEstimator.sizeOf(partitions) + RamUsageEstimator.sizeOf(positions);
+                routedBytes += SpillReplay.blockBytes(page) + RamUsageEstimator.sizeOf(partitions) + RamUsageEstimator.sizeOf(positions);
             }
         } finally {
             pagesProcessed++;

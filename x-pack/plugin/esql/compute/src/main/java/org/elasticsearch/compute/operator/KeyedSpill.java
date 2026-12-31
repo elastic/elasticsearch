@@ -365,16 +365,7 @@ public abstract class KeyedSpill implements Releasable {
         if (own < scope.minSpillBytes()) {
             return false;
         }
-        return scope.shouldSpill(own, own + 2 * blockBytes(page));
-    }
-
-    /** What the blocks of {@code page} hold: {@link Page#ramBytesUsedByBlocks} without the stream it builds per call. */
-    private static long blockBytes(Page page) {
-        long bytes = 0;
-        for (int b = 0; b < page.getBlockCount(); b++) {
-            bytes += page.getBlock(b).ramBytesUsed();
-        }
-        return bytes;
+        return scope.shouldSpill(own, own + 2 * SpillReplay.blockBytes(page));
     }
 
     /**
@@ -495,7 +486,7 @@ public abstract class KeyedSpill implements Releasable {
                 rows = new Gathered();
                 gathered[partition] = rows;
             }
-            long bytes = blockBytes(part);
+            long bytes = SpillReplay.blockBytes(part);
             rows.parts.add(part);
             rows.rows += part.getPositionCount();
             rows.bytes += bytes;

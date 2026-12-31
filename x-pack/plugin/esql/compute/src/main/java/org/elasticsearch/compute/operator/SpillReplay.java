@@ -393,6 +393,19 @@ final class SpillReplay implements Releasable {
     }
 
     /**
+     * What the blocks of {@code page} hold: {@link Page#ramBytesUsedByBlocks} without the stream that method builds
+     * with every call. An operator that may spill sizes pages long before it does, some with every page: one that
+     * never spills is to allocate nothing it does not allocate without a scope.
+     */
+    static long blockBytes(Page page) {
+        long bytes = 0;
+        for (int b = 0, count = page.getBlockCount(); b < count; b++) {
+            bytes += page.getBlock(b).ramBytesUsed();
+        }
+        return bytes;
+    }
+
+    /**
      * What is under a spill's failure that says by itself how the query failed, or null. A writer that failed answers
      * every later record and its finish with a note of the earlier failure, and the stream wraps what the store said:
      * whichever of them is heard first is a server error whatever caused it. The breaker's refusal, the store's limit

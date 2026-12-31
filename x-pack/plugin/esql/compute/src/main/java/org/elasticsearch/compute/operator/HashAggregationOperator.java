@@ -1069,15 +1069,27 @@ public class HashAggregationOperator implements Operator {
      * split at the share all the same, which is what the arming a later page brings needs of them.
      */
     boolean partitioningThresholdReached() {
+        return batchBytesOrSplitDue() == SPLIT_DUE;
+    }
+
+    /** The answer of {@link #batchBytesOrSplitDue} for a batch that is to be partitioned. */
+    static final long SPLIT_DUE = Long.MIN_VALUE;
+
+    /**
+     * {@link #partitioningThresholdReached} with the estimate it is made from: {@link #SPLIT_DUE} when the batch is to
+     * be partitioned, and otherwise the bytes estimated for it, for a worker that tells its registry what its batch
+     * holds with every page and is not to walk the aggregators' estimates a second time for it.
+     */
+    long batchBytesOrSplitDue() {
         if (blockHash.numKeys() >= partitioningRowThreshold) {
-            return true;
+            return SPLIT_DUE;
         }
         long bytes = estimatedBytesForPartitioning();
         if (sliceScope != null && sliceScope.mayArm(bytes)) {
             capSplitThreshold(PartitionedHashAggregations.spillSplitThreshold(sliceScope.budgetBytes(), parallelConfig.numWorkers()));
             sliceScope = null;
         }
-        return bytes >= partitioningMemoryThreshold;
+        return bytes >= partitioningMemoryThreshold ? SPLIT_DUE : bytes;
     }
 
     /**

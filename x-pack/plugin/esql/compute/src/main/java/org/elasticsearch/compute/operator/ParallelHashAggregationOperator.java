@@ -968,11 +968,13 @@ public final class ParallelHashAggregationOperator implements Operator {
                 }
             }
             op.addInput(page);
-            if (op.partitioningThresholdReached()) {
+            // the estimate the threshold is checked with, made once: nothing is added between the check and the word
+            long batchBytes = op.batchBytesOrSplitDue();
+            if (batchBytes == HashAggregationOperator.SPLIT_DUE) {
                 split();
             } else if (bounds == null && partitions.maySpill()) {
                 // not armed as far as this worker knows: the driver's question counts what the batch holds
-                tellBatch(op.estimatedBytesForPartitioning());
+                tellBatch(batchBytes);
             }
         }
 

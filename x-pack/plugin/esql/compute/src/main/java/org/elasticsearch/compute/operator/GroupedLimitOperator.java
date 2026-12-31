@@ -246,8 +246,8 @@ public class GroupedLimitOperator implements Operator, Accountable {
 
     @Override
     public IsBlockedResult isBlocked() {
-        // nothing to wait for before the freeze: no append and no replay exist yet
-        if (spill == null || lastOutput != null || spill.frozen() == false) {
+        // before the freeze there is the writer to wait for, once armed, and only while pages come
+        if (spill == null || lastOutput != null || (finished && spill.frozen() == false)) {
             return NOT_BLOCKED;
         }
         return spill.blocked();

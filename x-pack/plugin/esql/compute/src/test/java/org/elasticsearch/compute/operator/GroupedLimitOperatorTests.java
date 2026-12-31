@@ -546,7 +546,11 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             assertFalse("no freeze before the writer lands", op.status().rowsSpilled() > 0);
             output.add(op.getOutput());
             seen.addAll(longs(output.getFirst(), 0));
+            assertFalse("armed, no page before the writer lands", op.needsInput());
+            assertFalse("the driver waits for the writer", op.isBlocked().listener().isDone());
             assertThat(store.releaseAll(), greaterThan(0));
+            assertTrue("the writer landed", op.isBlocked().listener().isDone());
+            assertTrue(op.needsInput());
             op.addInput(longPage(blockFactory, 3, 1, 4));
             assertThat("the writer landed: 3 and 4 go to the runs", op.status().rowsSpilled(), equalTo(2L));
             assertThat("1 is full", op.getOutput(), nullValue());
@@ -802,6 +806,37 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             assertThat(op.isFinished(), equalTo(true));
         }
         assertThat(seen, equalTo(List.of(1L, 2L, 3L, 4L, 5L)));
+    }
+
+    /**
+     * A writer the store refuses only once the operator waits for it: the wait ends with the refusal and the operator
+     * goes on in memory.
+     */
+    public void testALateRefusalOfTheWriterEndsTheWait() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
+        store.setFailureInjection(op -> op.equals("createWriter") ? new IOException("no room on the spill disk") : null);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Long> seen = new ArrayList<>();
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            for (long[] keys : new long[][] { { 1, 2, 1 }, { 3, 1, 4 } }) {
+                assertTrue(op.needsInput());
+                op.addInput(longPage(blockFactory, keys));
+                Page out = op.getOutput();
+                seen.addAll(longs(out, 0));
+                out.releaseBlocks();
+                if (store.heldOperations() > 0) {
+                    assertFalse("armed, no page before the store answers", op.needsInput());
+                    assertThat(store.releaseAll(), greaterThan(0));
+                    assertTrue("refused: nothing to wait for", op.isBlocked().listener().isDone());
+                }
+            }
+            assertThat("the writer was asked for once", store.operationsAccepted(), equalTo(1));
+            op.finish();
+            assertThat(op.status().rowsSpilled(), equalTo(0L));
+            assertThat(op.isFinished(), equalTo(true));
+        }
+        assertThat(seen, equalTo(List.of(1L, 2L, 3L, 4L)));
     }
 
     /**

@@ -633,6 +633,32 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * A writer the store refuses only once the operator waits for it: the wait ends with the refusal and the operator
+     * goes on in memory.
+     */
+    public void testALateRefusalOfTheWriterEndsTheWait() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.DEFERRED);
+        store.setFailureInjection(op -> op.equals("createWriter") ? new IOException("no room on the spill disk") : null);
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        BlockFactory blockFactory = ctx.blockFactory();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(1).get(ctx)) {
+            op.addInput(page(blockFactory, new long[] { 3, 2, 1 }, new long[] { 1, 2, 1 }));
+            assertFalse("armed, no page before the store answers", op.needsInput());
+            assertThat(store.releaseAll(), greaterThan(0));
+            assertTrue("refused: nothing to wait for", op.isBlocked().listener().isDone());
+            assertTrue(op.needsInput());
+            op.addInput(page(blockFactory, new long[] { 0, 5 }, new long[] { 1, 3 }));
+            assertThat("the writer was asked for once", store.operationsAccepted(), equalTo(1));
+            output.addAll(drain(op));
+            assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+            assertThat(byGroup(output), equalTo(Map.of(1L, List.of(0L), 2L, List.of(2L), 3L, List.of(5L))));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
      * A node too full for the reserve: the breaker refuses it once and the operator, armed, stays in memory with
      * nothing routed and no writer, and asks no more, so the node's breaker trips once rather than at every page.
      */
@@ -863,8 +889,8 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
-     * With a store that completes later: the operator stays in memory while its writer is being created, and freezes
-     * at the first page once it landed; from then on it waits for the store rather than spinning, every operation
+     * With a store that completes later: the operator takes no page while its writer is being created, and freezes at
+     * the first page once it landed; from then on it waits for the store rather than spinning, every operation
      * blocking it until the store completes it.
      */
     public void testADelayedStoreBlocksTheOperator() throws Exception {
@@ -875,7 +901,11 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         try (GroupedTopNOperator op = factory(1).get(ctx)) {
             op.addInput(page(blockFactory, new long[] { 3, 2, 1 }, new long[] { 1, 2, 1 }));
             assertThat("no freeze before the writer lands", ((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+            assertFalse("armed, no page before the writer lands", op.needsInput());
+            assertFalse("the driver waits for the writer", op.isBlocked().listener().isDone());
             assertThat(store.releaseAll(), greaterThan(0));
+            assertTrue("the writer landed", op.isBlocked().listener().isDone());
+            assertTrue(op.needsInput());
             // 0 beats group 1's row in memory, 5 starts group 3 in the runs
             op.addInput(page(blockFactory, new long[] { 0, 5 }, new long[] { 1, 3 }));
             assertThat("the writer landed", ((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(1L));

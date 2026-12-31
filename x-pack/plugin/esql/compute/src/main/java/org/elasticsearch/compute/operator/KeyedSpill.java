@@ -44,9 +44,11 @@ import java.util.List;
  * scope arms the operator, see {@link QueryScope#mayArm}, the reserve first. Once the writer has landed, with the key
  * encoder routing takes, the operator may freeze, on the budget or on a trip, and the freeze gives the reserve back to
  * the breaker: what routing allocates after a trip, the lookup of a page's keys, its parts, the rows gathered for
- * records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Until then the operator stays in
- * memory, and a trip fails the query as it does without spilling. A reserve the breaker refuses, or a writer the store
- * does, leaves the operator so for good, holding nothing it would not hold without spilling.
+ * records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Until it is armed the operator stays
+ * in memory, and a trip fails the query as it does without spilling. From the arming to the writer's landing it takes
+ * no page, see {@link #needsInput}: the page after the arming can freeze, however short the input, where a page taken
+ * in between could only grow the operator or trip. A reserve the breaker refuses, or a writer the store does, leaves
+ * the operator in memory for good, holding nothing it would not hold without spilling.
  * <p>
  * The rows a page routes to a partition gather with those of the pages before until they make a record of
  * {@link #RECORD_BYTES}, or until the partitions hold {@link #GATHERED_BYTES} together and the largest goes, so a
@@ -193,11 +195,20 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
-     * Whether the operator may take a page: not while the appends are queued.
+     * Whether the operator may take a page: not while the appends are queued, and not between the arming and the
+     * landing of the writer, or its refusal.
      */
     public final boolean needsInput() {
-        // appends exist only after the freeze, so the monitor is taken only then
-        return replay.frozen() == false || replay.appendsBlocked().listener().isDone();
+        if (replay.frozen()) {
+            // appends exist only after the freeze, so the monitor is taken only then
+            return replay.appendsBlocked().listener().isDone();
+        }
+        return awaitsWriter() == false;
+    }
+
+    /** Whether the operator is armed and its writer in flight: neither landed nor refused. */
+    private boolean awaitsWriter() {
+        return reserved && ready == false && replay.writerReady() == false && replay.mayFreeze();
     }
 
     /** Whether appends may be queued now; what an operator checks before it routes rows of its own. */
@@ -590,9 +601,13 @@ public abstract class KeyedSpill implements Releasable {
         return replay.replayDone();
     }
 
-    /** What the frozen operator waits on: the appends, the finish, the replay. */
+    /** What the operator waits on: armed, the writer's landing; frozen, the appends, the finish, the replay. */
     public final IsBlockedResult blocked() {
-        return replay.blocked(false);
+        if (replay.frozen()) {
+            return replay.blocked(false);
+        }
+        // not armed, this is two reads: no monitor before the freeze
+        return awaitsWriter() ? replay.blocked(true) : Operator.NOT_BLOCKED;
     }
 
     /** The rows routed to the runs, those gathered for a record included. */

@@ -373,11 +373,11 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public IsBlockedResult isBlocked() {
-        // nothing to wait for before the freeze: no append and no replay exist yet
-        if (spill == null || spill.ownsOutput() == false) {
+        // before the freeze there is the writer to wait for, once armed, and only while pages come
+        if (spill == null || output != null) {
             return NOT_BLOCKED;
         }
-        return spill.outputBlocked();
+        return spill.ownsOutput() ? spill.outputBlocked() : spill.blocked();
     }
 
     @Override
@@ -697,7 +697,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
         }
 
         IsBlockedResult outputBlocked() {
-            if (frozen()) {
+            if (frozen() || inputFinished == false) {
                 IsBlockedResult keyed = blocked();
                 if (keyed.listener().isDone() == false) {
                     return keyed;

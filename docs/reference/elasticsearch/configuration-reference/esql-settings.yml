@@ -358,7 +358,7 @@ groups:
       - setting: esql.spill.disk.path
         id: esql-spill-disk-path
         description: |
-          Sets the directory the disk spill store writes to. The node writes into a subdirectory named after its node ID and deletes the spill files left there when it starts. The directory must not be a data path, a directory under one, or a symbolic link. This is a static node setting.
+          Sets the directory the disk spill store writes to. The node writes into a subdirectory named after its node ID and deletes the spill files left there when it starts. The directory must not be a data path, a directory that contains one, or a symbolic link. This is a static node setting.
         datatype: keyword
         type: static
         default: "`esql_spill` under the first data path"
@@ -375,7 +375,7 @@ groups:
       - setting: esql.spill.disk.cap
         id: esql-spill-disk-cap
         description: |
-          Sets the most spilled data the node keeps at once, as an absolute size such as `50gb` or a percentage of the spill path's file system such as `10%`. A query whose spill would exceed it fails with an error naming this setting. Other queries are not affected. Lowering it below the bytes in use fails no running query. It only refuses further spills until space is returned. This is a dynamic cluster setting.
+          Sets the most spilled data the node keeps at once, as an absolute size such as `50gb` or a percentage of the spill path's file system such as `10%`. A query whose spill would exceed it fails with an error naming this setting. Other queries are not affected. Lowering it below the bytes in use removes no spilled data, and queries can still read what they spilled. Until space is returned, every further spill is refused, and a running query that needs one fails. This is a dynamic cluster setting.
         type: dynamic
         default: 10%
         applies_to:

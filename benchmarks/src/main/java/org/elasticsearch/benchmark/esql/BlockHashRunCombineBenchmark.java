@@ -51,9 +51,11 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Benchmarks adjacent-row run combining across {@link BlockHash} batch paths using 4,096-row pages and ~100K-row batches:
- * {@code usc} ({@code LongBytesRefBlockHash} with repeated ordinal runs), {@code watchid} ({@code LongIntBlockHash} 0%-repeat control),
- * {@code q36} ({@code PackedValuesBlockHash.FixedLongsBatchWork}), {@code q19u_ord} ({@code VariableWidthBatchWork} ordinal strings),
- * and {@code q19u_direct} ({@code VariableWidthBatchWork} plain direct strings, 0%-repeat control).
+ * {@code long_bytes_runs} ({@code LongBytesRefBlockHash} with repeated ordinal runs), {@code long_int_unique}
+ * ({@code LongIntBlockHash} 0%-repeat control), {@code four_int_runs} ({@code PackedValuesBlockHash.FixedLongsBatchWork}),
+ * {@code varwidth_ord_runs} ({@code VariableWidthBatchWork} ordinal strings), {@code varwidth_direct_unique}
+ * ({@code VariableWidthBatchWork} plain direct strings, 0%-repeat control), and {@code varwidth_direct_rep_col0}
+ * ({@code VariableWidthBatchWork} direct strings with repeating first column).
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -72,7 +74,9 @@ public class BlockHashRunCombineBenchmark {
     private static final int TOTAL_ROWS = PAGE_ROWS * NUM_PAGES;
     private static final int EMIT_BATCH_SIZE = 10 * 1024;
 
-    @Param({ "usc", "watchid", "q36", "q19u_ord", "q19u_direct", "q19u_rep_direct" })
+    @Param(
+        { "long_bytes_runs", "long_int_unique", "four_int_runs", "varwidth_ord_runs", "varwidth_direct_unique", "varwidth_direct_rep_col0" }
+    )
     public String shape;
 
     @AuxCounters(AuxCounters.Type.EVENTS)
@@ -106,7 +110,7 @@ public class BlockHashRunCombineBenchmark {
         pages = new Page[NUM_PAGES];
 
         switch (shape) {
-            case "usc" -> {
+            case "long_bytes_runs" -> {
                 specs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.BYTES_REF));
                 int dictSize = 512;
                 BytesRef[] dict = buildDict(dictSize);
@@ -128,7 +132,7 @@ public class BlockHashRunCombineBenchmark {
                     pages[p] = new Page(bLong, bStr);
                 }
             }
-            case "watchid" -> {
+            case "long_int_unique" -> {
                 specs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.INT));
                 for (int p = 0; p < NUM_PAGES; p++) {
                     long[] ls = new long[PAGE_ROWS];
@@ -143,8 +147,8 @@ public class BlockHashRunCombineBenchmark {
                     );
                 }
             }
-            case "q36" -> {
-                // ClickBench q36 uses four INT grouping keys (FixedLongsBatchWork four-int fast path).
+            case "four_int_runs" -> {
+                // Four INT grouping keys exercise the FixedLongsBatchWork four-int fast path.
                 specs = List.of(
                     new BlockHash.GroupSpec(0, ElementType.INT),
                     new BlockHash.GroupSpec(1, ElementType.INT),
@@ -180,7 +184,7 @@ public class BlockHashRunCombineBenchmark {
                     );
                 }
             }
-            case "q19u_ord" -> {
+            case "varwidth_ord_runs" -> {
                 specs = List.of(
                     new BlockHash.GroupSpec(0, ElementType.LONG),
                     new BlockHash.GroupSpec(1, ElementType.BYTES_REF),
@@ -212,8 +216,8 @@ public class BlockHashRunCombineBenchmark {
                     );
                 }
             }
-            case "q19u_direct", "q19u_rep_direct" -> {
-                boolean repeatCol0 = shape.equals("q19u_rep_direct");
+            case "varwidth_direct_unique", "varwidth_direct_rep_col0" -> {
+                boolean repeatCol0 = shape.equals("varwidth_direct_rep_col0");
                 specs = List.of(
                     new BlockHash.GroupSpec(0, ElementType.LONG),
                     new BlockHash.GroupSpec(1, ElementType.BYTES_REF),

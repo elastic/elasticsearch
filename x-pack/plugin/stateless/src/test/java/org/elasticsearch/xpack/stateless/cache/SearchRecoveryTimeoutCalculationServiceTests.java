@@ -54,7 +54,7 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
+import org.elasticsearch.xpack.stateless.cache.WarmingTargets.WarmingTarget;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.reshard.SplitTargetService;
@@ -80,7 +80,6 @@ import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestU
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.clusterStateOneSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.initializingSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.mockIndexShard;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.totalBytesToWarm;
 import static org.elasticsearch.xpack.stateless.cache.relocation.OtherNodeShutdownClusterStates.relocationFromSourceWithOtherNodeShuttingDown;
 import static org.elasticsearch.xpack.stateless.cache.relocation.OtherNodeShutdownClusterStates.relocationWithOtherNodeShuttingDown;
 import static org.elasticsearch.xpack.stateless.cache.relocation.OtherNodeShutdownClusterStates.selfOfRelocation;
@@ -939,9 +938,9 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             // advance 2000ms into the 10s grace → remaining = 8000ms
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
-            final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
+            final var warmingTargets = WarmingTargets.of(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                WarmTarget.withUnknownTimestamp(400L, randomLongBetween(400L, 4_000L))
+                WarmingTarget.withUnknownTimestamp(400L, randomLongBetween(400L, 4_000L))
             );
 
             // Scenario 1: 1 ongoing relocation — data-volume heuristic value (6400ms) is visible uncapped
@@ -953,7 +952,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             final SearchRecoveryTimeout planUncapped = service.searchRecoveryTimeout(
                 stateUncapped,
                 mockIndexShard(selfUncapped),
-                SharedBlobCacheWarmingService.totalBytesToWarm(endTargetsToWarm),
+                warmingTargets.totalBytesToWarm(),
                 null
             );
             assertThat(planUncapped.awaitWarming(), is(true));
@@ -965,7 +964,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             final var reevaluatedPlan = service.searchRecoveryTimeout(
                 stateUncapped,
                 mockIndexShard(selfUncapped),
-                SharedBlobCacheWarmingService.totalBytesToWarm(endTargetsToWarm),
+                warmingTargets.totalBytesToWarm(),
                 null
             );
             assertThat(reevaluatedPlan.timeoutContext(), equalTo(TimeoutContext.RELOCATION_SOURCE_SHUTTING_DOWN_DATA_VOLUME));
@@ -986,7 +985,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             final SearchRecoveryTimeout planCapped = service.searchRecoveryTimeout(
                 stateCapped,
                 mockIndexShard(selfCapped),
-                SharedBlobCacheWarmingService.totalBytesToWarm(endTargetsToWarm),
+                warmingTargets.totalBytesToWarm(),
                 null
             );
             assertThat(planCapped.awaitWarming(), is(true));
@@ -1566,9 +1565,9 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
             // totalBytesToWarm=20 → dataVolume = (20/500.0) × 8000 = 320 < equalShare 4000
-            final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
+            final var warmingTargets = WarmingTargets.of(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                WarmTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
+                WarmingTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
             );
 
             // Scenario 1: 1 slot — equal-share value (4000ms) is visible uncapped
@@ -1580,7 +1579,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             final SearchRecoveryTimeout planUncapped = serviceWithOneSlot.searchRecoveryTimeout(
                 stateUncapped,
                 mockIndexShard(selfUncapped),
-                SharedBlobCacheWarmingService.totalBytesToWarm(endTargetsToWarm),
+                warmingTargets.totalBytesToWarm(),
                 null
             );
             assertThat(planUncapped.awaitWarming(), is(true));
@@ -1596,7 +1595,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             final SearchRecoveryTimeout planCapped = serviceWithThreeSlots.searchRecoveryTimeout(
                 stateCapped,
                 mockIndexShard(selfCapped),
-                SharedBlobCacheWarmingService.totalBytesToWarm(endTargetsToWarm),
+                warmingTargets.totalBytesToWarm(),
                 null
             );
             assertThat(planCapped.awaitWarming(), is(true));
@@ -1843,11 +1842,11 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
                 .getTargetRelocatingShard();
 
             // totalBytesToWarm=20 → dataVolume = (20/500) × remaining, always well below the equal share
-            final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
+            final var warmingTargets = WarmingTargets.of(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                WarmTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
+                WarmingTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
             );
-            final long totalBytesToWarm = totalBytesToWarm(endTargetsToWarm);
+            final long totalBytesToWarm = warmingTargets.totalBytesToWarm();
 
             // 2000ms into the 10s grace → remaining = 8000ms, equal share = 8000 / 4 = 2000ms
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
@@ -2564,9 +2563,9 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             // advance 2000ms into the 10s grace, remaining = 8000ms
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
-            final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
+            final var warmingTargets = WarmingTargets.of(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                WarmTarget.withUnknownTimestamp(100L, randomLongBetween(100L, 1_000L))
+                WarmingTarget.withUnknownTimestamp(100L, randomLongBetween(100L, 1_000L))
             );
             final ShardRouting self = state.routingTable(DEFAULT_PROJECT_ID)
                 .shardRoutingTable(new ShardId(index, randomIntBetween(0, relocationsToTarget - 1)))
@@ -2574,7 +2573,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
                 .getFirst()
                 .getTargetRelocatingShard();
 
-            final var plan = service.searchRecoveryTimeout(state, mockIndexShard(self), totalBytesToWarm(endTargetsToWarm), null);
+            final var plan = service.searchRecoveryTimeout(state, mockIndexShard(self), warmingTargets.totalBytesToWarm(), null);
             final int expectedConcurrentRelocations = Math.min(relocationsToTarget, maxConcurrentRelocationRecoveries);
             // totalBytesToWarm=100, so dataVolume = (100 / 500.0) × 8000 = 1600ms per shard, which keeps the timeout below `remaining`
             final long expectedDataVolumeMs = 1600L;

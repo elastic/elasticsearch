@@ -118,6 +118,7 @@ import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProviderFactory;
+import org.elasticsearch.xpack.stateless.cache.WarmingTargets;
 import org.elasticsearch.xpack.stateless.cache.WarmingType;
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
@@ -126,7 +127,6 @@ import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionS
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessHeartbeatStore;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessPersistedClusterStateService;
 import org.elasticsearch.xpack.stateless.commits.BCCHeaderReadExecutor;
-import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
@@ -934,7 +934,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    @Nullable WarmingTargets warmingTargets,
                     BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {

@@ -41,7 +41,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.CapturingScheduleThreadPool;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
+import org.elasticsearch.xpack.stateless.cache.WarmingTargets.WarmingTarget;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -49,7 +49,6 @@ import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.mockito.Mockito;
 
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -161,7 +160,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 StatelessCompoundCommit commit,
                 BlobStoreCacheDirectory directory,
                 WarmingRatioProvider warmingRatioProvider,
-                @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                @Nullable WarmingTargets warmingTargets,
                 BooleanSupplier recoveryCancelled,
                 ActionListener<Void> listener
             ) {
@@ -274,9 +273,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 null,
                 mockDirectory(ByteSizeValue.ofGb(20).getBytes(), 0L, 0L),
                 mock(WarmingRatioProvider.class),
-                Map.of(
+                WarmingTargets.of(
                     new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmTarget.withUnknownTimestamp(1L, 1L)
+                    WarmingTarget.withUnknownTimestamp(1L, 1L)
                 ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
@@ -346,9 +345,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                Map.of(
+                WarmingTargets.of(
                     new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmTarget.withUnknownTimestamp(1L, 1L)
+                    WarmingTarget.withUnknownTimestamp(1L, 1L)
                 ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
@@ -411,7 +410,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                Map.of(new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)), new WarmTarget(1L, 1L, 1L)),
+                WarmingTargets.of(
+                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                    new WarmingTarget(1L, 1L, 1L)
+                ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
                 resume
@@ -483,7 +485,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    @Nullable WarmingTargets warmingTargets,
                     Runnable onShardOpenReady,
                     SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
                     BooleanSupplier recoveryCancelled,
@@ -494,7 +496,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                         commit,
                         directory,
                         warmingRatioProvider,
-                        endTargetsToWarm,
+                        warmingTargets,
                         onShardOpenReady,
                         warmDurationAttributes,
                         recoveryCancelled,
@@ -521,7 +523,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    @Nullable WarmingTargets warmingTargets,
                     BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
@@ -537,7 +539,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                Map.of(new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)), new WarmTarget(1L, 1L, 1L)),
+                WarmingTargets.of(
+                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                    new WarmingTarget(1L, 1L, 1L)
+                ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
                 resume
@@ -1025,7 +1030,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    @Nullable WarmingTargets warmingTargets,
                     BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
@@ -1049,9 +1054,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                Map.of(
+                WarmingTargets.of(
                     new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmTarget.withUnknownTimestamp(1L, 1L)
+                    WarmingTarget.withUnknownTimestamp(1L, 1L)
                 ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 shardOpenReady,
@@ -1066,9 +1071,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                Map.of(
+                WarmingTargets.of(
                     new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmTarget.withUnknownTimestamp(1L, 1L)
+                    WarmingTarget.withUnknownTimestamp(1L, 1L)
                 ),
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 shardOpenReady

@@ -159,7 +159,7 @@ public class RelocationSourceShutdownTimeouts {
             );
         }
 
-        // Warm-amount shares use the source's estimates of its current commits; they can differ from this target's WarmTarget plan.
+        // Warm-amount shares use the source's estimates of its current commits; they can differ from this target's WarmingTarget plan.
         final long shutdownStartedAtMillis = shutdown.getStartedAtMillis();
         final double warmAmountMs = sourceShardWarmingInfo.get(shutdownStartedAtMillis).map(warmingInfo -> {
             logger.debug(

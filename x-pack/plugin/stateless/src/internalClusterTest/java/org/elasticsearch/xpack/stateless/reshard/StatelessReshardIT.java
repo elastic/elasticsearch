@@ -6376,7 +6376,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             .build();
         Settings searchNodeSettings = Settings.builder()
             .put(indexNodeSettings)
-            // Force search internal-files replicated content so warmingInputs (endTargetsToWarm) is non-null during recovery,
+            // Force search internal-files replicated content so warmingInputs (warmingTargets) is non-null during recovery,
             // which is required for searchRecoveryTimeout to be consulted (and therefore for our reshard-target branch to apply).
             .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
             // Warm the full commit so searches after recovery can be served from cache.

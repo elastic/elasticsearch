@@ -17,8 +17,6 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
-import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
@@ -82,7 +80,7 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
-        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        @Nullable WarmingTargets warmingTargets,
         ActionListener<Void> listener
     ) {
         warmingService.warmSearchCacheOffline(
@@ -90,7 +88,7 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
             commit,
             directory,
             warmingRatioProvider,
-            endTargetsToWarm,
+            warmingTargets,
             NO_RECOVERY_WAIT_TO_CANCEL,
             listener
         );

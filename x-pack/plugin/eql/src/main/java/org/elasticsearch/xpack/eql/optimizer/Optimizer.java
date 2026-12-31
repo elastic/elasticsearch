@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.eql.optimizer;
 
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
+import org.elasticsearch.xpack.eql.expression.OptionalMissingAttribute;
 import org.elasticsearch.xpack.eql.expression.OptionalResolvedAttribute;
 import org.elasticsearch.xpack.eql.expression.function.scalar.string.ToString;
 import org.elasticsearch.xpack.eql.expression.predicate.operator.comparison.InsensitiveBinaryComparison;
@@ -381,6 +382,11 @@ public class Optimizer extends RuleExecutor<LogicalPlan> {
                 Expression localKey = keyed.keys().get(keyPosition);
                 Expression key = keyedFilter.keys().get(keyPosition);
 
+                // a missing optional key is always null and cannot be referenced by a query: nothing to propagate.
+                // This is only an optimization, the join itself never matches a null key with a non-null one
+                if (localKey instanceof OptionalMissingAttribute) {
+                    return null;
+                }
                 Expression newCond = condition.transformDown(e -> key.semanticEquals(e) ? localKey : e);
                 return newCond;
             }

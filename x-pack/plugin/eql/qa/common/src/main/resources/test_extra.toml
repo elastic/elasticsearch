@@ -134,6 +134,37 @@ sequence by transID
 expected_event_ids  = [1,2,3]
 join_keys = ["1234","null"]
 
+# https://github.com/elastic/elasticsearch/issues/160366
+# a mandatory (non-null) key can never be equal to a missing optional key (always null), and a constraint
+# on one key must not be propagated to the missing one (a condition can be true for null, as for the != below)
+[[queries]]
+name = "sequenceMandatoryKeyAndMissingOptionalKey"
+query = '''
+sequence
+  [REQUEST where true] by transID
+  [ERROR where true] by ?z
+'''
+expected_event_ids  = []
+
+[[queries]]
+name = "sequenceNullCheckOnKeyAndMissingOptionalKey"
+query = '''
+sequence
+  [REQUEST where ?transID != null] by ?transID
+  [ERROR where true] by ?z
+'''
+expected_event_ids  = []
+
+[[queries]]
+name = "sequenceNullAcceptingConstraintOnMissingOptionalKey"
+query = '''
+sequence
+  [process where transID == 2 and process.entity_id != 999999] by ?process.entity_id
+  [file where transID == 0] by ?missing_key
+'''
+expected_event_ids  = [12,13]
+join_keys = ["null"]
+
 [[queries]]
 name = "sequenceAllKeysOptional"
 query = '''

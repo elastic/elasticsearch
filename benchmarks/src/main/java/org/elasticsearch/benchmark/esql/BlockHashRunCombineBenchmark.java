@@ -1,0 +1,278 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.benchmark.esql;
+
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
+import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayBlock;
+import org.elasticsearch.compute.data.IntBigArrayBlock;
+import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.OrdinalBytesRefVector;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Releasables;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OperationsPerInvocation;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
+import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.infra.Blackhole;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Benchmarks adjacent-row run combining across {@link BlockHash} batch paths using 4,096-row pages and ~100K-row batches:
+ * {@code usc} ({@code LongBytesRefBlockHash} with repeated ordinal runs), {@code watchid} ({@code LongIntBlockHash} 0%-repeat control),
+ * {@code q36} ({@code PackedValuesBlockHash.FixedLongsBatchWork}), {@code q19u_ord} ({@code VariableWidthBatchWork} ordinal strings),
+ * and {@code q19u_direct} ({@code VariableWidthBatchWork} plain direct strings, 0%-repeat control).
+ */
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@Warmup(iterations = 3, time = 1)
+@Measurement(iterations = 5, time = 1)
+@Fork(1)
+@State(Scope.Benchmark)
+public class BlockHashRunCombineBenchmark {
+
+    static {
+        BenchmarkLogging.configure();
+    }
+
+    private static final int PAGE_ROWS = 4_096;
+    private static final int NUM_PAGES = 25;
+    private static final int TOTAL_ROWS = PAGE_ROWS * NUM_PAGES;
+    private static final int EMIT_BATCH_SIZE = 10 * 1024;
+
+    @Param({ "usc", "watchid", "q36", "q19u_ord", "q19u_direct" })
+    public String shape;
+
+    @Param({ "false", "true" })
+    public boolean enabled;
+
+    private LimitedBreaker breaker;
+    private BlockFactory blockFactory;
+    private List<BlockHash.GroupSpec> specs;
+    private Page[] pages;
+    private long sink;
+
+    @Setup(Level.Trial)
+    public void setup() {
+        breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofGb(1));
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        Random rng = new Random(0x5EED_CAFE_2026L);
+        pages = new Page[NUM_PAGES];
+
+        switch (shape) {
+            case "usc" -> {
+                specs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.BYTES_REF));
+                int dictSize = 512;
+                BytesRef[] dict = buildDict(dictSize);
+                for (int p = 0; p < NUM_PAGES; p++) {
+                    long[] ls = new long[PAGE_ROWS];
+                    int[] ords = new int[PAGE_ROWS];
+                    long curL = p * 10_000L;
+                    int curO = rng.nextInt(dictSize);
+                    for (int i = 0; i < PAGE_ROWS; i++) {
+                        if (i > 0 && rng.nextInt(100) < 15) {
+                            curL++;
+                            curO = rng.nextInt(dictSize);
+                        }
+                        ls[i] = curL;
+                        ords[i] = curO;
+                    }
+                    Block bLong = blockFactory.newLongArrayVector(ls, PAGE_ROWS).asBlock();
+                    Block bStr = buildOrdinalBlock(ords, dict);
+                    pages[p] = new Page(bLong, bStr);
+                }
+            }
+            case "watchid" -> {
+                specs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.INT));
+                for (int p = 0; p < NUM_PAGES; p++) {
+                    long[] ls = new long[PAGE_ROWS];
+                    int[] is = new int[PAGE_ROWS];
+                    for (int i = 0; i < PAGE_ROWS; i++) {
+                        ls[i] = rng.nextLong();
+                        is[i] = rng.nextInt(10_000);
+                    }
+                    pages[p] = new Page(
+                        blockFactory.newLongArrayVector(ls, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(is, PAGE_ROWS).asBlock()
+                    );
+                }
+            }
+            case "q36" -> {
+                specs = List.of(
+                    new BlockHash.GroupSpec(0, ElementType.LONG),
+                    new BlockHash.GroupSpec(1, ElementType.INT),
+                    new BlockHash.GroupSpec(2, ElementType.INT)
+                );
+                for (int p = 0; p < NUM_PAGES; p++) {
+                    long[] ls = new long[PAGE_ROWS];
+                    int[] i1 = new int[PAGE_ROWS];
+                    int[] i2 = new int[PAGE_ROWS];
+                    long curL = p * 5_000L;
+                    int cur1 = 1;
+                    int cur2 = 2;
+                    for (int i = 0; i < PAGE_ROWS; i++) {
+                        if (i > 0 && rng.nextInt(100) < 25) {
+                            curL += 1 + rng.nextInt(3);
+                            cur1 = rng.nextInt(200);
+                            cur2 = rng.nextInt(200);
+                        }
+                        ls[i] = curL;
+                        i1[i] = cur1;
+                        i2[i] = cur2;
+                    }
+                    pages[p] = new Page(
+                        blockFactory.newLongArrayVector(ls, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i1, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i2, PAGE_ROWS).asBlock()
+                    );
+                }
+            }
+            case "q19u_ord" -> {
+                specs = List.of(
+                    new BlockHash.GroupSpec(0, ElementType.LONG),
+                    new BlockHash.GroupSpec(1, ElementType.BYTES_REF),
+                    new BlockHash.GroupSpec(2, ElementType.INT)
+                );
+                int dictSize = 1_024;
+                BytesRef[] dict = buildDict(dictSize);
+                for (int p = 0; p < NUM_PAGES; p++) {
+                    long[] ls = new long[PAGE_ROWS];
+                    int[] ords = new int[PAGE_ROWS];
+                    int[] is = new int[PAGE_ROWS];
+                    long curL = p * 5_000L;
+                    int curO = rng.nextInt(dictSize);
+                    int curI = rng.nextInt(100);
+                    for (int i = 0; i < PAGE_ROWS; i++) {
+                        if (i > 0 && rng.nextInt(100) < 25) {
+                            curL++;
+                            curO = rng.nextInt(dictSize);
+                            curI = rng.nextInt(100);
+                        }
+                        ls[i] = curL;
+                        ords[i] = curO;
+                        is[i] = curI;
+                    }
+                    pages[p] = new Page(
+                        blockFactory.newLongArrayVector(ls, PAGE_ROWS).asBlock(),
+                        buildOrdinalBlock(ords, dict),
+                        blockFactory.newIntArrayVector(is, PAGE_ROWS).asBlock()
+                    );
+                }
+            }
+            case "q19u_direct" -> {
+                specs = List.of(
+                    new BlockHash.GroupSpec(0, ElementType.LONG),
+                    new BlockHash.GroupSpec(1, ElementType.BYTES_REF),
+                    new BlockHash.GroupSpec(2, ElementType.INT)
+                );
+                for (int p = 0; p < NUM_PAGES; p++) {
+                    long[] ls = new long[PAGE_ROWS];
+                    int[] is = new int[PAGE_ROWS];
+                    try (BytesRefBlock.Builder sb = blockFactory.newBytesRefBlockBuilder(PAGE_ROWS)) {
+                        for (int i = 0; i < PAGE_ROWS; i++) {
+                            ls[i] = p * 10_000L + i;
+                            is[i] = rng.nextInt(100);
+                            sb.appendBytesRef(new BytesRef(("https://example.com/item/" + p + "/" + i).getBytes(StandardCharsets.UTF_8)));
+                        }
+                        pages[p] = new Page(
+                            blockFactory.newLongArrayVector(ls, PAGE_ROWS).asBlock(),
+                            sb.build(),
+                            blockFactory.newIntArrayVector(is, PAGE_ROWS).asBlock()
+                        );
+                    }
+                }
+            }
+            default -> throw new IllegalArgumentException("unknown shape: " + shape);
+        }
+    }
+
+    @TearDown(Level.Trial)
+    public void tearDown() {
+        Releasables.closeExpectNoException(List.of(pages));
+        long leaked = breaker.getUsed();
+        if (leaked != 0L) {
+            throw new AssertionError("circuit breaker leaked bytes: " + leaked);
+        }
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(TOTAL_ROWS)
+    public void addPages(Blackhole bh) {
+        final long[] acc = new long[1];
+        GroupingAggregatorFunction.AddInput consumer = new GroupingAggregatorFunction.AddInput() {
+            @Override
+            public void add(int positionOffset, IntArrayBlock groupIds) {
+                acc[0] += groupIds.getInt(0);
+            }
+
+            @Override
+            public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                acc[0] += groupIds.getInt(0);
+            }
+
+            @Override
+            public void add(int positionOffset, IntVector groupIds) {
+                acc[0] += groupIds.getInt(0);
+            }
+
+            @Override
+            public void close() {}
+        };
+        try (BlockHash hash = BlockHash.build(specs, blockFactory, EMIT_BATCH_SIZE, false, enabled)) {
+            for (Page page : pages) {
+                hash.add(page, consumer);
+            }
+            sink ^= hash.numKeys() + acc[0];
+        }
+        bh.consume(sink);
+    }
+
+    private BytesRef[] buildDict(int dictSize) {
+        List<BytesRef> list = new ArrayList<>(dictSize);
+        for (int i = 0; i < dictSize; i++) {
+            list.add(new BytesRef(("https://example.org/resource/path/" + i).getBytes(StandardCharsets.UTF_8)));
+        }
+        return list.toArray(BytesRef[]::new);
+    }
+
+    private Block buildOrdinalBlock(int[] ords, BytesRef[] dict) {
+        try (BytesRefBlock.Builder db = blockFactory.newBytesRefBlockBuilder(dict.length)) {
+            for (BytesRef br : dict) {
+                db.appendBytesRef(br);
+            }
+            BytesRefBlock dictBlock = db.build();
+            IntVector ordVec = blockFactory.newIntArrayVector(ords, ords.length);
+            return new OrdinalBytesRefVector(ordVec, dictBlock.asVector()).asBlock();
+        }
+    }
+}

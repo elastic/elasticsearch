@@ -445,3 +445,67 @@ setup:
         body:
           query: 'FROM rt_nest, child_nest | WHERE item.calc IS NOT NULL | STATS n = COUNT(*) | LIMIT 10'
   - match: { values: [[1]] }
+
+---
+"a runtime field below a nested field of one index keeps its type when the other index has a value field of that name":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ method, path, parameters, capabilities ]
+          capabilities: [ lenient_cast ]
+      reason: "casts of a field that an index maps as nested and another as a value"
+  - do:
+      indices.create:
+        index: nest_runtime
+        body:
+          mappings:
+            runtime:
+              items.calc:
+                type: keyword
+                script: emit('computed')
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  value:
+                    type: integer
+  - do:
+      indices.create:
+        index: long_items
+        body:
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nest_runtime" } }
+          - { "id": "a", "items": [ { "value": 1 } ] }
+          - { "index": { "_index": "long_items" } }
+          - { "id": "b", "items": 5 }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nest_runtime, long_items | KEEP id, items, items.calc | SORT id'
+  - match: { columns.1.type: "long" }
+  - match: { columns.2.type: "keyword" }
+  - match: { values: [ [ "a", null, "computed" ], [ "b", 5, null ] ] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nest_runtime, long_items | EVAL x = items::keyword, y = items.calc::keyword | KEEP id, x, y | SORT id'
+  - match: { columns.1.type: "keyword" }
+  - match: { columns.2.type: "keyword" }
+  - match: { values: [ [ "a", null, "computed" ], [ "b", "5", null ] ] }

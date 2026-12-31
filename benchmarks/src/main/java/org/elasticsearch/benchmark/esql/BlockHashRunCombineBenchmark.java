@@ -25,8 +25,10 @@ import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Releasables;
+import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.CompilerControl;
 import org.openjdk.jmh.annotations.Fork;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Measurement;
@@ -57,7 +59,7 @@ import java.util.concurrent.TimeUnit;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 3, time = 1)
 @Measurement(iterations = 5, time = 1)
-@Fork(1)
+@Fork(2)
 @State(Scope.Benchmark)
 public class BlockHashRunCombineBenchmark {
 
@@ -73,8 +75,22 @@ public class BlockHashRunCombineBenchmark {
     @Param({ "usc", "watchid", "q36", "q19u_ord", "q19u_direct" })
     public String shape;
 
-    @Param({ "false", "true" })
-    public boolean enabled;
+    @AuxCounters(AuxCounters.Type.EVENTS)
+    @State(Scope.Thread)
+    public static class Counters {
+        public long offNs;
+        public long onNs;
+        public long rows;
+        public long pairs;
+
+        @Setup(Level.Iteration)
+        public void reset() {
+            offNs = 0L;
+            onNs = 0L;
+            rows = 0L;
+            pairs = 0L;
+        }
+    }
 
     private LimitedBreaker breaker;
     private BlockFactory blockFactory;
@@ -226,8 +242,41 @@ public class BlockHashRunCombineBenchmark {
     }
 
     @Benchmark
-    @OperationsPerInvocation(TOTAL_ROWS)
-    public void addPages(Blackhole bh) {
+    @OperationsPerInvocation(TOTAL_ROWS * 2)
+    public void paired(Counters counters, Blackhole bh) {
+        // Alternate execution order across pairs so neither arm systematically gets the warm cache.
+        if ((counters.pairs & 1L) == 0L) {
+            long t0 = System.nanoTime();
+            runOff(bh);
+            long t1 = System.nanoTime();
+            runOn(bh);
+            long t2 = System.nanoTime();
+            counters.offNs += (t1 - t0);
+            counters.onNs += (t2 - t1);
+        } else {
+            long t0 = System.nanoTime();
+            runOn(bh);
+            long t1 = System.nanoTime();
+            runOff(bh);
+            long t2 = System.nanoTime();
+            counters.onNs += (t1 - t0);
+            counters.offNs += (t2 - t1);
+        }
+        counters.rows += TOTAL_ROWS;
+        counters.pairs += 1L;
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    private void runOff(Blackhole bh) {
+        runArm(false, bh);
+    }
+
+    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
+    private void runOn(Blackhole bh) {
+        runArm(true, bh);
+    }
+
+    private void runArm(boolean enabled, Blackhole bh) {
         final long[] acc = new long[1];
         GroupingAggregatorFunction.AddInput consumer = new GroupingAggregatorFunction.AddInput() {
             @Override

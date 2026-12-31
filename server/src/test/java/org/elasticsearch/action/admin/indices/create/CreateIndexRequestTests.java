@@ -11,11 +11,13 @@ package org.elasticsearch.action.admin.indices.create;
 
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.admin.indices.alias.Alias;
+import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.index.RandomCreateIndexGenerator;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -185,6 +187,42 @@ public class CreateIndexRequestTests extends AbstractWireSerializingTestCase<Cre
 
     @Override
     protected CreateIndexRequest mutateInstance(CreateIndexRequest instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        CreateIndexRequest mutated = new CreateIndexRequest(instance.index(), instance.settings()).cause(instance.cause())
+            .innerMapping(instance.mappings())
+            .waitForActiveShards(instance.waitForActiveShards())
+            .origin(instance.origin())
+            .requireDataStream(instance.isRequireDataStream())
+            .initializeFailureStore(instance.isInitializeFailureStore())
+            .masterNodeTimeout(instance.masterNodeTimeout())
+            .ackTimeout(instance.ackTimeout());
+        instance.aliases().forEach(mutated::alias);
+        switch (randomIntBetween(0, 6)) {
+            case 0 -> mutated.cause(randomValueOtherThan(instance.cause(), () -> randomAlphaOfLengthBetween(1, 10)));
+            case 1 -> mutated.index(randomValueOtherThan(instance.index(), () -> randomAlphaOfLength(5)));
+            case 2 -> mutated.settings(randomValueOtherThan(instance.settings(), RandomCreateIndexGenerator::randomIndexSettings));
+            case 3 -> {
+                // randomMapping can generate the original mapping again, e.g. one without any fields
+                do {
+                    mutated.mapping(RandomCreateIndexGenerator.randomMapping(MapperService.SINGLE_MAPPING_NAME));
+                } while (mutated.mappings().equals(instance.mappings()));
+            }
+            case 4 -> {
+                // As Alias#equals only looks at name, an alias has to be added or removed rather than modified
+                if (mutated.aliases().isEmpty() || randomBoolean()) {
+                    mutated.alias(randomValueOtherThanMany(mutated.aliases()::contains, RandomCreateIndexGenerator::randomAlias));
+                } else {
+                    mutated.aliases().remove(randomFrom(mutated.aliases()));
+                }
+            }
+            case 5 -> mutated.waitForActiveShards(
+                randomValueOtherThan(
+                    instance.waitForActiveShards(),
+                    () -> randomFrom(ActiveShardCount.DEFAULT, ActiveShardCount.ALL, ActiveShardCount.from(randomIntBetween(0, 5)))
+                )
+            );
+            case 6 -> mutated.origin(randomValueOtherThan(instance.origin(), () -> randomAlphaOfLengthBetween(1, 10)));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return mutated;
     }
 }

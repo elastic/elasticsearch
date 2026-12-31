@@ -44,6 +44,21 @@ public class FullTextFunctionGeneratorTests extends ESTestCase {
         assertThat(FullTextFunctionGenerator.fullTextFunction(COLUMNS, List.of(FROM, fork())), notNullValue());
     }
 
+    public void testNoFullTextWhenSubqueryHasInlineStats() {
+        CommandDescription from = new CommandDescription(
+            "from",
+            FromGenerator.INSTANCE,
+            "from (from airports | inline stats c = count(*) by type), airports",
+            Map.of(FromGenerator.SUBQUERY_HAS_INLINE_STATS, true)
+        );
+
+        assertThat(FullTextFunctionGenerator.fullTextFunction(COLUMNS, List.of(from)), nullValue());
+    }
+
+    public void testFullTextWhenSubqueryHasNoInlineStats() {
+        assertThat(FullTextFunctionGenerator.fullTextFunction(COLUMNS, List.of(FROM)), notNullValue());
+    }
+
     public void testNoMatchAfterForkWhoseKeptBranchHasSubqueryJoin() {
         assertThat(
             FullTextFunctionGenerator.fullTextFunction(COLUMNS, List.of(FROM, fork(command(SubqueryJoinGenerator.SUBQUERY_JOIN)))),

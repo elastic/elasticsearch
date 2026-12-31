@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 
@@ -17,19 +18,27 @@ import java.util.List;
 
 /**
  * Response to {@link NextExternalSplitsRequest} carrying up to {@code maxSplits} splits,
- * an {@code eof} marker when the coordinator broker has exhausted all pages, and any
- * informational page warnings produced during listing/refill.
+ * an {@code eof} marker when the coordinator broker has exhausted all pages, any
+ * informational page warnings produced during listing/refill, and an optional relayed leading-key
+ * TopK bound.
  */
 public class NextExternalSplitsResponse extends TransportResponse {
 
     private final List<ExternalSplit> splits;
     private final boolean eof;
     private final List<String> warnings;
+    @Nullable
+    private final TopKRelayBound topKBound;
 
     public NextExternalSplitsResponse(List<ExternalSplit> splits, boolean eof, List<String> warnings) {
+        this(splits, eof, warnings, null);
+    }
+
+    public NextExternalSplitsResponse(List<ExternalSplit> splits, boolean eof, List<String> warnings, @Nullable TopKRelayBound topKBound) {
         this.splits = splits == null ? List.of() : List.copyOf(splits);
         this.eof = eof;
         this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        this.topKBound = topKBound;
     }
 
     public NextExternalSplitsResponse(StreamInput in) throws IOException {
@@ -37,6 +46,9 @@ public class NextExternalSplitsResponse extends TransportResponse {
         this.splits = in.readNamedWriteableCollectionAsList(ExternalSplit.class);
         this.eof = in.readBoolean();
         this.warnings = in.readStringCollectionAsList();
+        this.topKBound = in.getTransportVersion().supports(NextExternalSplitsRequest.ESQL_EXTERNAL_TOPK_BOUND_RELAY)
+            ? in.readOptionalWriteable(TopKRelayBound::readFrom)
+            : null;
     }
 
     @Override
@@ -44,6 +56,9 @@ public class NextExternalSplitsResponse extends TransportResponse {
         out.writeNamedWriteableCollection(splits);
         out.writeBoolean(eof);
         out.writeStringCollection(warnings);
+        if (out.getTransportVersion().supports(NextExternalSplitsRequest.ESQL_EXTERNAL_TOPK_BOUND_RELAY)) {
+            out.writeOptionalWriteable(topKBound);
+        }
     }
 
     public List<ExternalSplit> splits() {
@@ -56,5 +71,10 @@ public class NextExternalSplitsResponse extends TransportResponse {
 
     public List<String> warnings() {
         return warnings;
+    }
+
+    @Nullable
+    public TopKRelayBound topKBound() {
+        return topKBound;
     }
 }

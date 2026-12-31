@@ -1,0 +1,5 @@
+area: Geo
+issues: []
+pr: 171874
+summary: Bound dateline crossings per `geo_shape` geometry
+type: bug

@@ -374,4 +374,15 @@ public class RowRangesTests extends ESTestCase {
         RowRanges range = RowRanges.of(0, 100, 1000);
         assertThat(range.nextRunInPage(90, 20), equalTo(new RowRanges.Run(0, 10)));
     }
+
+    public void testPositionsFrom() {
+        RowRanges ranges = RowRanges.ofSorted(new long[] { 2, 10, 20 }, new long[] { 4, 12, 21 }, 30);
+        assertArrayEquals(new int[] { 2, 3, 10, 11, 20 }, ranges.positionsFrom(0, 5));
+        // From inside, at the end of and between ranges.
+        assertArrayEquals(new int[] { 0, 7 }, ranges.positionsFrom(3, 2));
+        assertArrayEquals(new int[] { 6, 7, 16 }, ranges.positionsFrom(4, 3));
+        assertArrayEquals(new int[] { 0 }, ranges.positionsFrom(20, 1));
+        assertArrayEquals(new int[0], ranges.positionsFrom(25, 0));
+        expectThrows(IllegalStateException.class, () -> ranges.positionsFrom(11, 3));
+    }
 }

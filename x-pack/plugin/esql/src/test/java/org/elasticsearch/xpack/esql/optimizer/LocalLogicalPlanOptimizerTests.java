@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -39,12 +41,14 @@ import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DeltaOnlyHistogramMergeOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.HistogramMerge;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Increase;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.histogram.ExtractHistogramComponent;
@@ -63,6 +67,7 @@ import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.OptimizerRules;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.LocalPropagateEmptyRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -828,6 +833,32 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
 
         var local = as(plan, LocalRelation.class);
         assertThat(local.supplier(), equalTo(EmptyLocalSupplier.EMPTY));
+    }
+
+    /**
+     * {@code LocalPropagateEmptyRelation} writes {@code true} into every BOOLEAN intermediate column assuming a {@code #seen}
+     * flag. {@code CountDistinctExactBooleanAggregator} uses an {@code INT} bitmask intermediate instead, so an empty shard
+     * emits {@code null} (unseen) rather than a spurious {@code true} that would count as 1.
+     */
+    public void testLocalPropagateEmptyRelationCountDistinctExactBoolean() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        var boolField = new ReferenceAttribute(EMPTY, "b", DataType.BOOLEAN);
+        var emptyRelation = new LocalRelation(EMPTY, List.of(boolField), EmptyLocalSupplier.EMPTY);
+        var agg = new Aggregate(EMPTY, emptyRelation, List.of(), List.of(new Alias(EMPTY, "c", new CountDistinctExact(EMPTY, boolField))));
+        var local = as(new LocalPropagateEmptyRelation().apply(agg, unboundLogicalOptimizerContext()), LocalRelation.class);
+        try (var page = local.supplier().get()) {
+            assertThat(page.getBlockCount(), equalTo(1));
+            assertThat(page.getBlock(0).getPositionCount(), equalTo(1));
+            assertNull(BlockUtils.toJavaObject(page.getBlock(0), 0));
+        }
+
+        // Control: VALUES(boolean) uses a BOOLEAN #seen intermediate, so the same rule emits true.
+        var valuesAgg = new Aggregate(EMPTY, emptyRelation, List.of(), List.of(new Alias(EMPTY, "v", new Values(EMPTY, boolField))));
+        var valuesLocal = as(new LocalPropagateEmptyRelation().apply(valuesAgg, unboundLogicalOptimizerContext()), LocalRelation.class);
+        try (var valuesPage = valuesLocal.supplier().get()) {
+            assertThat(valuesPage.getBlockCount(), equalTo(1));
+            assertThat(BlockUtils.toJavaObject(valuesPage.getBlock(0), 0), equalTo(true));
+        }
     }
 
     /**

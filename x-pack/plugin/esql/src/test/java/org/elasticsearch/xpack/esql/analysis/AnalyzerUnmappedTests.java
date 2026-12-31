@@ -3426,30 +3426,16 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     /**
-     * Reproducer for #150375. Below {@link ConvertFunction#LENIENT_CAST} it fails. Otherwise the function is {@code null} where the field
-     * is unmapped, as it doesn't accept the {@code keyword} the field is loaded as, and the query warns about it.
+     * Reproducer for #150375.
      */
-    public void testTwoLeggedPunkConvertFunctionRejectingKeyword() {
+    public void testTwoLeggedPunkConvertFunctionRejectingKeywordFails() {
         assumeTrue("Requires OPTIONAL_FIELDS_V5", EsqlCapabilities.Cap.OPTIONAL_FIELDS_V5.isEnabled());
 
-        String query = "FROM idx* | EVAL x = TO_DEGREES(partial_ip) | KEEP x";
-        if (minimumVersion.supports(ConvertFunction.LENIENT_CAST) == false) {
-            analyzer().addIndex(partialIpIndex())
-                .statementError(
-                    setUnmappedLoad(query),
-                    containsString(
-                        "[partial_ip] is loaded as [KEYWORD] where unmapped, but [TO_DEGREES(partial_ip)] does not accept [KEYWORD]"
-                    )
-                );
-            return;
-        }
-        var plan = analyzer().addIndex(partialIpIndex()).statement(setUnmappedLoad(query));
-        assertTrue(plan.resolved());
-        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.DOUBLE));
-        assertWarnings(
-            "Field [partial_ip] of type [ip] cannot be converted to [DOUBLE] and will be null where it has that type.",
-            "Field [partial_ip] of type [keyword] cannot be converted to [DOUBLE] and will be null where it has that type."
-        );
+        analyzer().addIndex(partialIpIndex())
+            .statementError(
+                setUnmappedLoad("FROM idx* | EVAL x = TO_DEGREES(partial_ip) | KEEP x"),
+                containsString("[partial_ip] is loaded as [KEYWORD] where unmapped, but [TO_DEGREES(partial_ip)] does not accept [KEYWORD]")
+            );
     }
 
     private static EsIndex partialIpIndex() {

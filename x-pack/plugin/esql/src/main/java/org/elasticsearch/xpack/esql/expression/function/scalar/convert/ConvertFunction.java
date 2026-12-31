@@ -57,6 +57,7 @@ public interface ConvertFunction {
      * <ul>
      *     <li>{@code TO_GAUGE} and {@code TO_COUNTER}: the type of their result follows the type of their input.</li>
      *     <li>{@code TO_DATEPERIOD} and {@code TO_TIMEDURATION}: they need a constant.</li>
+     *     <li>{@code TO_DEGREES} and {@code TO_RADIANS}: they are computations on a number, not casts.</li>
      *     <li>{@code TO_LONG(x, base)} and {@code TO_INTEGER(x, base)}: they only parse strings.</li>
      *     <li>{@code FromAggregateMetricDouble}: internal.</li>
      * </ul>

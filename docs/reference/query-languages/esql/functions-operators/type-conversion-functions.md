@@ -39,10 +39,11 @@ Every node that takes part in the query has to support this, including the nodes
 
 The other arguments of the function are still checked. For example, `TO_IP(first_name, {"unknown": "x"})` fails because `unknown` is not a valid option.
 
-These functions don't have a `null` result of the right type for an input they can't convert, so they fail the query instead:
+These functions fail the query instead:
 
 * [`TO_GAUGE`](type-conversion-functions/to_gauge.md) and [`TO_COUNTER`](type-conversion-functions/to_counter.md): the type of their result is the type of their input.
 * [`TO_DATEPERIOD`](type-conversion-functions/to_dateperiod.md) and [`TO_TIMEDURATION`](type-conversion-functions/to_timeduration.md): they need a constant.
 * [`TO_LONG`](type-conversion-functions/to_long.md) and [`TO_INTEGER`](type-conversion-functions/to_integer.md) with a `base`: they only parse strings.
+* [`TO_DEGREES`](type-conversion-functions/to_degrees.md) and [`TO_RADIANS`](type-conversion-functions/to_radians.md): they calculate with a number, so they aren't casts.
 
 A field of a type {{esql}} doesn't support, like `rank_feature`, is also `null` when it's the input of a cast or of a conversion function that returns `null` for inputs it can't convert, and the warning names its type. The functions listed above still fail the query for it. Everywhere else the field is still unsupported: using it in another way fails the query, as it always did, and `KEEP field` still returns it as `unsupported`. For fields mapped to more than one type, see [Types that can't be converted](../esql-multi-index.md#esql-multi-index-union-unconvertible).

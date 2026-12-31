@@ -800,6 +800,11 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
         }
     }
 
+    /** How the fetch phase of {@link #runScroll} answers a request to one of the two nodes. */
+    private interface FetchBehaviour {
+        void fetch(DiscoveryNode node, ShardFetchRequest request, ActionListener<FetchSearchResult> listener);
+    }
+
     /**
      * Runs a two shard scroll whose query phase succeeds and whose fetch fails on both shards with {@code fetchFailure}. Requests to free a
      * scroll context are not answered but kept in {@code freeRequests}, so that a test can check what waits for them.
@@ -809,6 +814,22 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
         ShardSearchContextId context1,
         ShardSearchContextId context2,
         Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests
+    ) {
+        final PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
+        runScroll((node, request, listener) -> listener.onFailure(fetchFailure), context1, context2, freeRequests, future);
+        return future;
+    }
+
+    /**
+     * Runs a two shard scroll, "node1" and "node2", whose query phase succeeds and whose fetch is answered by {@code fetchBehaviour}.
+     * Requests to free a scroll context are not answered but kept in {@code freeRequests}, so that a test can check what waits for them.
+     */
+    private void runScroll(
+        FetchBehaviour fetchBehaviour,
+        ShardSearchContextId context1,
+        ShardSearchContextId context2,
+        Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests,
+        ActionListener<SearchResponse> listener
     ) {
         final DiscoveryNode node1 = DiscoveryNodeUtils.create("node1");
         final DiscoveryNode node2 = DiscoveryNodeUtils.create("node2");
@@ -865,7 +886,7 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
                 SearchTask task,
                 ActionListener<FetchSearchResult> listener
             ) {
-                listener.onFailure(fetchFailure);
+                fetchBehaviour.fetch(connection.getNode(), request, listener);
             }
 
             @Override
@@ -887,7 +908,6 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
             );
             final SearchScrollRequest request = new SearchScrollRequest();
             request.scroll(TimeValue.timeValueMinutes(1));
-            final PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
             new SearchScrollQueryThenFetchAsyncAction(
                 logger,
                 clusterService,
@@ -895,9 +915,8 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
                 request,
                 new SearchTask(1, "transport", TransportSearchScrollAction.TYPE.name(), () -> "", TaskId.EMPTY_TASK_ID, Map.of()),
                 scrollId,
-                future
+                listener
             ).run();
-            return future;
         } finally {
             terminate(threadPool);
         }
@@ -981,119 +1000,39 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
      * When only some shards fail the fetch, the page of the others is returned and the scroll goes on, so nothing is freed.
      */
     public void testSomeShardsFailingTheFetchKeepsTheScrollContexts() throws Exception {
-        final DiscoveryNode node1 = DiscoveryNodeUtils.create("node1");
-        final DiscoveryNode node2 = DiscoveryNodeUtils.create("node2");
-        final ParsedScrollId scrollId = new ParsedScrollId(
-            "test",
-            new SearchContextIdForNode[] {
-                new SearchContextIdForNode(null, "node1", new ShardSearchContextId(UUIDs.randomBase64UUID(), 1)),
-                new SearchContextIdForNode(null, "node2", new ShardSearchContextId(UUIDs.randomBase64UUID(), 2)) }
-        );
-        final AtomicInteger freed = new AtomicInteger();
-        final SearchTransportService searchTransportService = new SearchTransportService(null, null, null) {
-            @Override
-            public Transport.Connection getConnection(String clusterAlias, DiscoveryNode node) {
-                return new SearchAsyncActionTests.MockConnection(node);
-            }
+        final Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests = Collections
+            .synchronizedMap(new HashMap<>());
 
-            @Override
-            public void sendExecuteScrollQuery(
-                Transport.Connection connection,
-                InternalScrollSearchRequest request,
-                SearchTask task,
-                ActionListener<ScrollQuerySearchResult> listener
-            ) {
-                final DiscoveryNode node = connection.getNode();
-                final SearchShardTarget target = new SearchShardTarget(
-                    node.getId(),
-                    new ShardId("test", "_na_", node.equals(node1) ? 0 : 1),
-                    null
-                );
-                final QuerySearchResult queryResult = new QuerySearchResult(request.contextId(), target, null);
-                try {
-                    queryResult.topDocs(
-                        new TopDocsAndMaxScore(
-                            new TopDocs(new TotalHits(1, TotalHits.Relation.EQUAL_TO), new ScoreDoc[] { new ScoreDoc(42, 1.0F) }),
-                            1.0F
-                        ),
-                        new DocValueFormat[0]
-                    );
-                    queryResult.size(10);
-                    final ScrollQuerySearchResult result = new ScrollQuerySearchResult(queryResult, target);
-                    try {
-                        listener.onResponse(result);
-                    } finally {
-                        result.decRef();
-                    }
-                } finally {
-                    queryResult.decRef();
-                }
+        final PlainActionFuture<int[]> future = new PlainActionFuture<>();
+        runScroll((node, request, listener) -> {
+            if (node.getId().equals("node1")) {
+                listener.onFailure(new CircuitBreakingException("simulated trip", CircuitBreaker.Durability.TRANSIENT));
+                return;
             }
-
-            @Override
-            public void sendExecuteFetchScroll(
-                Transport.Connection connection,
-                ShardFetchRequest request,
-                SearchTask task,
-                ActionListener<FetchSearchResult> listener
-            ) {
-                if (connection.getNode().equals(node1)) {
-                    listener.onFailure(new CircuitBreakingException("simulated trip", CircuitBreaker.Durability.TRANSIENT));
-                    return;
-                }
-                final FetchSearchResult fetchResult = new FetchSearchResult(
-                    request.contextId(),
-                    new SearchShardTarget(connection.getNode().getId(), new ShardId("test", "_na_", 1), null)
-                );
-                fetchResult.shardResult(
-                    new SearchHits(new SearchHit[] { new SearchHit(42) }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0F),
-                    null
-                );
-                try {
-                    listener.onResponse(fetchResult);
-                } finally {
-                    fetchResult.decRef();
-                }
-            }
-
-            @Override
-            public void sendFreeContext(
-                Transport.Connection connection,
-                ShardSearchContextId contextId,
-                ActionListener<SearchTransportService.SearchFreeContextResponse> listener
-            ) {
-                freed.incrementAndGet();
-                listener.onResponse(SearchTransportService.SearchFreeContextResponse.of(true));
-            }
-        };
-
-        final ThreadPool threadPool = new TestThreadPool(getTestName());
-        try (ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool)) {
-            ClusterServiceUtils.setState(
-                clusterService,
-                ClusterState.builder(clusterService.state())
-                    .nodes(DiscoveryNodes.builder(clusterService.state().nodes()).add(node1).add(node2))
+            final FetchSearchResult fetchResult = new FetchSearchResult(
+                request.contextId(),
+                new SearchShardTarget(node.getId(), new ShardId("test", "_na_", 1), null)
             );
-            final SearchScrollRequest request = new SearchScrollRequest();
-            request.scroll(TimeValue.timeValueMinutes(1));
-            final PlainActionFuture<int[]> future = new PlainActionFuture<>();
-            new SearchScrollQueryThenFetchAsyncAction(
-                logger,
-                clusterService,
-                searchTransportService,
-                request,
-                new SearchTask(1, "transport", TransportSearchScrollAction.TYPE.name(), () -> "", TaskId.EMPTY_TASK_ID, Map.of()),
-                scrollId,
-                future.map(response -> new int[] { response.getSuccessfulShards(), response.getFailedShards() })
-            ).run();
+            fetchResult.shardResult(
+                new SearchHits(new SearchHit[] { new SearchHit(42) }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0F),
+                null
+            );
+            try {
+                listener.onResponse(fetchResult);
+            } finally {
+                fetchResult.decRef();
+            }
+        },
+            new ShardSearchContextId(UUIDs.randomBase64UUID(), 1),
+            new ShardSearchContextId(UUIDs.randomBase64UUID(), 2),
+            freeRequests,
+            future.map(response -> new int[] { response.getSuccessfulShards(), response.getFailedShards() })
+        );
 
-            final int[] shards = future.actionGet(SAFE_AWAIT_TIMEOUT);
-            assertEquals(1, shards[0]);
-            assertEquals(1, shards[1]);
-            assertEquals("the scroll goes on, so its contexts must be kept", 0, freed.get());
-        } finally {
-            terminate(threadPool);
-        }
+        final int[] shards = future.actionGet(SAFE_AWAIT_TIMEOUT);
+        assertEquals(1, shards[0]);
+        assertEquals(1, shards[1]);
+        assertThat("the scroll goes on, so its contexts must be kept", freeRequests.keySet(), empty());
     }
 
     private static ParsedScrollId getParsedScrollId(SearchContextIdForNode... idsForNodes) {

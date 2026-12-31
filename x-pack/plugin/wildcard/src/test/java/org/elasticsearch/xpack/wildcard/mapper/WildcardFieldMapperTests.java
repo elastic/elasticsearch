@@ -99,6 +99,7 @@ import java.util.function.Supplier;
 
 import static java.util.Collections.emptyMap;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -648,6 +649,20 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             );
         }
 
+        // A ~X tells nothing about the ngrams a match has, so it is accelerated like a .* in its place
+        MappedFieldType wc = wildcardFieldType.fieldType();
+        String complementTests[][] = {
+            { "foo~(bar)baz", "foo.*baz" },
+            { "(foo|~b)bar", "(foo|.*)bar" },
+            { "@&~(abc.+)", "@" },
+            { "~(abc)", ".*" } };
+        for (String[] test : complementTests) {
+            Query complement = wc.regexpQuery(test[0], RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, 0, 20000, null, MOCK_CONTEXT);
+            Query anyString = wc.regexpQuery(test[1], RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+            Query expected = anyString instanceof BinaryDvConfirmedQuery q ? q.getApproximationQuery() : Queries.ALL_DOCS_INSTANCE;
+            testExpectedAccelerationQuery(test[0], complement, getSimplifiedApproximationQuery(expected));
+        }
+
         // Documentation - regexes that do try accelerate but we would like to improve in future versions.
         String suboptimalTests[][] = {
             // TODO short wildcards like a* OR b* aren't great so we just drop them.
@@ -838,6 +853,30 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                     keywordFieldType.fieldType().fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
                     wildcardFieldType.fieldType().fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
                 );
+            }
+        });
+    }
+
+    /**
+     * {@code ~} is read as complement only with the complement flag, and as a literal tilde without it, as the keyword field
+     * reads it. Each pattern has a complement match that the approximation must not lose.
+     */
+    public void testComplementSearchResultsVersusKeywordField() throws IOException {
+        int complementFlags = RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT;
+        List<String> values = List.of("abc", "adc", "a~bc", "ABC", "foobarbaz", "fooxbaz", "foobaz");
+        withIndexedValues(values, searcher -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            MappedFieldType wc = wildcardFieldType.fieldType();
+            for (String regexp : List.of("a~bc", "foo~(bar)baz", "@&~(foo.*)", "(x|~b)baz", "~(abc)")) {
+                for (int syntaxFlags : new int[] { RegExp.ALL, complementFlags }) {
+                    for (int matchFlags : new int[] { 0, RegExp.ASCII_CASE_INSENSITIVE }) {
+                        Query keywordQuery = kw.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
+                        if (syntaxFlags == complementFlags) {
+                            assertThat(regexp, searcher.count(keywordQuery), greaterThan(0));
+                        }
+                        assertSameHits(searcher, keywordQuery, wc.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT));
+                    }
+                }
             }
         });
     }

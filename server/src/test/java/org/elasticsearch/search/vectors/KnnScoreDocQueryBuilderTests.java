@@ -30,6 +30,7 @@ import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.QueryRewriteContext;
+import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.test.AbstractQueryTestCase;
 
@@ -192,6 +193,25 @@ public class KnnScoreDocQueryBuilderTests extends AbstractQueryTestCase<KnnScore
             ? new InnerHitsRewriteContext(createSearchExecutionContext().getParserConfig(), System::currentTimeMillis)
             : createSearchExecutionContext();
         assertEquals(new MatchNoneQueryBuilder(), queryBuilder.rewrite(context));
+    }
+
+    public void testRewriteInnerHitsFilterOnShard() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        context.setAllowUnmappedFields(true);
+        QueryBuilder filter = QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("missing_field", "x"));
+        KnnScoreDocQueryBuilder query = new KnnScoreDocQueryBuilder(
+            new ScoreDoc[] { new ScoreDoc(0, 1f) },
+            "vector",
+            VectorData.fromFloats(new float[] { 0, 0 }),
+            null,
+            List.of(filter)
+        );
+
+        QueryBuilder rewritten = query.rewrite(context);
+        assertSame(rewritten, rewritten.rewrite(context));
+        InnerHitsRewriteContext innerHitsContext = new InnerHitsRewriteContext(context.getParserConfig(), System::currentTimeMillis);
+        BoolQueryBuilder innerHits = (BoolQueryBuilder) rewritten.rewrite(innerHitsContext);
+        assertEquals(Rewriteable.rewrite(filter, context).toQuery(context), innerHits.filter().get(0).toQuery(context));
     }
 
     public void testRewriteForInnerHits() throws IOException {

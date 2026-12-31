@@ -260,7 +260,7 @@ final class AshProjectionRegistry implements ShardCodecState {
         for (Pending pending : pendingSums.values()) {
             ramBytesUsed += RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY;
             if (pending instanceof PendingSum pendingSum) {
-                ramBytesUsed += RamUsageEstimator.sizeOf(pendingSum.sum().secondMoment());
+                ramBytesUsed += RamUsageEstimator.sizeOf(pendingSum.sum().packedSecondMoment());
             }
         }
         return ramBytesUsed;

@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator.Batch;
@@ -54,6 +55,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     private int dim;
     /** The most rows a flush deposits, all its vectors: {@code trainingFactor x dim}, less than a batch. */
     private int maxFlushRows;
+    private long matrixBytes;
     private long sumBytes;
     private long fullBufferBytes;
 
@@ -61,7 +63,8 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     public void pickDimension() {
         dim = DIMS[randomIntBetween(0, DIMS.length - 1)];
         maxFlushRows = Math.min(10 * dim, BATCH_ROWS - 1);
-        sumBytes = RamUsageEstimator.sizeOf(new float[dim * dim]);
+        matrixBytes = RamUsageEstimator.sizeOf(new float[dim * dim]);
+        sumBytes = RamUsageEstimator.sizeOf(new float[dim * (dim + 1) / 2]);
         fullBufferBytes = bufferBytes(BUFFER_ROWS);
     }
 
@@ -154,7 +157,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
 
     /** The memory of {@code batch} building: its buffer, the transpose of its rows and their matrix. */
     private long buildingBytes(Batch batch) {
-        return RamUsageEstimator.sizeOf(batch.rows()) + RamUsageEstimator.sizeOf(new float[batch.size() * dim]) + sumBytes;
+        return RamUsageEstimator.sizeOf(batch.rows()) + RamUsageEstimator.sizeOf(new float[batch.size() * dim]) + matrixBytes;
     }
 
     /** The memory of a buffer of {@code rows} rows. */
@@ -376,13 +379,48 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
     }
 
+    /** The packed sum stays reserved while a merge expands it, including when the merge is one byte short. */
+    public void testLearningReservesTheFullMatrixInAdditionToTheSum() {
+        // With few projected dimensions, the subspace and rotation alone fit in less than a full matrix.
+        int projected = dim / 8;
+        long learning = AsymmetricHashingQuantizer.secondMomentLearningBytes(dim, projected);
+        assertThat(learning, greaterThan(matrixBytes));
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(sumBytes + learning);
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            1f,
+            projected,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            null,
+            breaker
+        );
+        List<Completed> completed = new ArrayList<>();
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", dim, 2 * dim, (a, sum) -> completed.add(sum), breaker);
+        for (int i = 0; i < 2; i++) {
+            accumulator.addSecondMoment(quantizer, ofRandom(dim).secondMoment(quantizer), dim);
+        }
+        try (Completed sum = completed.getFirst()) {
+            assertThat(breaker.getUsed(), equalTo(sumBytes));
+            breaker.addEstimateBytesAndMaybeBreak(1, "other");
+            expectThrows(CircuitBreakingException.class, () -> quantizer.learnedFromSecondMoment(sum, dim));
+            breaker.addWithoutBreaking(-1);
+            assertThat(breaker.getUsed(), equalTo(sumBytes));
+            assertThat(quantizer.learnedFromSecondMoment(sum, dim).trainingSampleSize(), equalTo(2 * dim));
+            assertThat(breaker.getUsed(), equalTo(sumBytes));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     /** The completed sum is the second-moment matrix of all the flushes' vectors, each flush sampling all of them. */
     private void assertSecondMomentOf(List<Flush> flushes, AsymmetricHashingQuantizer quantizer, Completed completed) throws IOException {
         int flushed = flushes.stream().mapToInt(Flush::size).sum();
         float[][] vectors = flushes.stream().flatMap(f -> Arrays.stream(f.vectors())).toArray(float[][]::new);
         float[][] centroids = flushes.stream().flatMap(f -> Stream.generate(f::centroid).limit(f.size())).toArray(float[][]::new);
         float[] expected = quantizer.buildSecondMoment(ord -> vectors[ord], flushed, ord -> centroids[ord], dim, flushed).secondMoment();
-        float[] actual = completed.secondMoment();
+        float[] actual = completed.unpack(dim);
         for (int i = 0; i < expected.length; i++) {
             assertThat((double) actual[i], closeTo(expected[i], 1e-5 * flushed));
         }
@@ -437,8 +475,9 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
 
         assertThat(completed, hasSize(1));
         assertThat("the buffered rows are dropped", completed.getFirst().sampleSize(), equalTo(summed));
+        float[] actual = completed.getFirst().unpack(dim);
         for (int i = 0; i < expected.length; i++) {
-            assertThat((double) completed.getFirst().secondMoment()[i], closeTo(expected[i], 1e-5 * summed));
+            assertThat((double) actual[i], closeTo(expected[i], 1e-5 * summed));
         }
         assertThat("released", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
         planted(planted, randomIntBetween(1, maxFlushRows)).addTo(accumulator, quantizer);

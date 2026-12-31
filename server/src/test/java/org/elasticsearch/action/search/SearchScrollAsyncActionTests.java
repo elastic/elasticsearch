@@ -33,6 +33,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.fetch.ScrollQueryFetchSearchResult;
 import org.elasticsearch.search.fetch.ShardFetchRequest;
 import org.elasticsearch.search.internal.InternalScrollSearchRequest;
 import org.elasticsearch.search.internal.ShardSearchContextId;
@@ -44,6 +45,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.NodeNotConnectedException;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
 
 import java.util.Arrays;
@@ -1033,6 +1035,157 @@ public class SearchScrollAsyncActionTests extends ESTestCase {
         assertEquals(1, shards[0]);
         assertEquals(1, shards[1]);
         assertThat("the scroll goes on, so its contexts must be kept", freeRequests.keySet(), empty());
+    }
+
+    /**
+     * Runs a one shard scroll, which does the query and the fetch of a page in one request, whose only request fails with
+     * {@code failure}. Requests to free a scroll context are not answered but kept in {@code freeRequests}.
+     */
+    private PlainActionFuture<SearchResponse> runSingleShardScrollWhereTheRequestFails(
+        Exception failure,
+        ShardSearchContextId context,
+        Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests
+    ) {
+        final DiscoveryNode node = DiscoveryNodeUtils.create("node1");
+        final ParsedScrollId scrollId = new ParsedScrollId(
+            "test",
+            new SearchContextIdForNode[] { new SearchContextIdForNode(null, "node1", context) }
+        );
+        final SearchTransportService searchTransportService = new SearchTransportService(null, null, null) {
+            @Override
+            public Transport.Connection getConnection(String clusterAlias, DiscoveryNode node) {
+                return new SearchAsyncActionTests.MockConnection(node);
+            }
+
+            @Override
+            public void sendExecuteScrollFetch(
+                Transport.Connection connection,
+                InternalScrollSearchRequest request,
+                SearchTask task,
+                ActionListener<ScrollQueryFetchSearchResult> listener
+            ) {
+                listener.onFailure(failure);
+            }
+
+            @Override
+            public void sendFreeContext(
+                Transport.Connection connection,
+                ShardSearchContextId contextId,
+                ActionListener<SearchTransportService.SearchFreeContextResponse> listener
+            ) {
+                freeRequests.put(contextId, listener);
+            }
+        };
+
+        final ThreadPool threadPool = new TestThreadPool(getTestName());
+        try (ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool)) {
+            ClusterServiceUtils.setState(
+                clusterService,
+                ClusterState.builder(clusterService.state()).nodes(DiscoveryNodes.builder(clusterService.state().nodes()).add(node))
+            );
+            final SearchScrollRequest request = new SearchScrollRequest();
+            request.scroll(TimeValue.timeValueMinutes(1));
+            final PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
+            new SearchScrollQueryAndFetchAsyncAction(
+                logger,
+                clusterService,
+                searchTransportService,
+                request,
+                new SearchTask(1, "transport", TransportSearchScrollAction.TYPE.name(), () -> "", TaskId.EMPTY_TASK_ID, Map.of()),
+                scrollId,
+                future
+            ).run();
+            return future;
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * A one shard scroll queries and fetches a page in a single request, and the shard moves its scroll cursor past the page when it
+     * starts to fetch it. If the response then trips a circuit breaker, for instance on a cross-cluster gateway, a retry with the same scroll
+     * id would continue after the page and skip it without an error, as for a failed fetch of a scroll over several shards. So the
+     * context must be freed, and the failure reported only once it is, so that a retry cannot overtake the free.
+     */
+    public void testSingleShardScrollTrippingTheBreakerFreesTheScrollContextBeforeFailing() {
+        final ShardSearchContextId context = new ShardSearchContextId(UUIDs.randomBase64UUID(), 1);
+        final Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests = Collections
+            .synchronizedMap(new HashMap<>());
+
+        final PlainActionFuture<SearchResponse> future = runSingleShardScrollWhereTheRequestFails(
+            new CircuitBreakingException("simulated trip", CircuitBreaker.Durability.TRANSIENT),
+            context,
+            freeRequests
+        );
+
+        assertEquals("the scroll context must be freed", Set.of(context), freeRequests.keySet());
+        assertFalse("the failure must wait until the context is freed", future.isDone());
+
+        freeRequests.values().forEach(l -> l.onResponse(SearchTransportService.SearchFreeContextResponse.of(true)));
+
+        final Exception failure = expectThrows(Exception.class, () -> future.actionGet(SAFE_AWAIT_TIMEOUT));
+        assertThat(failure, instanceOf(SearchPhaseExecutionException.class));
+        assertThat(failure.getMessage(), containsString("all shards failed"));
+    }
+
+    /**
+     * The search thread pool rejects the request before the shard moves its scroll cursor, so a retry with the same scroll id is safe and
+     * the context is kept, as it is for a scroll over several shards.
+     */
+    public void testSingleShardScrollRejectedKeepsTheScrollContext() {
+        final ShardSearchContextId context = new ShardSearchContextId(UUIDs.randomBase64UUID(), 1);
+        final Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests = Collections
+            .synchronizedMap(new HashMap<>());
+
+        final PlainActionFuture<SearchResponse> future = runSingleShardScrollWhereTheRequestFails(
+            new EsRejectedExecutionException("search queue is full", false),
+            context,
+            freeRequests
+        );
+
+        assertThat("a rejected request left the cursor in place, so nothing is freed", freeRequests.keySet(), empty());
+        final Exception failure = expectThrows(Exception.class, () -> future.actionGet(SAFE_AWAIT_TIMEOUT));
+        assertThat(failure, instanceOf(SearchPhaseExecutionException.class));
+    }
+
+    /**
+     * Only a circuit breaker trip tells that the shard moved its scroll cursor past the page, so a one shard scroll that fails for any
+     * other reason, here a node that cannot be reached, keeps its context and a retry with the same scroll id can still succeed.
+     */
+    public void testSingleShardScrollFailingForAnotherReasonKeepsTheScrollContext() {
+        final ShardSearchContextId context = new ShardSearchContextId(UUIDs.randomBase64UUID(), 1);
+        final Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests = Collections
+            .synchronizedMap(new HashMap<>());
+
+        final PlainActionFuture<SearchResponse> future = runSingleShardScrollWhereTheRequestFails(
+            new NodeNotConnectedException(DiscoveryNodeUtils.create("node1"), "gone"),
+            context,
+            freeRequests
+        );
+
+        assertThat("the failure says nothing about the cursor, so nothing is freed", freeRequests.keySet(), empty());
+        final Exception failure = expectThrows(Exception.class, () -> future.actionGet(SAFE_AWAIT_TIMEOUT));
+        assertThat(failure, instanceOf(SearchPhaseExecutionException.class));
+    }
+
+    /**
+     * A trip on a node that relays the page reaches the coordinator wrapped in a transport exception, and it still frees the context.
+     */
+    public void testSingleShardScrollTrippingTheBreakerOnARelayFreesTheScrollContext() {
+        final ShardSearchContextId context = new ShardSearchContextId(UUIDs.randomBase64UUID(), 1);
+        final Map<ShardSearchContextId, ActionListener<SearchTransportService.SearchFreeContextResponse>> freeRequests = Collections
+            .synchronizedMap(new HashMap<>());
+
+        final PlainActionFuture<SearchResponse> future = runSingleShardScrollWhereTheRequestFails(
+            new RemoteTransportException("relay", new CircuitBreakingException("simulated trip", CircuitBreaker.Durability.TRANSIENT)),
+            context,
+            freeRequests
+        );
+
+        assertEquals("the scroll context must be freed", Set.of(context), freeRequests.keySet());
+        freeRequests.values().forEach(l -> l.onResponse(SearchTransportService.SearchFreeContextResponse.of(true)));
+        final Exception failure = expectThrows(Exception.class, () -> future.actionGet(SAFE_AWAIT_TIMEOUT));
+        assertThat(failure, instanceOf(SearchPhaseExecutionException.class));
     }
 
     private static ParsedScrollId getParsedScrollId(SearchContextIdForNode... idsForNodes) {

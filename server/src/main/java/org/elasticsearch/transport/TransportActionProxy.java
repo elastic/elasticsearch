@@ -8,14 +8,17 @@
  */
 package org.elasticsearch.transport;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -39,6 +42,12 @@ public final class TransportActionProxy {
     private TransportActionProxy() {} // no instance
 
     private static class ProxyRequestHandler<T extends ProxyRequest<TransportRequest>> implements TransportRequestHandler<T> {
+
+        /**
+         * What is charged for the header that is written with a relayed response. The transport writes it into a stream that allocates
+         * a page for it.
+         */
+        private static final long RESPONSE_HEADER_ALLOWANCE = PageCacheRecycler.BYTE_PAGE_SIZE;
 
         private final TransportService service;
         private final String action;
@@ -88,7 +97,7 @@ public final class TransportActionProxy {
                         ) {
                             TransportResponse convertedResponse = responseFunction.apply(wrappedRequest).read(in);
                             try {
-                                channel.sendResponse(convertedResponse, responseBreaker);
+                                sendRelayedResponse(channel, convertedResponse);
                             } finally {
                                 convertedResponse.decRef();
                             }
@@ -96,7 +105,11 @@ public final class TransportActionProxy {
                             throw new UncheckedIOException(e);
                         }
                     } else {
-                        channel.sendResponse(response, responseBreaker);
+                        try {
+                            sendRelayedResponse(channel, response);
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
                     }
                 }
 
@@ -120,15 +133,59 @@ public final class TransportActionProxy {
         }
 
         /**
+         * Sends a relayed response to the caller. A response that was deserialized, because the caller is on another transport version, is
+         * written here into a copy charged to the response breaker, and the copy is sent. The transport reports a trip while it writes a
+         * response only to the caller, as an error response, so the proxy would never learn of it. Throwing it from here instead fails
+         * the handler of the response, which cancels the child request, so that the target node frees what it holds for the response,
+         * as it does when a trip is on {@link #chargeBufferedResponse}. The charge lasts until the copy is written.
+         *
+         * <p>Both kinds of response are sent without a breaker, since a trip while the transport writes the header that goes with a
+         * response is not seen by the proxy either. The header is charged along with the bytes, where a trip is seen, as
+         * {@link #chargeBufferedResponse} does for a response that is already raw bytes when it is read.
+         */
+        private void sendRelayedResponse(TransportChannel channel, TransportResponse response) throws IOException {
+            if (responseBreaker == null || response instanceof BytesTransportResponse) {
+                channel.sendResponse(response, null);
+                return;
+            }
+            if (TransportService.DIRECT_RESPONSE_PROFILE.equals(channel.getProfileName())) {
+                // A local caller takes the typed response as it is, and nothing is serialized that could be charged
+                channel.sendResponse(response, responseBreaker);
+                return;
+            }
+            final TransportVersion version = channel.getVersion();
+            final BytesTransportResponse copy;
+            try (RecyclerBytesStreamOutput out = service.newNetworkBytesStream(responseBreaker)) {
+                out.setTransportVersion(version);
+                response.writeTo(out);
+                // The pages of the copy are charged as the stream allocates them, so only the header is left to charge
+                copy = new BytesTransportResponse(charge(out.moveToBytesReference(), RESPONSE_HEADER_ALLOWANCE), version);
+            }
+            try {
+                channel.sendResponse(copy, null);
+            } finally {
+                copy.decRef();
+            }
+        }
+
+        /**
          * Charges a response buffered as raw bytes to the response breaker until the bytes are released, which is once the relayed
          * response has been written. A {@link BytesTransportResponse} is sent without being copied into the breaker-charged output stream,
-         * so charging it on send would count only its header. A trip fails the relay and releases the bytes.
+         * so charging it on send would count only its header, and a trip on send is not seen by the proxy. So the charge includes an
+         * allowance for that header, and it is made here, where a trip fails the relay, which cancels the child request, and releases the
+         * bytes.
          */
         private ReleasableBytesReference chargeBufferedResponse(ReleasableBytesReference bytes) {
+            return charge(bytes, bytes.length() + RESPONSE_HEADER_ALLOWANCE);
+        }
+
+        /**
+         * Charges {@code size} bytes to the response breaker until {@code bytes} is released, or releases it and fails if that trips.
+         */
+        private ReleasableBytesReference charge(ReleasableBytesReference bytes, long size) {
             if (responseBreaker == null) {
                 return bytes;
             }
-            final long size = bytes.length();
             try {
                 responseBreaker.addEstimateBytesAndMaybeBreak(size, "transport_proxy_response");
             } catch (Exception e) {

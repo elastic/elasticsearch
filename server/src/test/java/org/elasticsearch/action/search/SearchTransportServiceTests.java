@@ -8,6 +8,8 @@
  */
 package org.elasticsearch.action.search;
 
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
@@ -18,7 +20,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
@@ -45,6 +46,8 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.dfs.DfsSearchResult;
 import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.fetch.QueryFetchSearchResult;
+import org.elasticsearch.search.fetch.ScrollQueryFetchSearchResult;
 import org.elasticsearch.search.fetch.ShardFetchRequest;
 import org.elasticsearch.search.fetch.ShardFetchSearchRequest;
 import org.elasticsearch.search.internal.AliasFilter;
@@ -64,9 +67,11 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.transport.BytesRefRecycler;
+import org.elasticsearch.transport.BytesTransportResponse;
 import org.elasticsearch.transport.RequestHandlerRegistry;
 import org.elasticsearch.transport.TestProxyConnections;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportActionProxy;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestOptions;
@@ -80,6 +85,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -94,6 +100,8 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -259,34 +267,40 @@ public class SearchTransportServiceTests extends ESTestCase {
             threadPool
         );
         try {
-            CircuitBreaker requestBreaker = new NoopCircuitBreaker(CircuitBreaker.REQUEST);
+            TrackingCircuitBreaker requestBreaker = new TrackingCircuitBreaker();
             // Mocked because the handler only asks it for the breaker and the chunked flag, and to run the fetch, which here answers at
             // once
             SearchService searchService = mock(SearchService.class);
             when(searchService.fetchPhaseChunked()).thenReturn(false);
             when(searchService.getCircuitBreaker()).thenReturn(requestBreaker);
             when(searchService.getFreeContextExecutor()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            // The results the mocked search service answers with. The real one releases them once the response is sent.
+            List<TransportResponse> mockResults = new CopyOnWriteArrayList<>();
             doAnswer(invocation -> {
                 ActionListener<FetchSearchResult> listener = invocation.getArgument(3);
-                listener.onResponse(
-                    new FetchSearchResult(
-                        new ShardSearchContextId("test", 1L),
-                        new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
-                    )
+                // The proxies serialize the results they relay for the caller, so the results must be complete
+                FetchSearchResult fetchResult = new FetchSearchResult(
+                    new ShardSearchContextId("test", 1L),
+                    new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
                 );
+                fetchResult.shardResult(new SearchHits(new SearchHit[0], new TotalHits(0, TotalHits.Relation.EQUAL_TO), 0F), null);
+                listener.onResponse(tracked(mockResults, fetchResult));
                 return null;
             }).when(searchService).executeFetchPhase(any(ShardFetchRequest.class), any(), any(), any());
             doAnswer(invocation -> {
                 ActionListener<QuerySearchResult> listener = invocation.getArgument(2);
-                listener.onResponse(new QuerySearchResult());
+                listener.onResponse(tracked(mockResults, new QuerySearchResult()));
                 return null;
             }).when(searchService).executeQueryPhase(any(QuerySearchRequest.class), any(), any(), any());
             doAnswer(invocation -> {
                 ActionListener<ScrollQuerySearchResult> listener = invocation.getArgument(2);
                 listener.onResponse(
-                    new ScrollQuerySearchResult(
-                        new QuerySearchResult(),
-                        new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
+                    tracked(
+                        mockResults,
+                        new ScrollQuerySearchResult(
+                            new QuerySearchResult(),
+                            new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
+                        )
                     )
                 );
                 return null;
@@ -296,12 +310,37 @@ public class SearchTransportServiceTests extends ESTestCase {
             ShardSearchRequest shardSearchRequest = new ShardSearchRequest(shardTarget.getShardId(), 0L, AliasFilter.EMPTY);
             doAnswer(invocation -> {
                 ActionListener<SearchPhaseResult> listener = invocation.getArgument(2);
-                listener.onResponse(new DfsSearchResult(dfsContextId, shardTarget, shardSearchRequest));
+                listener.onResponse(
+                    tracked(
+                        mockResults,
+                        new DfsSearchResult(dfsContextId, shardTarget, shardSearchRequest).termsStatistics(
+                            new Term[0],
+                            new TermStatistics[0]
+                        ).fieldStatistics(Map.of()).knnResults(List.of())
+                    )
+                );
                 return null;
             }).when(searchService).executeDfsPhase(any(), any(), any());
             doAnswer(invocation -> {
+                ActionListener<SearchPhaseResult> listener = invocation.getArgument(2);
+                listener.onResponse(tracked(mockResults, new QuerySearchResult()));
+                return null;
+            }).when(searchService).executeQueryPhase(any(ShardSearchRequest.class), any(), any());
+            doAnswer(invocation -> {
+                ActionListener<ScrollQueryFetchSearchResult> listener = invocation.getArgument(2);
+                FetchSearchResult fetchResult = new FetchSearchResult(dfsContextId, shardTarget);
+                fetchResult.shardResult(new SearchHits(new SearchHit[0], new TotalHits(0, TotalHits.Relation.EQUAL_TO), 0F), null);
+                listener.onResponse(
+                    tracked(
+                        mockResults,
+                        new ScrollQueryFetchSearchResult(new QueryFetchSearchResult(new QuerySearchResult(), fetchResult), shardTarget)
+                    )
+                );
+                return null;
+            }).when(searchService).executeFetchPhase(any(InternalScrollSearchRequest.class), any(), any());
+            doAnswer(invocation -> {
                 ActionListener<RankFeatureResult> listener = invocation.getArgument(2);
-                listener.onResponse(new RankFeatureResult(dfsContextId, shardTarget, shardSearchRequest));
+                listener.onResponse(tracked(mockResults, new RankFeatureResult(dfsContextId, shardTarget, shardSearchRequest)));
                 return null;
             }).when(searchService).executeRankFeaturePhase(any(), any(), any());
             SearchTransportService.registerRequestHandler(
@@ -326,11 +365,16 @@ public class SearchTransportServiceTests extends ESTestCase {
                 ),
                 SearchTransportService.FETCH_ID_SCROLL_ACTION_NAME,
                 new ShardFetchRequest(contextId, List.of(0), null),
-                // Mocked because the handler only passes it on to the mocked search service
+                // Mocked because the handler only passes it on to the mocked search service. It creates its real task, as the proxy checks
+                // that the task of the proxy and that of the proxied request agree on being cancellable.
                 SearchTransportService.QUERY_ID_ACTION_NAME,
-                mock(QuerySearchRequest.class),
+                queryRequestCreatingItsRealTask(),
                 SearchTransportService.QUERY_SCROLL_ACTION_NAME,
                 new InternalScrollSearchRequest(new SearchScrollRequest(), contextId),
+                SearchTransportService.QUERY_FETCH_SCROLL_ACTION_NAME,
+                new InternalScrollSearchRequest(new SearchScrollRequest(), contextId),
+                SearchTransportService.QUERY_ACTION_NAME,
+                shardSearchRequest,
                 SearchTransportService.DFS_ACTION_NAME,
                 shardSearchRequest,
                 SearchTransportService.RANK_FEATURE_SHARD_ACTION_NAME,
@@ -341,33 +385,18 @@ public class SearchTransportServiceTests extends ESTestCase {
                     List.of(0)
                 )
             );
+            // These two serialize their result into a stream that charges the breaker themselves, when it goes to a network caller, so
+            // they do not send it with the breaker. Only their proxies are checked below.
+            Set<String> handlersChargingThroughTheirOwnStream = Set.of(
+                SearchTransportService.QUERY_FETCH_SCROLL_ACTION_NAME,
+                SearchTransportService.QUERY_ACTION_NAME
+            );
             for (var entry : requests.entrySet()) {
                 String action = entry.getKey();
-                AtomicBoolean sent = new AtomicBoolean();
-                AtomicReference<CircuitBreaker> responseBreaker = new AtomicReference<>();
-                TransportChannel channel = new TransportChannel() {
-                    @Override
-                    public String getProfileName() {
-                        return "test";
-                    }
-
-                    @Override
-                    public void sendResponse(TransportResponse response) {
-                        sendResponse(response, null);
-                    }
-
-                    @Override
-                    public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
-                        sent.set(true);
-                        responseBreaker.set(circuitBreaker);
-                        response.decRef();
-                    }
-
-                    @Override
-                    public void sendResponse(Exception exception) {
-                        throw new AssertionError("[" + action + "] must not fail", exception);
-                    }
-                };
+                if (handlersChargingThroughTheirOwnStream.contains(action)) {
+                    continue;
+                }
+                BreakerCapturingChannel channel = new BreakerCapturingChannel(action, true);
                 @SuppressWarnings("unchecked") // the registry of this action takes this request type
                 var registry = (RequestHandlerRegistry<TransportRequest>) transportService.getRequestHandler(action);
                 registry.getHandler()
@@ -377,16 +406,103 @@ public class SearchTransportServiceTests extends ESTestCase {
                         new SearchShardTask(1, "transport", action, "", TaskId.EMPTY_TASK_ID, Map.of())
                     );
 
-                assertTrue("[" + action + "] must have answered", sent.get());
+                assertTrue("[" + action + "] must have answered", channel.sent.get());
                 assertSame(
                     "[" + action + "] must charge its serialized response to the request breaker",
                     requestBreaker,
-                    responseBreaker.get()
+                    channel.responseBreaker.get()
                 );
+            }
+
+            // A gateway relays these responses from a remote cluster, holding each as the shard did, so its proxy must charge them too.
+            // The proxy forwards to this node, which answers with the handler above, so that the response is relayed without a network.
+            transportService.start();
+            transportService.acceptIncomingRequests();
+            mockResults.clear();
+            for (var entry : requests.entrySet()) {
+                String action = entry.getKey();
+                // The proxy releases the copy of the response that it sends, so the channel it sends to must not
+                BreakerCapturingChannel channel = new BreakerCapturingChannel(action, false);
+                requestBreaker.reset();
+                @SuppressWarnings("unchecked") // the proxy registry of this action takes the proxy request type
+                var proxyRegistry = (RequestHandlerRegistry<TransportRequest>) transportService.getRequestHandler(
+                    TransportActionProxy.getProxyAction(action)
+                );
+                proxyRegistry.getHandler()
+                    .messageReceived(
+                        TransportActionProxy.wrapRequest(transportService.getLocalNode(), entry.getValue()),
+                        channel,
+                        new SearchShardTask(1, "transport", action, "", TaskId.EMPTY_TASK_ID, Map.of())
+                    );
+
+                assertTrue("the proxy of [" + action + "] must have relayed the response", channel.sent.get());
+                assertThat(
+                    "the proxy of [" + action + "] must charge the relayed response to the request breaker",
+                    requestBreaker.peak(),
+                    greaterThan(0L)
+                );
+                assertEquals("the proxy of [" + action + "] must give back what it charged", 0L, requestBreaker.getUsed());
+                mockResults.forEach(TransportResponse::decRef);
+                mockResults.clear();
             }
         } finally {
             transportService.close();
             terminate(threadPool);
+        }
+    }
+
+    private static QuerySearchRequest queryRequestCreatingItsRealTask() {
+        QuerySearchRequest request = mock(QuerySearchRequest.class);
+        when(request.createTask(anyLong(), anyString(), anyString(), any(), any())).thenCallRealMethod();
+        // the task manager registers the task of a request through this overload, which delegates to the one above
+        when(request.createTask(any(TaskId.class), anyString(), anyString(), any(), any())).thenCallRealMethod();
+        when(request.getParentTask()).thenReturn(TaskId.EMPTY_TASK_ID);
+        return request;
+    }
+
+    private static <T extends TransportResponse> T tracked(List<TransportResponse> results, T result) {
+        results.add(result);
+        return result;
+    }
+
+    /**
+     * Records the breaker a response is sent with. If {@code releasesResponses} it also releases the response, which stands in for the
+     * caller of the handler, since the search service is mocked and does not release the results it answers with.
+     */
+    private static class BreakerCapturingChannel implements TransportChannel {
+        private final String action;
+        private final boolean releasesResponses;
+        final AtomicBoolean sent = new AtomicBoolean();
+        final AtomicReference<CircuitBreaker> responseBreaker = new AtomicReference<>();
+
+        BreakerCapturingChannel(String action, boolean releasesResponses) {
+            this.action = action;
+            this.releasesResponses = releasesResponses;
+        }
+
+        @Override
+        public String getProfileName() {
+            return "test";
+        }
+
+        @Override
+        public void sendResponse(TransportResponse response) {
+            sendResponse(response, null);
+        }
+
+        @Override
+        public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
+            sent.set(true);
+            responseBreaker.set(circuitBreaker);
+            // A handler that serializes the result itself, as a response to a network caller, releases the copy it sends
+            if (releasesResponses && response instanceof BytesTransportResponse == false) {
+                response.decRef();
+            }
+        }
+
+        @Override
+        public void sendResponse(Exception exception) {
+            throw new AssertionError("[" + action + "] must not fail", exception);
         }
     }
 

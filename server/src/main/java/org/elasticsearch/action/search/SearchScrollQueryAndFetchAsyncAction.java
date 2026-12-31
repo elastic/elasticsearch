@@ -50,6 +50,11 @@ final class SearchScrollQueryAndFetchAsyncAction extends SearchScrollAsyncAction
     }
 
     @Override
+    protected boolean initialPhaseFetchesHits() {
+        return true;
+    }
+
+    @Override
     protected SearchPhase moveToNextPhase(BiFunction<String, String, DiscoveryNode> clusterNodeLookup) {
         return sendResponsePhase(reducedScrollQueryPhase(queryFetchResults.asList()), queryFetchResults);
     }

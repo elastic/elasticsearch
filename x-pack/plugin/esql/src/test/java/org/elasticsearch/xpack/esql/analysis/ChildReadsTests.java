@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import com.carrotsearch.randomizedtesting.annotations.Timeout;
+
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
@@ -31,11 +33,14 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.junit.After;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.hamcrest.Matchers.allOf;
@@ -671,6 +676,58 @@ public class ChildReadsTests extends ESTestCase {
             assertThat(mode, Expressions.names(plan.output()), contains("a.host"));
             assertThat(mode, reads(plan), empty());
         }
+    }
+
+    @After
+    public void resetNameIndexThreshold() {
+        Analyzer.ResolveRefs.resetNameIndexThreshold();
+    }
+
+    /**
+     * A schema that is wider than the threshold of the name index resolves the same as through the scan: the columns, and the
+     * children that a command reads where it takes an expression.
+     */
+    public void testWideOutputReadsChildrenLikeTheScan() {
+        String query = "FROM wide | WHERE attrs.host == \"x\" AND f5 == \"a\" | SORT attrs.zone, f150 | LIMIT 3 BY f7, f190, attrs.host";
+        List<String> expected = null;
+        for (int threshold : List.of(0, Analyzer.ResolveRefs.NAME_INDEX_THRESHOLD_DEFAULT, Integer.MAX_VALUE)) {
+            Analyzer.ResolveRefs.setNameIndexThresholdForTests(threshold);
+            LogicalPlan plan = wide(200).query(query);
+            List<String> actual = new ArrayList<>(Expressions.names(plan.output()));
+            for (ChildRead read : reads(plan)) {
+                actual.add(mapOf(read).name() + "/" + read.path());
+            }
+            if (expected == null) {
+                expected = actual;
+                assertThat(reads(plan), hasSize(3));
+            }
+            assertThat("threshold " + threshold, actual, equalTo(expected));
+        }
+    }
+
+    /**
+     * {@code LIMIT BY} with as many keys as the schema has columns resolves each key against the columns. That has to be a lookup
+     * and not a scan of the columns: a scan is 50000 * 50000 comparisons, which takes longer than this test lets it.
+     */
+    @Timeout(millis = 10_000)
+    public void testLimitByAsManyKeysAsColumnsOfAWideSchema() {
+        int width = 50_000;
+        String keys = IntStream.range(0, width).mapToObj(i -> "f" + i).collect(Collectors.joining(", "));
+        LogicalPlan plan = wide(width).query("FROM wide | LIMIT 1 BY " + keys);
+        assertThat(plan.output(), hasSize(width + 2));
+    }
+
+    /** An index with {@code attrs}, a flattened column, and {@code width} keyword columns. */
+    private static TestAnalyzer wide(int width) {
+        Map<String, EsField> fields = new LinkedHashMap<>();
+        fields.put("id", field("id", DataType.INTEGER));
+        fields.put("attrs", field("attrs", DataType.FLATTENED));
+        for (int i = 0; i < width; i++) {
+            fields.put("f" + i, field("f" + i, DataType.KEYWORD));
+        }
+        return analyzer().configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(true))
+            .minimumTransportVersion(TransportVersion.current())
+            .addIndex(index("wide", IndexMode.STANDARD, fields));
     }
 
     /** The version supports child reads, so that only the configuration decides. */

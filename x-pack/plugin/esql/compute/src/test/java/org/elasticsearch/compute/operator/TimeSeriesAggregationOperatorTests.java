@@ -1295,7 +1295,7 @@ public class TimeSeriesAggregationOperatorTests extends ComputeTestCase {
                 null,
                 AggregatorMode.SINGLE,
                 aggs,
-                dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false),
+                dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true),
                 128,
                 1,
                 parallelConfig,

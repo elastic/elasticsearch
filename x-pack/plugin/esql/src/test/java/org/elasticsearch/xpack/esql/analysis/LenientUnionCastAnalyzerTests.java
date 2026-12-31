@@ -377,13 +377,33 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
-     * A field with an unsupported type in some indices is {@code null} where nothing casts it, so {@code DEDUP} doesn't compare it.
+     * A field with an unsupported type in some indices is {@code null} where nothing casts it, so {@code DEDUP} doesn't compare it,
+     * also when it merges subqueries, one of which only reads the indices with the unsupported type.
      */
     public void testDedupIgnoresFieldWithUnsupportedTypeInSomeIndices() {
-        LogicalPlan plan = analyzerWithUnion("keyword", "ip_range").query("FROM foo, bar | DEDUP | LIMIT 1");
-        List<Dedup> dedups = plan.collect(Dedup.class);
-        assertThat(dedups, hasSize(1));
-        assertThat(dedups.getFirst().keys(), empty());
+        for (String from : List.of("FROM foo, bar", "FROM (FROM bar), (FROM foo, bar)", "FROM (FROM foo, bar), (FROM bar)")) {
+            FieldCapabilitiesResponse bar = new FieldCapabilitiesResponse(
+                List.of(fieldCapabilitiesIndexResponse("bar", fieldResponseMap("value", "ip_range"))),
+                List.of()
+            );
+            LogicalPlan plan = analyzerWithUnion("keyword", "ip_range").addIndex("bar", mergedResolution("bar", bar))
+                .query(from + " | DEDUP | LIMIT 1");
+            List<Dedup> dedups = plan.collect(Dedup.class);
+            assertThat(dedups, hasSize(1));
+            assertThat(dedups.getFirst().keys(), empty());
+        }
+    }
+
+    /**
+     * {@code DEDUP} doesn't compare a column with an unsupported type, so a cast after it can't read the values below it.
+     */
+    public void testCastAfterDedupDoesNotReadTheValuesBelowIt() {
+        for (String from : List.of("FROM foo, bar", "FROM (FROM foo, bar), (FROM foo, bar)")) {
+            analyzerWithUnion("keyword", "ip_range").error(
+                from + " | DEDUP | EVAL y = value::keyword | LIMIT 1",
+                containsString("Cannot use field [value] with unsupported type [ip_range]")
+            );
+        }
     }
 
     /**

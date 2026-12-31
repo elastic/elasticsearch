@@ -11,6 +11,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
@@ -97,6 +98,36 @@ public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
     /** The inner {@code absent} is empty at every step, so the outer one keeps every step. */
     public void testNestedAbsentOfConstant() {
         singleAntiJoin(analyze("PROMQL index=k8s " + RANGE + " result=(absent(absent(vector(1))))"));
+    }
+
+    /**
+     * A comparison without {@code bool} drops a constant vector's element where it fails, so an argument that reads no source
+     * can still be empty at a step. Its presence is the argument as translated on its own, which lists the command's steps:
+     * {@code count} of it would read only the steps that have documents.
+     */
+    public void testFilterComparisonWithoutSourceDataIsPresenceOfItsSteps() {
+        assumeTrue("comparisons below the top level require the label container functions", containerFunctions());
+        for (String argument : List.of(
+            "vector(1) > 5",
+            "vector(time()) > 1715299500",
+            "vector(2) > vector(1)",
+            "(vector(1) > 5) * 2",
+            "absent(vector(1) > 5)"
+        )) {
+            LogicalPlan plan = analyze("PROMQL index=k8s " + RANGE + " result=(absent(" + argument + "))");
+            AntiJoin antiJoin = plan.collect(AntiJoin.class).getFirst();
+            assertTrue(argument, antiJoin.right().collect(EsRelation.class).isEmpty());
+            assertTrue(argument, antiJoin.right().collect(Aggregate.class).isEmpty());
+            assertThat(argument, outputColumns(plan), contains("result", "step"));
+        }
+    }
+
+    /** A comparison under {@code scalar()} cannot empty the argument: the scalar is {@code NaN} where its vector is empty. */
+    public void testFilterComparisonUnderScalarIsPresentAtEveryStep() {
+        assumeTrue("comparisons below the top level require the label container functions", containerFunctions());
+        LogicalPlan plan = analyze("PROMQL index=k8s " + RANGE + " result=(absent(vector(scalar(vector(1) > 5))))");
+        assertTrue(plan.collect(AntiJoin.class).isEmpty());
+        assertFalse(plan.collect(LocalRelation.class).isEmpty());
     }
 
     private LogicalPlan analyze(String query) {

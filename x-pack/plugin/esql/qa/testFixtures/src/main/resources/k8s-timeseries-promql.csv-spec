@@ -1486,6 +1486,29 @@ result:double | step:datetime            | cluster:keyword
 1.0           | 2024-05-10T00:20:00.000Z | prod
 ;
 
+// bool keeps every series as 1 or 0, which sum adds up: the number of series above 500. The qa series at 500 at 00:10
+// is not above it, and 00:00 holds no sample. Rows from Prometheus; prod is left out, as its pods carry two regions, which a Prometheus label
+// cannot.
+comparison_bool_under_sum
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_binary_comparison_v0
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=5m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"} > bool 500))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+0.0           | 2024-05-10T00:05:00.000Z | qa
+0.0           | 2024-05-10T00:05:00.000Z | staging
+2.0           | 2024-05-10T00:10:00.000Z | qa
+0.0           | 2024-05-10T00:10:00.000Z | staging
+3.0           | 2024-05-10T00:15:00.000Z | qa
+2.0           | 2024-05-10T00:15:00.000Z | staging
+3.0           | 2024-05-10T00:20:00.000Z | qa
+3.0           | 2024-05-10T00:20:00.000Z | staging
+;
+
 // count_values counts the values the filter keeps: of the qa series 506, 500 and 908 at 00:10, only 908 is above 600.
 // Rows from Prometheus; the qa series have no region, so both hold the same series.
 comparison_filtering_under_count_values
@@ -1579,6 +1602,99 @@ PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20
 result:double | step:datetime
 3.0           | 2024-05-10T00:10:00.000Z
 3.0           | 2024-05-10T00:20:00.000Z
+;
+
+// No series is above 1000 until qa is at 00:15, and 00:00 holds no sample. absent() of a comparison has no labels.
+// Rows from Prometheus.
+absent_of_comparison
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_absent
+required_capability: promql_binary_comparison_v0
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=5m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent(network.eth0.tx > 1000))
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:05:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+;
+
+// absent() is {} 1 wherever its argument has no element, and a comparison without bool drops the constant's element
+// where it fails, here at every step. Rows from Prometheus.
+absent_of_constant_vector_comparison_out
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_absent
+required_capability: promql_binary_comparison_v0
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent(vector(1) > 5))
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;
+
+// The inner absent() is 1 at every step, so the outer one has no element.
+absent_of_absent_of_constant_vector_comparison_out
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_absent
+required_capability: promql_binary_comparison_v0
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent(absent(vector(1) > 5)));
+
+result:double | step:datetime
+;
+
+// The comparison holds at every step, 00:00 included, which holds no sample, so absent() has no element.
+absent_of_constant_vector_comparison
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_absent
+required_capability: promql_binary_comparison_v0
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent(vector(1) > 0));
+
+result:double | step:datetime
+;
+
+// time() is 1715299200 at 00:00, where the comparison fails, and above 1715299500 at the later steps.
+absent_of_step_dependent_constant_vector_comparison
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_absent
+required_capability: promql_binary_comparison_v0
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent(vector(time()) > 1715299500))
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+;
+
+// The scalar() has no element at 00:00, so it is NaN there and 5 < NaN fails. At the later steps the sum is far above 5.
+absent_of_constant_vector_against_scalar_of_vector
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_absent
+required_capability: promql_binary_comparison_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_comparisons_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent(vector(5) < scalar(sum(network.eth0.tx))))
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
 ;
 
 unmapped_metric_instant_vector

@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
+import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryComparison;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.InstantSelector;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.RangeSelector;
@@ -42,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.finite;
 
@@ -159,19 +161,21 @@ public final class AbsentFunction extends PromqlFunctionCall {
 
     /**
      * Lowers {@code absent(v)} to {@code steps ANTI JOIN presence ON step}: the left side lists every evaluation step of the
-     * command's range, the right side the steps where {@code count(v)} has a value. Every surviving step gets the value
-     * {@code 1} and the derived labels as constants.
+     * command's range, the right side the steps where {@code v} has an element, which {@code count(v)} lists for an argument
+     * that reads series. Every surviving step gets the value {@code 1} and the derived labels as constants.
      * <p>
-     * An argument that reads no source data outside {@code scalar()} has an element at every step (a literal or
+     * An argument that reads no source data outside {@code scalar()} has no series to count: {@code count(v)} would read the
+     * source's steps, so a step without documents would look absent. Such an argument, as translated on its own, lists the
+     * steps where it has an element instead. Without a construct that drops elements it has one at every step (a literal or
      * {@code scalar()} result exists at every step, the latter as {@code NaN} when its input is empty), so the result is
-     * empty. Translating it would instead read only the steps that have documents, so it is short-circuited to an empty
-     * relation.
+     * short-circuited to an empty relation.
      */
     @Override
     public IntermediateResult translate(TranslationContext context) {
         PromqlCommand cmd = context.cmd();
         Source source = source();
-        if (readsSource(child()) == false) {
+        boolean readsSource = readsSource(child());
+        if (readsSource == false && dropsElements(child()) == false) {
             List<Attribute> columns = new ArrayList<>(List.of(cmd.valueAttribute(), cmd.stepAttribute()));
             columns.addAll(labels);
             var empty = new LocalRelation(cmd.source(), columns, EmptyLocalSupplier.EMPTY);
@@ -184,17 +188,11 @@ public final class AbsentFunction extends PromqlFunctionCall {
                 Kind.CONSTANT
             );
         }
-
-        var count = new AcrossSeriesAggregate(
-            source,
-            child(),
-            Count.PROMQL_DEFINITION,
-            List.of(),
-            AcrossSeriesAggregate.Grouping.NONE,
-            List.of()
-        );
+        LogicalPlan argument = readsSource
+            ? new AcrossSeriesAggregate(source, child(), Count.PROMQL_DEFINITION, List.of(), AcrossSeriesAggregate.Grouping.NONE, List.of())
+            : child();
         IntermediateResult presence = context.withRequired(TranslationSchema.EMPTY)
-            .translateIntermediate(count, new NameId(), new NameId());
+            .translateIntermediate(argument, new NameId(), new NameId());
         Attribute presenceValue = presence.valueColumn();
         Attribute presenceStep = presence.step();
         // The anti join empties its whole result on any null key on the right side, so a step without a value must not reach it.
@@ -234,20 +232,31 @@ public final class AbsentFunction extends PromqlFunctionCall {
         );
     }
 
-    /**
-     * Whether evaluating {@code plan} reads series from the source outside a {@code scalar()} subtree. A nested
-     * {@code absent} counts as reading the source: its result can be empty at a step even when it reads nothing.
-     */
+    /** Whether evaluating {@code plan} reads series from the source outside a {@code scalar()} subtree. */
     private static boolean readsSource(LogicalPlan plan) {
-        if (plan instanceof AbsentFunction) {
-            return true;
-        }
+        return anyOutsideScalar(plan, p -> p instanceof InstantSelector || p instanceof RangeSelector);
+    }
+
+    /**
+     * Whether {@code plan} can have no element at a step even when it reads no source: a nested {@code absent} is empty where
+     * its argument has an element, and a comparison without {@code bool}, such as {@code vector(1) > 5}, drops the element
+     * where it fails.
+     */
+    private static boolean dropsElements(LogicalPlan plan) {
+        return anyOutsideScalar(
+            plan,
+            p -> p instanceof AbsentFunction || p instanceof VectorBinaryComparison comparison && comparison.filterMode()
+        );
+    }
+
+    /**
+     * Whether a node of {@code plan} matches, skipping {@code scalar()} subtrees: a {@code scalar()} has a value at every step,
+     * {@code NaN} where its argument has no single element, whatever it reads.
+     */
+    private static boolean anyOutsideScalar(LogicalPlan plan, Predicate<LogicalPlan> predicate) {
         if (plan instanceof ScalarConversionFunction) {
             return false;
         }
-        if (plan instanceof InstantSelector || plan instanceof RangeSelector) {
-            return true;
-        }
-        return plan.children().stream().anyMatch(AbsentFunction::readsSource);
+        return predicate.test(plan) || plan.children().stream().anyMatch(child -> anyOutsideScalar(child, predicate));
     }
 }

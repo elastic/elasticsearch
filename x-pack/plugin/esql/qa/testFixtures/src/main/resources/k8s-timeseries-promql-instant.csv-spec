@@ -1195,3 +1195,16 @@ result:double | step:datetime            | cluster:keyword
 0.0           | 2024-05-10T00:20:00.000Z | qa
 0.0           | 2024-05-10T00:20:00.000Z | staging
 ;
+
+// A comparison without bool drops the constant's element where it fails, so absent() is {} 1. Rows from Prometheus.
+instant_absent_of_constant_vector_comparison_out
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_absent
+required_capability: promql_comparisons_anywhere
+
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent(vector(1) > 5));
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+;

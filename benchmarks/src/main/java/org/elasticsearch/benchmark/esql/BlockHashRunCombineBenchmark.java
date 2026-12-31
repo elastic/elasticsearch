@@ -52,7 +52,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Benchmarks adjacent-row run combining across {@link BlockHash} batch paths using 4,096-row pages and ~100K-row batches:
  * {@code long_bytes_runs} ({@code LongBytesRefBlockHash} with repeated ordinal runs), {@code long_int_unique}
- * ({@code LongIntBlockHash} 0%-repeat control), {@code four_int_runs} ({@code PackedValuesBlockHash.FixedLongsBatchWork}),
+ * ({@code LongIntBlockHash} 0%-repeat control), {@code four_int_runs} ({@code PackedValuesBlockHash.FixedLongsBatchWork} with
+ * dense runs), {@code four_int_unique} ({@code PackedValuesBlockHash.FixedLongsBatchWork} 0%-repeat control),
  * {@code varwidth_ord_runs} ({@code VariableWidthBatchWork} ordinal strings), {@code varwidth_direct_unique}
  * ({@code VariableWidthBatchWork} plain direct strings, 0%-repeat control), and {@code varwidth_direct_rep_col0}
  * ({@code VariableWidthBatchWork} direct strings with repeating first column).
@@ -75,7 +76,14 @@ public class BlockHashRunCombineBenchmark {
     private static final int EMIT_BATCH_SIZE = 10 * 1024;
 
     @Param(
-        { "long_bytes_runs", "long_int_unique", "four_int_runs", "varwidth_ord_runs", "varwidth_direct_unique", "varwidth_direct_rep_col0" }
+        {
+            "long_bytes_runs",
+            "long_int_unique",
+            "four_int_runs",
+            "four_int_unique",
+            "varwidth_ord_runs",
+            "varwidth_direct_unique",
+            "varwidth_direct_rep_col0" }
     )
     public String shape;
 
@@ -175,6 +183,33 @@ public class BlockHashRunCombineBenchmark {
                         i1[i] = cur1;
                         i2[i] = cur2;
                         i3[i] = cur3;
+                    }
+                    pages[p] = new Page(
+                        blockFactory.newIntArrayVector(i0, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i1, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i2, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i3, PAGE_ROWS).asBlock()
+                    );
+                }
+            }
+            case "four_int_unique" -> {
+                // All-unique four-INT control for FixedLongsBatchWork run-scan overhead.
+                specs = List.of(
+                    new BlockHash.GroupSpec(0, ElementType.INT),
+                    new BlockHash.GroupSpec(1, ElementType.INT),
+                    new BlockHash.GroupSpec(2, ElementType.INT),
+                    new BlockHash.GroupSpec(3, ElementType.INT)
+                );
+                for (int p = 0; p < NUM_PAGES; p++) {
+                    int[] i0 = new int[PAGE_ROWS];
+                    int[] i1 = new int[PAGE_ROWS];
+                    int[] i2 = new int[PAGE_ROWS];
+                    int[] i3 = new int[PAGE_ROWS];
+                    for (int i = 0; i < PAGE_ROWS; i++) {
+                        i0[i] = p * PAGE_ROWS + i;
+                        i1[i] = rng.nextInt(200);
+                        i2[i] = rng.nextInt(200);
+                        i3[i] = rng.nextInt(200);
                     }
                     pages[p] = new Page(
                         blockFactory.newIntArrayVector(i0, PAGE_ROWS).asBlock(),

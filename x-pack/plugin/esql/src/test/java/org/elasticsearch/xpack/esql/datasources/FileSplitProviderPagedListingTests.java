@@ -12346,6 +12346,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         AtomicInteger slot1Calls = new AtomicInteger();
         CountDownLatch slot1Entered = new CountDownLatch(1);
         CountDownLatch allowSlot1 = new CountDownLatch(1);
+        CountDownLatch allowSlot2 = new CountDownLatch(1);
         ListingWalkHarness harness = new ListingWalkHarness(files, 10);
         harness.setOnListObjectsPageExit(prefix -> {
             if (prefix.contains("part=1")) {
@@ -12353,6 +12354,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     slot1Entered.countDown();
                     awaitQuietly(allowSlot1);
                 }
+            } else if (prefix.contains("part=2")) {
+                awaitQuietly(allowSlot2);
             }
         });
         ExecutorService io = Executors.newFixedThreadPool(3);
@@ -12362,6 +12365,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             try {
                 FileSplitProvider.ListedPage p0 = awaitPage(coord, 0, null, ctx, io);
                 collectAndRelease(p0, new ArrayList<>());
+                // Release part=2 only after p0's reservation is freed so part=2 buffers instead of tripping.
+                allowSlot2.countDown();
                 assertTrue(slot1Entered.await(10, TimeUnit.SECONDS));
                 assertBusy(() -> assertEquals(1, coord.pageSnapshotForTest().buffered()));
 
@@ -12387,6 +12392,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 assertEquals(3, slot1Calls.get());
                 assertEquals(3, trips.get());
             } finally {
+                allowSlot2.countDown();
+                allowSlot1.countDown();
                 coord.close();
             }
             assertEquals(0L, run.held());

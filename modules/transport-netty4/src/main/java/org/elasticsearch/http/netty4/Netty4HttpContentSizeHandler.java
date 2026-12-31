@@ -97,12 +97,15 @@ public class Netty4HttpContentSizeHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void handleRequest(ChannelHandlerContext ctx, HttpRequest request) {
-        ignoreContent = true;
         if (request.decoderResult().isFailure()) {
+            // The validator drops rejected content but still forwards decoder failures for the pipelining handler.
+            ignoreContent = false;
+            currentContentLength = 0;
             ctx.fireChannelRead(request);
             return;
         }
 
+        ignoreContent = true;
         final var expectValue = request.headers().get(HttpHeaderNames.EXPECT);
         boolean isContinueExpected = false;
         // Only "Expect: 100-Continue" header is supported

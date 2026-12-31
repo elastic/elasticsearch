@@ -77,6 +77,18 @@ public final class EscfBatch implements SourceBatch {
         this.root = root;
     }
 
+    /** View construction: all the rows of {@code of}, whose memory closing the view does not release. */
+    private EscfBatch(EscfBatch of, Releasable afterClose) {
+        this.schema = of.schema;
+        this.docCount = of.docCount;
+        this.columnData = of.columnData;
+        this.columns = of.columns;
+        this.releasable = afterClose;
+        this.serialized = of.serialized;
+        this.ramBytesUsed = of.ramBytesUsed;
+        this.root = of.root;
+    }
+
     private static EscfColumn[] buildColumns(EscfColumnData[] data) {
         EscfColumn[] cols = new EscfColumn[data.length];
         for (int i = 0; i < data.length; i++) {
@@ -88,6 +100,12 @@ public final class EscfBatch implements SourceBatch {
     /** Serialized construction path: parse a batch from its wire/translog bytes via {@link EscfBatchCodec}. */
     public static EscfBatch parse(BytesReference data, Releasable releasable) {
         return EscfBatchCodec.parse(data, releasable);
+    }
+
+    /** A batch of all the rows of this one that shares its memory: closing it only runs {@code afterClose}. This batch must outlive it. */
+    public EscfBatch view(Releasable afterClose) {
+        assertOpen();
+        return new EscfBatch(this, afterClose);
     }
 
     @Override

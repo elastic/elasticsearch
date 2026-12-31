@@ -13,6 +13,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.CountAggregatorFunction;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.ValuesBytesRefAggregatorFunctionSupplier;
@@ -131,7 +132,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 }
             });
             var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
             // 1 MiB threshold -> FINAL state trigger is 128 KiB, while ValuesLong state (~736 KiB incl. keyPages)
             // stays below 1 MiB and IntBlockHash key bytes for 16 keys are < 1 KiB.
             long threshold = 1024L * 1024L;
@@ -236,7 +237,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -302,7 +303,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -366,7 +367,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -622,7 +623,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator hash = new HashAggregationOperator(
             AggregatorMode.SINGLE,
             aggregatorFactories(AggregatorMode.SINGLE, 0),
-            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false),
+            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true),
             1024,
             0.5,
             1024,
@@ -680,7 +681,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         final DriverStatus status;
         final Function<DriverContext, BlockHash> blockHashSupplier;
         if (randomBoolean()) {
-            blockHashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), between(128, 1024), false);
+            blockHashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), between(128, 1024), false, true);
         } else {
             blockHashSupplier = dc -> BlockHash.buildPackedValuesBlockHash(groupSpecs, dc.blockFactory(), between(128, 1024));
         }
@@ -937,7 +938,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 }
             });
             var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
             var parallelConfig = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 4, 8, 1, Long.MAX_VALUE);
             HashAggregationOperator op = new HashAggregationOperator(
                 AggregatorMode.FINAL,
@@ -1179,7 +1180,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             }
         });
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         return new HashAggregationOperator(
             AggregatorMode.FINAL,
             aggs,
@@ -1229,7 +1230,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         long threshold = 1024L * 1024L;
         int valuesPerPage = 16_384;
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -1321,6 +1322,121 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 EsExecutors.TaskTrackingConfig.DEFAULT
             )
         );
+    }
+
+    public void testMultiKeyTopAggregationPreservesWinningTies() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int numTiedWinners = 50;
+        int numLow = 2000;
+        int totalGroups = numTiedWinners + numLow;
+        // 50 tied winners (count=10) inserted in reverse-alphabetical order so lower-sort winners get higher groupIds,
+        // plus 2000 low-count groups (count=1) so partitions holding winners prune low-count groups.
+        List<String> keys = new ArrayList<>();
+        for (int w = numTiedWinners - 1; w >= 0; w--) {
+            String k = "win_" + w;
+            for (int i = 0; i < 10; i++) {
+                keys.add(k);
+            }
+        }
+        for (int i = 0; i < numLow; i++) {
+            keys.add("low_" + i);
+        }
+
+        // Multi-key pushdown (hasTieBreaker=true): preserves all 50 tied winners and prunes low-count groups.
+        Map<String, Long> multiKeyOut = runParallelCount(keys, new HashAggregationOperator.TopAggregation(0, false, 1, true));
+        for (int w = 0; w < numTiedWinners; w++) {
+            assertEquals("missing tied winner win_" + w, Long.valueOf(10L), multiKeyOut.get("win_" + w));
+        }
+
+        // No-pushdown control (topAggregation=null): emits every group unpruned with identical winner counts.
+        Map<String, Long> controlOut = runParallelCount(keys, null);
+        assertEquals(totalGroups, controlOut.size());
+        for (int w = 0; w < numTiedWinners; w++) {
+            assertEquals("missing control winner win_" + w, Long.valueOf(10L), controlOut.get("win_" + w));
+        }
+        assertTrue(
+            "expected pruning across partitions, got " + multiKeyOut.size() + " of " + controlOut.size(),
+            multiKeyOut.size() < controlOut.size()
+        );
+
+        // Single-key control (hasTieBreaker=false): confirms the fixture actually produces tied-winner partition
+        // collisions, which single-key selection drops while hasTieBreaker=true preserves.
+        Map<String, Long> singleKeyOut = runParallelCount(keys, new HashAggregationOperator.TopAggregation(0, false, 1, false));
+        int singleKeyWinners = 0;
+        for (int w = 0; w < numTiedWinners; w++) {
+            if (Long.valueOf(10L).equals(singleKeyOut.get("win_" + w))) {
+                singleKeyWinners++;
+            }
+        }
+        assertTrue(
+            "expected at least one tied-winner collision across partitions, but all " + numTiedWinners + " survived single-key top-1",
+            singleKeyWinners < numTiedWinners
+        );
+    }
+
+    private Map<String, Long> runParallelCount(List<String> keys, HashAggregationOperator.TopAggregation topAgg) {
+        DriverContext ctx = driverContext();
+        BlockFactory bf = ctx.blockFactory();
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF));
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
+        List<GroupingAggregator.Factory> aggs = List.of(
+            CountAggregatorFunction.supplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of())
+        );
+        // Low partitionKeysThreshold forces promotion to ParallelHashAggregationOperator.
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 2, 4, 8, Long.MAX_VALUE);
+        HashAggregationOperator op = new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            aggs,
+            hashSupplier,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+            1024,
+            topAgg,
+            ctx,
+            parallelConfig,
+            false
+        );
+        Operator promoted = op;
+        Map<String, Long> out = new HashMap<>();
+        try {
+            try (var builder = bf.newBytesRefBlockBuilder(keys.size())) {
+                for (String k : keys) {
+                    builder.appendBytesRef(new BytesRef(k));
+                }
+                try (Page page = new Page(builder.build())) {
+                    op.addInput(page);
+                }
+            }
+            promoted = op.tryPromote(ctx);
+            assertTrue("expected ParallelHashAggregationOperator, got " + promoted, promoted instanceof ParallelHashAggregationOperator);
+            promoted.finish();
+            while (promoted.isFinished() == false) {
+                try (Page page = promoted.getOutput()) {
+                    if (page == null) {
+                        if (promoted.isFinished()) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(1L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                        continue;
+                    }
+                    BytesRefBlock grpBlock = page.getBlock(0);
+                    LongBlock cntBlock = page.getBlock(1);
+                    BytesRef scratch = new BytesRef();
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        grpBlock.getBytesRef(grpBlock.getFirstValueIndex(i), scratch);
+                        out.merge(scratch.utf8ToString(), cntBlock.getLong(i), Long::sum);
+                    }
+                }
+            }
+        } finally {
+            Releasables.close(promoted);
+        }
+        return out;
     }
 
     @After

@@ -293,6 +293,81 @@ public class GeometryNormalizerTests extends ESTestCase {
         assertThat(e.getMessage(), org.hamcrest.Matchers.containsString("out of valid range"));
     }
 
+    /**
+     * A line whose individual segments each cross the dateline thousands of times must still be rejected: the crossing
+     * limit applies to the whole geometry, not to each segment, since every crossing allocates a new line.
+     */
+    public void testManySegmentsWithManyCrossingsCausesTooManyCrossingsError() {
+        int crossingsPerSegment = randomIntBetween(1000, 9000);
+        // Segments not starting at 0 may cross one fewer time, and the first crossing of each segment is free,
+        // so each segment contributes at least crossingsPerSegment - 2 extra crossings.
+        int minSegments = GeoLineDecomposer.MAX_EXTRA_CROSSINGS / (crossingsPerSegment - 2) + 1;
+        int numPoints = randomIntBetween(minSegments, 1000) + 1;
+        double step = crossingsToDegrees(crossingsPerSegment);
+        double[] lons = new double[numPoints];
+        double[] lats = new double[numPoints];
+        for (int i = 0; i < numPoints; i++) {
+            lons[i] = i * step;
+            lats[i] = 10.0;
+        }
+        Line line = new Line(lons, lats);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> GeometryNormalizer.apply(Orientation.CCW, line));
+        assertThat(e.getMessage(), org.hamcrest.Matchers.containsString("out of valid range"));
+    }
+
+    /**
+     * Spreading the crossings over many lines of the same geometry must not bypass the crossing limit either.
+     */
+    public void testManyLinesWithManyCrossingsCausesTooManyCrossingsError() {
+        int numLines = randomIntBetween(10, 100);
+        double step = crossingsToDegrees(randomIntBetween(2000, 9000));
+        List<Line> lines = new ArrayList<>(numLines);
+        for (int i = 0; i < numLines; i++) {
+            lines.add(new Line(new double[] { 0, step }, new double[] { 10, 20 }));
+        }
+        Geometry geometry = randomBoolean() ? new MultiLine(lines) : new GeometryCollection<>(lines);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> GeometryNormalizer.apply(Orientation.CCW, geometry)
+        );
+        assertThat(e.getMessage(), org.hamcrest.Matchers.containsString("out of valid range"));
+    }
+
+    /**
+     * A line that crosses the dateline once per segment is legitimate, no matter how many segments it has.
+     */
+    public void testLongLineCrossingDatelineOnEverySegment() {
+        int numPoints = randomIntBetween(GeoLineDecomposer.MAX_EXTRA_CROSSINGS, 3 * GeoLineDecomposer.MAX_EXTRA_CROSSINGS);
+        double[] lons = new double[numPoints];
+        double[] lats = new double[numPoints];
+        for (int i = 0; i < numPoints; i++) {
+            lons[i] = i % 2 == 0 ? 170 : 190;
+            lats[i] = i % 90;
+        }
+        Line line = new Line(lons, lats);
+        Geometry normalized = GeometryNormalizer.apply(Orientation.CCW, line);
+        assertThat(normalized, instanceOf(MultiLine.class));
+        assertEquals(numPoints, ((MultiLine) normalized).size());
+    }
+
+    /**
+     * An unwrapped multi-revolution line is accepted as long as it stays within the crossing limit.
+     */
+    public void testMultiRevolutionLineWithinCrossingLimit() {
+        int crossings = randomIntBetween(2, 100);
+        Line line = new Line(new double[] { 0, crossingsToDegrees(crossings) }, new double[] { 10, 20 });
+        Geometry normalized = GeometryNormalizer.apply(Orientation.CCW, line);
+        assertThat(normalized, instanceOf(MultiLine.class));
+        assertEquals(crossings + 1, ((MultiLine) normalized).size());
+    }
+
+    /**
+     * Longitude span, starting from 0, that crosses the dateline the given number of times.
+     */
+    private static double crossingsToDegrees(int crossings) {
+        return crossings * 360.0 - 90.0;
+    }
+
     public void testMultiLine() {
         Line line = new Line(new double[] { 3, 4 }, new double[] { 1, 2 });
         MultiLine multiLine = new MultiLine(Collections.singletonList(line));

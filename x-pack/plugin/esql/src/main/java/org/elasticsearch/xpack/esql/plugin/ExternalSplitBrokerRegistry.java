@@ -47,6 +47,7 @@ final class ExternalSplitBrokerRegistry {
         broker.nextSplits(
             request.maxSplits(),
             pullerNodeId,
+            request.topKBound(),
             task instanceof CancellableTask ct ? ct : null,
             new ChannelActionListener<>(channel)
         );

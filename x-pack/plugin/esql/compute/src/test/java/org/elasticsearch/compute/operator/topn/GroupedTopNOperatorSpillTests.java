@@ -986,7 +986,14 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         try {
             if (how == LateWriter.INPUT_ENDS) {
                 // nothing to wait for: the rows come without the store
-                assertBusy(() -> assertThat(results.stream().mapToInt(Page::getPositionCount).sum(), equalTo(rows)));
+                assertBusy(() -> {
+                    int got;
+                    // the driver adds to the list meanwhile, and a synchronized list leaves its iteration to the caller
+                    synchronized (results) {
+                        got = results.stream().mapToInt(Page::getPositionCount).sum();
+                    }
+                    assertThat(got, equalTo(rows));
+                });
             } else {
                 assertBusy(() -> {
                     assertThat("the store holds the creation", store.heldOperations(), equalTo(1));

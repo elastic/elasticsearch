@@ -298,15 +298,21 @@ public class Enrich extends UnaryPlan
         }
     }
 
-    public static String remoteEnrichAfterEqlError(LogicalPlan plan) {
+    /**
+     * The error for a remote ENRICH whose rows come from a source that always runs on the coordinator - an EQL source or a
+     * dataset / EXTERNAL source - or {@code null} if no such source feeds it. Such an ENRICH is rejected wherever its policy
+     * lives, so the analyzer reports this error in place of a policy resolution failure. The policy resolution can fail just
+     * because the source does not register the local cluster, e.g. when only an IN subquery over a remote index registers one.
+     */
+    public static String remoteEnrichAfterCoordinatorSourceError(LogicalPlan plan) {
         if (plan instanceof AbstractInSubqueryJoin subqueryJoin) {
-            return remoteEnrichAfterEqlError(subqueryJoin.left());
+            return remoteEnrichAfterCoordinatorSourceError(subqueryJoin.left());
         }
-        if (plan instanceof EqlRelation) {
+        if (plan instanceof EqlRelation || plan instanceof ExternalRelation) {
             return remoteEnrichBlockedBy(plan);
         }
         for (LogicalPlan child : plan.children()) {
-            String error = remoteEnrichAfterEqlError(child);
+            String error = remoteEnrichAfterCoordinatorSourceError(child);
             if (error != null) {
                 return error;
             }

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_buffer.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_BUFFER function
 :class: text-center
 :::
+
+```esql
+ST_BUFFER(geometry, distance[, options])
+```
 
 
 :::{include} ../parameters/st_buffer.md

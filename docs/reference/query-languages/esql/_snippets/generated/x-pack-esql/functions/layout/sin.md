@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sin.svg
-:alt: Embedded
+:alt: Syntax diagram for the SIN function
 :class: text-center
 :::
+
+```esql
+SIN(angle)
+```
 
 
 :::{include} ../parameters/sin.md

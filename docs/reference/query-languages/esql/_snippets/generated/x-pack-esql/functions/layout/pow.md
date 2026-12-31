@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/pow.svg
-:alt: Embedded
+:alt: Syntax diagram for the POW function
 :class: text-center
 :::
+
+```esql
+POW(base, exponent)
+```
 
 
 :::{include} ../parameters/pow.md

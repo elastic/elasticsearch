@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/md5.svg
-:alt: Embedded
+:alt: Syntax diagram for the MD5 function
 :class: text-center
 :::
+
+```esql
+MD5(input)
+```
 
 
 :::{include} ../parameters/md5.md

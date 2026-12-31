@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171377
+summary: Detect `_source` stored as YAML without `---` or as JSON with a leading comment
+type: bug

@@ -1506,8 +1506,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     enrichFields
                 );
             } else {
-                // A policy failure would hide that a remote ENRICH after an EQL source is rejected wherever the policy lives.
-                String error = plan.mode() == Enrich.Mode.REMOTE ? Enrich.remoteEnrichAfterEqlError(plan.child()) : null;
+                // A policy failure would hide that a remote ENRICH after an EQL source or a dataset is rejected wherever the
+                // policy lives.
+                String error = plan.mode() == Enrich.Mode.REMOTE ? Enrich.remoteEnrichAfterCoordinatorSourceError(plan.child()) : null;
                 if (error == null) {
                     error = context.enrichResolution().getError(plan.source());
                 }
@@ -5958,27 +5959,60 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             return relation.transformExpressionsUp(FieldAttribute.class, f -> {
                 if (f.field() instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
-                    Map<ResolveUnionTypes.TypeResolutionKey, Expression> typeResolutions = new HashMap<>();
-                    var convert = new ToDateNanos(f.source(), f, context.configuration());
-                    tcf.types().forEach(type -> typeResolutions(convert, type, f, tcf, typeResolutions));
-                    // The allDates check filters out fields that are not mapped in all indices, which includes
-                    // potentiallyUnmapped fields. This assertion guards against future changes breaking that invariant.
-                    assert tcf.isPotentiallyUnmapped() == false
-                        : "Unexpected potentially unmapped field [" + tcf.getName() + "] in DateMillisToNanosInEsRelation";
-                    var resolvedField = ResolveUnionTypes.resolvedUnionTypeFields(f, tcf, typeResolutions, null, context);
-                    return new FieldAttribute(
-                        f.source(),
-                        f.parentName(),
-                        f.qualifier(),
-                        f.name(),
-                        resolvedField,
-                        f.nullable(),
-                        f.id(),
-                        f.synthetic()
-                    );
+                    return f.withField(dateNanosUnion(f, tcf, context));
+                }
+                if (f.field() instanceof NestedEsField collection) {
+                    Map<String, EsField> children = datesAsNanos(f.source(), collection.children(), f.name(), loads, context);
+                    return children == collection.children()
+                        ? f
+                        : f.withField(new NestedEsField(collection, children, collection.parentRuntimeFields()));
                 }
                 return f;
             });
+        }
+
+        /**
+         * {@code fields}, the fields below {@code path} in a nested object, with each one the indices map as {@code date} and
+         * {@code date_nanos} read as {@code date_nanos}, as such a field outside a nested object is. {@code NESTED_EXPAND} and
+         * {@code NESTED_ANY} read the children of a collection from its field. The other forms of such a field stay below it. The
+         * children of a nested object below this one are left as is, as neither reads a second nesting level, but its properties are
+         * fields of this one.
+         */
+        private static Map<String, EsField> datesAsNanos(
+            Source source,
+            Map<String, EsField> fields,
+            String path,
+            boolean loads,
+            AnalyzerContext context
+        ) {
+            Map<String, EsField> read = new LinkedHashMap<>();
+            boolean changed = false;
+            for (Map.Entry<String, EsField> entry : fields.entrySet()) {
+                String childPath = path + "." + entry.getKey();
+                EsField field = entry.getValue();
+                Map<String, EsField> properties = datesAsNanos(source, field.getProperties(), childPath, loads, context);
+                EsField readField;
+                if (field instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
+                    FieldAttribute child = new FieldAttribute(source, path, null, childPath, tcf, true);
+                    readField = dateNanosUnion(child, tcf, context).withProperties(properties);
+                } else {
+                    readField = properties == field.getProperties() ? field : field.withProperties(properties);
+                }
+                changed |= readField != field;
+                read.put(entry.getKey(), readField);
+            }
+            return changed ? read : fields;
+        }
+
+        private static EsField dateNanosUnion(FieldAttribute f, TypeConflictedField tcf, AnalyzerContext context) {
+            Map<ResolveUnionTypes.TypeResolutionKey, Expression> typeResolutions = new HashMap<>();
+            var convert = new ToDateNanos(f.source(), f, context.configuration());
+            tcf.types().forEach(type -> typeResolutions(convert, type, f, tcf, typeResolutions));
+            // The allDates check filters out fields that are not mapped in all indices, which includes
+            // potentiallyUnmapped fields. This assertion guards against future changes breaking that invariant.
+            assert tcf.isPotentiallyUnmapped() == false
+                : "Unexpected potentially unmapped field [" + tcf.getName() + "] in DateMillisToNanosInEsRelation";
+            return ResolveUnionTypes.resolvedUnionTypeFields(f, tcf, typeResolutions, null, context);
         }
 
         private static boolean allDates(boolean loads, TypeConflictedField tcf) {

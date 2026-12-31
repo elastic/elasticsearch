@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/date_format.svg
-:alt: Embedded
+:alt: Syntax diagram for the DATE_FORMAT function
 :class: text-center
 :::
+
+```esql
+DATE_FORMAT([dateFormat, ]date)
+```
 
 
 :::{include} ../parameters/date_format.md

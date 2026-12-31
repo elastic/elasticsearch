@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/contains.svg
-:alt: Embedded
+:alt: Syntax diagram for the CONTAINS function
 :class: text-center
 :::
+
+```esql
+CONTAINS(string, substring)
+```
 
 
 :::{include} ../parameters/contains.md

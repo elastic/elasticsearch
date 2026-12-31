@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_last.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_LAST function
 :class: text-center
 :::
+
+```esql
+MV_LAST(field)
+```
 
 
 :::{include} ../parameters/mv_last.md

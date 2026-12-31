@@ -59,7 +59,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -307,7 +306,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
         );
     }
 
-    public void testWaitsForOfflineWarmingOfRelocatingSearchShard() {
+    public void testPrefetchesDuringOfflineWarmingOfRelocatingSearchShard() {
         // recovery only waits for offline warming on the internal replicated-files path, which the suite randomises
         final var nodeSettings = Settings.builder()
             .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
@@ -321,41 +320,28 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
 
         final int length = randomMergeBlobLength();
         final MergeBlob mergeBlob = writeMergeBlobOfLengthForIndexName(length, indexName);
-        final var prefetchReceivedOnTarget = new CountDownLatch(1);
-        MockTransportService.getInstance(targetSearchNode)
-            .addRequestHandlingBehavior(TransportPrefetchMergeBlobAction.NAME + "[u]", (handler, request, channel, task) -> {
-                handler.messageReceived(request, channel, task);
-                prefetchReceivedOnTarget.countDown();
-            });
 
         final var targetWarmingService = getHoldingSearchWarmingService(targetSearchNode);
         targetWarmingService.holdSearchRecoveryWarming();
-        final PlainActionFuture<ActionResponse.Empty> future;
         try {
             // relocating with no node shutting down makes recovery wait for offline warming, up to a 5 minute timeout
             updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceSearchNode), indexName);
             safeAwait(targetWarmingService.searchRecoveryWarmingStarted);
-            assertThat(searchShardOnNode(indexName, targetSearchNode).getEngineOrNull(), nullValue());
 
             final IndexShardRoutingTable routingTable = shardRoutingTableForIndexName(indexName);
             assertThat("the source and the relocation target", routingTable.assignedUnpromotableShards(), hasSize(2));
-            future = prefetchMergeBlob(indexNode, routingTable, mergeBlob, length);
-            safeAwait(prefetchReceivedOnTarget);
-            // nothing signals that the prefetch is waiting, so give it a bounded chance to complete if it does not wait
-            assertFalse(
-                "prefetching on the relocation target waits for its offline warming",
-                waitUntil(future::isDone, 2, TimeUnit.SECONDS)
+            // the engine opens early once shard-open warming finishes, so prefetching completes without waiting for full offline warming
+            safeGet(prefetchMergeBlob(indexNode, routingTable, mergeBlob, length));
+            assertThat(searchShardOnNode(indexName, targetSearchNode).routingEntry().state(), equalTo(ShardRoutingState.INITIALIZING));
+            assertThat(
+                getShardEngine(searchShardOnNode(indexName, targetSearchNode), SearchEngine.class).getTotalPrefetchedMergeBlobBytes(),
+                equalTo(expectedPrefetchedBytes(length))
             );
         } finally {
             targetWarmingService.releaseSearchRecoveryWarming();
         }
 
-        safeGet(future);
         ensureGreen(indexName);
-        assertThat(
-            getShardEngine(searchShardOnNode(indexName, targetSearchNode), SearchEngine.class).getTotalPrefetchedMergeBlobBytes(),
-            equalTo(expectedPrefetchedBytes(length))
-        );
     }
 
     private static IndexShard searchShardOnNode(String indexName, String nodeName) {
@@ -493,7 +479,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onShardOpenReady,
-            SubscribableListener<Map<String, Object>> warmDurationAttributes,
+            SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
             BooleanSupplier recoveryCancelled,
             ActionListener<Void> fullWarmingListener
         ) {

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/text_embedding.svg
-:alt: Embedded
+:alt: Syntax diagram for the TEXT_EMBEDDING function
 :class: text-center
 :::
+
+```esql
+TEXT_EMBEDDING(text, inference_id[, options])
+```
 
 
 :::{include} ../parameters/text_embedding.md

@@ -30,12 +30,25 @@ public class ValuesNextLongLong implements Releasable {
         this.hashes = HashImplFactory.newLongLongHash(blockFactory);
     }
 
-    void add(int groupId, long v) {
-        hashes.add(groupId, v);
+    /**
+     * Records {@code (groupId, v)} and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, long v) {
+        return hashes.add(groupId, v) >= 0;
     }
 
-    void add(int groupId, double v) {
-        add(groupId, Double.doubleToLongBits(v));
+    /**
+     * Adds {@code length} {@code (groupId, v)} pairs in bulk, writing raw signed ids into {@code rawIds}.
+     */
+    void bulkAddRaw(long[] groupIds, long[] values, int[] rawIds, int length) {
+        hashes.bulkAddRaw(groupIds, values, rawIds, length);
+    }
+
+    /**
+     * Records {@code (groupId, v)} using IEEE bit representation and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, double v) {
+        return add(groupId, Double.doubleToLongBits(v));
     }
 
     long getLong(ValuesNextPreparedForEmitting prepared, int index) {

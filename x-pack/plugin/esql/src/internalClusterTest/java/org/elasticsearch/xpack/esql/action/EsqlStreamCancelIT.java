@@ -311,12 +311,17 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         );
     }
 
+    /**
+     * With {@code overflow} the rows sent live are not stored, so a disconnect before the response ends cancels the query. Not
+     * {@code all}: there the disconnect cancels the query only if it comes before the client got the stream id, which this test
+     * does not wait for. A disconnect after it is covered by {@code EsqlStreamDisruptionIT}.
+     */
     public void testWriterCompletionIsCompletedWhenTheClientDisconnects() throws Exception {
         scriptPermits.drainPermits();
         scriptWaits.drainPermits();
         scriptPermits.release(pageSize());
         Request request = new Request("POST", "/_query/stream");
-        request.setJsonEntity(streamRequestBody(randomFrom("all", "overflow"), null));
+        request.setJsonEntity(streamRequestBody("overflow", null));
         Cancellable http = getRestClient().performRequestAsync(request, new ResponseListener() {
             @Override
             public void onSuccess(Response response) {}

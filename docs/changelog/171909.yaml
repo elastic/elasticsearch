@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171909
+summary: Speed up fixed-width packed grouping
+type: enhancement

@@ -54,6 +54,32 @@ public class EscfBatchScattererTests extends ESTestCase {
         }
     }
 
+    /** Closing a view runs its callback and leaves its batch open. */
+    public void testViewLeavesItsBatchOpenWhenClosed() throws IOException {
+        List<BytesReference> docs = List.of(json("{\"x\":10,\"s\":\"a\"}"), json("{\"x\":20}"), json("{\"x\":30,\"s\":\"c\"}"));
+        try (EscfBatch source = encode(docs)) {
+            boolean[] closed = new boolean[1];
+            EscfBatch view = source.view(() -> closed[0] = true);
+            assertEquals(source.docCount(), view.docCount());
+            assertEquals(source.ramBytesUsed(), view.ramBytesUsed());
+            int[] selectors = { 0, 1, 0 };
+            EscfBatch[] fromView = scatter(view, selectors, 2);
+            view.close();
+            assertTrue(closed[0]);
+            try {
+                assertRoundTripRows(source, selectors, fromView);
+                EscfBatch[] again = scatter(source, selectors, 2);
+                try {
+                    assertRoundTripRows(source, selectors, again);
+                } finally {
+                    closeAll(again);
+                }
+            } finally {
+                closeAll(fromView);
+            }
+        }
+    }
+
     /**
      * Two-partition split: alternating rows go to partition 0 and 1.
      */

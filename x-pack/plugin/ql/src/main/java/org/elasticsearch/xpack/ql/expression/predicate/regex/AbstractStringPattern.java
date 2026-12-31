@@ -11,12 +11,26 @@ import org.apache.lucene.util.IntsRef;
 import org.apache.lucene.util.UnicodeUtil;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 
 public abstract class AbstractStringPattern implements StringPattern {
 
     private Automaton automaton;
 
-    public abstract Automaton createAutomaton();
+    /**
+     * Builds the automaton for this pattern. A pattern that cannot be determinized within Lucene's work limit
+     * is a client error, so it is reported as an {@link IllegalArgumentException} (HTTP 400) rather than
+     * letting {@link TooComplexToDeterminizeException} surface as an internal server error.
+     */
+    public final Automaton createAutomaton() {
+        try {
+            return doCreateAutomaton();
+        } catch (TooComplexToDeterminizeException e) {
+            throw new IllegalArgumentException("Pattern was too complex to determinize", e);
+        }
+    }
+
+    protected abstract Automaton doCreateAutomaton();
 
     private Automaton automaton() {
         if (automaton == null) {

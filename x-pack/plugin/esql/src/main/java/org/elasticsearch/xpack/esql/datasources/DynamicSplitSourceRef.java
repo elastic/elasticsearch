@@ -20,12 +20,19 @@ import java.io.IOException;
  * subsequent batches from the coordinator broker identified by {@code sessionId}
  * and {@code coordinatorNodeId}.
  */
-public record DynamicSplitSourceRef(String sessionId, String coordinatorNodeId, int batchSize) implements Writeable {
+public record DynamicSplitSourceRef(String sessionId, String coordinatorNodeId, int batchSize, boolean topKBoundRelayEnabled)
+    implements
+        Writeable {
 
     public static final TransportVersion ESQL_EXTERNAL_SPLIT_BROKER = TransportVersion.fromName("esql_external_split_broker");
     public static final TransportVersion ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL = TransportVersion.fromName(
         "esql_external_split_broker_ranked_pull"
     );
+    public static final TransportVersion ESQL_EXTERNAL_TOPK_BOUND_RELAY = TransportVersion.fromName("esql_external_topk_bound_relay");
+
+    public DynamicSplitSourceRef(String sessionId, String coordinatorNodeId, int batchSize) {
+        this(sessionId, coordinatorNodeId, batchSize, false);
+    }
 
     public DynamicSplitSourceRef {
         if (sessionId == null || sessionId.isEmpty()) {
@@ -40,7 +47,11 @@ public record DynamicSplitSourceRef(String sessionId, String coordinatorNodeId, 
     }
 
     public static DynamicSplitSourceRef readFrom(StreamInput in) throws IOException {
-        return new DynamicSplitSourceRef(in.readString(), in.readString(), in.readVInt());
+        String sessionId = in.readString();
+        String coordinatorNodeId = in.readString();
+        int batchSize = in.readVInt();
+        boolean topKBoundRelayEnabled = in.getTransportVersion().supports(ESQL_EXTERNAL_TOPK_BOUND_RELAY) && in.readBoolean();
+        return new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize, topKBoundRelayEnabled);
     }
 
     @Override
@@ -48,5 +59,8 @@ public record DynamicSplitSourceRef(String sessionId, String coordinatorNodeId, 
         out.writeString(sessionId);
         out.writeString(coordinatorNodeId);
         out.writeVInt(batchSize);
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_TOPK_BOUND_RELAY)) {
+            out.writeBoolean(topKBoundRelayEnabled);
+        }
     }
 }

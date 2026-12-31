@@ -1221,7 +1221,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                     if (pending.received()) {
                         endReceived();
                     }
-                    events.failed(e);
+                    // only the finish reports, and what it hears of a record that failed is the writer's note of it:
+                    // the refusal, the store's limit or the rejection under the note is the query's failure
+                    RuntimeException own = SpillReplay.ownFailure(e);
+                    events.failed(own == null ? e : own);
                 }), () -> {
                     // the partitions went as they were serialized; the generation's base arrays go once every record's
                     // release has run, which may be after this when the codec thread is still inside the last record. A

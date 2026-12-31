@@ -42,6 +42,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.spill.FramedRunLayout;
+import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.FakeCpuClock;
@@ -53,6 +54,7 @@ import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -1830,6 +1832,39 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             () -> runTest(between(1_000, 10_000), true, false, driverContext.blockFactory(), driverContext, null, spillingConfig())
         );
         assertThat(e.getMessage(), containsString("the store said no"));
+    }
+
+    /**
+     * A generation's writer that fails after it was created fails the aggregation with what is under its failure when
+     * that says by itself how the query failed, as the freeze route does: the store's limit, the breaker's refusal of
+     * a chunk, a pool with no room for the codec. Only a slice run's finish reports, and what it hears of a record that
+     * failed is the writer's note of it, a server error whatever caused it.
+     */
+    public void testAWritersFailureKeepsItsOwnStatus() {
+        StoreAndCodec limited = newStoreAndCodec();
+        limited.store().setLimitBytes(1);
+        assertThat(writersFailure(limited, SpillLimitExceededException.class).status(), equalTo(RestStatus.INSUFFICIENT_STORAGE));
+        StoreAndCodec refusing = newStoreAndCodec();
+        refusing.store()
+            .setFailureInjection(
+                operation -> operation.equals("append")
+                    ? new CircuitBreakingException("spill run index", CircuitBreaker.Durability.TRANSIENT)
+                    : null
+            );
+        assertThat(writersFailure(refusing, CircuitBreakingException.class).getMessage(), equalTo("spill run index"));
+        StoreAndCodec rejecting = new StoreAndCodec(
+            newStore(),
+            command -> { throw new EsRejectedExecutionException("the codec pool is full"); }
+        );
+        assertThat(writersFailure(rejecting, EsRejectedExecutionException.class).getMessage(), containsString("the codec pool is full"));
+    }
+
+    private <E extends Exception> E writersFailure(StoreAndCodec sc, Class<E> expected) {
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, sc.store(), sc.codec());
+        return expectThrows(
+            expected,
+            () -> runTest(between(1_000, 10_000), true, false, driverContext.blockFactory(), driverContext, null, spillingConfig())
+        );
     }
 
     /**

@@ -17,6 +17,7 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntVector;
@@ -33,6 +34,7 @@ import org.elasticsearch.compute.spill.PageRunReader;
 import org.elasticsearch.compute.spill.PageRunWriter;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.SpillStatus;
+import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
@@ -391,13 +393,28 @@ final class SpillReplay implements Releasable {
     }
 
     /**
-     * The failure of a spill as the driver throws it. A writer that failed answers every later record and its finish
-     * with a note of the earlier failure, and whichever of them the driver hears first is what it would throw: when
-     * the breaker's refusal is under it, the refusal itself is the query's failure, with the status that says so.
+     * What is under a spill's failure that says by itself how the query failed, or null. A writer that failed answers
+     * every later record and its finish with a note of the earlier failure, and the stream wraps what the store said:
+     * whichever of them is heard first is a server error whatever caused it. The breaker's refusal, the store's limit
+     * and a pool with no room for the codec each carry a status of their own, and are the query's failure as they are.
+     */
+    @Nullable
+    static RuntimeException ownFailure(Exception e) {
+        return (RuntimeException) ExceptionsHelper.unwrap(
+            e,
+            CircuitBreakingException.class,
+            SpillLimitExceededException.class,
+            EsRejectedExecutionException.class
+        );
+    }
+
+    /**
+     * The failure of a spill as the driver throws it: its {@link #ownFailure} when it has one.
      */
     static RuntimeException rethrow(Exception e) {
-        if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException refused) {
-            return refused;
+        RuntimeException own = ownFailure(e);
+        if (own != null) {
+            return own;
         }
         if (e instanceof RuntimeException runtime) {
             return runtime;

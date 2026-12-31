@@ -9,11 +9,13 @@ package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.MaxIpAggregatorFunctionSupplier;
@@ -29,6 +31,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.spill.CreditBreaker;
+import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
@@ -38,6 +41,7 @@ import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
@@ -50,11 +54,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
@@ -273,48 +280,101 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
     }
 
     /**
-     * A writer the breaker refused answers every later record, and its finish, with a note of the earlier failure.
-     * Whichever of them the driver hears first, the query fails with the breaker's exception and its status, not with
-     * the note: past its allowance of records a run's index is a charge like any other, and its refusal is no server
-     * error. Anything else keeps its type.
+     * A writer that failed answers every later record, and its finish, with a note of the earlier failure, and the
+     * stream wraps what the store said. Whichever of them the driver hears first, the query fails with what is under
+     * it when that carries a status of its own: the breaker's refusal, past its allowance of records a run's index is
+     * a charge like any other; the store's limit; a pool with no room for the codec. Anything else keeps its type.
      */
-    public void testAWritersEarlierRefusalIsTheBreakers() {
+    public void testAWritersEarlierFailureKeepsItsOwnStatus() {
         CircuitBreakingException refused = new CircuitBreakingException("spill run index", CircuitBreaker.Durability.TRANSIENT);
-        assertSame(refused, SpillReplay.rethrow(refused));
-        IllegalStateException earlier = new IllegalStateException("spill run [x] failed earlier", refused);
-        assertSame(refused, SpillReplay.rethrow(earlier));
-        assertSame(refused, SpillReplay.rethrow(new IOException("spill append failed", earlier)));
+        SpillLimitExceededException full = new SpillLimitExceededException("test.spill", 1, 1, 1);
+        EsRejectedExecutionException rejected = new EsRejectedExecutionException("the codec pool is full");
+        for (RuntimeException own : List.of(refused, full, rejected)) {
+            assertSame(own, SpillReplay.rethrow(own));
+            IllegalStateException earlier = new IllegalStateException("spill run [x] failed earlier", own);
+            assertSame(own, SpillReplay.rethrow(earlier));
+            assertSame(own, SpillReplay.rethrow(new IOException("spill append failed", earlier)));
+            assertSame(own, SpillReplay.rethrow(new IllegalStateException("spill run [x] failed earlier", new IOException("append", own))));
+        }
+        assertThat(ExceptionsHelper.status(full), equalTo(RestStatus.INSUFFICIENT_STORAGE));
+        assertThat(ExceptionsHelper.status(rejected), equalTo(RestStatus.TOO_MANY_REQUESTS));
         IllegalStateException other = new IllegalStateException("spill run [x] failed earlier", new IOException("disk"));
         assertSame(other, SpillReplay.rethrow(other));
         assertThat(SpillReplay.rethrow(new IOException("disk")), instanceOf(ElasticsearchException.class));
     }
 
     /**
-     * The same from end to end: the store fails the first chunk of a frozen stage's run with a breaker's refusal, as
-     * a run past its index allowance is refused, and every record of the chunk and the finish hear of it. The driver
-     * fails with the refusal itself, and nothing stays in the breaker or in the store.
+     * The same from end to end, with the store and the codec on the calling thread and on threads of their own, where
+     * the records of a page queue behind the one that fails and the first thing the stage hears is the note. The store
+     * fails a chunk of a frozen stage's run with a breaker's refusal, as a run past its index allowance is refused; it
+     * runs into its limit; the codec's pool takes no task. The driver fails with that failure itself, and nothing
+     * stays in the breaker or in the store.
      */
     public void testARefusalWhileRoutingFailsTheQueryAsTheBreakerDoes() throws Exception {
+        for (boolean threads : new boolean[] { false, true }) {
+            Executor codec = threads ? threadPool.generic() : EsExecutors.DIRECT_EXECUTOR_SERVICE;
+            assertAWritersFailureFailsTheQuery(
+                threads,
+                Long.MAX_VALUE,
+                codec,
+                store -> store.setFailureInjection(
+                    operation -> operation.equals("append")
+                        ? new CircuitBreakingException("spill run index", CircuitBreaker.Durability.TRANSIENT)
+                        : null
+                ),
+                CircuitBreakingException.class,
+                "spill run index"
+            );
+            assertAWritersFailureFailsTheQuery(
+                threads,
+                ByteSizeValue.ofKb(300).getBytes(),
+                codec,
+                store -> {},
+                SpillLimitExceededException.class,
+                "test.spill"
+            );
+            assertAWritersFailureFailsTheQuery(
+                threads,
+                Long.MAX_VALUE,
+                command -> { throw new EsRejectedExecutionException("the codec pool is full"); },
+                store -> {},
+                EsRejectedExecutionException.class,
+                "the codec pool is full"
+            );
+        }
+    }
+
+    private void assertAWritersFailureFailsTheQuery(
+        boolean threads,
+        long storeLimit,
+        Executor codec,
+        Consumer<MemorySpillStore> failing,
+        Class<? extends RuntimeException> expected,
+        String message
+    ) throws Exception {
         List<ElementType> keys = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
         long budget = 8L * SpillReplay.CHUNK_BYTES;
-        MemorySpillStore store = inlineStore();
-        store.setFailureInjection(
-            operation -> operation.equals("append")
-                ? new CircuitBreakingException("spill run index", CircuitBreaker.Durability.TRANSIENT)
-                : null
+        MemorySpillStore store = new MemorySpillStore(
+            threads ? MemorySpillStore.Completion.EXECUTOR : MemorySpillStore.Completion.INLINE,
+            threadPool.generic(),
+            storeLimit,
+            "test.spill",
+            new Random(randomLong())
         );
+        failing.accept(store);
+        String shape = expected.getSimpleName() + (threads ? " on threads" : " inline");
         try {
             BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
-            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, store, codec);
             try (Driver d = finalStageDriver(ctx, keys, (int) (3 * budget / (4 * 124)), 64, new AtomicLong())) {
-                CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> new TestDriverRunner().run(d));
-                assertThat(e.getMessage(), equalTo("spill run index"));
+                RuntimeException e = expectThrows(expected, () -> new TestDriverRunner().run(d));
+                assertThat(shape, e.getMessage(), containsString(message));
             }
             closeSpillingScopes();
-            assertThat(store.pendingOperations(), equalTo(0));
-            assertThat(store.bytesInUse(), equalTo(0L));
-            assertThat(store.liveReaders(), equalTo(0));
-            assertThat(node.breaker().getUsed(), equalTo(0L));
+            assertBusy(() -> assertThat(shape, store.pendingOperations(), equalTo(0)));
+            assertThat(shape, store.bytesInUse(), equalTo(0L));
+            assertThat(shape, store.liveReaders(), equalTo(0));
+            assertBusy(() -> assertThat(shape, node.breaker().getUsed(), equalTo(0L)));
         } finally {
             closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();

@@ -940,12 +940,30 @@ public final class ParallelHashAggregationOperator implements Operator {
         record Step(long rows, @Nullable IsBlockedResult waitFor) {}
 
         /**
-         * One step of phase two, under the worker's lock: claims a partition when none is in progress, combines the
-         * generations whose slices are at hand and emits the partition once every generation is combined. Returns null
-         * when no partition is left to claim.
+         * One step of phase two, under the worker's lock; null when no partition is left to claim, or once the operator
+         * has failed. A throw is final for the worker before its lock is let go: the failure is recorded here, where a
+         * task's own is only after its thread unlocked, so that whoever locks the worker next finds the failure rather
+         * than a worker to move on.
          */
         @Nullable
         Step advance() {
+            if (hasFailure()) {
+                return null;
+            }
+            try {
+                return step();
+            } catch (RuntimeException e) {
+                fail(e);
+                throw e;
+            }
+        }
+
+        /**
+         * Claims a partition when none is in progress, combines the generations whose slices are at hand and emits the
+         * partition once every generation is combined. Returns null when no partition is left to claim.
+         */
+        @Nullable
+        private Step step() {
             if (emitter.inProgress() == false) {
                 if (partitions.combines(workerIndex) == false) {
                     return null;

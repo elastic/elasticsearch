@@ -634,11 +634,22 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         /**
          * Combines the generations whose slices are at hand, resident ones and restored ones in order, reading ahead
          * as it goes. Returns the restore to wait for when the next generation's slice has not landed, or null once
-         * every generation of the partition is combined, which ends the partition.
+         * every generation of the partition is combined, which ends the partition. A throw ends the partition too: the
+         * generation it stopped in is half combined and its restore off the queue, so nothing may go back into it.
          */
         @Nullable
         SpillCompletion<SliceRunReader.Slice> advance() {
             assert partition != -1 : "no partition in progress";
+            try {
+                return combineAtHand();
+            } catch (RuntimeException e) {
+                close();
+                throw e;
+            }
+        }
+
+        @Nullable
+        private SpillCompletion<SliceRunReader.Slice> combineAtHand() {
             PartitionedBlockHash blockHash = (PartitionedBlockHash) op.blockHash;
             while (true) {
                 readAhead();

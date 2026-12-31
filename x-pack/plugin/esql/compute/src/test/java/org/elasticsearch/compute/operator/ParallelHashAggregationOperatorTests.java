@@ -75,6 +75,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -1155,6 +1156,134 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * A step of phase two that throws has failed the operator before the worker's lock is let go. A task records its
+     * own failure only once its thread is out of the worker, and until then the driver's pass, or another task, may
+     * lock the worker: it must find the failure, not a worker to move on with a partition gone. The pool here holds its
+     * tasks, and the test runs the one task of phase two in two steps, its work and then its failure, with the
+     * driver's look in between. What throws is a replacement aggregator the start of a partition builds.
+     */
+    public void testAFailedStepOfPhaseTwoIsFinalBeforeTheWorkerIsUnlocked() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        List<Runnable> tasks = new ArrayList<>();
+        var config = new HashAggregationOperator.ParallelConfig(tasks::add, 1, 4, 256);
+        GroupingAggregator.Factory sum = new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(
+            AggregatorMode.SINGLE,
+            List.of(1)
+        );
+        AtomicBoolean refuse = new AtomicBoolean();
+        GroupingAggregator.Factory factory = new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext context) {
+                if (refuse.get()) {
+                    throw new CircuitBreakingException("replacement aggregator", CircuitBreaker.Durability.TRANSIENT);
+                }
+                return sum.apply(context);
+            }
+
+            @Override
+            public String describe() {
+                return sum.describe();
+            }
+        };
+        HashAggregationOperator hash = new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            List.of(factory),
+            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 128, false),
+            1024,
+            0.5,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        try {
+            int rowsPerPage = 512;
+            for (int first = 0; first < 4 * rowsPerPage; first += rowsPerPage) {
+                try (LongBlock.Builder keys = blockFactory.newLongBlockBuilder(rowsPerPage)) {
+                    for (int r = first; r < first + rowsPerPage; r++) {
+                        keys.appendLong(r);
+                    }
+                    op.addInput(new Page(keys.build(), blockFactory.newConstantIntBlockWith(1, rowsPerPage)));
+                }
+            }
+            // the driver's thread hashes and splits what the held task does not, and starts phase two
+            op.finish();
+            assertThat("the worker's one task waits in the pool", tasks, hasSize(1));
+            var task = (ParallelHashAggregationOperator.WorkerTask) tasks.removeFirst();
+            refuse.set(true);
+            CircuitBreakingException failure = expectThrows(CircuitBreakingException.class, task::doRun);
+            refuse.set(false);
+            assertTrue("recorded before the worker was unlocked", op.hasFailure());
+            assertSame(failure, expectThrows(CircuitBreakingException.class, op::getOutput));
+            task.onFailure(failure);
+            task.onAfter();
+        } finally {
+            op.close();
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        safeGet(asyncActionsDone);
+    }
+
+    /**
+     * A combiner whose partition failed holds none: the generation it stopped in is half combined and its slice off
+     * the queue, so a second look at that partition would find the next generation's slice, or none, where it expects
+     * that one. The store fails a slice's read here, and the combiner goes on to another partition as if it had never
+     * started the failed one.
+     */
+    public void testACombinerWhosePartitionFailedHoldsNone() throws Exception {
+        long budget = ByteSizeValue.ofMb(64).getBytes();
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        List<Exception> failures = new ArrayList<>();
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, op::spawnWorker, 1, failures::add);
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        PartitionedHashAggregations.Combiner combiner = null;
+        try {
+            query.addWithoutBreaking(budget);
+            try {
+                for (int batch = 0; batch < 3; batch++) {
+                    splitBatch(driverContext, registry, op, batch);
+                }
+            } finally {
+                query.addWithoutBreaking(-budget);
+            }
+            assertThat("every generation is on disk", registry.spillStatus().spillRuns(), equalTo(3));
+            combiner = registry.newCombiner(op);
+            store.setFailureInjection(operation -> operation.equals("read") ? new IOException("no slice") : null);
+            int failed = -1;
+            for (int p = 0; failed < 0 && p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                combiner.begin(p);
+                try {
+                    assertNull("a partition without keys reads nothing", combiner.advance());
+                } catch (IllegalStateException e) {
+                    assertThat(e.getMessage(), containsString("failed to restore partition [" + p + "]"));
+                    failed = p;
+                }
+            }
+            assertThat("a thousand keys a generation leave some partition with a slice", failed, greaterThanOrEqualTo(0));
+            assertThat(failures, hasSize(greaterThan(0)));
+            assertFalse("the failed partition is not in progress", combiner.inProgress());
+            store.setFailureInjection(operation -> null);
+            combiner.begin(failed);
+            assertNull("the same partition combines from its first generation", combiner.advance());
+            assertThat(op.blockHash.numKeys(), greaterThan(0));
+        } finally {
+            Releasables.close(combiner, registry, op);
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
      * The in-flight shape is the configured one unless the budget is small for the pages and batches: a large budget, or
      * pages of unknown size, bound nothing; a 1 GB heap's default budget only shortens the input's queue; the budget of a
      * 5% breaker on a 1 GB heap, against pages of 2.4mb, leaves one worker and one page.
@@ -1403,6 +1532,15 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         Supplier<HashAggregationOperator> decoder,
         int workers
     ) {
+        return spillingRegistry(driverContext, decoder, workers, e -> { throw new AssertionError(e); });
+    }
+
+    private static PartitionedHashAggregations spillingRegistry(
+        DriverContext driverContext,
+        Supplier<HashAggregationOperator> decoder,
+        int workers,
+        Consumer<Exception> failed
+    ) {
         // nothing known of the input: the armed shape is the configured one, the split threshold a share of the budget
         var configured = new PartitionedHashAggregations.Configured(
             workers,
@@ -1428,7 +1566,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
 
                 @Override
                 public void failed(Exception e) {
-                    throw new AssertionError(e);
+                    failed.accept(e);
                 }
             }
         );

@@ -48,7 +48,9 @@ public class AggregationProfileShardResultTests extends AbstractXContentSerializ
 
     @Override
     protected AggregationProfileShardResult mutateInstance(AggregationProfileShardResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        List<ProfileResult> results = new ArrayList<>(instance.getProfileResults());
+        results.add(ProfileResultTests.createTestItem(0));
+        return new AggregationProfileShardResult(results);
     }
 
     @Override

@@ -56,9 +56,12 @@ import java.util.function.Supplier;
  * Helper class for {@link ParallelHashAggregationOperator} to hold partitioned aggregation states: the generations
  * the workers split and the partitioned blocks received from earlier operators.
  * <p>
- * Under a query scope that spills, a generation is admitted by one rule, at the split and on arrival alike: it stays
- * resident until the registry holds the own-state minimum and the query crosses its budget, after which every
- * generation is written to a slice run of its own, one record per partition, and published once the run is finished.
+ * Under a query scope that spills, the registry is armed by the driver, which asks the scope with every page whether
+ * an operator holding what the registry does is to be; until then every generation stays resident and the operator
+ * is shaped as it is without a scope, and from then on it takes the bounds of {@link Armed}. An armed registry admits
+ * a generation by one rule, at the split and on arrival alike: it stays resident until the registry holds the
+ * own-state minimum and the query crosses its budget, after which every generation is written to a slice run of its
+ * own, one record per partition, and published once the run is finished.
  * The generations admitted before that follow, one per later admission, for as long as the query stays past its budget.
  * Phase two restores a spilled generation's slices partition by partition, through {@link Combiner}, which reads
  * ahead a bounded number of slices and combines one generation at a time; as many workers combine at once as half the
@@ -95,6 +98,44 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * their own, about 23kb for the generation and 0.4kb for every partition that has a key.
      */
     static final long SPLIT_FIXED_BYTES = 128 * 1024;
+
+    /** The stages of a registry that may spill, see {@link #stage()}. */
+    static final int NOT_ARMED = 0;
+    static final int ARMED = 1;
+    static final int SPILLING = 2;
+
+    /**
+     * The shape of the operator as configured, which is the one it has without a query scope and keeps until its
+     * registry is armed, and what the promoted operator knew of its input, which sizes the armed one.
+     *
+     * @param pageRows the rows of an input page, zero when the operator has seen none
+     * @param keyBytes what a group takes, zero when the operator held none
+     */
+    record Configured(
+        int workers,
+        int pagesPerWorker,
+        long memoryThreshold,
+        int keysThreshold,
+        int maxPageSize,
+        long pageRows,
+        long keyBytes
+    ) {}
+
+    /**
+     * The bounds the operator takes when its registry is armed: how many workers hash and how many pages wait for each,
+     * see {@link InFlight}; how many pages of output wait for the driver, see {@link #outputPages}; the memory
+     * threshold a worker splits at from then on, a share of the budget or the configured one, whichever is lower, and
+     * the share alone, which it is raised to once generations spill; and the keys a batch holds, which sizes a hash.
+     * <p>
+     * They take hold as each thread hears of the arming, a worker before its next page. Until then the operator is as
+     * configured, so what it holds in flight when it arms is what the configured shape held at that moment: the pages
+     * queued and every worker's batch, each under the configured thresholds. The driver asks with every page and the
+     * scope arms an operator once the query is half way to its budget, so that is within half the budget, and each
+     * worker adds a page before it hears. An operator the scope does not arm then, because the generations it has
+     * admitted are under the scope's own-state minimum, arms when they reach it, with more than that in flight: under
+     * a budget that is not a few times that minimum the bounds below promise nothing, and the breaker decides.
+     */
+    record Armed(int workers, int pagesPerWorker, int outputPages, long splitThreshold, long spillSplitThreshold, int batchKeys) {}
 
     /**
      * What the operator hears from the registry's asynchronous work: a generation published, or a write or a restore
@@ -135,19 +176,19 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * @param scope the query's scope, which decides when a generation spills and owns the store
      * @param driverContext the operator's driver context, whose asynchronous actions the writes and restores are
      * @param decoder builds an operator of the same shape that never sees input: its block hash and aggregators decode
-     *                slices. Asked for once, at the first admission that finds the query armed, on the admitting thread
-     * @param workers how many workers split, which sizes the raised split threshold
+     *                slices. Asked for once, when the registry is armed, on the driver's thread
+     * @param configured the operator's shape until the registry is armed, which the armed one is cut from
      */
     PartitionedHashAggregations(
         CircuitBreaker globalBreaker,
         QueryScope scope,
         DriverContext driverContext,
         Supplier<HashAggregationOperator> decoder,
-        int workers,
+        Configured configured,
         Events events
     ) {
         this.globalBreaker = globalBreaker;
-        this.spill = new Spill(scope, driverContext, decoder, workers, events);
+        this.spill = new Spill(scope, driverContext, decoder, configured, events);
     }
 
     /**
@@ -170,7 +211,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * The memory threshold a worker splits at under a query that may spill, at most {@link #MAX_SPILL_SPLIT_THRESHOLD}.
+     * The memory threshold a worker splits at once its registry is armed, at most {@link #MAX_SPILL_SPLIT_THRESHOLD}.
      * Up to the budget may be resident before generations spill; what is in flight beyond it must fit the breaker's
      * margin: each worker's batch, held at about twice its key bytes and copied by its split before it can go to disk,
      * and each write's copy. A quarter of the budget shared by those keeps them within about three quarters of it.
@@ -208,11 +249,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * How many pages of output wait for the driver under a query that may spill: the configured count unless those
-     * pages take more than a quarter of the budget, which pages of wide keys do under a small one. An output page is
-     * a page size of groups whatever the input's pages were, so the count that bounds the input says nothing about it.
-     * The bound holds from the promotion on, before any spill too; an operator without a scope that may spill keeps the
-     * configured count, {@code numWorkers * pagesPerWorker}.
+     * How many pages of output wait for the driver once the registry is armed: the configured count unless those pages
+     * take more than a quarter of the budget, which pages of wide keys do under a small one. An output page is a page
+     * size of groups whatever the input's pages were, so the count that bounds the input says nothing about it. The
+     * bound holds from the arming on, before any spill too; an operator without a scope that may spill, or one that
+     * never arms, keeps the configured count, {@code numWorkers * pagesPerWorker}.
      *
      * @param pageBytes what a page of output takes, zero when not known
      */
@@ -221,11 +262,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * How many workers hash at once and how many input pages wait for each, so that what is in flight beyond the
-     * resident generations stays within three quarters of the budget of a query that may spill, the margin a budget at
-     * half the breaker leaves. A budget large for its pages and batches leaves the configured shape, and bounds nothing;
-     * a small one first shortens the input's queue, then lets fewer workers hash. One worker and one page is the
-     * smallest shape, taken also under a budget it does not fit, where nothing is promised and the breaker decides.
+     * How many workers hash at once and how many input pages wait for each once the registry is armed, so that what is
+     * in flight beyond the resident generations stays within three quarters of the query's budget, the margin a budget
+     * at half the breaker leaves; what the configured shape held when it armed comes first, see {@link Armed}. A budget
+     * large for its pages and batches leaves the configured shape, and bounds nothing; a small one first shortens the
+     * input's queue, then lets fewer workers hash. One worker and one page is the smallest shape, taken also under a
+     * budget it does not fit, where nothing is promised and the breaker decides.
      *
      * @param bounded whether the budget bounded the shape
      */
@@ -285,17 +327,45 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * Whether the registry has started spilling: once it has, every later generation spills too.
+     * Where the registry stands: {@link #NOT_ARMED}, as it is without a scope and stays for a query far from its
+     * budget; {@link #ARMED} once the driver's question before a page found the query under pressure, from when the
+     * bounds of {@link Armed} hold and an admission may spill; {@link #SPILLING} once one did, from when every later
+     * generation does. One volatile read, of a field written twice at most, by the driver's thread and by whichever
+     * thread admits the first generation to spill: neither the driver nor a worker owns both moments, so neither can
+     * keep it as a field of its own.
      */
-    boolean spilling() {
-        return spill != null && spill.spilling;
+    int stage() {
+        return spill == null ? NOT_ARMED : spill.stage;
     }
 
     /**
-     * The memory threshold a worker splits at once the registry spills: a share of the budget per worker.
+     * Whether the registry has started spilling: once it has, every later generation spills too.
      */
-    long spillSplitThreshold() {
-        return spill == null ? Long.MAX_VALUE : spill.splitThreshold;
+    boolean spilling() {
+        return spill != null && spill.stage == SPILLING;
+    }
+
+    /**
+     * The bounds of an armed registry, null for one that is not.
+     */
+    @Nullable
+    Armed armed() {
+        return spill == null || spill.stage == NOT_ARMED ? null : spill.armed;
+    }
+
+    /**
+     * The driver's question with every page, the only place a registry is armed: whether the scope arms an operator
+     * holding what this one's admitted generations hold. That is its own state, a count the admissions add to, read
+     * without a lock; what the workers hash and what waits for them is not the registry's until it is split. Under
+     * the scope's own-state minimum the question is that read and a comparison. Null when the answer is no, and when
+     * the breaker refuses the decoder: asked again with the next page either way.
+     *
+     * @param unsplitBytes what the operator holds that no generation does yet: the promoted operator's batch, before
+     *                     its split
+     */
+    @Nullable
+    Armed armIfDue(long unsplitBytes) {
+        return spill.scope.mayArm(spill.residentBytes.get() + unsplitBytes) ? spill.arm() : null;
     }
 
     /**
@@ -311,6 +381,13 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     boolean writesBacklogged() {
         return spilling() && spill.writesBacklogged();
+    }
+
+    /**
+     * The same for a caller that has read {@link #stage()} as {@link #SPILLING}.
+     */
+    boolean spillingWritesBacklogged() {
+        return spill.writesBacklogged();
     }
 
     /**
@@ -490,7 +567,6 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * the block and either kept or, under the admission rule, written to a slice run. The caller closes the block.
      */
     void addPartitionedBlock(PartitionedAggregationBlock block) {
-        // asked before the block is taken apart: the question may build the codec, and a trip there leaves the block whole
         boolean write = spill != null && spill.shouldSpill(block.ramBytesUsed());
         var generation = new PartitionedKeyAndAggs(block.takeKeys(), new MultiAggsPartitionedState(block.takeAggs()));
         if (write) {
@@ -791,18 +867,21 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         final QueryScope scope;
         final DriverContext driverContext;
         private final Supplier<HashAggregationOperator> decoder;
+        private final Configured configured;
         /** What writes and reads a partition; null until the query is armed, so a query far from its budget builds none. */
         @Nullable
         private volatile Codec codec;
+        /** See {@link PartitionedHashAggregations#stage()}. */
+        volatile int stage;
+        /** Set before {@link #stage} says armed, and read after it. */
+        private Armed armed;
         private boolean closed;
         /** False once {@link #relieve} found no resident generation left to send out. */
         private volatile boolean residentLeft = true;
         /** How many workers combine at once in phase two, see {@link #boundCombiners}; read after {@link #combined}. */
         int combiners = Integer.MAX_VALUE;
         final Events events;
-        final long splitThreshold;
         final AtomicLong residentBytes = new AtomicLong();
-        volatile boolean spilling;
         final AtomicInteger pendingWrites = new AtomicInteger();
         private int pendingReceived;
         private SubscribableListener<Void> receivedIdle = SubscribableListener.nullSuccess();
@@ -817,12 +896,18 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         private final AtomicInteger spillRuns = new AtomicInteger();
         private final AtomicLong spillNanos = new AtomicLong();
 
-        Spill(QueryScope scope, DriverContext driverContext, Supplier<HashAggregationOperator> decoder, int workers, Events events) {
+        Spill(
+            QueryScope scope,
+            DriverContext driverContext,
+            Supplier<HashAggregationOperator> decoder,
+            Configured configured,
+            Events events
+        ) {
             this.scope = scope;
             this.driverContext = driverContext;
             this.decoder = decoder;
+            this.configured = configured;
             this.events = events;
-            this.splitThreshold = spillSplitThreshold(scope.budgetBytes(), workers);
         }
 
         /**
@@ -837,7 +922,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * spill: its generations fit, and combine as they do without a scope.
          */
         void boundCombiners(List<Generation> all) {
-            if (spilling == false) {
+            if (stage != SPILLING) {
                 return;
             }
             long[] bytes = new long[PartitionedHashTable.NUM_PARTITIONS];
@@ -875,47 +960,66 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
         /**
          * The admission rule: once one generation spilled, all later ones do; before that, the scope's policy over what
-         * the registry would hold resident with the generation of {@code estimate} bytes being admitted.
+         * an armed registry would hold resident with the generation of {@code estimate} bytes being admitted. A
+         * registry that is not armed keeps every generation: the driver arms it, before a page.
          */
         boolean shouldSpill(long estimate) {
-            if (spilling) {
-                return true;
+            int stage = this.stage;
+            if (stage != ARMED) {
+                return stage == SPILLING;
             }
-            long own = residentBytes.get() + estimate;
-            boolean spill = scope.shouldSpill(own, estimate);
-            // not armed, or closed before it was: the generation stays resident
-            if (codec == null && ((spill || scope.mayArm(own)) == false || arm() == false)) {
+            if (scope.shouldSpill(residentBytes.get() + estimate, estimate) == false) {
                 return false;
             }
-            if (spill) {
-                spilling = true;
-            }
-            return spill;
+            this.stage = SPILLING;
+            return true;
         }
 
         /**
-         * Builds the codec, once: the decoder is an operator, with a hash and aggregators of its own, which a query
-         * that never arms does without. False when the breaker refuses it, which leaves the generation resident and
-         * the next admission to ask again: nothing has been written that needs it. False also once the registry has
-         * closed: the decoder is an asynchronous action of a driver that may have finished by then, and what a worker
-         * still splits stays resident until its reference goes.
+         * Arms the registry, once: builds the codec, whose decoder is an operator with a hash and aggregators of its
+         * own, which a query that never arms does without, and cuts the bounds from the configured shape. Null when
+         * the breaker refuses the decoder, which leaves the registry as it was and the next page to ask again:
+         * nothing has been written that needs it. Null also once the registry has closed: the decoder is an
+         * asynchronous action of a driver that may have finished by then.
          */
-        private synchronized boolean arm() {
-            if (codec == null && closed == false) {
-                HashAggregationOperator op;
-                try {
-                    op = decoder.get();
-                } catch (CircuitBreakingException e) {
-                    logger.debug("no room for the decoder of a spilling aggregation; its generation stays resident", e);
-                    return false;
-                }
-                codec = new Codec(
-                    op,
-                    (PartitionedBlockHash) op.blockHash,
-                    op.aggregators.stream().map(GroupingAggregator::aggregatorFunction).toList()
-                );
+        @Nullable
+        synchronized Armed arm() {
+            if (armed != null || closed) {
+                return armed;
             }
-            return codec != null;
+            HashAggregationOperator op;
+            try {
+                op = decoder.get();
+            } catch (CircuitBreakingException e) {
+                logger.debug("no room for the decoder of a spilling aggregation; it is not armed", e);
+                return null;
+            }
+            codec = new Codec(
+                op,
+                (PartitionedBlockHash) op.blockHash,
+                op.aggregators.stream().map(GroupingAggregator::aggregatorFunction).toList()
+            );
+            long budget = scope.budgetBytes();
+            long keyBytes = configured.keyBytes();
+            InFlight inFlight = new InFlight(configured.workers(), configured.pagesPerWorker(), false).within(
+                budget,
+                configured.pageRows() * keyBytes,
+                configured.memoryThreshold()
+            );
+            long share = spillSplitThreshold(budget, inFlight.workers());
+            long threshold = Math.min(configured.memoryThreshold(), share);
+            // a batch under a bounded budget may be a few pages, far from the keys threshold a hash would be sized for
+            long batchKeys = inFlight.bounded() ? configured.pageRows() + threshold / keyBytes : Long.MAX_VALUE;
+            armed = new Armed(
+                inFlight.workers(),
+                inFlight.pagesPerWorker(),
+                outputPages(budget, configured.maxPageSize() * keyBytes, configured.workers() * configured.pagesPerWorker()),
+                threshold,
+                share,
+                (int) Math.min(configured.keysThreshold(), batchKeys)
+            );
+            stage = ARMED;
+            return armed;
         }
 
         /**

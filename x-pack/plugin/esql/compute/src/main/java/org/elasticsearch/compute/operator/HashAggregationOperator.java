@@ -443,6 +443,13 @@ public class HashAggregationOperator implements Operator {
     protected long emitCount;
 
     private final TopAggregation topAggregation;
+    /**
+     * The query's scope while it may still lower the threshold this operator partitions at: one that spills, for an
+     * operator whose partitions a registry can write. Null without one, for a worker, whose context has no scope, and
+     * once the threshold is lowered: {@link #partitioningThresholdReached} then asks nothing.
+     */
+    @Nullable
+    private QueryScope sliceScope;
     private final boolean partitionedPartialOutput;
     private boolean emittedPartitionedOutput;
     final List<PartitionedAggregationBlock> partitionedAggregationBlocks = new ArrayList<>();
@@ -565,14 +572,7 @@ public class HashAggregationOperator implements Operator {
                 && aggregators.stream().allMatch(a -> a.aggregatorFunction().supportPartitioning(a.mode()));
             this.partitionedPartialOutput = this.supportPartitioning && allowPartitionedOutput && aggregatorMode.isOutputPartial();
             QueryScope queryScope = driverContext.queryScope();
-            if (supportPartitioning && SpillReplay.applies(queryScope) && partitionCodecs()) {
-                // a batch is split, into a copy, before it can spill: it and its copy must fit while the workers hold
-                // theirs, so the batch is a share of the budget; the workers inherit it from spawnWorker
-                partitioningMemoryThreshold = Math.min(
-                    partitioningMemoryThreshold,
-                    PartitionedHashAggregations.spillSplitThreshold(queryScope.budgetBytes(), parallelConfig.numWorkers())
-                );
-            }
+            this.sliceScope = supportPartitioning && SpillReplay.applies(queryScope) && partitionCodecs() ? queryScope : null;
             this.scope = groups != null && SpillReplay.applies(queryScope) && freezeEligible() ? queryScope : null;
             // the replay's host is this operator; it reads nothing of it before the constructor is done
             this.spill = this.scope == null
@@ -599,8 +599,8 @@ public class HashAggregationOperator implements Operator {
                 mainDriverContext.localBreakerSettings()
             );
             // before the operator is built: one whose constructor fails closes itself, which removes the action, and a
-            // finished driver refuses here with nothing built. The decoder of a spilling registry is built by a worker,
-            // when other workers still hold actions the count must not lose
+            // finished driver refuses here with nothing built. The decoder of a spilling registry is built when it is
+            // armed, when the workers hold actions the count must not lose
             mainDriverContext.addAsyncAction();
             HashAggregationOperator operator = new HashAggregationOperator(
                 aggregatorMode,
@@ -1018,15 +1018,36 @@ public class HashAggregationOperator implements Operator {
         return estimatedAggregatorStateBytesForPartitioning() >= Math.max(1L, partitioningMemoryThreshold / 8);
     }
 
+    /**
+     * Whether the batch is to be partitioned, asked with every page. Under a query that spills it is also where the
+     * scope is asked, with the bytes estimated for the answer anyway, whether it arms an operator holding as much: a
+     * batch is split, into a copy, before it can spill, and both must fit while the workers hold theirs, so from
+     * then on the batch is a share of the budget, which the workers inherit from {@link #spawnWorker}. Until then
+     * the thresholds are the configured ones, as without a scope.
+     */
     boolean partitioningThresholdReached() {
-        return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
+        if (blockHash.numKeys() >= partitioningRowThreshold) {
+            return true;
+        }
+        long bytes = estimatedBytesForPartitioning();
+        if (sliceScope != null && sliceScope.mayArm(bytes)) {
+            capSplitThreshold(PartitionedHashAggregations.spillSplitThreshold(sliceScope.budgetBytes(), parallelConfig.numWorkers()));
+            sliceScope = null;
+        }
+        return bytes >= partitioningMemoryThreshold;
+    }
+
+    /**
+     * Lowers the memory threshold a batch is split at, never raising it: a worker's, when its registry is armed.
+     */
+    void capSplitThreshold(long memoryThreshold) {
+        partitioningMemoryThreshold = Math.min(partitioningMemoryThreshold, memoryThreshold);
     }
 
     /**
      * Raises the memory threshold a worker splits at, never lowering it, and the key count threshold in proportion:
      * the parallel operator calls it once its registry spills, so that generations grow with the query's budget rather
-     * than with its input, which bounds how many there are, and when its budget lets fewer workers hash, each of which
-     * may then hold a larger share.
+     * than with its input, which bounds how many there are.
      */
     void raiseSplitThresholds(long memoryThreshold) {
         if (memoryThreshold > partitioningMemoryThreshold) {
@@ -1055,35 +1076,21 @@ public class HashAggregationOperator implements Operator {
     }
 
     /**
-     * What an input page adds to the hash when every row is a new group, from the rows a page has carried and the bytes a
-     * group takes so far; zero before the first page or with no group. Read from counters the operator keeps anyway.
+     * The shape the parallel operator starts with and what this operator has seen of its input, which sizes the shape a
+     * registry is armed with: the rows a page has carried, zero before the first, and the bytes a group takes so far,
+     * zero with no group. Read from counters the operator keeps anyway.
      */
-    long estimatedPageBytes() {
+    PartitionedHashAggregations.Configured configured(ParallelConfig config, int workers, int pagesPerWorker) {
         int keys = blockHash.numKeys();
-        if (pagesProcessed == 0 || keys == 0) {
-            return 0;
-        }
-        return rowsReceived / pagesProcessed * Math.max(1, estimatedBytesForPartitioning() / keys);
-    }
-
-    /**
-     * What a page of output takes: a page size of groups at the bytes a group takes so far; zero with no group.
-     */
-    long estimatedOutputPageBytes() {
-        int keys = blockHash.numKeys();
-        return keys == 0 ? 0 : maxPageSize * Math.max(1, estimatedBytesForPartitioning() / keys);
-    }
-
-    /**
-     * The groups a batch holds before it splits: a page's rows over its memory threshold, at the bytes a group takes so
-     * far; zero before the first page or with no group.
-     */
-    long estimatedBatchKeys() {
-        int keys = blockHash.numKeys();
-        if (pagesProcessed == 0 || keys == 0) {
-            return 0;
-        }
-        return rowsReceived / pagesProcessed + partitioningMemoryThreshold / Math.max(1, estimatedBytesForPartitioning() / keys);
+        return new PartitionedHashAggregations.Configured(
+            workers,
+            pagesPerWorker,
+            config.partitioningMemoryThreshold(),
+            config.partitionKeysThreshold(),
+            maxPageSize,
+            pagesProcessed == 0 ? 0 : rowsReceived / pagesProcessed,
+            keys == 0 ? 0 : Math.max(1, estimatedBytesForPartitioning() / keys)
+        );
     }
 
     long estimatedAggregatorStateBytesForPartitioning() {

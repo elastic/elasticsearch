@@ -64,7 +64,12 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>The same partitioning spills large aggregations to disk without sorting keys, reusing the
  * two-phase flow above, when the driver's query has a {@link QueryScope} that spills and every key
- * and state family of the aggregation has a partition codec. In the first phase, once the registry
+ * and state family of the aggregation has a partition codec. Such an operator is shaped as it is
+ * without a scope, with the same workers, queues and thresholds, until its registry is armed: the
+ * driver asks the scope once with every page, and under the scope's own-state minimum that is one
+ * comparison. Armed, it takes the bounds of {@link PartitionedHashAggregations.Armed}: fewer workers
+ * hash and fewer pages wait for them and for the driver when the budget is small for the pages, and
+ * a worker splits at a share of the budget. In the first phase, once the armed registry
  * holds the own-state minimum and the query crosses its budget, a split generation is written to a
  * slice run instead of being kept in memory, received partitioned blocks are admitted by the same
  * rule as they arrive, and the workers' split threshold rises to a share of the budget. In the
@@ -81,15 +86,28 @@ public final class ParallelHashAggregationOperator implements Operator {
     /** The driver's context, not the workers' child contexts. Worker tasks meter their CPU time into it. */
     private final DriverContext driverContext;
     private final Executor executor;
-    /** The keys a worker's hash is sized for before its first page: a batch's under a budget that bounds what is in flight. */
+    /** The keys a worker's hash is sized for before its first page, unless the registry is armed by then. */
     private final int preallocatedKeys;
-    private final int pagesPerWorker;
+    /** The driver's, as the two below: the configured count until the registry is armed, then its bound. */
+    private int pagesPerWorker;
+    /** How many of the workers take input: all of them until the registry is armed. */
+    private int activeWorkers;
 
     private final Worker[] workers;
     private final AtomicInteger scheduledOrRunningWorkers = new AtomicInteger();
 
     private final ExchangeBuffer in;
-    private final int inputCapacity;
+    /** The buffer's own capacity until the registry is armed; then what the driver lets wait, which may be less. */
+    private int inputCapacity;
+    /** The driver's: whether it asks, with a page, if the registry is to be armed. False without a scope that spills. */
+    private boolean askToArm;
+    /** The driver's: the bounds of the armed registry, null until then and without a scope that spills. */
+    @Nullable
+    private PartitionedHashAggregations.Armed armed;
+    /** Set by the driver that waits for room in the input; the worker whose poll makes it signals progress. */
+    private volatile boolean inputWanted;
+    /** Set by a worker that found the output at its armed bound; the driver's poll that makes room reschedules. */
+    private volatile boolean outputWanted;
     private int lastPendingPages = 0;
     private boolean finishCalled = false;
 
@@ -126,52 +144,32 @@ public final class ParallelHashAggregationOperator implements Operator {
         DriverContext mainDriverContext = operator.driverContext;
         QueryScope scope = mainDriverContext.queryScope();
         boolean maySpill = scope != null && scope.spillEnabled() && operator.partitionCodecs();
-        final int configuredWorkers = Math.clamp(config.numWorkers(), 1, MAX_WORKERS);
-        PartitionedHashAggregations.InFlight inFlight = new PartitionedHashAggregations.InFlight(
-            configuredWorkers,
-            Math.max(1, config.pagesPerWorker()),
-            false
-        );
-        if (maySpill) {
-            inFlight = inFlight.within(scope.budgetBytes(), operator.estimatedPageBytes(), config.partitioningMemoryThreshold());
-            if (inFlight.workers() < configuredWorkers) {
-                // fewer workers split larger batches, which the workers inherit from the operator
-                operator.raiseSplitThresholds(
-                    Math.min(
-                        config.partitioningMemoryThreshold(),
-                        PartitionedHashAggregations.spillSplitThreshold(scope.budgetBytes(), inFlight.workers())
-                    )
-                );
-            }
-        }
-        final int numWorkers = inFlight.workers();
-        this.pagesPerWorker = inFlight.pagesPerWorker();
+        // the configured shape, whatever the scope: its budget bounds an operator only once the registry is armed
+        final int numWorkers = Math.clamp(config.numWorkers(), 1, MAX_WORKERS);
+        this.pagesPerWorker = Math.max(1, config.pagesPerWorker());
+        this.activeWorkers = numWorkers;
         this.driverContext = mainDriverContext;
         this.executor = config.executor();
         this.inputCapacity = numWorkers * pagesPerWorker;
         this.in = new ExchangeBuffer(inputCapacity);
-        this.out = new ExchangeBuffer(
-            maySpill
-                ? PartitionedHashAggregations.outputPages(
-                    scope.budgetBytes(),
-                    operator.estimatedOutputPageBytes(),
-                    numWorkers * pagesPerWorker
-                )
-                : numWorkers * pagesPerWorker
-        );
-        // a batch under a bounded budget may be a few pages, far from the keys threshold every hash would be sized for
-        this.preallocatedKeys = inFlight.bounded()
-            ? (int) Math.min(config.partitionKeysThreshold(), operator.estimatedBatchKeys())
-            : config.partitionKeysThreshold();
+        this.out = new ExchangeBuffer(inputCapacity);
+        this.preallocatedKeys = config.partitionKeysThreshold();
         this.workers = new Worker[numWorkers];
         this.workerStatuses = new AtomicReferenceArray<>(numWorkers + 1);
-        this.partitions = maySpill ? newSpillingRegistry(mainDriverContext, operator, numWorkers) : newRegistry(mainDriverContext);
+        this.partitions = maySpill
+            ? newSpillingRegistry(mainDriverContext, operator, operator.configured(config, numWorkers, pagesPerWorker))
+            : newRegistry(mainDriverContext);
+        this.askToArm = maySpill;
         this.pendingSplits = new AtomicInteger(numWorkers);
         boolean success = false;
         try {
             // TODO: this is serial, but can be done in the background thread if the hash operator has its own
             if (operator.blockHash.numKeys() > 0) {
                 long startNanos = System.nanoTime();
+                if (askToArm) {
+                    // the promoted operator's batch is this one's own state until it is split
+                    armIfDue(operator.estimatedBytesForPartitioning());
+                }
                 partitions.split(mainDriverContext.breaker(), operator);
                 long endNanos = System.nanoTime();
                 workerStatuses.set(
@@ -213,12 +211,49 @@ public final class ParallelHashAggregationOperator implements Operator {
     private PartitionedHashAggregations newSpillingRegistry(
         DriverContext mainDriverContext,
         HashAggregationOperator operator,
-        int numWorkers
+        PartitionedHashAggregations.Configured configured
     ) {
         var globalBreaker = mainDriverContext.blockFactory().parent().breaker();
         QueryScope scope = mainDriverContext.queryScope();
         // the origin is closed by then, and builds the decoder from its configuration alone, as it builds a worker
-        return new PartitionedHashAggregations(globalBreaker, scope, mainDriverContext, operator::spawnWorker, numWorkers, new Events());
+        return new PartitionedHashAggregations(globalBreaker, scope, mainDriverContext, operator::spawnWorker, configured, new Events());
+    }
+
+    /**
+     * The bounds in force once the registry is armed, null until then: the operator is then as configured.
+     */
+    @Nullable
+    PartitionedHashAggregations.Armed armed() {
+        return armed;
+    }
+
+    /**
+     * The driver's one question with a page under a query that spills, until the answer is yes: whether the registry
+     * is to be armed. The bounds hold from then on: for the driver here, and for a worker when it hears, which is here
+     * for one no task holds and before its next page for the others.
+     *
+     * @param unsplitBytes what the operator holds that the registry does not yet
+     */
+    private void armIfDue(long unsplitBytes) {
+        PartitionedHashAggregations.Armed armed = partitions.armIfDue(unsplitBytes);
+        if (armed == null) {
+            return;
+        }
+        askToArm = false;
+        this.armed = armed;
+        activeWorkers = armed.workers();
+        pagesPerWorker = armed.pagesPerWorker();
+        inputCapacity = activeWorkers * pagesPerWorker;
+        for (Worker worker : workers) {
+            // the promoted operator's split arms before the workers are built
+            if (worker != null && worker.tryLock()) {
+                try {
+                    worker.arm();
+                } finally {
+                    worker.unlock();
+                }
+            }
+        }
     }
 
     /**
@@ -246,11 +281,20 @@ public final class ParallelHashAggregationOperator implements Operator {
             if (operatorClosed) {
                 return;
             }
-            failureCollector.unwrapAndCollect(e);
-            in.finish(true);
-            out.finish(true);
-            splitsDone.onResponse(null);
+            fail(e);
         }
+    }
+
+    /**
+     * A failure of a worker's task, a write or a restore: whatever the driver waits on is completed, the progress
+     * signal too, which is all the driver of an armed registry waits on while the input is at its bound.
+     */
+    private void fail(Exception e) {
+        failureCollector.unwrapAndCollect(e);
+        in.finish(true);
+        out.finish(true);
+        splitsDone.onResponse(null);
+        signalProgress();
     }
 
     /**
@@ -259,6 +303,9 @@ public final class ParallelHashAggregationOperator implements Operator {
      */
     private void admitReceived(PartitionedAggregationBlock block) {
         partitionedBlocksReceived++;
+        if (askToArm) {
+            armIfDue(block.ramBytesUsed());
+        }
         partitions.addPartitionedBlock(block);
         if (partitions.pendingReceivedWrites() > 0) {
             blocked = new IsBlockedResult(partitions.receivedWritesIdle(), "spilling a received partition");
@@ -267,33 +314,38 @@ public final class ParallelHashAggregationOperator implements Operator {
 
     @Override
     public boolean needsInput() {
-        // a registry that has not spilled writes nothing: input is taken anytime, as without a query scope
-        if (partitions.spilling()) {
+        // a registry that is not armed bounds nothing: input is taken anytime, as without a query scope
+        if (armed != null) {
             if (partitions.pendingReceivedWrites() > 0) {
                 // a received partition is being written out; the driver waits on it through admitReceived's blocked result
                 return false;
             }
             if (in.size() >= inputCapacity) {
+                // a task rejected or a worker failing from here on signals progress, and the driver comes back
+                SubscribableListener<Void> progressBefore = progress;
                 if (partitions.writesBacklogged()) {
-                    // the workers are parked on a backlogged write and the input is full: wait for either to move
-                    blocked = anyOf(in.waitForWriting(), partitions.nextWriteDone(), "waiting for a spilled generation's write");
+                    // the workers are parked on a backlogged write and the input is full: wait for the write
+                    blocked = anyOf(
+                        new IsBlockedResult(partitions.nextWriteDone(), "waiting for a spilled generation's write"),
+                        progressBefore
+                    );
                     return false;
                 }
                 // the workers are behind the source: what waits for them stays the count the budget was sized for, where
-                // a registry that has not spilled queues on. A task that finds its worker locked gives up, and the one
+                // a registry that is not armed queues on. A task that finds its worker locked gives up, and the one
                 // holding the lock looks at the input again once it lets go, so the page that filled it is not stranded
-                SubscribableListener<Void> progressBefore = progress;
-                for (Worker worker : workers) {
-                    scheduleWorker(worker);
+                for (int w = 0; w < activeWorkers; w++) {
+                    scheduleWorker(workers[w]);
                 }
                 if (scheduledOrRunningWorkers.get() == 0) {
-                    // the pool took none of them: this thread drains, as it does for a registry that has not spilled
+                    // the pool took none of them: this thread drains, as it does for a registry that is not armed
                     processInputPagesWithMainThread();
                 }
-                IsBlockedResult full = in.waitForWriting();
-                if (full.listener().isDone() == false) {
-                    // a task rejected from here on signals progress, and the driver comes back to drain
-                    blocked = anyOf(full, progressBefore);
+                // the bound may be under the buffer's capacity, which the buffer's own listener is deaf to: the worker
+                // whose poll makes room signals progress, and it looks for this after the poll
+                inputWanted = true;
+                if (in.size() >= inputCapacity) {
+                    blocked = new IsBlockedResult(progressBefore, "waiting for the workers to take input");
                     return false;
                 }
             }
@@ -319,13 +371,17 @@ public final class ParallelHashAggregationOperator implements Operator {
         }
         page.allowPassingToDifferentDriver();
         in.addPage(page);
+        if (askToArm) {
+            // after the page is queued: a failure while the workers take the bounds leaves it to the close
+            armIfDue(0);
+        }
         final int pendingPages = in.size();
         // Avoid scheduling too many workers in quick succession to process only a few pages:
         // scale up when the backlog grows by half the pages-per-worker target, and reset the
         // baseline when it shrinks by a full target so scaling can resume.
         if (pendingPages - lastPendingPages >= pagesPerWorker / 2) {
             lastPendingPages = pendingPages;
-            final int desiredWorkers = Math.min(Math.floorDiv(pendingPages, pagesPerWorker), workers.length);
+            final int desiredWorkers = Math.min(Math.floorDiv(pendingPages, pagesPerWorker), activeWorkers);
             int extraWorkers = desiredWorkers - scheduledOrRunningWorkers.get();
             if (extraWorkers > 0) {
                 for (int w = 0; extraWorkers > 0 && w < desiredWorkers; w++) {
@@ -348,16 +404,16 @@ public final class ParallelHashAggregationOperator implements Operator {
 
     private void processInputPagesWithMainThread() {
         final long startNanos = System.nanoTime();
-        final int startWorker = Randomness.get().nextInt(workers.length);
+        final int startWorker = Randomness.get().nextInt(activeWorkers);
         final int halfCurrentSize = Math.ceilDiv(in.size(), 2);
-        for (int i = 0; i < workers.length; i++) {
-            final int w = (i + startWorker) % workers.length;
+        for (int i = 0; i < activeWorkers; i++) {
+            final int w = (i + startWorker) % activeWorkers;
             final Worker worker = workers[w];
             if (worker.tryLock()) {
                 try {
                     Page page;
                     // a backlogged write parks this thread's share too, as it parks the workers
-                    while (in.size() >= halfCurrentSize && partitions.writesBacklogged() == false && (page = in.pollPage()) != null) {
+                    while (in.size() >= halfCurrentSize && (page = worker.pollPage()) != null) {
                         addInputInlineRows += page.getPositionCount();
                         worker.processOnePage(page);
                     }
@@ -398,10 +454,10 @@ public final class ParallelHashAggregationOperator implements Operator {
                 try {
                     if (worker.splitLastInput == false && partitions.writesBacklogged() == false) {
                         Page page;
-                        while (partitions.writesBacklogged() == false && (page = in.pollPage()) != null) {
+                        while ((page = worker.pollPage()) != null) {
                             worker.processOnePage(page);
                         }
-                        if (partitions.writesBacklogged() == false) {
+                        if (worker.lastSplitDue() && partitions.writesBacklogged() == false) {
                             worker.splitLastInput();
                         }
                     }
@@ -450,6 +506,13 @@ public final class ParallelHashAggregationOperator implements Operator {
         }
         Page page = out.pollPage();
         if (page != null) {
+            if (armed != null && outputWanted && out.size() < armed.outputPages()) {
+                // room under the armed bound, which the output's own listener is deaf to, for the workers that found none
+                outputWanted = false;
+                for (Worker worker : workers) {
+                    scheduleWorker(worker);
+                }
+            }
             return page;
         }
         tryEmitOnePartitionInline();
@@ -616,6 +679,9 @@ public final class ParallelHashAggregationOperator implements Operator {
                     return;
                 }
                 boolean parked;
+                // whether the worker holds the bounds of an armed registry by now, and whether they retire it
+                boolean heard;
+                boolean retired;
                 try {
                     if (worker.splitLastInput) {
                         return;
@@ -624,16 +690,18 @@ public final class ParallelHashAggregationOperator implements Operator {
                     if (parked == false) {
                         driverContext.meteredCpu(() -> {
                             Page p;
-                            while (partitions.writesBacklogged() == false && (p = in.pollPage()) != null) {
+                            while ((p = worker.pollPage()) != null) {
                                 worker.processOnePage(p);
                             }
-                            if (in.isFinished() && partitions.writesBacklogged() == false) {
+                            if (worker.lastSplitDue() && partitions.writesBacklogged() == false) {
                                 worker.splitLastInput();
                             }
                             worker.updateStatus();
                         });
                         parked = worker.splitLastInput == false && partitions.writesBacklogged();
                     }
+                    heard = worker.bounds != null;
+                    retired = worker.retired;
                 } finally {
                     // Outside the measurement: once the lock is released the driver thread can close the worker, which
                     // removes its async action and can let the driver publish its final status.
@@ -648,9 +716,11 @@ public final class ParallelHashAggregationOperator implements Operator {
                     continue;
                 }
                 if (in.noMoreInputs() == false) {
-                    // the driver of a spilling registry waits on a full input rather than adding to it: a page it added
-                    // while this thread was on its way out must not be left to a task that found the worker locked
-                    if (partitions.spilling() && in.size() > 0) {
+                    // the driver of an armed registry waits on a full input rather than adding to it: a page it added
+                    // while this thread was on its way out must not be left to a task that found the worker locked. Nor
+                    // must a worker the driver armed while this thread held it stay as it was, with a batch it is to split
+                    if (partitions.stage() != PartitionedHashAggregations.NOT_ARMED
+                        && (heard == false || (retired == false && in.size() > 0))) {
                         continue;
                     }
                     return;
@@ -665,15 +735,18 @@ public final class ParallelHashAggregationOperator implements Operator {
                 }
                 Worker.Step step = null;
                 SubscribableListener<Void> outFull = null;
+                int outBound = 0;
                 try {
                     if (worker.emitter.inProgress() == false) {
                         // a partition is claimed only with room for its output; one in progress carries on
                         SubscribableListener<Void> outListener = out.waitForWriting().listener();
                         if (outListener.isDone() == false) {
                             outFull = outListener;
+                        } else {
+                            outBound = outputAtItsBound();
                         }
                     }
-                    if (outFull == null) {
+                    if (outFull == null && outBound == 0) {
                         // TODO: we should check for every page
                         step = driverContext.<Worker.Step, RuntimeException>meteredCpu(worker::advance);
                     }
@@ -687,6 +760,15 @@ public final class ParallelHashAggregationOperator implements Operator {
                     // driver, which drained it and found the worker locked too, waits on the empty output.
                     outFull.addListener(ActionListener.running(() -> scheduleWorker(worker)));
                     return;
+                }
+                if (outBound > 0) {
+                    // Asked for once the lock is released, for the same reason: the driver's poll that makes room
+                    // schedules a task, which must find the worker unlocked.
+                    outputWanted = true;
+                    if (out.size() >= outBound) {
+                        return;
+                    }
+                    continue;
                 }
                 if (step == null) {
                     return;
@@ -717,11 +799,17 @@ public final class ParallelHashAggregationOperator implements Operator {
 
         @Override
         public void onFailure(Exception e) {
-            failureCollector.unwrapAndCollect(e);
-            in.finish(true);
-            out.finish(true);
-            splitsDone.onResponse(null);
+            fail(e);
         }
+    }
+
+    /**
+     * The pages an armed registry lets wait for the driver when as many do, zero otherwise: the bound may be under
+     * the output's own capacity, and a worker waits on it as it waits on a full output.
+     */
+    private int outputAtItsBound() {
+        PartitionedHashAggregations.Armed bounds = partitions.armed();
+        return bounds != null && out.size() >= bounds.outputPages() ? bounds.outputPages() : 0;
     }
 
     class Worker implements Releasable {
@@ -731,6 +819,11 @@ public final class ParallelHashAggregationOperator implements Operator {
         private final ReentrantLock lock = new ReentrantLock();
         private boolean initialized = false;
         private boolean splitLastInput = false;
+        /** The bounds of the armed registry once this worker has heard of them, null until then. */
+        @Nullable
+        private PartitionedHashAggregations.Armed bounds;
+        /** Whether the armed registry lets fewer workers hash than this one's index: it then takes no more input. */
+        private boolean retired;
         private boolean closed = false;
         private final AtomicLong runsCount = new AtomicLong();
         final AtomicBoolean scheduled = new AtomicBoolean();
@@ -748,11 +841,60 @@ public final class ParallelHashAggregationOperator implements Operator {
             this.emitter = partitions.newCombiner(op);
         }
 
+        /**
+         * The next page for this worker, or null when there is none or it is to take none: asked under its lock. A
+         * registry that is not armed costs the one read of its stage, as the question whether it spills did. An armed
+         * one has the worker take its bounds first, parks it while a write is backlogged, and has it tell a driver
+         * that waits for room in the input, right after the poll that made it.
+         */
+        @Nullable
+        Page pollPage() {
+            int stage = partitions.stage();
+            if (stage == PartitionedHashAggregations.NOT_ARMED) {
+                return in.pollPage();
+            }
+            arm();
+            if (retired || (stage == PartitionedHashAggregations.SPILLING && partitions.spillingWritesBacklogged())) {
+                return null;
+            }
+            Page page = in.pollPage();
+            if (page != null && inputWanted && in.size() < bounds.workers() * bounds.pagesPerWorker()) {
+                inputWanted = false;
+                signalProgress();
+            }
+            return page;
+        }
+
+        /**
+         * Takes the bounds of the armed registry, once: the batch is split at a share of the budget from here on, and
+         * now if it is over it; a worker beyond those that hash splits what it has and takes no more input.
+         */
+        void arm() {
+            if (bounds != null) {
+                return;
+            }
+            bounds = partitions.armed();
+            op.capSplitThreshold(bounds.splitThreshold());
+            retired = workerIndex >= bounds.workers();
+            if (op.blockHash.numKeys() > 0 && (retired || op.partitioningThresholdReached())) {
+                split();
+            }
+        }
+
+        /**
+         * Whether the last split is due: once the input is finished, or, for a worker that takes none, will get no more.
+         */
+        boolean lastSplitDue() {
+            return retired ? in.noMoreInputs() : in.isFinished();
+        }
+
         void processOnePage(Page page) {
             if (initialized == false) {
                 try {
-                    if (preallocatedKeys > 0 && preallocatedKeys < Integer.MAX_VALUE) {
-                        op.blockHash.ensureCapacity(preallocatedKeys);
+                    // a batch under a bounded budget may be a few pages, far from the keys threshold
+                    int keys = bounds == null ? preallocatedKeys : bounds.batchKeys();
+                    if (keys > 0 && keys < Integer.MAX_VALUE) {
+                        op.blockHash.ensureCapacity(keys);
                     }
                     initialized = true;
                 } finally {
@@ -773,10 +915,10 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             long startNanos = System.nanoTime();
             partitions.split(op.driverContext.breaker(), op);
-            if (partitions.spilling()) {
+            if (bounds != null && partitions.spilling()) {
                 // generations grow with the budget once they go to disk, which bounds their count and metadata; a
                 // worker learns of it at its own split rather than by asking before every page
-                op.raiseSplitThresholds(partitions.spillSplitThreshold());
+                op.raiseSplitThresholds(bounds.spillSplitThreshold());
             }
             splitNanos += (System.nanoTime() - startNanos);
             splitCount++;

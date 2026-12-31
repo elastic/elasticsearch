@@ -113,10 +113,11 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private long reservedBytes;
     /**
-     * Whether {@link #boundKey} holds the N-th best key.
+     * Whether {@link #boundKey} and {@link #boundDoc} hold the N-th best candidate.
      */
     private boolean hasBound;
     private long boundKey;
+    private int boundDoc;
 
     /**
      * The gathered documents whose keys aren't read yet.
@@ -423,13 +424,14 @@ final class BatchedTopNCollector implements TopNCollector {
         Long effectiveKey = effectiveBoundKey();
         boolean bounded = effectiveKey != null;
         long bound = bounded ? effectiveKey : 0;
+        int tieDoc = bounded ? tieDoc(effectiveKey) : Integer.MAX_VALUE;
         int docBase = leaf.docBase;
         if (size + batchSize > keys.length) {
             growCandidates(size + batchSize);
         }
         int lastValueCount;
         long lastValue;
-        keyBuilder.arm(bounded, bound, docBase);
+        keyBuilder.arm(bounded, bound, tieDoc, docBase);
         try (BlockLoader.Block block = reader.read(loaderFactory, batchDocs, 0, false)) {
             if (block == keyBuilder) {
                 assert keyBuilder.position == batchSize;
@@ -439,9 +441,10 @@ final class BatchedTopNCollector implements TopNCollector {
                 LongBlock values = (LongBlock) block;
                 for (int i = 0; i < batchSize; i++) {
                     long key = key(values, i);
-                    if (bounded == false || key <= bound) {
+                    int doc = docBase + batch[i];
+                    if (bounded == false || key < bound || (key == bound && doc < tieDoc)) {
                         keys[size] = key;
-                        docs[size] = docBase + batch[i];
+                        docs[size] = doc;
                         size++;
                     }
                 }
@@ -600,6 +603,7 @@ final class BatchedTopNCollector implements TopNCollector {
         size = limit;
         hasBound = true;
         boundKey = keys[limit - 1];
+        boundDoc = docs[limit - 1];
         offerBound();
     }
 
@@ -613,6 +617,27 @@ final class BatchedTopNCollector implements TopNCollector {
             return shared;
         }
         return shared == null ? boundKey : Math.min(boundKey, shared);
+    }
+
+    /**
+     * The first doc id that can't beat the effective bound when it ties with it. Documents that tie with this collector's own
+     * bound and come after its doc lose to the best {@link #limit} candidates. A tie with the shared bound can still win.
+     */
+    private int tieDoc(long effectiveKey) {
+        return hasBound && effectiveKey == boundKey ? boundDoc : Integer.MAX_VALUE;
+    }
+
+    /**
+     * The value that a document the scorer has yet to reach has to hit, inclusive, to beat the effective bound. A document that
+     * ties with the bound loses when it comes after {@link #tieDoc}, except at the ends of the range, where a bound can't be moved.
+     */
+    private long leafBound(long effectiveKey) {
+        long bound = value(effectiveKey);
+        boolean tiesLose = hasBound && effectiveKey == boundKey && boundDoc < (long) leaf.docBase + scorer.position();
+        if (tiesLose == false || bound == Long.MIN_VALUE || bound == Long.MAX_VALUE) {
+            return bound;
+        }
+        return ascending ? bound - 1 : bound + 1;
     }
 
     @Nullable
@@ -642,7 +667,7 @@ final class BatchedTopNCollector implements TopNCollector {
         if (effectiveKey == null) {
             return RANGE;
         }
-        long bound = value(effectiveKey);
+        long bound = leafBound(effectiveKey);
         if (blockSkipper == null || blockSkipper.matches(scorer) == false) {
             blockSkipper = new BlockSkipper(scorer, field, missingFirst);
         }
@@ -673,7 +698,7 @@ final class BatchedTopNCollector implements TopNCollector {
         if (effectiveKey == null) {
             return;
         }
-        long bound = value(effectiveKey);
+        long bound = leafBound(effectiveKey);
         if (hasCompetitiveBound && bound == competitiveBound) {
             return;
         }
@@ -760,7 +785,7 @@ final class BatchedTopNCollector implements TopNCollector {
             return missingFirst == false;
         }
         long[] range = FieldValueRange.of(reader, fieldType, missingFirst);
-        return range != null && SharedSortBound.canSkip(ascending, range[0], range[1], value(effectiveKey));
+        return range != null && SharedSortBound.canSkip(ascending, range[0], range[1], leafBound(effectiveKey));
     }
 
     /**
@@ -898,6 +923,7 @@ final class BatchedTopNCollector implements TopNCollector {
         private boolean taken;
         private boolean bounded;
         private long bound;
+        private int tieDoc;
         private int docBase;
         /**
          * The position of the next document of the batch.
@@ -911,10 +937,11 @@ final class BatchedTopNCollector implements TopNCollector {
         private long value;
         private long best;
 
-        void arm(boolean bounded, long bound, int docBase) {
+        void arm(boolean bounded, long bound, int tieDoc, int docBase) {
             this.armed = true;
             this.bounded = bounded;
             this.bound = bound;
+            this.tieDoc = tieDoc;
             this.docBase = docBase;
         }
 
@@ -981,9 +1008,10 @@ final class BatchedTopNCollector implements TopNCollector {
         }
 
         private void add(long key) {
-            if (bounded == false || key <= bound) {
+            int doc = docBase + batch[position];
+            if (bounded == false || key < bound || (key == bound && doc < tieDoc)) {
                 keys[size] = key;
-                docs[size] = docBase + batch[position];
+                docs[size] = doc;
                 size++;
             }
             position++;

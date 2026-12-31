@@ -316,6 +316,70 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * Segments whose values all tie with a full queue of an earlier segment can't beat it, because the earlier documents win the
+     * ties, so a driver collects nothing from them. A driver that shares the bound with others keeps the ties with it.
+     */
+    public void testSegmentsThatTieWithTheFullQueueAreSkipped() throws IOException {
+        boolean descending = randomBoolean();
+        int limit = between(1, 20);
+        long value = randomLongBetween(0, 1000);
+        List<Segment> segments = new ArrayList<>();
+        for (int s = between(2, 5); s > 0; s--) {
+            segments.add(new Segment(value, value, between(limit, 300)));
+        }
+        try (Shard shard = new Shard(segments, false, null, randomBoolean() ? between(2, 64) : 0)) {
+            Map<Integer, AtomicInteger> scoredByDocBase = new ConcurrentHashMap<>();
+            Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, scored) -> scoredByDocBase.put(leaf.docBase, scored));
+            var factory = factory(
+                List.of(shard.context(0, sort(descending, false))),
+                query,
+                DataPartitioning.SHARD,
+                1,
+                limit,
+                sorts(descending, false),
+                randomBoolean() ? new SharedSortBound(1) : null
+            );
+            List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
+
+            assertThat(emitted, equalTo(Collections.nCopies(limit, value)));
+            int first = shard.reader.leaves().getFirst().docBase;
+            assertThat(scoredByDocBase.get(first).get(), greaterThan(0));
+            for (LeafReaderContext leaf : shard.reader.leaves().subList(1, segments.size())) {
+                assertThat("segment at " + leaf.docBase, scoredByDocBase.get(leaf.docBase).get(), equalTo(0));
+            }
+        }
+    }
+
+    /**
+     * Once the queue is full of one value, the rest of the segment ties with it and comes after its documents, so the scorer doesn't
+     * reach it.
+     */
+    public void testRestOfSegmentThatTiesWithTheFullQueueIsSkipped() throws IOException {
+        boolean descending = randomBoolean();
+        int limit = between(1, 20);
+        int count = between(4 * 4096, 8 * 4096);
+        long value = randomLongBetween(0, 1000);
+        try (Shard shard = new Shard(List.of(new Segment(value, value, count)), false, null, between(2, 64))) {
+            List<AtomicInteger> scored = new CopyOnWriteArrayList<>();
+            Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, s) -> scored.add(s));
+            var factory = factory(
+                List.of(shard.context(0, sort(descending, false))),
+                query,
+                DataPartitioning.SHARD,
+                1,
+                limit,
+                sorts(descending, false),
+                randomBoolean() ? new SharedSortBound(1) : null
+            );
+            List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
+
+            assertThat(emitted, equalTo(Collections.nCopies(limit, value)));
+            // The first range fills the queue. Nothing after it is reached.
+            assertThat(scored.stream().mapToInt(AtomicInteger::get).sum(), lessThanOrEqualTo(2 * 4096));
+        }
+    }
+
     public void testSkipSegmentWithoutValuesWhenMissingValuesSortLast() throws IOException {
         testSkipSegmentWithoutValuesWhenMissingValuesSortLast(true);
     }

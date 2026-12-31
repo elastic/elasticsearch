@@ -104,6 +104,23 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
     }
 
     /**
+     * A few distinct values, so that most documents tie with the bottom of the queue and the later ones lose.
+     */
+    public void testTopNWithMostlyTiedKeys() throws IOException {
+        String type = randomFrom("date", "date_nanos", "long");
+        checkTopN(
+            type,
+            Settings.EMPTY,
+            between(2000, 5000),
+            randomBoolean(),
+            randomBoolean(),
+            between(1, 3),
+            randomBoolean(),
+            randomFrom("_first", "_last", null)
+        );
+    }
+
+    /**
      * An index sorted on a key that never decreases as the sorted field grows, in the order of the query, with runs of equal
      * keys longer than a range of the collector and values that rarely tie, so that stopping a slice too early changes the top N.
      */

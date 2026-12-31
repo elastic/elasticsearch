@@ -12071,6 +12071,82 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
     }
 
     /**
+     * Verifies a demand LIST breaker trip with {@code concurrency=1}, no speculative request in flight,
+     * and no buffered {@code readyPage} still sheds a later slot's {@code prePrimedPage} and retries
+     * to completion.
+     */
+    public void testDemandListBreakerTripShedsPrePrimedPageAndRetries() throws Exception {
+        String pattern = "s3://bucket/part=*/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/part=0/f0.csv"),
+            entry("s3://bucket/part=1/f1_0.csv"),
+            entry("s3://bucket/part=1/f1_1.csv"),
+            entry("s3://bucket/part=2/f2.csv")
+        );
+        List<GlobExpander.Slot> slots = List.of(
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=0/"), ""),
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=1/"), ""),
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=2/"), "")
+        );
+        long unit = FileList.LISTING_BYTES_PER_ENTRY;
+        // 3 * unit slotTable + 2 * unit room: part=2 pre-primed (1 * unit) blocks part=1 (2 * unit) until shed.
+        LimitedBreaker breaker = new LimitedBreaker("test-shed-preprimed", ByteSizeValue.ofBytes(5L * unit));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        AtomicInteger trips = new AtomicInteger();
+        PlanningMemory memory = trackingPageMemory(run, Collections.synchronizedList(new ArrayList<>()), trips);
+        AtomicInteger slot1Calls = new AtomicInteger();
+        AtomicInteger slot2Calls = new AtomicInteger();
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        harness.setOnListObjectsPageExit(prefix -> {
+            if (prefix.contains("part=1")) {
+                slot1Calls.incrementAndGet();
+            } else if (prefix.contains("part=2")) {
+                slot2Calls.incrementAndGet();
+            }
+        });
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry reg = registry(harness)) {
+            FileSplitProvider.SlotListingCoordinator coord = newCoordinator(reg, pattern, slots, memory, 1);
+            Releasable prePrimedRes = memory.reservePage(unit);
+            coord.primeSlotPage(2, new StorageProvider.ListingPage(List.of(files.get(3)), null), prePrimedRes);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern).withLive(() -> false, memory);
+            List<String> got = new ArrayList<>();
+            try {
+                FileSplitProvider.ListedPage p0 = awaitPage(coord, 0, null, ctx, io);
+                collectAndRelease(p0, got);
+                // Wait for speculative part=1 (concurrency=1) to trip and finish so nothing is in flight or buffered.
+                assertBusy(() -> {
+                    assertEquals(1, slot1Calls.get());
+                    var snap = coord.pageSnapshotForTest();
+                    assertEquals(0, snap.inFlight());
+                    assertEquals(0, snap.buffered());
+                });
+                assertEquals(1, trips.get());
+
+                // Demand part=1 trips (3 + 1 prePrimed + 2 > 5), sheds slot 2's pre-primed page, and succeeds on retry.
+                FileSplitProvider.ListedPage p1 = awaitPage(coord, 1, null, ctx, io);
+                collectAndRelease(p1, got);
+                assertEquals(3, slot1Calls.get());
+                assertEquals(2, trips.get());
+
+                // Slot 2 was shed so it must be re-listed from storage.
+                FileSplitProvider.ListedPage p2 = awaitPage(coord, 2, null, ctx, io);
+                collectAndRelease(p2, got);
+                assertEquals(1, slot2Calls.get());
+            } finally {
+                coord.close();
+            }
+            assertEquals(files.stream().map(e -> e.path().toString()).toList(), got);
+            assertEquals(0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
+    /**
      * Deterministically forces a non-speculative demand LIST slot to hit {@link CircuitBreakingException}
      * while a later speculative slot is already buffered, verifying {@code shedAndRetryDemandSlot}
      * sheds the buffered page, frees its reservation, and retries the demand slot to completion.

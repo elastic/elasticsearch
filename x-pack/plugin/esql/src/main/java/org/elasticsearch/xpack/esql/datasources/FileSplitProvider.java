@@ -3498,7 +3498,7 @@ public class FileSplitProvider implements SplitProvider {
                 return true;
             }
             for (int i = demandSlotIndex + 1; i < slotStates.length; i++) {
-                if (slotStates[i].readyPage != null) {
+                if (slotStates[i].readyPage != null || slotStates[i].prePrimedPage != null) {
                     return true;
                 }
             }

@@ -40,7 +40,7 @@ public class JavaDateMathParserTests extends ESTestCase {
             ElasticsearchParseException.class,
             () -> parser.parse("now+999999999y", () -> 0L, false, ZoneOffset.UTC)
         );
-        assertThat(e.getMessage(), containsString("failed to parse date math [now+999999999y]"));
+        assertThat(e.getMessage(), containsString("failed to parse date math [+999999999y]"));
     }
 
     public void testRoundUpParserBasedOnList() {

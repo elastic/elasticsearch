@@ -25,6 +25,7 @@ import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.http.HttpBody;
@@ -64,7 +65,7 @@ public class Netty4HttpRequestBodyStreamTests extends ESTestCase {
         channel.pipeline().addLast(new SimpleChannelInboundHandler<HttpContent>(false) {
             @Override
             public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
-                stream = new Netty4HttpRequestBodyStream(ctx, threadContext);
+                stream = new Netty4HttpRequestBodyStream(ctx, threadContext, new ThreadWatchdog.ActivityTracker(), null);
                 stream.setHandler(discardHandler); // set default handler, each test might override one
                 super.handlerAdded(ctx);
             }
@@ -136,7 +137,7 @@ public class Netty4HttpRequestBodyStreamTests extends ESTestCase {
                 channel.pipeline().addLast(new SimpleChannelInboundHandler<HttpContent>(false) {
                     @Override
                     public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
-                        stream = new Netty4HttpRequestBodyStream(ctx, threadContext);
+                        stream = new Netty4HttpRequestBodyStream(ctx, threadContext, new ThreadWatchdog.ActivityTracker(), null);
                         super.handlerAdded(ctx);
                     }
 

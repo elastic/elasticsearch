@@ -152,8 +152,8 @@ public class Netty4HttpFlowControlHandlerTests extends ESTestCase {
     }
 
     /**
-     * A handler below may call {@code read()} from inside {@code channelRead}, as {@link Netty4HttpContentSizeHandler}
-     * does for content it is dropping. Each such read is served in turn.
+     * A handler below may call {@code read()} from inside {@code channelRead}, as a handler that drops content it does not
+     * want must in order to continue reading. Each such read is served in turn.
      */
     public void testSynchronousDownstreamReadIsHonoured() {
         channel.pipeline().addLast(new ChannelInboundHandlerAdapter() {

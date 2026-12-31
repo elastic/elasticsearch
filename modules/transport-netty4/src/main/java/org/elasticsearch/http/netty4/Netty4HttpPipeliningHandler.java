@@ -9,83 +9,48 @@
 
 package org.elasticsearch.http.netty4;
 
-import io.netty.buffer.ByteBuf;
-import io.netty.channel.Channel;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
-import io.netty.handler.codec.compression.JdkZlibEncoder;
-import io.netty.handler.codec.http.DefaultHttpContent;
-import io.netty.handler.codec.http.DefaultHttpResponse;
-import io.netty.handler.codec.http.DefaultLastHttpContent;
-import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
-import io.netty.handler.codec.http.HttpObject;
-import io.netty.handler.codec.http.HttpRequest;
-import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
-import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.ssl.SslCloseCompletionEvent;
-import io.netty.util.ReferenceCountUtil;
-import io.netty.util.concurrent.Future;
-import io.netty.util.concurrent.PromiseCombiner;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
-import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.ContextPreservingActionListener;
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
-import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.network.ThreadWatchdog;
-import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.http.HttpHeadersValidationException;
-import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.transport.netty4.Netty4Utils;
-import org.elasticsearch.transport.netty4.Netty4WriteThrottlingHandler;
-import org.elasticsearch.transport.netty4.NettyAllocator;
 
 import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
-import java.util.ArrayDeque;
 import java.util.Comparator;
 import java.util.PriorityQueue;
-import java.util.Queue;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Implements HTTP pipelining ordering, ensuring that responses are completely served in the same order as their corresponding requests.
  * This handler also throttles write operations and will not pass any writes to the next handler so long as the channel is not writable.
+ * <p>
+ * It is also where requests are admitted or rejected on {@code Expect} and content size (see {@link Netty4HttpRequestHandler}). That has
+ * to happen here, rather than in a handler upstream of this one, because a rejection or a {@code 100 Continue} is a response and so must be
+ * sequenced with the responses to earlier pipelined requests: written directly to the channel it could overtake them, or interleave with
+ * a response that is part-way through being written, and closing the connection after it would truncate them.
  */
 public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
     private static final Logger logger = LogManager.getLogger(Netty4HttpPipeliningHandler.class);
 
     private final int maxEventsHeld;
-    private final ThreadWatchdog.ActivityTracker activityTracker;
     private final PriorityQueue<Tuple<? extends Netty4HttpResponse, ChannelPromise>> outboundHoldingQueue;
-
-    private record ChunkedWrite(PromiseCombiner combiner, ChannelPromise onDone, ChunkedRestResponseBodyPart responseBodyPart) {}
-
-    /**
-     * The current {@link ChunkedWrite} if a chunked write is executed at the moment.
-     */
-    @Nullable
-    private ChunkedWrite currentChunkedWrite;
-    /** Whether a resume of the chunked write is already scheduled on the event loop. */
-    private boolean flushScheduled;
-
-    /**
-     * HTTP request content stream for current request, it's null if there is no current request or request is fully-aggregated
-     */
-    @Nullable
-    private Netty4HttpRequestBodyStream currentRequestStream;
 
     /*
      * The current read and write sequence numbers. Read sequence numbers are attached to requests in the order they are read from the
@@ -95,99 +60,111 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     private int readSequence;
     private int writeSequence;
 
-    // Unlike currentChunkedWrite, stays true while waiting for a continuation.
-    private boolean chunkedResponseStarted;
-    private boolean requestBodyFailed;
+    /**
+     * Whether the most recently read request is still waiting for its {@code 100 Continue}, which is held until the responses to earlier
+     * requests have been written. Reading another request means this one was complete, so it no longer needs it.
+     */
+    private boolean continuePending;
 
     /**
-     * Queue of pending writes that are flushed as the channel becomes writable. Queuing operations here instead of passing them to
-     * {@link ChannelHandlerContext#write} straight away prevents us from allocating buffers for operations that can not be written
-     * to the channel at the moment needlessly in case compression is used which creates buffers containing the compressed content
-     * in {@link io.netty.handler.codec.http.HttpContentCompressor#write}.
+     * If set, the most recently read request (read sequence {@code readSequence - 1}) is being rejected: it is answered with a response
+     * with this status which closes the connection, once all earlier responses have been written, and any other response to it is dropped.
      */
-    private final Queue<WriteOperation> queuedWrites = new ArrayDeque<>();
+    @Nullable
+    private RestStatus closingStatus;
 
+    /**
+     * The promise of the response most recently handed to the writer, which completes once that response is completely written.
+     */
+    @Nullable
+    private ChannelPromise lastResponsePromise;
+
+    private final Netty4HttpResponseWriter responseWriter;
     private final Netty4HttpServerTransport serverTransport;
-    private final String scheme;
+    private final Netty4HttpRequestHandler requestHandler;
 
     /**
      * Construct a new pipelining handler; this handler should be used downstream of HTTP decoding/aggregation.
      *
      * @param maxEventsHeld the maximum number of channel events that will be retained prior to aborting the channel connection; this is
      *                      required as events cannot queue up indefinitely
+     * @param maxContentLength the maximum size of a request body (after any decompression); larger requests are rejected with a
+     *                         {@code 413 Request Entity Too Large} response and the connection is closed
      * @param scheme        either {@code "http"} or {@code "https"} depending on whether TLS is enabled for this channel
      */
+    @SuppressWarnings("this-escape") // the request handler and response writer only call back into this handler once a channel event
+                                     // arrives
     public Netty4HttpPipeliningHandler(
         final int maxEventsHeld,
+        final int maxContentLength,
         final Netty4HttpServerTransport serverTransport,
         final ThreadWatchdog.ActivityTracker activityTracker,
         final String scheme
     ) {
         this.maxEventsHeld = maxEventsHeld;
-        this.activityTracker = activityTracker;
         this.outboundHoldingQueue = new PriorityQueue<>(1, Comparator.comparingInt(t -> t.v1().getSequence()));
         this.serverTransport = serverTransport;
-        this.scheme = scheme;
+        this.requestHandler = new Netty4HttpRequestHandler(this, serverTransport, activityTracker, scheme, maxContentLength);
+        this.responseWriter = new Netty4HttpResponseWriter(this, serverTransport, activityTracker);
+    }
+
+    /**
+     * @return the sequence number to assign to the next request read from the channel, advancing the read sequence.
+     */
+    int nextReadSequence() {
+        continuePending = false;
+        return readSequence++;
+    }
+
+    /**
+     * @return whether the final status has already been sent for the most recently read request.
+     */
+    private boolean finalResponseAlreadySent() {
+        return writeSequence == readSequence || (writeSequence == readSequence - 1 && responseWriter.isMidResponse());
+    }
+
+    /**
+     * Reject the most recently read request, closing the connection once the response to it has been written. If the final response was
+     * already handed to the writer then it is left to finish, and the connection is closed once it has been completely written, since
+     * closing the channel any earlier would fail writes that are still pending. Otherwise any response to the request is superseded by
+     * one with the given status, sent once the responses to earlier requests have been written, which closes the connection.
+     */
+    void rejectRequest(ChannelHandlerContext ctx, RestStatus status) {
+        if (finalResponseAlreadySent()) {
+            assert lastResponsePromise != null;
+            Netty4Utils.addListener(lastResponsePromise, ignored -> ctx.close());
+            return;
+        }
+        assert closingStatus == null;
+        closingStatus = status;
+        if (writeSequence == readSequence - 1) {
+            // the closing response can be written now; otherwise it waits for the earlier responses, and flushing here would
+            // only let the writer carry on with an earlier response
+            doWriteQueued(ctx);
+            ctx.flush();
+        }
+    }
+
+    /**
+     * Send {@code 100 Continue} for the most recently read request, once the responses to earlier requests have been written so that it
+     * is not mistaken for part of one of them. This is an interim response and does not advance the write sequence.
+     */
+    void sendContinue(ChannelHandlerContext ctx) {
+        continuePending = true;
+        sendPendingContinue(ctx);
+    }
+
+    /**
+     * The current response has been completely handed over to the writer (queued or written, and for a chunked response, all of its
+     * parts): advance to the next response sequence number.
+     */
+    void responseHandedOver() {
+        writeSequence++;
     }
 
     @Override
     public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
-        activityTracker.startActivity();
-        boolean shouldRead = true;
-        try {
-            if (msg instanceof HttpRequest request) {
-                final Netty4HttpRequest netty4HttpRequest;
-                if (request.decoderResult().isFailure()) {
-                    final Throwable cause = request.decoderResult().cause();
-                    if (cause instanceof HttpHeadersValidationException == false) {
-                        // Only genuine decoder failures invalidate the connection. Preserve the detailed bad request response.
-                        request.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
-                        request.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
-                    }
-                    final Exception nonError;
-                    if (cause instanceof Error) {
-                        ExceptionsHelper.maybeDieOnAnotherThread(cause);
-                        nonError = new Exception(cause);
-                    } else {
-                        nonError = (Exception) cause;
-                    }
-                    netty4HttpRequest = new Netty4HttpRequest(readSequence++, request, nonError, scheme);
-                } else {
-                    assert currentRequestStream == null : "current stream must be null for new request";
-                    var contentStream = new Netty4HttpRequestBodyStream(ctx, serverTransport.getThreadPool().getThreadContext());
-                    currentRequestStream = contentStream;
-                    netty4HttpRequest = new Netty4HttpRequest(readSequence++, request, contentStream, scheme);
-                    shouldRead = false;
-                }
-                handlePipelinedRequest(ctx, netty4HttpRequest);
-            } else {
-                assert msg instanceof HttpContent : "expect HttpContent got " + msg;
-                shouldRead = false;
-                final var content = (HttpContent) msg;
-                if (content.decoderResult().isFailure()) {
-                    content.release();
-                    if (writeSequence == readSequence || (writeSequence == readSequence - 1 && chunkedResponseStarted)) {
-                        // We already sent the final status for this request.
-                        ctx.close();
-                    } else {
-                        requestBodyFailed = true;
-                        doWriteQueued(ctx);
-                        ctx.flush();
-                    }
-                } else {
-                    assert currentRequestStream != null : "current stream must exist before handling http content";
-                    currentRequestStream.handleNettyContent(content);
-                }
-            }
-        } finally {
-            if (msg instanceof LastHttpContent) {
-                currentRequestStream = null;
-            }
-            if (shouldRead) {
-                ctx.channel().eventLoop().execute(ctx::read);
-            }
-            activityTracker.stopActivity();
-        }
+        requestHandler.channelRead(ctx, msg);
     }
 
     // protected so tests can override it
@@ -210,8 +187,8 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) {
         assert msg instanceof Netty4HttpResponse : "Invalid message type: " + msg.getClass();
         final Netty4HttpResponse restResponse = (Netty4HttpResponse) msg;
-        if (requestBodyFailed && restResponse.getSequence() == readSequence - 1) {
-            // Completing this promise may itself close the connection, so wait for the 400 to be flushed.
+        if (closingStatus != null && restResponse.getSequence() == readSequence - 1) {
+            // Completing this promise may itself close the connection, so wait for the closing response to be flushed.
             Netty4Utils.addListener(ctx.channel().closeFuture(), ignored -> promise.tryFailure(new ClosedChannelException()));
         } else if (restResponse.getSequence() != writeSequence) {
             // response is not at the current sequence number so we add it to the outbound queue
@@ -239,20 +216,43 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
         }
     }
 
-    private void doWriteQueued(ChannelHandlerContext ctx) {
+    // also called by the response writer when it has no queued writes and may be given the next response (if any)
+    void doWriteQueued(ChannelHandlerContext ctx) {
+        writeHeldResponses(ctx);
+        sendPendingContinue(ctx);
+    }
+
+    /**
+     * Send the pending {@code 100 Continue} once it is its request's turn. This interim response belongs to its own request so a client
+     * reading the responses in order would attribute it to an earlier request if it were sent while that request's response is pending, or
+     * part-way through being written. It therefore waits for the earlier responses rather than being omitted, which RFC 9110 &sect;10.1.1
+     * only permits if some content has already been received or there is none.
+     */
+    private void sendPendingContinue(ChannelHandlerContext ctx) {
+        if (continuePending == false || writeSequence < readSequence - 1) {
+            return;
+        }
+        continuePending = false;
+        if (writeSequence >= readSequence || responseWriter.isMidResponse()) {
+            // the response to this request was already (at least partly) sent, so there is nothing to continue
+            return;
+        }
+        responseWriter.writeInterim(
+            ctx,
+            new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE, Unpooled.EMPTY_BUFFER)
+        );
+        ctx.flush();
+    }
+
+    private void writeHeldResponses(ChannelHandlerContext ctx) {
         while (true) {
-            if (requestBodyFailed && writeSequence == readSequence - 1) {
-                // Supersede any queued response for the malformed request. Channel closure fails its promise.
-                final var response = new Netty4FullHttpResponse(
-                    writeSequence,
-                    HttpVersion.HTTP_1_1,
-                    RestStatus.BAD_REQUEST,
-                    BytesArray.EMPTY
-                );
+            if (closingStatus != null && writeSequence == readSequence - 1) {
+                // Supersede any queued response for the rejected request. Channel closure fails its promise.
+                final var response = new Netty4FullHttpResponse(writeSequence, HttpVersion.HTTP_1_1, closingStatus, BytesArray.EMPTY);
                 response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0).set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
                 final var promise = ctx.newPromise();
                 Netty4Utils.addListener(promise, ignored -> ctx.close());
-                doWriteFullResponse(ctx, response, promise);
+                responseWriter.writeFullResponse(ctx, response, promise);
                 return;
             }
             if (outboundHoldingQueue.isEmpty() || outboundHoldingQueue.peek().v1().getSequence() != writeSequence) {
@@ -264,325 +264,39 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
         }
     }
 
-    private static final String DO_NOT_SPLIT = "es.unsafe.do_not_split_http_responses";
-
-    private static final boolean DO_NOT_SPLIT_HTTP_RESPONSES;
-    private static final int SPLIT_THRESHOLD;
-
-    static {
-        DO_NOT_SPLIT_HTTP_RESPONSES = Booleans.parseBoolean(System.getProperty(DO_NOT_SPLIT), false);
-        // Netty will add some header bytes if it compresses this message. So we downsize slightly.
-        SPLIT_THRESHOLD = (int) (NettyAllocator.suggestedMaxAllocationSize() * 0.99);
-    }
-
     private void doWrite(ChannelHandlerContext ctx, Netty4HttpResponse readyResponse, ChannelPromise promise) {
-        assert currentChunkedWrite == null : "unexpected existing write [" + currentChunkedWrite + "]";
         assert readyResponse != null : "cannot write null response";
         assert readyResponse.getSequence() == writeSequence;
-        if (readyResponse instanceof Netty4FullHttpResponse fullResponse) {
-            doWriteFullResponse(ctx, fullResponse, promise);
-        } else if (readyResponse instanceof Netty4ChunkedHttpResponse chunkedResponse) {
-            doWriteChunkedResponse(ctx, chunkedResponse, promise);
-        } else if (readyResponse instanceof Netty4ChunkedHttpContinuation chunkedContinuation) {
-            doWriteChunkedContinuation(ctx, chunkedContinuation, promise);
-        } else {
-            assert false : readyResponse.getClass().getCanonicalName();
-            throw new IllegalStateException("illegal message type: " + readyResponse.getClass().getCanonicalName());
-        }
+        lastResponsePromise = promise;
+        responseWriter.write(ctx, readyResponse, promise);
     }
 
-    /**
-     * Split up large responses to prevent batch compression {@link JdkZlibEncoder} down the pipeline.
-     */
-    private void doWriteFullResponse(ChannelHandlerContext ctx, Netty4FullHttpResponse readyResponse, ChannelPromise promise) {
-        if (DO_NOT_SPLIT_HTTP_RESPONSES || readyResponse.content().readableBytes() <= SPLIT_THRESHOLD) {
-            enqueueWrite(ctx, readyResponse, promise);
-        } else {
-            splitAndWrite(ctx, readyResponse, promise);
-        }
-        writeSequence++;
-    }
-
-    private void doWriteChunkedResponse(ChannelHandlerContext ctx, Netty4ChunkedHttpResponse readyResponse, ChannelPromise promise) {
-        final PromiseCombiner combiner = new PromiseCombiner(ctx.executor());
-        final ChannelPromise first = ctx.newPromise();
-        combiner.add((Future<Void>) first);
-        chunkedResponseStarted = true;
-        final var firstBodyPart = readyResponse.firstBodyPart();
-        assert currentChunkedWrite == null;
-        currentChunkedWrite = new ChunkedWrite(combiner, promise, firstBodyPart);
-        if (enqueueWrite(ctx, readyResponse, first)) {
-            // We were able to write out the first chunk directly, try writing out subsequent chunks until the channel becomes unwritable.
-            // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
-            while (ctx.channel().isWritable()) {
-                if (writeChunk(ctx, currentChunkedWrite)) {
-                    finishChunkedWrite();
-                    return;
-                }
-            }
-        }
-    }
-
-    private void doWriteChunkedContinuation(ChannelHandlerContext ctx, Netty4ChunkedHttpContinuation continuation, ChannelPromise promise) {
-        final PromiseCombiner combiner = continuation.combiner();
-        assert currentChunkedWrite == null;
-        final var bodyPart = continuation.bodyPart();
-        assert bodyPart.isPartComplete() == false
-            : "response with continuations must have at least one (possibly-empty) chunk in each part";
-        currentChunkedWrite = new ChunkedWrite(combiner, promise, bodyPart);
-        // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
-        while (ctx.channel().isWritable()) {
-            if (writeChunk(ctx, currentChunkedWrite)) {
-                finishChunkedWrite();
-                return;
-            }
-        }
-    }
-
-    private void finishChunkedWrite() {
-        if (currentChunkedWrite == null) {
-            // failure during chunked response serialization, we're closing the channel
-            return;
-        }
-        final var finishingWrite = currentChunkedWrite;
-        currentChunkedWrite = null;
-        final var finishingWriteBodyPart = finishingWrite.responseBodyPart();
-        assert finishingWriteBodyPart.isPartComplete();
-        final var endOfResponse = finishingWriteBodyPart.isLastPart();
-        if (endOfResponse) {
-            chunkedResponseStarted = false;
-            writeSequence++;
-            finishingWrite.combiner().finish(finishingWrite.onDone());
-        } else {
-            final var threadContext = serverTransport.getThreadPool().getThreadContext();
-            assert Transports.assertDefaultThreadContext(threadContext);
-            final var channel = finishingWrite.onDone().channel();
-            ActionListener.run(
-                new ContextPreservingActionListener<>(
-                    threadContext.newRestorableContext(false),
-                    ActionListener.assertOnce(new ActionListener<>() {
-                        @Override
-                        public void onResponse(ChunkedRestResponseBodyPart continuation) {
-                            // always fork a fresh task to avoid stack overflow
-                            assert Transports.assertDefaultThreadContext(threadContext);
-                            channel.eventLoop()
-                                .execute(
-                                    () -> channel.writeAndFlush(
-                                        new Netty4ChunkedHttpContinuation(writeSequence, continuation, finishingWrite.combiner()),
-                                        finishingWrite.onDone() // pass the terminal listener/promise along the line
-                                    )
-                                );
-                            checkShutdown();
-                        }
-
-                        @Override
-                        public void onFailure(Exception e) {
-                            assert Transports.assertDefaultThreadContext(threadContext);
-                            logger.error(
-                                Strings.format("failed to get continuation of HTTP response body for [%s], closing connection", channel),
-                                e
-                            );
-                            Netty4Utils.addListener(channel.close(), f -> {
-                                finishingWrite.combiner().add(f.channel().newFailedFuture(e));
-                                finishingWrite.combiner().finish(finishingWrite.onDone());
-                            });
-                            checkShutdown();
-                        }
-
-                        private void checkShutdown() {
-                            if (channel.eventLoop().isShuttingDown()) {
-                                // The event loop is shutting down, and https://github.com/netty/netty/issues/8007 means that we cannot know
-                                // if the preceding activity made it onto its queue before shutdown or whether it will just vanish without a
-                                // trace, so to avoid a leak we must double-check that the final listener is completed once the event loop
-                                // is terminated. Note that the final listener came from Netty4Utils#safeWriteAndFlush so its executor is an
-                                // ImmediateEventExecutor which means this completion is not subject to the same issue, it still works even
-                                // if the event loop has already terminated.
-                                channel.eventLoop()
-                                    .terminationFuture()
-                                    .addListener(ignored -> finishingWrite.onDone().tryFailure(new ClosedChannelException()));
-                            }
-                        }
-
-                    })
-                ),
-                finishingWriteBodyPart::getNextPart
-            );
-        }
-    }
-
-    private void splitAndWrite(ChannelHandlerContext ctx, Netty4FullHttpResponse msg, ChannelPromise promise) {
-        final PromiseCombiner combiner = new PromiseCombiner(ctx.executor());
-        HttpResponse response = new DefaultHttpResponse(msg.protocolVersion(), msg.status(), msg.headers());
-        combiner.add(enqueueWrite(ctx, response));
-        ByteBuf content = msg.content();
-        while (content.readableBytes() > SPLIT_THRESHOLD) {
-            combiner.add(enqueueWrite(ctx, new DefaultHttpContent(content.readRetainedSlice(SPLIT_THRESHOLD))));
-        }
-        combiner.add(enqueueWrite(ctx, new DefaultLastHttpContent(content.readRetainedSlice(content.readableBytes()))));
-        combiner.finish(promise);
-    }
-
+    @Override
     public void channelWritabilityChanged(ChannelHandlerContext ctx) throws IOException {
-        if (ctx.channel().isWritable()) {
-            if (currentChunkedWrite != null) {
-                scheduleFlush(ctx);
-            } else {
-                doFlush(ctx);
-            }
-        }
+        responseWriter.channelWritabilityChanged(ctx);
         ctx.fireChannelWritabilityChanged();
-    }
-
-    /**
-     * Resumes a chunked write on a later pass of the event loop instead of in the current one, so that a response does not keep rendering
-     * chunks while the other channels on the loop wait. A scheduled task, unlike one passed to {@code execute}, is only picked up when the
-     * loop next collects its due tasks, which is after it has gone round again.
-     */
-    private void scheduleFlush(ChannelHandlerContext ctx) {
-        if (flushScheduled == false) {
-            flushScheduled = true;
-            ctx.executor().schedule(() -> {
-                flushScheduled = false;
-                // Tracked like the writability callback of the write throttling handler, so that the watchdog sees a render that stops
-                // making
-                // progress.
-                final boolean startedActivity = activityTracker.maybeStartActivity();
-                try {
-                    doFlush(ctx);
-                } catch (IOException e) {
-                    exceptionCaught(ctx, e);
-                } finally {
-                    if (startedActivity) {
-                        activityTracker.stopActivity();
-                    }
-                }
-            }, 0, TimeUnit.NANOSECONDS);
-        }
     }
 
     @Override
     public void flush(ChannelHandlerContext ctx) throws IOException {
-        if (doFlush(ctx) == false) {
+        if (responseWriter.doFlush(ctx) == false) {
             ctx.flush();
         }
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-        doFlush(ctx);
+        responseWriter.doFlush(ctx);
+        continuePending = false;
+        requestHandler.channelInactive();
         super.channelInactive(ctx);
     }
 
-    /**
-     * @param ctx channel handler context
-     *
-     * @return true if a call to this method resulted in a call to {@link ChannelHandlerContext#flush()} on the given {@code ctx}
-     */
-    private boolean doFlush(ChannelHandlerContext ctx) throws IOException {
-        assert ctx.executor().inEventLoop();
-        final Channel channel = ctx.channel();
-        if (channel.isActive() == false) {
-            failQueuedWrites(ctx);
-            return false;
-        }
-        while (channel.isWritable()) {
-            // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
-            WriteOperation currentWrite = queuedWrites.poll();
-            if (currentWrite == null) {
-                doWriteQueued(ctx);
-                if (channel.isWritable() == false) {
-                    break;
-                }
-                currentWrite = queuedWrites.poll();
-            }
-            if (currentWrite == null) {
-                // no bytes were found queued, check if a chunked message might have become writable
-                if (currentChunkedWrite != null) {
-                    if (writeChunk(ctx, currentChunkedWrite)) {
-                        finishChunkedWrite();
-                    }
-                    continue;
-                }
-                break;
-            }
-            ctx.write(currentWrite.msg, currentWrite.promise);
-        }
-        ctx.flush();
-        if (channel.isActive() == false) {
-            failQueuedWrites(ctx);
-        }
-        return true;
-    }
-
-    private boolean writeChunk(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite) {
-        final var bodyPart = chunkedWrite.responseBodyPart();
-        final var combiner = chunkedWrite.combiner();
-        assert bodyPart.isPartComplete() == false : "should not continue to try and serialize once done";
-        final ReleasableBytesReference bytes;
-        try {
-            bytes = bodyPart.encodeChunk(Netty4WriteThrottlingHandler.MAX_BYTES_PER_WRITE, serverTransport.recycler());
-        } catch (Exception e) {
-            return handleChunkingFailure(ctx, chunkedWrite, e);
-        }
-        // Register the release first, so the chunk is released even if it is never written. The pipeline fails a promise it has taken
-        // rather than throwing, so an exception below means the write never took it.
-        final ChannelPromise promise = ctx.newPromise();
-        Netty4Utils.addListener(promise, ignored -> bytes.close());
-        final boolean isPartComplete;
-        try {
-            final ByteBuf content = Netty4Utils.toByteBuf(bytes);
-            isPartComplete = bodyPart.isPartComplete();
-            final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
-            ctx.write(isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content), promise);
-        } catch (Exception e) {
-            promise.tryFailure(e);
-            return handleChunkingFailure(ctx, chunkedWrite, e);
-        }
-        combiner.add(promise);
-        return isPartComplete;
-    }
-
-    private boolean handleChunkingFailure(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite, Exception e) {
-        logger.error(Strings.format("caught exception while encoding or writing response chunk, closing connection %s", ctx.channel()), e);
-        assert currentChunkedWrite == chunkedWrite;
-        currentChunkedWrite = null;
-        chunkedWrite.combiner().add(ctx.channel().close());
-        chunkedWrite.combiner().add(ctx.newFailedFuture(e));
-        chunkedWrite.combiner().finish(chunkedWrite.onDone());
-        return true;
-    }
-
-    private void failQueuedWrites(ChannelHandlerContext ctx) {
-        WriteOperation queuedWrite;
-        while ((queuedWrite = queuedWrites.poll()) != null) {
-            queuedWrite.failAsClosedChannel();
-        }
-        if (currentChunkedWrite != null) {
-            final var chunkedWrite = currentChunkedWrite;
-            currentChunkedWrite = null;
-            chunkedWrite.combiner().add(ctx.newFailedFuture(new ClosedChannelException()));
-            chunkedWrite.combiner().finish(chunkedWrite.onDone());
-        }
+    // called by the response writer when the channel is closed
+    void failHeldResponses() {
         Tuple<? extends Netty4HttpResponse, ChannelPromise> pipelinedWrite;
         while ((pipelinedWrite = outboundHoldingQueue.poll()) != null) {
             pipelinedWrite.v2().tryFailure(new ClosedChannelException());
-        }
-    }
-
-    private Future<Void> enqueueWrite(ChannelHandlerContext ctx, HttpObject msg) {
-        final ChannelPromise p = ctx.newPromise();
-        enqueueWrite(ctx, msg, p);
-        return p;
-    }
-
-    // returns true if the write was actually executed and false if it was just queued up
-    private boolean enqueueWrite(ChannelHandlerContext ctx, HttpObject msg, ChannelPromise promise) {
-        if (ctx.channel().isWritable() && queuedWrites.isEmpty()) {
-            ctx.write(msg, promise);
-            return true;
-        } else {
-            queuedWrites.add(new WriteOperation(msg, promise));
-            return false;
         }
     }
 
@@ -606,14 +320,6 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
                 logger.trace("received TLS close_notify, closing connection {}", ctx.channel());
                 ctx.channel().close();
             }
-        }
-    }
-
-    private record WriteOperation(HttpObject msg, ChannelPromise promise) {
-
-        void failAsClosedChannel() {
-            promise.tryFailure(new ClosedChannelException());
-            ReferenceCountUtil.release(msg);
         }
     }
 }

@@ -465,7 +465,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     }
                     return super.isContentAlwaysEmpty(msg);
                 }
-            }).addLast(new Netty4HttpContentSizeHandler(handlingSettings.maxContentLength()));
+            });
 
             if (handlingSettings.compression()) {
                 final int compressionLevel = handlingSettings.compressionLevel();
@@ -494,7 +494,6 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
             if (ResourceLeakDetector.isEnabled()) {
                 ch.pipeline().addLast(new Netty4LeakDetectionHandler());
             }
-            ch.pipeline().addLast(new Netty4EmptyChunkHandler());
             // the decompressor above turns a single compressed HttpContent into multiple decompressed ones: at the default
             // 8KB http.max_chunk_size and a worst case 1:1000 ratio, one chunk expands to 8MB, emitted as 128 x 64KB
             ch.pipeline().addLast("decoder_compress_flow_control", new Netty4HttpFlowControlHandler());
@@ -503,6 +502,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     "pipelining",
                     new Netty4HttpPipeliningHandler(
                         transport.pipeliningMaxEvents,
+                        handlingSettings.maxContentLength(),
                         transport,
                         threadWatchdogActivityTracker,
                         tlsConfig.isTLSEnabled() ? "https" : "http"

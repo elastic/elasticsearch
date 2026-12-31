@@ -47,7 +47,6 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.swisshash.LongLongSwissHash;
 
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -206,7 +205,7 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
         }
     }
 
-    public void testLongIntBulkAddPathParity() throws Exception {
+    public void testLongIntBulkAddPathParity() {
         final int prefillBatch = 4_096;
         final int maxPrefillKeys = 200_000;
         final int[] mixedChunkPageSizes = { 549, 300, 128, 37 };
@@ -294,8 +293,6 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
         }
 
         // Delegation through LongBytesRefBlockHash with backing LongIntBlockHash in bulk mode.
-        Field longIntField = LongBytesRefBlockHash.class.getDeclaredField("longIntHash");
-        longIntField.setAccessible(true);
         for (boolean reverse : new boolean[] { false, true }) {
             List<BlockHash.GroupSpec> lbSpecs = reverse
                 ? List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF), new BlockHash.GroupSpec(1, ElementType.LONG))
@@ -306,8 +303,8 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
                 LongBytesRefBlockHash disabled = new LongBytesRefBlockHash(lbSpecs, bf, EMIT_BATCH_SIZE, reverse, false);
                 LongBytesRefBlockHash enabled = new LongBytesRefBlockHash(lbSpecs, bf, EMIT_BATCH_SIZE, reverse, true)
             ) {
-                LongIntBlockHash disabledInner = (LongIntBlockHash) longIntField.get(disabled);
-                LongIntBlockHash enabledInner = (LongIntBlockHash) longIntField.get(enabled);
+                LongIntBlockHash disabledInner = disabled.longIntHash;
+                LongIntBlockHash enabledInner = enabled.longIntHash;
                 String[] dict = { "s0", "s1", "s2", "s3" };
                 int nextKey = 0;
                 while (disabledInner.hash.supportBulkAdd() == false && nextKey < maxPrefillKeys) {

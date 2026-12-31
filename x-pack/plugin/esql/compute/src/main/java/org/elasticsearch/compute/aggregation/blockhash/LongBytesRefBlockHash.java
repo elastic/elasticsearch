@@ -55,7 +55,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
     private boolean seenNulls;
     private BytesRefHashTable bytesHash;
     private final int emitBatchSize;
-    private LongIntBlockHash longIntHash;
+    LongIntBlockHash longIntHash;
     private BytesRefSwissHash packedKeysHash;
     private AddBytesBatchWork addBytesBatchWork = null;
     private final boolean reverseOutput;

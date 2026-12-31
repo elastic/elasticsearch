@@ -15,7 +15,12 @@ import org.elasticsearch.index.codec.zstd.ZstdCompressionMode;
 public enum BinaryDVCompressionMode {
 
     NO_COMPRESS((byte) 0, null),
-    COMPRESSED_ZSTD_LEVEL_1((byte) 1, new ZstdCompressionMode(1));
+    COMPRESSED_ZSTD_LEVEL_1((byte) 1, new ZstdCompressionMode(1)),
+    /**
+     * Spends more write CPU than {@link #COMPRESSED_ZSTD_LEVEL_1} for a better ratio. Every block reads back
+     * through the same decompressor.
+     */
+    COMPRESSED_ZSTD_LEVEL_3((byte) 2, new ZstdCompressionMode(3));
 
     public final byte code;
     private final CompressionMode compressionMode;

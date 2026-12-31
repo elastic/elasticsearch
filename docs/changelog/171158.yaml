@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 171158
-summary: Enable paged external reducers by default
+summary: Reduce startup time and memory use for ES|QL queries that aggregate or sort external data by listing files in pages
 type: enhancement

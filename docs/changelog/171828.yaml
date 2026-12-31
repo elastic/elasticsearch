@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171828
+summary: Add COUNT_DISTINCT_EXACT aggregation
+type: enhancement

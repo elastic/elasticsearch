@@ -474,12 +474,23 @@ $endif$
 
 $if(BytesRef)$
         Block buildOrdinalOutputBlock(BlockFactory blockFactory, IntVector selected, ValuesNextPreparedForEmitting next) {
+            return buildOrdinalOutputBlock(blockFactory, selected, next, firstValues.size(), nextValues.size());
+        }
+
+        Block buildOrdinalOutputBlock(
+            BlockFactory blockFactory,
+            IntVector selected,
+            ValuesNextPreparedForEmitting next,
+            long firstValuesSize,
+            long nextValuesSize
+        ) {
+            // Compute the checked size before acquiring dictArray so an overflow cannot leak the ref.
+            int estimateSize = Math.toIntExact(Math.addExact(firstValuesSize, nextValuesSize));
             BytesRefVector dict = null;
             IntBlock ordinals = null;
             BytesRefBlock result = null;
             var dictArray = bytes.getBytesRefs();
             dictArray.incRef();
-            int estimateSize = Math.toIntExact(firstValues.size() + nextValues.size());
             try (var builder = blockFactory.newIntBlockBuilder(estimateSize)) {
                 for (int s = 0; s < selected.getPositionCount(); s++) {
                     final int group = selected.getInt(s);

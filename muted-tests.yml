@@ -514,3 +514,7 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testWorkerLostAfterTheWriteWasSentFailsInto
   issue: https://github.com/elastic/elasticsearch/issues/171921
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlFetchRcs2IT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  issue: https://github.com/elastic/elasticsearch/issues/171951

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.aggregation;
 
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.CompositeBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
@@ -100,35 +99,15 @@ public class FromPartialGroupingAggregatorFunction implements GroupingAggregator
 
     @Override
     public PreparedForEvaluation prepareEvaluateIntermediate(IntVector selected, GroupingAggregatorEvaluationContext ctx) {
-        return (blocks, offset, selectedInPage) -> evaluateIntermediate(blocks, offset, selectedInPage, ctx);
+        return ToPartialGroupingAggregatorFunction.asComposite(
+            delegate.prepareEvaluateIntermediate(selected, ctx),
+            delegate.intermediateBlockCount()
+        );
     }
 
     @Override
     public PreparedForEvaluation prepareEvaluateFinal(IntVector selected, GroupingAggregatorEvaluationContext ctx) {
-        return (blocks, offset, selectedInPage) -> evaluateFinal(blocks, offset, selectedInPage, ctx);
-    }
-
-    private void evaluateIntermediate(
-        Block[] blocks,
-        int offset,
-        IntVector selected,
-        GroupingAggregatorEvaluationContext evaluationContext
-    ) {
-        Block[] partialBlocks = new Block[delegate.intermediateBlockCount()];
-        boolean success = false;
-        try {
-            delegate.prepareEvaluateIntermediate(selected, evaluationContext).evaluate(partialBlocks, 0, selected);
-            blocks[offset] = new CompositeBlock(partialBlocks);
-            success = true;
-        } finally {
-            if (success == false) {
-                Releasables.close(partialBlocks);
-            }
-        }
-    }
-
-    private void evaluateFinal(Block[] blocks, int offset, IntVector selected, GroupingAggregatorEvaluationContext evaluationContext) {
-        delegate.prepareEvaluateFinal(selected, evaluationContext).evaluate(blocks, offset, selected);
+        return delegate.prepareEvaluateFinal(selected, ctx);
     }
 
     @Override

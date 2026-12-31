@@ -22,8 +22,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Typed best-first ordering and coordinator-side bound dominance checks for the first branching
@@ -336,30 +338,57 @@ final class HivePartitionFolderOrder {
         } else {
             return null;
         }
-        if (hasDuplicateTemplateBinding(segments, templateIdx, expectedColumn)) {
+        if (hasUnmatchedOrDuplicateTemplateSegment(templateLayout, templateIdx, dirs)) {
             return null;
         }
         String rawValue = HivePartitionDetector.decodePartitionValue(dirs.get(segIdx));
         return castParsedValue(rawValue, dataType, declared);
     }
 
-    private static boolean hasDuplicateTemplateBinding(List<TemplateSegment> segments, int currentIdx, String expectedColumn) {
+    /**
+     * Fails closed unless every other segment of the template is guaranteed not to cause
+     * {@code TemplatePartitionDetector.fillColumns} to reject a file under this folder (which
+     * turns every template column, including {@code expectedColumn}, into SQL {@code NULL}):
+     * <ul>
+     *   <li>No placeholder column may repeat anywhere in the template (a disagreement rejects the whole file).</li>
+     *   <li>Every literal segment before {@code templateIdx} must already match this folder's path.</li>
+     *   <li>Every literal segment after {@code templateIdx} must be spelled directly in the glob so a
+     *       sibling directory cannot fail to match it at runtime.</li>
+     * </ul>
+     */
+    private static boolean hasUnmatchedOrDuplicateTemplateSegment(WalkLayout templateLayout, int templateIdx, List<String> dirs) {
+        List<TemplateSegment> segments = templateLayout.segments();
+        int levelOffset = templateLayout.levels().size() - segments.size();
+        Set<String> seenColumns = new HashSet<>();
         for (int i = 0; i < segments.size(); i++) {
-            if (i == currentIdx) {
-                continue;
-            }
-            switch (segments.get(i)) {
+            TemplateSegment segment = segments.get(i);
+            switch (segment) {
                 case TemplateSegment.Placeholder(String name) -> {
-                    if (expectedColumn.equals(ReservedPartitionNames.surface(name))) {
+                    if (seenColumns.add(ReservedPartitionNames.surface(name)) == false) {
                         return true;
                     }
                 }
                 case TemplateSegment.Composite composite -> {
-                    if (composite.distinctSurfacedNames().contains(expectedColumn)) {
-                        return true;
+                    for (String name : composite.surfacedNames()) {
+                        if (seenColumns.add(name) == false) {
+                            return true;
+                        }
                     }
                 }
-                case TemplateSegment.Literal ignored -> {
+                case TemplateSegment.Literal(String value) -> {
+                    if (i < templateIdx) {
+                        int fullIdx = templateLayout.dirOffset() + i;
+                        if (fullIdx >= dirs.size() || value.equals(dirs.get(fullIdx)) == false) {
+                            return true;
+                        }
+                    } else if (i > templateIdx) {
+                        int walkIdx = i + levelOffset;
+                        if (walkIdx < 0
+                            || walkIdx >= templateLayout.levels().size()
+                            || templateLayout.level(walkIdx).globSpelled() == false) {
+                            return true;
+                        }
+                    }
                 }
             }
         }

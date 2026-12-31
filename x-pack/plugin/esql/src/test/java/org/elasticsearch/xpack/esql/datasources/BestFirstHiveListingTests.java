@@ -1724,6 +1724,83 @@ public class BestFirstHiveListingTests extends ESTestCase {
         );
     }
 
+    public void testTemplateUnmatchedRemainingLiteralAndOtherDuplicatesFailClosed() {
+        PartitionSortKey yearDescNullsFirst = new PartitionSortKey("year", DataType.INTEGER, false, true);
+        StoragePath prefix = StoragePath.of("s3://bucket/logs");
+        SharedNumericThreshold.Supplier numSupplier = new SharedNumericThreshold.Supplier(false, true);
+        SharedNumericThreshold channel = numSupplier.get();
+        channel.offer(2024L);
+        DynamicThreshold bound2024 = new DynamicThreshold("year", ElementType.LONG, false, true, channel);
+
+        // {year}/fixed with wildcard * in the literal slot: 2023/wrong/ reads year=NULL at runtime,
+        // so folder 2023 must fail closed and never be pruned by a NULLS FIRST bound of 2024.
+        TemplatePartitionDetector.WalkLayout wildcardLiteral = TemplatePartitionDetector.walkLayout(
+            prefix,
+            "*/*/*.parquet",
+            "{year}/fixed"
+        );
+        assertNotNull(wildcardLiteral);
+        List<GlobExpander.Slot> yearSlots = List.of(folder("s3://bucket/logs/2023"), folder("s3://bucket/logs/2025"));
+        assertNull(HivePartitionFolderOrder.trySortSlots(yearSlots, yearDescNullsFirst, Map.of(), wildcardLiteral));
+        assertFalse(
+            HivePartitionFolderOrder.isNonNullTypedFolder(folder("s3://bucket/logs/2023"), yearDescNullsFirst, Map.of(), wildcardLiteral)
+        );
+        assertFalse(
+            HivePartitionFolderOrder.isDominated(folder("s3://bucket/logs/2023"), yearDescNullsFirst, bound2024, Map.of(), wildcardLiteral)
+        );
+
+        // {year}/fixed with literal spelled directly in the glob guarantees the remaining segment matches.
+        TemplatePartitionDetector.WalkLayout spelledLiteral = TemplatePartitionDetector.walkLayout(
+            prefix,
+            "*/fixed/*.parquet",
+            "{year}/fixed"
+        );
+        assertNotNull(spelledLiteral);
+        List<GlobExpander.Slot> sorted = HivePartitionFolderOrder.trySortSlots(yearSlots, yearDescNullsFirst, Map.of(), spelledLiteral);
+        assertNotNull(sorted);
+        assertEquals(
+            List.of("s3://bucket/logs/2025", "s3://bucket/logs/2023"),
+            sorted.stream().map(s -> ((GlobExpander.Slot.Folder) s).prefix().toString()).toList()
+        );
+        assertTrue(
+            HivePartitionFolderOrder.isNonNullTypedFolder(folder("s3://bucket/logs/2023"), yearDescNullsFirst, Map.of(), spelledLiteral)
+        );
+        assertTrue(
+            HivePartitionFolderOrder.isDominated(folder("s3://bucket/logs/2023"), yearDescNullsFirst, bound2024, Map.of(), spelledLiteral)
+        );
+
+        // Duplicate placeholder on another column ({year}/{month}/{month}) can reject the whole file at runtime.
+        TemplatePartitionDetector.WalkLayout otherDuplicate = TemplatePartitionDetector.walkLayout(
+            prefix,
+            "*/*/*/*.parquet",
+            "{year}/{month}/{month}"
+        );
+        assertNotNull(otherDuplicate);
+        assertNull(HivePartitionFolderOrder.trySortSlots(yearSlots, yearDescNullsFirst, Map.of(), otherDuplicate));
+        assertFalse(
+            HivePartitionFolderOrder.isDominated(folder("s3://bucket/logs/2023"), yearDescNullsFirst, bound2024, Map.of(), otherDuplicate)
+        );
+
+        // Mismatched ancestor literal (fixed/{year} with wrong/2023/) must also fail closed.
+        TemplatePartitionDetector.WalkLayout ancestorLiteral = TemplatePartitionDetector.walkLayout(
+            prefix,
+            "*/*/*.parquet",
+            "fixed/{year}"
+        );
+        assertNotNull(ancestorLiteral);
+        List<GlobExpander.Slot> mismatchedAncestor = List.of(folder("s3://bucket/logs/wrong/2023"), folder("s3://bucket/logs/fixed/2025"));
+        assertNull(HivePartitionFolderOrder.trySortSlots(mismatchedAncestor, yearDescNullsFirst, Map.of(), ancestorLiteral));
+        assertFalse(
+            HivePartitionFolderOrder.isDominated(
+                folder("s3://bucket/logs/wrong/2023"),
+                yearDescNullsFirst,
+                bound2024,
+                Map.of(),
+                ancestorLiteral
+            )
+        );
+    }
+
     public void testMultiLevelPrefixStopsAtFirstNonPartitionKey() {
         Attribute year = fieldAttr("year", DataType.INTEGER);
         Attribute month = fieldAttr("month", DataType.INTEGER);

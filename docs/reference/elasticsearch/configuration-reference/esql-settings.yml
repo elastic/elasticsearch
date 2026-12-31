@@ -309,12 +309,12 @@ groups:
   - group: Spilling settings
     id: esql-spill-settings
     description: |
-      These settings take effect only when a spill store is installed. The `esql-spill-disk` module, bundled with {{es}}, provides one for local disk. A change to a dynamic spilling setting applies to queries started after it.
+      These settings take effect only when a spill store is installed. The `esql-spill-disk` module, bundled with {{es}}, provides one for local disk. A change to `esql.spill.enabled` or `esql.spill.query_budget` applies to the work a query starts on a node after the change, including later work of a query that is already running. A change to `esql.spill.disk.cap` applies immediately.
     settings:
       - setting: esql.spill.enabled
         id: esql-spill-enabled
         description: |
-          Sets whether {{esql}} operators write intermediate state to the spill store when a query's memory on a node reaches its budget. When `true`, grouped aggregations and `SORT` with a `LIMIT` spill instead of failing the query. When `false`, a query that reaches the request circuit breaker's limit fails. A query that started with spilling enabled finishes its spills and reads them back even if the setting is turned off while it runs. A query that started with it disabled never spills. This is a dynamic cluster setting.
+          Sets whether {{esql}} operators write intermediate state to the spill store when a query's memory on a node reaches its budget. When `true`, grouped aggregations and `SORT` with a `LIMIT` spill instead of failing the query. When `false`, a query that reaches the request circuit breaker's limit fails. A node reads this setting each time a query starts work on it, and one query can start work on a node several times, for example once for each group of shards the node processes in turn. Work that has started keeps the value it read: if spilling was enabled, it can still spill and reads its spilled data back after the setting is turned off, and if spilling was disabled, it never spills. Work that a running query starts after a change uses the new value, so that query can spill in some of its work and not in the rest. This is a dynamic cluster setting.
         datatype: boolean
         type: dynamic
         default: false

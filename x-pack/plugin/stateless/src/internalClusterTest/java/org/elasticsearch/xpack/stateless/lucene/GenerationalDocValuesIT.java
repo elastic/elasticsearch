@@ -1149,7 +1149,7 @@ public class GenerationalDocValuesIT extends AbstractStatelessPluginIntegTestCas
         );
         assertBusyFilesLocations(
             searchDirectory,
-            Map.ofEntries(
+            Map.<String, Long>ofEntries(
                 entry("segments_8", 8L),
                 // referenced segment core _0
                 entry("_0.cfe", 4L),

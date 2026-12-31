@@ -691,7 +691,7 @@ public class UpdateRequestTests extends ESTestCase {
             GetResult getResult = new GetResult("test", "1", 0, 1, 0, true, source, null, null);
 
             UpdateRequest docRequest = new UpdateRequest("test", "1").doc(Map.of("body", "foo"));
-            assertUpdatedSource(updateHelper.prepareUpdateIndexRequest(indexShard, docRequest, getResult, true, false));
+            assertUpdatedSource(updateHelper.prepareUpdateIndexRequest(indexShard, docRequest, getResult, true, false, true));
 
             UpdateRequest scriptRequest = new UpdateRequest("test", "1").script(mockInlineScript("ctx._source.body = \"foo\""));
             assertUpdatedSource(

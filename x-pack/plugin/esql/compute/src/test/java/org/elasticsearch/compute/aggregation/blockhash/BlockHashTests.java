@@ -1501,6 +1501,38 @@ public class BlockHashTests extends BlockHashTestCase {
         }
     }
 
+    /**
+     * The second column has enough values in a position to be deduplicated by sorting rather than
+     * by copying the missing values (see {@code MultivalueDedupeLong.ALWAYS_COPY_MISSING}).
+     */
+    public void testLongLongHashManyValuesInSecondColumn() {
+        long[] v1 = LongStream.range(0, between(1, 3)).toArray();
+        long[] v2 = LongStream.range(100, 100 + between(300, 1000)).toArray();
+        try (
+            LongBlock.Builder b1 = blockFactory.newLongBlockBuilder(v1.length);
+            LongBlock.Builder b2 = blockFactory.newLongBlockBuilder(v2.length)
+        ) {
+            append(b1, b2, v1, v2);
+            int entries = v1.length * v2.length;
+            hash(ordsAndKeys -> {
+                assertThat(
+                    ordsAndKeys.description(),
+                    forcePackedHash
+                        ? startsWith("PackedValuesBlockHash{groups=[0:LONG, 1:LONG], entries=" + entries + ", size=")
+                        : equalTo("LongLongBlockHash{channels=[0,1], entries=" + entries + "}")
+                );
+                assertOrds(ordsAndKeys.ords(), IntStream.range(0, entries).toArray());
+                assertKeys(
+                    ordsAndKeys.keys(),
+                    IntStream.range(0, entries)
+                        .mapToObj(i -> new Object[] { v1[i / v2.length], v2[i % v2.length] })
+                        .toArray(l -> new Object[l][])
+                );
+                assertThat(ordsAndKeys.nonEmpty(), equalTo(intRange(0, entries)));
+            }, b1, b2);
+        }
+    }
+
     public void testIntLongHash() {
         int[] values1 = new int[] { 0, 1, 0, -1, 0, -1 };
         long[] values2 = new long[] { 0, 0, 0, 1, 1, 1 };

@@ -23,12 +23,14 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSetting
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -113,6 +115,39 @@ public class AdaptiveStrategyTests extends ESTestCase {
         LogicalPlan limitInFragment = new Limit(Source.EMPTY, limitExpr, EsqlTestUtils.emptySource());
         assertFalse(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
         assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
+    }
+
+    /** An INTO does not reduce rows, so a few splits stay local like they do for a plain scan. */
+    public void testIntoWithFewSplitsStaysLocal() {
+        int nodes = randomIntBetween(2, 4);
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(intoPlan(), createSplits(randomIntBetween(2, nodes)), createNodes(nodes), QueryPragmas.EMPTY)
+        );
+
+        assertFalse(plan.distributed());
+    }
+
+    public void testIntoWithManySplitsDistributes() {
+        int nodes = randomIntBetween(2, 4);
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(intoPlan(), createSplits(nodes + 1), createNodes(nodes), QueryPragmas.EMPTY)
+        );
+
+        assertTrue(plan.distributed());
+    }
+
+    private static PhysicalPlan intoPlan() {
+        return new IntoExec(
+            Source.EMPTY,
+            createExternalSourceExec(),
+            "dst",
+            IntoOptions.DEFAULT,
+            List.of(),
+            List.of(),
+            IntoExec.Mode.MERGE_STATS
+        );
     }
 
     public void testTopNWithMultipleSplitsDistributes() {

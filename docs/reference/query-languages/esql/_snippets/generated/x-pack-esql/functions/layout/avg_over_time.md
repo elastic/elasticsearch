@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/avg_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the AVG_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+AVG_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/avg_over_time.md

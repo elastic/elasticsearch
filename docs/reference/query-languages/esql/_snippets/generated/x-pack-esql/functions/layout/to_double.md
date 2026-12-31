@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_double.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DOUBLE function
 :class: text-center
 :::
+
+```esql
+TO_DOUBLE(field)
+```
 
 
 :::{include} ../parameters/to_double.md

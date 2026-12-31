@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_double_range.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DOUBLE_RANGE function
 :class: text-center
 :::
+
+```esql
+TO_DOUBLE_RANGE(field)
+```
 
 
 :::{include} ../parameters/to_double_range.md

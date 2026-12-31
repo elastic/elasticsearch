@@ -180,7 +180,12 @@ public class IpLocationGenerator implements CommandGenerator {
         List<Column> previousColumns = CommandGenerator.withoutNoFieldsColumn(
             CommandGenerator.withoutUnmappedFieldsColumn(previousOutputColumns)
         );
-        List<Column> columns = CommandGenerator.withoutUnmappedFieldsColumn(outputColumns);
+        List<Column> columns = CommandGenerator.undoFlattenedSubfieldMoves(
+            previousCommands,
+            commandDescription,
+            previousColumns,
+            CommandGenerator.withoutUnmappedFieldsColumn(outputColumns)
+        );
         if (commandDescription == EMPTY_DESCRIPTION) {
             return VALIDATION_OK;
         }

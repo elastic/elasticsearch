@@ -36,6 +36,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -2957,6 +2958,10 @@ public class EsqlSession {
      * relation - contributes the local cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
+     * An {@link UnresolvedExternalRelation} - a dataset or an EXTERNAL source - is read on the local cluster only, so it also
+     * contributes the local cluster. Without it the scope is empty, which {@link EsqlCCSUtils#onlyRunning} masks only while no
+     * cluster is registered: once another part of the query, e.g. an IN subquery, reads an index, a LOOKUP JOIN after a dataset
+     * finds no lookup index. The behavior is validated by the {@code lookupJoinWithInSubqueryOverIndex} csv-spec.
      */
     private static void collectSourceClusterScope(LogicalPlan plan, Set<String> scope, Map<IndexPattern, IndexResolution> indexResolution) {
         switch (plan) {
@@ -2967,6 +2972,8 @@ public class EsqlSession {
                 }
             }
             case Row row -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            // A dataset (FROM <dataset>, rewritten before pre-analysis) or an EXTERNAL source is read on the local cluster only.
+            case UnresolvedExternalRelation external -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             // The EQL engine returns its matches to the coordinator, so its rows are local even when its pattern targets a remote.
             case UnresolvedEqlRelation eql -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             case IndependentSubqueryJoin subqueryJoin -> collectSourceClusterScope(subqueryJoin.left(), scope, indexResolution);
@@ -3959,8 +3966,10 @@ public class EsqlSession {
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
-            if (usedFilter == false) {
-                // if the initial request didn't have a filter, then just pass the exception back to the user
+            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it.
+            if (usedFilter == false || ve.failures().stream().anyMatch(DestinationIsReadFailure.class::isInstance)) {
+                // if the initial request didn't have a filter, or retrying cannot fix the failure, then just pass the exception back to
+                // the user
                 verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
@@ -4078,7 +4087,7 @@ public class EsqlSession {
         }
         // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
         if (crossProjectModeDecider.crossProjectEnabled()
-            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration)) {
             preAnalysis = preAnalysis.withGrantedNames();
         }
         return preAnalysis;
@@ -4240,8 +4249,20 @@ public class EsqlSession {
         for (EsRelation source : into.child().collect(EsRelation.class)) {
             if (source.concreteQualifiedIndices().contains(writeIndex)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
-                throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
+                throw new VerificationException(
+                    List.of(new DestinationIsReadFailure(into, message, into.destination(), source.indexPattern()))
+                );
             }
+        }
+    }
+
+    /**
+     * Marks the {@link VerificationException} of an {@code INTO} whose destination is also read by its query as one that analyzing the
+     * query again cannot fix: a retry with less index filtering only adds indices, so the query still reads its destination.
+     */
+    private static final class DestinationIsReadFailure extends Failure {
+        DestinationIsReadFailure(Node<?> node, String message, Object... args) {
+            super(node, LoggerMessageFormat.format(message, args));
         }
     }
 

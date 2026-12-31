@@ -341,11 +341,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDataVisibility
   issue: https://github.com/elastic/elasticsearch/issues/168731
-- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleDisruptionIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
-  issue: https://github.com/elastic/elasticsearch/issues/168818
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

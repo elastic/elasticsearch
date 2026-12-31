@@ -374,9 +374,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * hash hold, see {@link #batchChanged}, and what the driver says waits in the input: two counts read without a
      * lock and two values the driver has at hand. Under the scope's own-state minimum the question is those reads and
      * a comparison. Null when the answer is no, and when the breaker refuses the decoder. A no is asked again with
-     * the next page. A refusal is asked again only once the operator holds twice what it held: a query refused that
-     * little is at the breaker's limit, and a decoder asked for with every page would trip the breaker with every
-     * page.
+     * the next page. A refusal is asked again only once the operator holds twice what it held, or an eighth of the
+     * budget more if that is less: a query refused that little is at the breaker's limit, and a decoder asked for
+     * with every page would trip the breaker with every page. The eighth is for a refusal that comes late: an
+     * operator refused at half the budget, on a node that has room again a moment later, is armed within an eighth of
+     * the budget and not with the whole of it in batches that are not split yet. That is eight trips at most for
+     * every budget the operator grows by.
      *
      * @param unsplitBytes what the operator holds that no generation does yet and no worker either: the promoted
      *                     operator's batch before its split, or a received block before it is admitted
@@ -930,7 +933,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         private boolean closed;
         /**
          * What the registry's own state must reach before the decoder is asked for again: zero until the breaker
-         * refuses it, then twice what the state was. The driver's, as the question is.
+         * refuses it, then twice what the state was or an eighth of the budget more, whichever is less. The
+         * driver's, as the question is.
          */
         private long askAgainAtBytes;
         /** False once {@link #relieve} found no resident generation left to send out. */
@@ -1060,7 +1064,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 op = decoder.get();
             } catch (CircuitBreakingException e) {
                 logger.debug("no room for the decoder of a spilling aggregation; it is not armed", e);
-                askAgainAtBytes = Math.max(1, 2 * own);
+                askAgainAtBytes = Math.max(1, Math.min(2 * own, own + scope.budgetBytes() / 8));
                 return null;
             }
             codec = new Codec(

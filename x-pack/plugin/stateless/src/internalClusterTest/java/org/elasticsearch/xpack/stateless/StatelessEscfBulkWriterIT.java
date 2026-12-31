@@ -74,6 +74,7 @@ public class StatelessEscfBulkWriterIT extends AbstractStatelessPluginIntegTestC
             internalCluster().client(searchNode),
             breaker,
             index,
+            true,
             new EscfBulkWriter.Policy(between(1, producers), ByteSizeValue.ofKb(between(1, 64)).getBytes()),
             EscfBulkWriter.ResponseHandler.FAIL_ON_FAILED_ITEM,
             () -> {}

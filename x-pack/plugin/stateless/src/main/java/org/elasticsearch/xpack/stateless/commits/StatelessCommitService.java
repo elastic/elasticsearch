@@ -2486,16 +2486,18 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // the same lock closeAndGetListeners() uses to set state=CLOSED. Therefore close() will either see the VBCC
                     // in recentlyUploadedVbccs (and drain it) or this branch will see isClosed()=true (and close it directly);
                     // there is no gap where the VBCC escapes both. The cleanup/timeout are scheduled later in afterCopies.
-                    var removed = pendingUploadBccGenerations.remove(newBccGeneration);
-                    assert removed != null : newBccGeneration + "not found";
-                    var vbcc = removed.commit();
+                    final var pendingUpload = pendingUploadBccGenerations.get(newBccGeneration);
+                    assert pendingUpload != null : newBccGeneration + "not found";
+                    final var vbcc = pendingUpload.commit();
                     if (isClosed()) {
                         // Shard was closed while the upload was in-flight. close() already drained recentlyUploadedVbccs
                         // (it was empty at that point). Close the VBCC directly rather than adding it after the drain.
+                        pendingUploadBccGenerations.remove(newBccGeneration);
                         IOUtils.closeWhileHandlingException(vbcc);
                         return;
                     }
                     recentlyUploadedVbccs.put(newBccGeneration, vbcc);
+                    pendingUploadBccGenerations.remove(newBccGeneration);
 
                     var nextPendingUploadVbcc = pendingUploadBccGenerations.get(newBccGeneration + 1);
                     if (nextPendingUploadVbcc != null) {

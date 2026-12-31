@@ -41,8 +41,6 @@ import org.elasticsearch.xcontent.Text;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -936,32 +934,7 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             }
         }
         if (source != null) {
-            if (XContentHelper.xContentType(source) != null || CompressorFactory.compressor(source) != null) {
-                // The usual cases: writeRawField's own, non-source-aware detection recognises the type, or the bytes are
-                // compressed, which it decompresses before detecting. The sniff on its own returns null for compressed bytes.
-                XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
-            } else {
-                XContentType sourceType = XContentHelper.xContentTypeOfSource(source);
-                if (sourceType != null) {
-                    // A source the plain sniff misses: YAML stored without its leading "---", or JSON that starts with a comment.
-                    // writeRawField's own detection would fail on it, and copying its bytes as they are could put a comment into
-                    // the response, so parse it with the type found here and write the tokens.
-                    builder.field(SourceFieldMapper.NAME);
-                    try (
-                        XContentParser parser = XContentHelper.createParserNotCompressed(
-                            XContentParserConfiguration.EMPTY,
-                            source,
-                            sourceType
-                        )
-                    ) {
-                        parser.nextToken();
-                        builder.copyCurrentStructure(parser);
-                    }
-                } else {
-                    // Genuinely undetectable: preserve the original failure.
-                    XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
-                }
-            }
+            XContentHelper.writeRawSourceField(SourceFieldMapper.NAME, source, builder, params);
         }
         if (documentFields.isEmpty() == false &&
         // ignore fields all together if they are all empty

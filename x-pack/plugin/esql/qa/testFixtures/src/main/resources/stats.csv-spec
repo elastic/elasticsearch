@@ -776,6 +776,24 @@ c:long | height:double | still_hired:boolean
 2 | 1.61 | false
 ;
 
+multiKeyTopAggregationTieStraddlingDesc
+ROW k = ["z_hi", "z_hi", "z_hi", "z_hi", "t_m", "t_m", "t_n", "t_n", "t_a", "t_a", "t_b", "t_b", "low1", "low2", "low3"] | MV_EXPAND k | STATS c = COUNT(*) BY k | SORT c DESC, k ASC | LIMIT 3;
+
+c:long | k:keyword
+4      | z_hi
+2      | t_a
+2      | t_b
+;
+
+multiKeyTopAggregationTieStraddlingAsc
+ROW k = ["hi1", "hi1", "hi1", "hi2", "hi2", "hi2", "t_m", "t_m", "t_n", "t_n", "t_a", "t_a", "t_b", "t_b", "lo"] | MV_EXPAND k | STATS c = COUNT(*) BY k | SORT c ASC, k ASC | LIMIT 3;
+
+c:long | k:keyword
+1      | lo
+2      | t_a
+2      | t_b
+;
+
 byMvBoolean
 from employees | stats min(salary), max(salary) by is_rehired | sort is_rehired;
 

@@ -112,4 +112,45 @@ public sealed interface StageSpec {
             return StageId.BITPACK_PAYLOAD;
         }
     }
+
+    /**
+     * Zstandard payload: writes full little-endian longs and compresses each block with Zstandard.
+     *
+     * @param level the compression level; only used when encoding and not persisted
+     */
+    record ZstdPayload(int level) implements PayloadSpec {
+        /** Level used when none is given, and on the decode path where the level does not matter. */
+        public static final int DEFAULT_LEVEL = 3;
+
+        @Override
+        public StageId stageId() {
+            return StageId.ZSTD_PAYLOAD;
+        }
+    }
+
+    /**
+     * Zstandard over bit-packing: packs the block exactly as {@link BitPackPayload} does, then compresses the packed
+     * bytes with Zstandard.
+     *
+     * @param level the compression level; only used when encoding and not persisted
+     */
+    record BitPackZstdPayload(int level) implements PayloadSpec {
+        @Override
+        public StageId stageId() {
+            return StageId.BITPACK_ZSTD_PAYLOAD;
+        }
+    }
+
+    /**
+     * Zstandard over byte planes: packs each value into the same whole number of bytes as {@link ZstdPayload}, but
+     * writes all first bytes, then all second bytes and so on, before compressing the block with Zstandard.
+     *
+     * @param level the compression level; only used when encoding and not persisted
+     */
+    record BytePlaneZstdPayload(int level) implements PayloadSpec {
+        @Override
+        public StageId stageId() {
+            return StageId.BYTE_PLANE_ZSTD_PAYLOAD;
+        }
+    }
 }

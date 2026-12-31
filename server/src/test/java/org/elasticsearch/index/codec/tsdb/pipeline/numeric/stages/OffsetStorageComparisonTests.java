@@ -20,6 +20,7 @@ import org.elasticsearch.index.codec.tsdb.pipeline.FieldContext;
 import org.elasticsearch.index.codec.tsdb.pipeline.MetricRole;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineConfig;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
+import org.elasticsearch.index.codec.tsdb.pipeline.StageSpec;
 import org.elasticsearch.index.codec.tsdb.pipeline.StaticPipelineConfigResolver;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericBlockEncoder;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericCodecFactory;
@@ -114,8 +115,15 @@ public class OffsetStorageComparisonTests extends ESTestCase {
         logger.info("threshold sweep bs={}:{}", bs, table);
     }
 
+    /**
+     * Resolves the production transform stages for the field and ends them in bit-packing: these tests pin how the
+     * offset stage drives the bit-pack width, whatever payload the resolver currently picks.
+     */
     private static PipelineConfig resolve(int blockSize, String fieldName, PipelineDescriptor.DataType dataType, MetricRole role) {
-        return StaticPipelineConfigResolver.INSTANCE.resolve(new FieldContext(blockSize, fieldName, dataType, role));
+        final PipelineConfig resolved = StaticPipelineConfigResolver.INSTANCE.resolve(
+            new FieldContext(blockSize, fieldName, dataType, role)
+        );
+        return new PipelineConfig(resolved.dataType(), resolved.blockSize(), resolved.transforms(), new StageSpec.BitPackPayload());
     }
 
     private static byte[] encode(final PipelineConfig config, final long[] values) throws IOException {

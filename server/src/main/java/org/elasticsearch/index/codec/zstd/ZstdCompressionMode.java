@@ -30,14 +30,28 @@ import java.lang.foreign.ValueLayout;
 
 public class ZstdCompressionMode extends CompressionMode {
     private final int level;
+    private final boolean fullReach;
 
     public ZstdCompressionMode(int level) {
+        this(level, false);
+    }
+
+    /**
+     * @param level     the zstd compression level
+     * @param fullReach whether the match window spans the whole input, see {@link Zstd#compressWithFullReach}. It only
+     *                  changes inputs that are larger than the window of level 1, and it is only available at level 1.
+     */
+    public ZstdCompressionMode(int level, boolean fullReach) {
+        if (fullReach && level != 1) {
+            throw new IllegalArgumentException("full reach requires level 1, got level [" + level + "]");
+        }
         this.level = level;
+        this.fullReach = fullReach;
     }
 
     @Override
     public Compressor newCompressor() {
-        return new ZstdCompressor(level);
+        return new ZstdCompressor(level, fullReach);
     }
 
     @Override
@@ -47,15 +61,17 @@ public class ZstdCompressionMode extends CompressionMode {
 
     @Override
     public String toString() {
-        return "ZSTD(level=" + level + ")";
+        return fullReach ? "ZSTD(level=" + level + ", fullReach)" : "ZSTD(level=" + level + ")";
     }
 
     private static final class ZstdCompressor extends Compressor {
 
         final int level;
+        final boolean fullReach;
 
-        private ZstdCompressor(int level) {
+        private ZstdCompressor(int level, boolean fullReach) {
             this.level = level;
+            this.fullReach = fullReach;
         }
 
         @Override
@@ -79,7 +95,9 @@ public class ZstdCompressionMode extends CompressionMode {
             buffersInput.readBytes(src, 0, srcLen);
             final byte[] dest = new byte[compressBound];
 
-            final int compressedLen = zstd.compress(dest, 0, compressBound, src, 0, srcLen, level);
+            final int compressedLen = fullReach
+                ? zstd.compressWithFullReach(dest, 0, compressBound, src, 0, srcLen)
+                : zstd.compress(dest, 0, compressBound, src, 0, srcLen, level);
             out.writeVInt(compressedLen);
             out.writeBytes(dest, 0, compressedLen);
         }

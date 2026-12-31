@@ -1,0 +1,62 @@
+---
+"bitmap_terms lookup counts values across nested arrays":
+  - do:
+      indices.create:
+        index: test_bitmap_lookup
+        body:
+          mappings:
+            properties:
+              num: { type: integer }
+              empty: { type: binary }
+              members: { type: binary }
+              sets:
+                properties:
+                  members: { type: binary }
+
+  - do:
+      index:
+        index: test_bitmap_lookup
+        id: "1"
+        refresh: true
+        body:
+          num: 5
+          empty: [[], []]
+          # A single bitmap containing 5 and 15.
+          members: [[], ["OjAAAAEAAAAAAAEAEAAAAAUADwA="]]
+          sets:
+            - members: ["OjAAAAEAAAAAAAEAEAAAAAUADwA="]
+            - members: ["OzAAAAEAAAoAAQAFAAoA"]
+
+  - do:
+      search:
+        index: test_bitmap_lookup
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              lookup: { index: test_bitmap_lookup, id: "1", path: empty }
+  - match: { hits.total.value: 0 }
+
+  - do:
+      search:
+        index: test_bitmap_lookup
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              lookup: { index: test_bitmap_lookup, id: "1", path: members }
+  - match: { hits.total.value: 1 }
+
+  - do:
+      catch: bad_request
+      search:
+        index: test_bitmap_lookup
+        body:
+          query:
+            bitmap_terms:
+              field: num
+              lookup: { index: test_bitmap_lookup, id: "1", path: sets.members }
+  - match:
+      error.root_cause.0.reason: >-
+        [bitmap_terms] lookup path [sets.members] of document [1] in index [test_bitmap_lookup]
+        must hold a single base64-encoded bitmap, but holds an array

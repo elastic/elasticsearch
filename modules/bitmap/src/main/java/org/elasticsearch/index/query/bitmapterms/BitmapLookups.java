@@ -118,19 +118,35 @@ final class BitmapLookups {
      */
     void charge(String base64) {
         assert limitBytes >= 0 : "charged before any fetch ran";
-        long used = usedBytes.addAndGet(base64.length());
-        if (used > limitBytes) {
-            IllegalArgumentException e = new IllegalArgumentException(
-                "["
-                    + BitmapTermsQueryBuilder.NAME
-                    + "] lookups in this request expand to more than ["
-                    + ByteSizeValue.ofBytes(limitBytes)
-                    + "] of bitmaps, the limit set by ["
-                    + HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey()
-                    + "]; every clause counts the full size of its bitmap, even when several clauses use the same lookup"
-            );
-            failure = e;
-            throw e;
+        if (usedBytes.addAndGet(base64.length()) > limitBytes) {
+            throw limitExceeded();
         }
+    }
+
+    /**
+     * Checks that a bitmap of {@code length} base64 characters could still be charged, without charging it, so that a fetch can reject
+     * a bitmap over the limit before it builds the string.
+     *
+     * @throws IllegalArgumentException if the lookups of the request would expand into more than the limit
+     */
+    void checkFits(long length) {
+        assert limitBytes >= 0 : "checked before any fetch ran";
+        if (usedBytes.get() + length > limitBytes) {
+            throw limitExceeded();
+        }
+    }
+
+    private IllegalArgumentException limitExceeded() {
+        IllegalArgumentException e = new IllegalArgumentException(
+            "["
+                + BitmapTermsQueryBuilder.NAME
+                + "] lookups in this request expand to more than ["
+                + ByteSizeValue.ofBytes(limitBytes)
+                + "] of bitmaps, the limit set by ["
+                + HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey()
+                + "]; every clause counts the full size of its bitmap, even when several clauses use the same lookup"
+        );
+        failure = e;
+        return e;
     }
 }

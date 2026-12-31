@@ -93,7 +93,8 @@ final class ExpiredStreamReaper {
         Run run = new Run();
         SubscribableListener.<BroadcastResponse>newForked(l -> storeClient.admin().indices().refresh(new RefreshRequest(INDEX), l))
             .<Void>andThen((l, refreshed) -> {
-                // the search can be behind if a shard was not refreshed: the deleter reads the metadata again before it deletes anything
+                // The searches can be behind if a shard was not refreshed. The deleter reads the metadata again before it deletes anything,
+                // but it leaves a page of a RUNNING stream that its search does not see
                 searchAndReap(run, null, l);
             })
             .addListener(ActionListener.wrap(ignored -> listener.onResponse(run.result()), e -> {

@@ -253,9 +253,11 @@ public class SystemIndexStreamDeleter {
      * Removes an expired stream for {@link ExpiredStreamReaper}: its pages, then its metadata. If a page cannot be deleted the metadata
      * stays, so that a later run finds the stream again. An index that is not found is such a failure too, as it can be temporary.
      * <p>
-     * A {@link StreamMetadata.Status#RUNNING} stream has no number of pages, so they are found by a search. It may still have a writer.
+     * A {@link StreamMetadata.Status#RUNNING} stream has no number of pages, so they are found by a search: the caller refreshes the index
+     * first. It may still have a writer.
      * <p>
-     * TODO: remove what the writer stores later, and a page that the search misses. Nothing finds pages without metadata.
+     * TODO: remove what the writer stores later, and a page that the search misses, as on a shard that was not refreshed. Nothing finds
+     *  pages without metadata.
      * <p>
      * TODO: decide whether to wait for a while after the expiration, before the reaper runs periodically. A read that found the stream
      *  before it expired ends early, as not complete, once its pages are gone.

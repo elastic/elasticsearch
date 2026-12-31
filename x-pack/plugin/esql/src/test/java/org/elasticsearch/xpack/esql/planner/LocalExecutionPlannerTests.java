@@ -254,7 +254,6 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Field;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -4750,7 +4749,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
     }
 
-    public void testAggregationBlockHashRunCombineWiring() throws Exception {
+    public void testAggregationBlockHashRunCombineWiring() throws IOException {
         Attribute g1 = keywordField("g1");
         Attribute g2 = longField("g2");
         Alias countAll = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
@@ -4764,34 +4763,24 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             List.of(g1, g2, countAll.toAttribute()),
             64
         );
-        Field flagField = HashAggregationOperator.Factory.class.getDeclaredField("runCombineEnabled");
-        flagField.setAccessible(true);
-
         String key = PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey();
         QueryPragmas unset = QueryPragmas.EMPTY;
         QueryPragmas pragmaFalse = new QueryPragmas(Settings.builder().put(key, false).build());
         QueryPragmas pragmaTrue = new QueryPragmas(Settings.builder().put(key, true).build());
 
+        assertThat(runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), unset), equalTo(true));
+        assertThat(runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), unset), equalTo(false));
         assertThat(
-            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), unset, flagField),
-            equalTo(true)
-        );
-        assertThat(
-            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), unset, flagField),
-            equalTo(false)
-        );
-        assertThat(
-            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), pragmaFalse, flagField),
+            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), pragmaFalse),
             equalTo(Build.current().isSnapshot() == false)
         );
         assertThat(
-            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), pragmaTrue, flagField),
+            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), pragmaTrue),
             equalTo(Build.current().isSnapshot())
         );
     }
 
-    private boolean runCombineFlagFor(AggregateExec agg, PlannerSettings plannerSettings, QueryPragmas queryPragmas, Field flagField)
-        throws Exception {
+    private boolean runCombineFlagFor(AggregateExec agg, PlannerSettings plannerSettings, QueryPragmas queryPragmas) throws IOException {
         SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
             new NoopStorageProvider(),
             new NoopFormatReader(),
@@ -4815,7 +4804,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             plan.driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories,
             HashAggregationOperator.Factory.class
         );
-        return flagField.getBoolean(factory);
+        return factory.runCombineEnabled();
     }
 
     public void testTopAggregationMultiKeyExecutionPrunesAndPreservesWinningTies() throws IOException {

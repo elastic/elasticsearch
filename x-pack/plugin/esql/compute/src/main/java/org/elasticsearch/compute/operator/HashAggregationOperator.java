@@ -300,6 +300,10 @@ public class HashAggregationOperator implements Operator {
             return topAggregation;
         }
 
+        public boolean runCombineEnabled() {
+            return runCombineEnabled;
+        }
+
         @Override
         public final HashAggregationOperator get(DriverContext driverContext) {
             if (groups.stream().anyMatch(BlockHash.GroupSpec::isCategorize)) {

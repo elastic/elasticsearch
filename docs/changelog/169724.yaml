@@ -1,0 +1,5 @@
+area: Mapping
+issues: []
+pr: 169724
+summary: Reuse synthetic field loader for the first leaf
+type: enhancement

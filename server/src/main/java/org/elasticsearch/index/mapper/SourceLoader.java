@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -143,6 +144,7 @@ public interface SourceLoader {
         private final Set<String> requiredStoredFields;
         private final SourceFieldMetrics metrics;
         private final IgnoredSourceFieldMapper.IgnoredSourceFormat ignoredSourceFormat;
+        private final AtomicReference<SyntheticFieldLoader> firstLeafLoader;
         /** The announced segments, by reader. */
         private DocValuesBatchPrefetcher prefetcher;
         private final Map<LeafReader, DocValuesBatchPrefetcher.Segment> announced = new IdentityHashMap<>();
@@ -160,10 +162,9 @@ public interface SourceLoader {
             IgnoredSourceFieldMapper.IgnoredSourceFormat ignoredSourceFormat
         ) {
             this.syntheticFieldLoaderLeafSupplier = fieldLoaderSupplier;
-            this.requiredStoredFields = syntheticFieldLoaderLeafSupplier.get()
-                .storedFieldLoaders()
-                .map(Map.Entry::getKey)
-                .collect(Collectors.toSet());
+            SyntheticFieldLoader loader = syntheticFieldLoaderLeafSupplier.get();
+            this.requiredStoredFields = loader.storedFieldLoaders().map(Map.Entry::getKey).collect(Collectors.toSet());
+            this.firstLeafLoader = new AtomicReference<>(loader);
             this.metrics = metrics;
             this.filter = filter;
             this.ignoredSourceFormat = ignoredSourceFormat;
@@ -194,7 +195,10 @@ public interface SourceLoader {
 
         @Override
         public Leaf leaf(LeafReaderContext ctx, int[] docIdsInLeaf) throws IOException {
-            SyntheticFieldLoader loader = syntheticFieldLoaderLeafSupplier.get();
+            SyntheticFieldLoader loader = firstLeafLoader.getAndSet(null);
+            if (loader == null) {
+                loader = syntheticFieldLoaderLeafSupplier.get();
+            }
             DocValuesBatchPrefetcher.Segment segment = docIdsInLeaf == null ? null : announced.get(ctx.reader());
             if (segment != null && containsAll(segment.docs(), docIdsInLeaf) == false) {
                 segment = null;

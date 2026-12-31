@@ -78,6 +78,7 @@ public class DLMConvertToFrozenForceMergeTests extends ESTestCase {
     private AtomicReference<BroadcastResponse> mockForceMergeResponse;
     private AtomicReference<Exception> mockForceMergeFailure;
     private AtomicReference<IndicesSegmentResponse> mockSegmentResponse;
+    private AtomicReference<IndicesSegmentsRequest> capturedSegmentsRequest;
     private AtomicReference<ClusterHealthRequest> capturedHealthRequest;
     private AtomicReference<ClusterHealthResponse> mockHealthResponse;
     private AtomicReference<Exception> mockHealthFailure;
@@ -99,6 +100,7 @@ public class DLMConvertToFrozenForceMergeTests extends ESTestCase {
         mockForceMergeResponse = new AtomicReference<>();
         mockForceMergeFailure = new AtomicReference<>();
         mockSegmentResponse = new AtomicReference<>();
+        capturedSegmentsRequest = new AtomicReference<>();
         capturedHealthRequest = new AtomicReference<>();
         mockHealthResponse = new AtomicReference<>(new ClusterHealthResponse()); // default: non-timed-out
         mockHealthFailure = new AtomicReference<>();
@@ -127,7 +129,8 @@ public class DLMConvertToFrozenForceMergeTests extends ESTestCase {
                     } else if (mockForceMergeResponse.get() != null) {
                         listener.onResponse((Response) mockForceMergeResponse.get());
                     }
-                } else if (request instanceof IndicesSegmentsRequest) {
+                } else if (request instanceof IndicesSegmentsRequest segmentsRequest) {
+                    capturedSegmentsRequest.set(segmentsRequest);
                     if (mockSegmentResponse.get() != null) {
                         listener.onResponse((Response) mockSegmentResponse.get());
                     } else {
@@ -213,6 +216,40 @@ public class DLMConvertToFrozenForceMergeTests extends ESTestCase {
         assertThat(capturedForceMergeRequest.get().indices().length, is(1));
         assertThat(capturedForceMergeRequest.get().indices()[0], is(indexName));
         assertThat(capturedForceMergeRequest.get().maxNumSegments(), is(1));
+    }
+
+    /**
+     * When the original index has replicas, DLM force merges the clone. A resumed transition must check the
+     * segments of the clone, not the original, to decide whether the force merge can be skipped.
+     */
+    public void testSkipsForceMergeOfCloneWhenCloneAlreadyForceMerged() throws InterruptedException {
+        String cloneIndexName = DLMConvertToFrozen.CLONE_INDEX_PREFIX + indexName;
+        Index cloneIndex = new Index(cloneIndexName, randomAlphaOfLength(10));
+        // The clone has a single segment on its primary; the original index has no segment information
+        ShardSegments shardSegments = new ShardSegments(
+            TestShardRouting.newShardRouting(new ShardId(cloneIndex, 0), "_node_id", true, ShardRoutingState.STARTED),
+            List.of(new Segment("_0"))
+        );
+        mockSegmentResponse.set(new IndicesSegmentResponse(new ShardSegments[] { shardSegments }, 1, 1, 0, List.of()));
+        // Answer a force merge request too, so that a wrong skip decision fails the assertions below instead of hanging
+        mockForceMergeResponse.set(new BroadcastResponse(1, 1, 0, List.of()));
+
+        buildProjectState(Settings.EMPTY, cloneIndex);
+        DLMConvertToFrozen converter = new DLMConvertToFrozen(
+            index,
+            projectId,
+            createMockClient(),
+            clusterService,
+            () -> licenseState,
+            Clock.systemUTC()
+        );
+
+        converter.maybeForceMergeIndex(cloneIndexName);
+
+        assertThat(capturedSegmentsRequest.get(), is(notNullValue()));
+        assertThat(capturedSegmentsRequest.get().indices(), is(new String[] { cloneIndexName }));
+        // No force merge request should have been sent since the clone is already at 1 segment
+        assertThat(capturedForceMergeRequest.get(), is(nullValue()));
     }
 
     public void testForceMergeThrowsWhenShardsHaveFailures() {
@@ -325,9 +362,31 @@ public class DLMConvertToFrozenForceMergeTests extends ESTestCase {
      * Builds a {@link ProjectState} for the test index. Pass {@code null} to omit the index from metadata entirely.
      */
     private void buildProjectState(@Nullable Settings indexSettings) {
+        buildProjectState(indexSettings, null);
+    }
+
+    /**
+     * Builds a {@link ProjectState} for the test index and, if {@code cloneIndex} is not null, its DLM clone.
+     */
+    private void buildProjectState(@Nullable Settings indexSettings, @Nullable Index cloneIndex) {
         ProjectMetadata.Builder projectMetadata = ProjectMetadata.builder(projectId);
         if (indexSettings != null) {
             projectMetadata.put(buildIndexMetadata(indexSettings), false);
+        }
+        if (cloneIndex != null) {
+            projectMetadata.put(
+                IndexMetadata.builder(cloneIndex.getName())
+                    .settings(
+                        Settings.builder()
+                            .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                            .put(IndexMetadata.SETTING_INDEX_UUID, cloneIndex.getUUID())
+                            .build()
+                    )
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+                    .build(),
+                false
+            );
         }
 
         RepositoryMetadata repo = new RepositoryMetadata(REPO_NAME, "fs", Settings.EMPTY);

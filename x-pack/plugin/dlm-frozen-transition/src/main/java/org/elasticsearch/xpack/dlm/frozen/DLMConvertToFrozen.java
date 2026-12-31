@@ -359,7 +359,7 @@ public class DLMConvertToFrozen implements DLMFrozenTransitionRunnable {
         checkIfEligibleForConvertToFrozen();
         checkIndexExists(forceMergeIndex);
 
-        if (isForceMergeComplete()) {
+        if (isForceMergeComplete(forceMergeIndex)) {
             logger.debug("Index [{}] has already been force merged by DLM, skipping force merge step", forceMergeIndex);
             return;
         }
@@ -571,19 +571,20 @@ public class DLMConvertToFrozen implements DLMFrozenTransitionRunnable {
     }
 
     /**
-     * Determines if force merge is complete based on if the index has been successfully
-     * force merged down to a single segment.
+     * Determines if force merge is complete based on if the given index has been successfully
+     * force merged down to a single segment. This must be the index that DLM force merges, which is
+     * the clone rather than the original index when the original has replicas.
      */
-    private boolean isForceMergeComplete() throws InterruptedException {
+    private boolean isForceMergeComplete(String forceMergeIndex) throws InterruptedException {
         try {
             IndicesSegmentResponse response = client.projectClient(projectId)
                 .admin()
                 .indices()
-                .segments(new IndicesSegmentsRequest(indexName))
+                .segments(new IndicesSegmentsRequest(forceMergeIndex))
                 .get();
-            IndexSegments indexSegments = response.getIndices().get(indexName);
+            IndexSegments indexSegments = response.getIndices().get(forceMergeIndex);
             if (indexSegments == null || indexSegments.getShards().isEmpty()) {
-                logger.debug("No segment information found for index [{}], DLM force merge is not complete", indexName);
+                logger.debug("No segment information found for index [{}], DLM force merge is not complete", forceMergeIndex);
                 return false;
             }
             for (IndexShardSegments indexShardSegments : indexSegments) {
@@ -592,17 +593,17 @@ public class DLMConvertToFrozen implements DLMFrozenTransitionRunnable {
                         logger.debug(
                             "Shard [{}] of index [{}] has [{}] segments, DLM force merge is not complete",
                             shardSegments.getShardRouting().shardId(),
-                            indexName,
+                            forceMergeIndex,
                             shardSegments.getSegments().size()
                         );
                         return false;
                     }
                 }
             }
-            logger.debug("All primary shards of index [{}] have been force merged to a single segment", indexName);
+            logger.debug("All primary shards of index [{}] have been force merged to a single segment", forceMergeIndex);
             return true;
         } catch (ExecutionException e) {
-            throw new ElasticsearchException("DLM unable to check segment count for index [{}]", e, indexName);
+            throw new ElasticsearchException("DLM unable to check segment count for index [{}]", e, forceMergeIndex);
         }
     }
 

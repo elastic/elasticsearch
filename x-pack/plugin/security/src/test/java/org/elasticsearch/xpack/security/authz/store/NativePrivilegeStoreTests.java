@@ -82,6 +82,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -1051,6 +1052,46 @@ public class NativePrivilegeStoreTests extends ESTestCase {
         assertThat(creatorFuture.get(10, TimeUnit.SECONDS), containsInAnyOrder(descriptor));
         assertThat(joinerFuture.get(10, TimeUnit.SECONDS), containsInAnyOrder(descriptor));
         assertThat(headersSeenByJoiner.get(), equalTo(Map.of("X-Test-Response", List.of("joiner"))));
+    }
+
+    /**
+     * A load whose listener is never completed stops being joined once the load timeout passes, but callers already waiting on it are
+     * not completed by the expiry.
+     */
+    public void testStuckLoadIsNotJoinedAfterTimeout() throws Exception {
+        final DescriptorsAndApplicationNamesCache cache = new DescriptorsAndApplicationNamesCache(
+            TimeValue.timeValueMinutes(10),
+            100,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY),
+            TimeValue.timeValueMillis(50)
+        );
+        final List<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> loads = new CopyOnWriteArrayList<>();
+        final PlainActionFuture<Collection<ApplicationPrivilegeDescriptor>> stuck = new PlainActionFuture<>();
+        cache.get(Set.of("myapp"), true, loads::add, stuck);
+        assertThat(loads, hasSize(1));
+
+        // Expiry is lazy, so keep asking until a request no longer joins the stuck load.
+        final AtomicReference<PlainActionFuture<Collection<ApplicationPrivilegeDescriptor>>> fresh = new AtomicReference<>();
+        assertTrue(waitUntil(() -> {
+            final PlainActionFuture<Collection<ApplicationPrivilegeDescriptor>> attempt = new PlainActionFuture<>();
+            cache.get(Set.of("myapp"), true, loads::add, attempt);
+            if (loads.size() == 2) {
+                fresh.set(attempt);
+                return true;
+            }
+            return false;
+        }));
+        assertFalse(stuck.isDone());
+
+        final ApplicationPrivilegeDescriptor descriptor = myappAdminPrivilege();
+        loads.get(1).onResponse(List.of(descriptor));
+        assertThat(fresh.get().get(10, TimeUnit.SECONDS), containsInAnyOrder(descriptor));
+        assertFalse(stuck.isDone());
+
+        // The stuck load still completes its own subscribers if it eventually answers, without disturbing the newer entry.
+        loads.get(0).onResponse(List.of(descriptor));
+        assertThat(stuck.get(10, TimeUnit.SECONDS), containsInAnyOrder(descriptor));
     }
 
     private static DescriptorsAndApplicationNamesCache newPrivilegeCache() {

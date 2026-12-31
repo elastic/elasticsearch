@@ -514,10 +514,10 @@ public class TransportActionProxyTests extends ESTestCase {
         AtomicInteger cancelRequests = countCancelChildRequestsReceivedByC();
 
         assertNotNull(safeAwait((ActionListener<SimpleTestResponse> listener) -> sendThroughProxy(serviceA, listener)));
-        // The caller has its response, but the transport gives back what it charged for it a moment later
 
         assertEquals("the response must have been charged while it was written", PageCacheRecycler.BYTE_PAGE_SIZE, breaker.peak());
-        assertEquals("nothing may stay charged once it is written", 0L, breaker.getUsed());
+        // The caller has its response, but the transport gives back what it charged for it when the write completes, a moment later
+        assertBusy(() -> assertEquals("nothing may stay charged once it is written", 0L, breaker.getUsed()));
         assertEquals("a response that fits must not cancel the child request", 0, cancelRequests.get());
     }
 

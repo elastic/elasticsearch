@@ -16,8 +16,9 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     private static final String TIMESTAMP_FIELD_NAME = "@timestamp";
 
     public void testResolvesBaselinePipelineShapeForNonTimestampField() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
-        final PipelineConfig config = resolver.resolve(new FieldContext(randomBlockSize(), randomNonTimestampFieldName(), null, null));
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(randomBlockSize(), randomNonTimestampFieldName(), null, null)
+        );
 
         assertEquals("delta>offset>gcd>bitPack", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.LONG, config.dataType());
@@ -26,8 +27,9 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testResolvesTimestampPipelineShape() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
-        final PipelineConfig config = resolver.resolve(new FieldContext(randomBlockSize(), TIMESTAMP_FIELD_NAME, null, null));
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(randomBlockSize(), TIMESTAMP_FIELD_NAME, null, null)
+        );
 
         assertEquals("splitDelta>delta>offset>gcd>bitPack", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.LONG, config.dataType());
@@ -36,20 +38,22 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testPropagatesBlockSizeFromContext() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomBlockSize();
 
-        final PipelineConfig config = resolver.resolve(new FieldContext(blockSize, randomNonTimestampFieldName(), null, null));
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, randomNonTimestampFieldName(), null, null)
+        );
 
         assertEquals(blockSize, config.blockSize());
     }
 
     public void testTimestampFieldGetsDifferentPipelineThanOtherFields() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomBlockSize();
 
-        final PipelineConfig timestamp = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
-        final PipelineConfig other = resolver.resolve(new FieldContext(blockSize, "metric.value", null, null));
+        final PipelineConfig timestamp = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null)
+        );
+        final PipelineConfig other = StaticPipelineConfigResolver.resolveBitPack(new FieldContext(blockSize, "metric.value", null, null));
 
         assertNotEquals(timestamp, other);
         assertEquals("splitDelta>delta>offset>gcd>bitPack", timestamp.describeStages());
@@ -57,45 +61,52 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testRepeatedResolveReturnsEqualConfigs() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(randomBlockSize(), randomNonTimestampFieldName(), null, null);
 
-        assertEquals(resolver.resolve(context), resolver.resolve(context));
+        assertEquals(StaticPipelineConfigResolver.resolveBitPack(context), StaticPipelineConfigResolver.resolveBitPack(context));
     }
 
     public void testCachedBlockSizesReturnSameInstanceForNonTimestamp() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomFrom(128, 512);
 
-        final PipelineConfig first = resolver.resolve(new FieldContext(blockSize, randomNonTimestampFieldName(), null, null));
-        final PipelineConfig second = resolver.resolve(new FieldContext(blockSize, randomNonTimestampFieldName(), null, null));
+        final PipelineConfig first = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, randomNonTimestampFieldName(), null, null)
+        );
+        final PipelineConfig second = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, randomNonTimestampFieldName(), null, null)
+        );
         assertSame(first, second);
     }
 
     public void testCachedBlockSizesReturnSameInstanceForTimestamp() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomFrom(128, 512);
 
-        final PipelineConfig first = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
-        final PipelineConfig second = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
+        final PipelineConfig first = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null)
+        );
+        final PipelineConfig second = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null)
+        );
         assertSame(first, second);
     }
 
     public void testUncachedBlockSizeStillResolves() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = 1 << randomIntBetween(4, 6);
 
-        final PipelineConfig nonTimestamp = resolver.resolve(new FieldContext(blockSize, randomNonTimestampFieldName(), null, null));
+        final PipelineConfig nonTimestamp = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, randomNonTimestampFieldName(), null, null)
+        );
         assertEquals(blockSize, nonTimestamp.blockSize());
         assertEquals("delta>offset>gcd>bitPack", nonTimestamp.describeStages());
 
-        final PipelineConfig timestamp = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
+        final PipelineConfig timestamp = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null)
+        );
         assertEquals(blockSize, timestamp.blockSize());
         assertEquals("splitDelta>delta>offset>gcd>bitPack", timestamp.describeStages());
     }
 
     public void testResolvesSplitDeltaPipelineForLongCounter() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(
             randomBlockSize(),
             randomNonTimestampFieldName(),
@@ -103,14 +114,13 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
             MetricRole.COUNTER
         );
 
-        final PipelineConfig config = resolver.resolve(context);
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(context);
 
         assertEquals("splitDelta>delta>offset>gcd>bitPack", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.LONG, config.dataType());
     }
 
     public void testResolvesBaselinePipelineForLongGauge() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(
             randomBlockSize(),
             randomNonTimestampFieldName(),
@@ -118,13 +128,12 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
             MetricRole.GAUGE
         );
 
-        final PipelineConfig config = resolver.resolve(context);
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(context);
 
         assertEquals("delta>offset>gcd>bitPack", config.describeStages());
     }
 
     public void testResolvesAlpDoubleCounterPipelineForDoubleCounter() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(
             randomBlockSize(),
             randomNonTimestampFieldName(),
@@ -132,7 +141,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
             MetricRole.COUNTER
         );
 
-        final PipelineConfig config = resolver.resolve(context);
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(context);
 
         assertEquals("alpDouble>splitDelta>delta>offset>gcd>bitPack", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.DOUBLE, config.dataType());
@@ -140,7 +149,6 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testResolvesAlpDoublePipelineForDoubleGauge() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(
             randomBlockSize(),
             randomNonTimestampFieldName(),
@@ -148,7 +156,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
             MetricRole.GAUGE
         );
 
-        final PipelineConfig config = resolver.resolve(context);
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(context);
 
         assertEquals("alpDouble>delta>offset>gcd>bitPack", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.DOUBLE, config.dataType());
@@ -157,7 +165,6 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testResolvesBaselinePipelineForDoubleWithoutMetricType() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(
             randomBlockSize(),
             randomNonTimestampFieldName(),
@@ -165,36 +172,36 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
             null
         );
 
-        final PipelineConfig config = resolver.resolve(context);
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(context);
 
         assertEquals("delta>offset>gcd>bitPack", config.describeStages());
     }
 
     public void testCachedBlockSizesReturnSameInstanceForDoubleGauge() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomFrom(128, 512);
 
-        final PipelineConfig first = resolver.resolve(
+        final PipelineConfig first = StaticPipelineConfigResolver.resolveBitPack(
             new FieldContext(blockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.DOUBLE, MetricRole.GAUGE)
         );
-        final PipelineConfig second = resolver.resolve(
+        final PipelineConfig second = StaticPipelineConfigResolver.resolveBitPack(
             new FieldContext(blockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.DOUBLE, MetricRole.GAUGE)
         );
         assertSame(first, second);
     }
 
     public void testDoubleGaugePipelineDiffersFromBaselineAndSplitDelta() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomBlockSize();
         final String fieldName = randomNonTimestampFieldName();
 
-        final PipelineConfig alpDouble = resolver.resolve(
+        final PipelineConfig alpDouble = StaticPipelineConfigResolver.resolveBitPack(
             new FieldContext(blockSize, fieldName, PipelineDescriptor.DataType.DOUBLE, MetricRole.GAUGE)
         );
-        final PipelineConfig baseline = resolver.resolve(
+        final PipelineConfig baseline = StaticPipelineConfigResolver.resolveBitPack(
             new FieldContext(blockSize, fieldName, PipelineDescriptor.DataType.LONG, MetricRole.GAUGE)
         );
-        final PipelineConfig splitDelta = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
+        final PipelineConfig splitDelta = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null)
+        );
 
         assertNotEquals(alpDouble, baseline);
         assertNotEquals(alpDouble, splitDelta);
@@ -204,10 +211,9 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testUncachedBlockSizeStillResolvesForDoubleGauge() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = 1 << randomIntBetween(4, 6);
 
-        final PipelineConfig config = resolver.resolve(
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(
             new FieldContext(blockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.DOUBLE, MetricRole.GAUGE)
         );
 
@@ -216,7 +222,6 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
     }
 
     public void testResolvesBaselinePipelineForLongWithoutMetricType() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final FieldContext context = new FieldContext(
             randomBlockSize(),
             randomNonTimestampFieldName(),
@@ -224,21 +229,48 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
             null
         );
 
-        final PipelineConfig config = resolver.resolve(context);
+        final PipelineConfig config = StaticPipelineConfigResolver.resolveBitPack(context);
 
         assertEquals("delta>offset>gcd>bitPack", config.describeStages());
     }
 
     public void testCounterAndTimestampShareCachedConfigForKnownBlockSizes() {
-        final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final int blockSize = randomFrom(128, 512);
 
-        final PipelineConfig counter = resolver.resolve(
+        final PipelineConfig counter = StaticPipelineConfigResolver.resolveBitPack(
             new FieldContext(blockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.LONG, MetricRole.COUNTER)
         );
-        final PipelineConfig timestamp = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
+        final PipelineConfig timestamp = StaticPipelineConfigResolver.resolveBitPack(
+            new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null)
+        );
 
         assertSame(counter, timestamp);
+    }
+
+    public void testByteAlignedZstdKeepsRoutingAndSwapsPayloadAndBlockSize() {
+        // NOTE: the experimental routing must mirror the bit-pack routing except for payload and block size.
+        final int indexBlockSize = randomBlockSize();
+        final FieldContext[] contexts = {
+            new FieldContext(indexBlockSize, randomNonTimestampFieldName(), null, null),
+            new FieldContext(indexBlockSize, TIMESTAMP_FIELD_NAME, null, null),
+            new FieldContext(indexBlockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.LONG, MetricRole.COUNTER),
+            new FieldContext(indexBlockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.DOUBLE, MetricRole.GAUGE),
+            new FieldContext(indexBlockSize, randomNonTimestampFieldName(), PipelineDescriptor.DataType.DOUBLE, MetricRole.COUNTER) };
+        for (final FieldContext context : contexts) {
+            final PipelineConfig bitPack = StaticPipelineConfigResolver.resolveBitPack(context);
+            final PipelineConfig zstd = StaticPipelineConfigResolver.resolveByteAlignedZstd(context);
+
+            assertEquals(bitPack.describeStages().replace(">bitPack", ">byteAlignedZstd"), zstd.describeStages());
+            assertEquals(bitPack.dataType(), zstd.dataType());
+            assertEquals(2048, zstd.blockSize());
+            assertEquals(new StageSpec.ByteAlignedZstdPayload(StageSpec.ByteAlignedZstdPayload.DEFAULT_LEVEL), zstd.payload());
+        }
+    }
+
+    public void testResolveUsesByteAlignedZstdByDefault() {
+        // NOTE: the test JVM does not set the opt-out property, so this checks the default
+        final FieldContext context = new FieldContext(randomBlockSize(), randomNonTimestampFieldName(), null, null);
+        assertSame(StaticPipelineConfigResolver.resolveByteAlignedZstd(context), StaticPipelineConfigResolver.INSTANCE.resolve(context));
     }
 
     private static int randomBlockSize() {

@@ -112,4 +112,23 @@ public sealed interface StageSpec {
             return StageId.BITPACK_PAYLOAD;
         }
     }
+
+    /**
+     * Experimental payload: rounds values up to whole bytes and compresses them with zstd.
+     *
+     * <p>{@code level} is an encode-time choice and is not persisted: the decoder is rebuilt
+     * with {@link #DEFAULT_LEVEL}, which does not affect how a zstd frame decodes.
+     *
+     * @param level the zstd compression level used when encoding
+     */
+    record ByteAlignedZstdPayload(int level) implements PayloadSpec {
+
+        /** Level used when none is configured, and on the decode path. */
+        public static final int DEFAULT_LEVEL = 19;
+
+        @Override
+        public StageId stageId() {
+            return StageId.BYTE_ALIGNED_ZSTD_PAYLOAD;
+        }
+    }
 }

@@ -170,6 +170,16 @@ public record PipelineConfig(
         public PipelineConfig bitPack() {
             return new PipelineConfig(PipelineDescriptor.DataType.LONG, blockSize, transforms, new StageSpec.BitPackPayload());
         }
+
+        /**
+         * Adds an experimental byte-aligned zstd payload and builds the configuration.
+         *
+         * @param level the zstd compression level used when encoding
+         * @return the pipeline configuration
+         */
+        public PipelineConfig byteAlignedZstd(int level) {
+            return new PipelineConfig(PipelineDescriptor.DataType.LONG, blockSize, transforms, new StageSpec.ByteAlignedZstdPayload(level));
+        }
     }
 
     /**
@@ -255,6 +265,21 @@ public record PipelineConfig(
          */
         public PipelineConfig bitPack() {
             return new PipelineConfig(PipelineDescriptor.DataType.DOUBLE, blockSize, transforms, new StageSpec.BitPackPayload());
+        }
+
+        /**
+         * Adds an experimental byte-aligned zstd payload and builds the configuration.
+         *
+         * @param level the zstd compression level used when encoding
+         * @return the pipeline configuration
+         */
+        public PipelineConfig byteAlignedZstd(int level) {
+            return new PipelineConfig(
+                PipelineDescriptor.DataType.DOUBLE,
+                blockSize,
+                transforms,
+                new StageSpec.ByteAlignedZstdPayload(level)
+            );
         }
     }
 }

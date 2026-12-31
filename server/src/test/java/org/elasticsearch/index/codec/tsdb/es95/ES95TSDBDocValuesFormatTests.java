@@ -39,9 +39,14 @@ import org.elasticsearch.index.codec.tsdb.es819.ES819Version3TSDBDocValuesFormat
 import org.elasticsearch.index.codec.tsdb.pipeline.FieldContext;
 import org.elasticsearch.index.codec.tsdb.pipeline.FieldContextResolver;
 import org.elasticsearch.index.codec.tsdb.pipeline.MetricRole;
+import org.elasticsearch.index.codec.tsdb.pipeline.PipelineConfig;
+import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor.DataType;
+import org.elasticsearch.index.codec.tsdb.pipeline.StageSpec;
 import org.elasticsearch.index.codec.tsdb.pipeline.StaticPipelineConfigResolver;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericCodecFactory;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericDecoder;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericEncoder;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -914,6 +919,91 @@ public class ES95TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTes
         }
     }
 
+    public void testByteAlignedZstdPayloadRoundTrip() throws IOException {
+        // NOTE: the experimental zstd payload is switched on by a JVM system property read once
+        // at class load, so route it in through the codec factory instead: same transforms as the
+        // production resolver, zstd payload, 2048-value blocks. Decoding goes through the default
+        // factory, rebuilt from the persisted descriptor exactly as in production.
+        final int blockSize = 2048;
+        // NOTE: picked up front because encoders are also created on merge threads
+        final int level = ESTestCase.randomIntBetween(1, 19);
+        final NumericCodecFactory zstdFactory = new NumericCodecFactory() {
+            @Override
+            public NumericEncoder createEncoder(final PipelineConfig config) {
+                return NumericCodecFactory.DEFAULT.createEncoder(
+                    new PipelineConfig(
+                        config.dataType(),
+                        config.blockSize(),
+                        config.transforms(),
+                        new StageSpec.ByteAlignedZstdPayload(level)
+                    )
+                );
+            }
+
+            @Override
+            public NumericDecoder createDecoder(final PipelineDescriptor descriptor) {
+                return NumericCodecFactory.DEFAULT.createDecoder(descriptor);
+            }
+        };
+        final FieldContextResolver resolver = (fieldName, defaultBlockSize) -> new FieldContext(blockSize, fieldName, null, null);
+        final DocValuesFormat format = new ES95TSDBDocValuesFormat(
+            DEFAULT_SKIP_INDEX_INTERVAL_SIZE,
+            ORDINAL_RANGE_ENCODING_MIN_DOC_PER_ORDINAL,
+            true,
+            BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_1,
+            true,
+            NUMERIC_LARGE_BLOCK_SHIFT,
+            false,
+            ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_BYTES_THRESHOLD_DEFAULT,
+            ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_COUNT_THRESHOLD_DEFAULT,
+            zstdFactory,
+            ES95NumericFieldReader::defaultFallbackDecoder,
+            resolver
+        );
+
+        final int numDocs = ESTestCase.randomIntBetween(1, 4 * blockSize + 100);
+        final long[] runs = new long[numDocs];
+        final long[] random = new long[numDocs];
+        final long base = random().nextLong() >>> 1;
+        for (int i = 0; i < numDocs; i++) {
+            runs[i] = base + (i / 16) % 8 * 1000L;
+            random[i] = random().nextLong();
+        }
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, writerConfig(format))) {
+                for (int i = 0; i < numDocs; i++) {
+                    final Document doc = new Document();
+                    doc.add(new NumericDocValuesField("runs", runs[i]));
+                    doc.add(new NumericDocValuesField("random", random[i]));
+                    writer.addDocument(doc);
+                    if (rarely()) {
+                        writer.commit();
+                    }
+                }
+                if (random().nextBoolean()) {
+                    writer.forceMerge(1);
+                }
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    assertNumericSequence(leaf, "runs", i -> runs[i]);
+                    assertNumericSequence(leaf, "random", i -> random[i]);
+                    // random access hops across 2048-value blocks in both directions of the block index
+                    final NumericDocValues ndv = leaf.reader().getNumericDocValues("runs");
+                    int doc = -1;
+                    while (true) {
+                        doc += ESTestCase.randomIntBetween(1, 3 * blockSize);
+                        if (doc >= leaf.reader().maxDoc()) {
+                            break;
+                        }
+                        assertTrue(ndv.advanceExact(doc));
+                        assertEquals(runs[leaf.docBase + doc], ndv.longValue());
+                    }
+                }
+            }
+        }
+    }
+
     public void testPerFieldBlockSizeOverridesFormatHeader() throws IOException {
         // NOTE: locks the property that the format-level header byte is not load-bearing
         // for navigation. The format header carries NUMERIC_LARGE_BLOCK_SHIFT (TSDB
@@ -1453,7 +1543,7 @@ public class ES95TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTes
         final MetricRole metricRole
     ) {
         final FieldContext context = new FieldContext(1 << blockShift, fieldName, dataType, metricRole);
-        assertEquals(expectedStages, StaticPipelineConfigResolver.INSTANCE.resolve(context).describeStages());
+        assertEquals(expectedStages, StaticPipelineConfigResolver.resolveBitPack(context).describeStages());
     }
 
     private static double[] gaugeDoubles(int blockShift) {

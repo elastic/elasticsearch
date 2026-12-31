@@ -1,7 +1,7 @@
 {
   "open_point_in_time": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-open-point-in-time",
       "description": "Open a point in time"
     },
     "stability": "stable",

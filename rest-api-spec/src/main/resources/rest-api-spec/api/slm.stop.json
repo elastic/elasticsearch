@@ -1,7 +1,7 @@
 {
   "slm.stop": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-slm-stop",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-slm-stop",
       "description": "Stop snapshot lifecycle management"
     },
     "stability": "stable",

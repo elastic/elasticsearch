@@ -316,10 +316,7 @@ public final class CalibrationUtils {
     }
 
     /**
-     * Total live (non-deleted) vectors for {@code fieldInfo} across merge inputs. Segments without deletes
-     * ({@code liveDocs == null}) contribute {@link FloatVectorValues#size()} directly; segments with deletes
-     * are counted by intersecting their vector doc ids with {@code liveDocs} (one pass over the segment's
-     * vectors), the only way to exclude deleted vectors since Lucene's merged sub-readers are package-private.
+     * Total live (non-deleted) vectors for {@code fieldInfo} across merge inputs, see {@link #liveVectorCount}.
      */
     public static int countMergedVectors(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         Objects.requireNonNull(fieldInfo, "fieldInfo");
@@ -327,25 +324,36 @@ public final class CalibrationUtils {
         if (mergeState.knnVectorsReaders == null) {
             return 0;
         }
-        int total = 0;
+        long total = 0;
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
-            KnnVectorValues segmentVectors = segmentVectorValues(fieldInfo, mergeState, i);
-            if (segmentVectors == null) {
-                continue;
-            }
-            Bits liveDocs = mergeState.liveDocs == null ? null : mergeState.liveDocs[i];
-            if (liveDocs == null) {
-                total += segmentVectors.size();
-            } else {
-                KnnVectorValues.DocIndexIterator iterator = segmentVectors.iterator();
-                for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
-                    if (liveDocs.get(doc)) {
-                        total++;
-                    }
-                }
+            total += liveVectorCount(fieldInfo, mergeState, i);
+        }
+        return Math.toIntExact(total);
+    }
+
+    /**
+     * Live (non-deleted) vectors for {@code fieldInfo} in merge input {@code segmentIndex}. A segment without deletes
+     * ({@code liveDocs == null}) contributes its {@link KnnVectorValues#size()} directly; a segment with deletes is
+     * counted by intersecting its vector doc ids with {@code liveDocs} (one pass over the segment's vectors), the only way
+     * to exclude deleted vectors since Lucene's merged sub-readers are package-private.
+     */
+    public static long liveVectorCount(FieldInfo fieldInfo, MergeState mergeState, int segmentIndex) throws IOException {
+        KnnVectorValues segmentVectors = segmentVectorValues(fieldInfo, mergeState, segmentIndex);
+        if (segmentVectors == null) {
+            return 0;
+        }
+        Bits liveDocs = mergeState.liveDocs == null ? null : mergeState.liveDocs[segmentIndex];
+        if (liveDocs == null) {
+            return segmentVectors.size();
+        }
+        long live = 0;
+        KnnVectorValues.DocIndexIterator iterator = segmentVectors.iterator();
+        for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
+            if (liveDocs.get(doc)) {
+                live++;
             }
         }
-        return total;
+        return live;
     }
 
     /**

@@ -11,6 +11,7 @@ package org.elasticsearch.common.lucene.index;
 
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.util.BigArrays;
@@ -44,7 +45,7 @@ public class FreqTermsEnum extends FilterableTermsEnum implements Releasable {
         @Nullable Query filter,
         BigArrays bigArrays
     ) throws IOException {
-        super(reader, field, needTotalTermFreq ? PostingsEnum.FREQS : PostingsEnum.NONE, filter);
+        super(uncachedSearcher(reader), field, needTotalTermFreq ? PostingsEnum.FREQS : PostingsEnum.NONE, filter, bytes -> {});
         this.bigArrays = bigArrays;
         this.needDocFreqs = needDocFreq;
         this.needTotalTermFreqs = needTotalTermFreq;
@@ -104,6 +105,12 @@ public class FreqTermsEnum extends FilterableTermsEnum implements Releasable {
             termDocFreqs = null;
             termsTotalFreqs = null;
         }
+    }
+
+    private static IndexSearcher uncachedSearcher(IndexReader reader) {
+        IndexSearcher searcher = new IndexSearcher(reader);
+        searcher.setQueryCache(null);
+        return searcher;
     }
 
 }

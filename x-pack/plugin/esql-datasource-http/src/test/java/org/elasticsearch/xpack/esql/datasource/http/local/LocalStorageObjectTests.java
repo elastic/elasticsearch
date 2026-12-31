@@ -15,8 +15,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
+
+import static org.hamcrest.Matchers.containsString;
 
 /**
  * Covers the {@code READ_TO_END} open-ended path, including the hand-rolled unbounded {@code RangeInputStream}
@@ -94,5 +97,38 @@ public class LocalStorageObjectTests extends ESTestCase {
         String location = obj.path().toString();
         assertFalse("canonical location must not contain backslashes: " + location, location.contains("\\"));
         assertTrue("canonical location must use the three-slash file:/// form: " + location, location.startsWith("file:///"));
+    }
+
+    /** A ranged open learns the file size, so a range past the end is a short body and not an unknown length. */
+    public void testRangedOpenPublishesKnownLength() throws IOException {
+        byte[] data = "abc".getBytes(StandardCharsets.UTF_8);
+        Path file = createTempFile();
+        Files.write(file, data);
+        LocalStorageObject obj = new LocalStorageObject(file);
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+        try (InputStream in = obj.newStream(0, 1024)) {
+            assertEquals(3, in.readAllBytes().length);
+        }
+        assertEquals(data.length, obj.knownLength());
+    }
+
+    public void testDirectoryHasNoKnownLengthAndLengthRejectsNonRegularFile() throws IOException {
+        Path dir = createTempDir();
+        LocalStorageObject obj = new LocalStorageObject(dir);
+
+        assertTrue(obj.exists());
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+        IOException e = expectThrows(IOException.class, obj::length);
+        assertThat(e.getMessage(), containsString("not a regular file"));
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+    }
+
+    public void testMissingFileHasNoKnownLength() throws IOException {
+        Path missing = createTempDir().resolve("does-not-exist.ndjson");
+        LocalStorageObject obj = new LocalStorageObject(missing);
+
+        assertFalse(obj.exists());
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+        expectThrows(NoSuchFileException.class, obj::length);
     }
 }

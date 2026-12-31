@@ -47,6 +47,8 @@ public final class GeometryNormalizer {
             return null;
         }
 
+        // Shared by all lines of the geometry, so the total number of dateline crossings is bounded
+        final GeoLineDecomposer.CrossingBudget crossingBudget = new GeoLineDecomposer.CrossingBudget();
         return geometry.visit(new GeometryVisitor<>() {
             @Override
             public Geometry visit(Circle circle) {
@@ -68,7 +70,8 @@ public final class GeometryNormalizer {
                         shapes.add(geometry);
                     }
                 }
-                if (collection.isEmpty()) {
+                if (shapes.isEmpty()) {
+                    // either the collection was empty, or all its parts normalized to empty geometries
                     return GeometryCollection.EMPTY;
                 } else if (shapes.size() == 1) {
                     return shapes.get(0);
@@ -81,7 +84,7 @@ public final class GeometryNormalizer {
             public Geometry visit(Line line) {
                 // decompose linestrings crossing dateline into array of Lines
                 List<Line> lines = new ArrayList<>();
-                GeoLineDecomposer.decomposeLine(line, lines);
+                GeoLineDecomposer.decomposeLine(line, lines, crossingBudget);
                 if (lines.isEmpty()) {
                     return Line.EMPTY;
                 } else if (lines.size() == 1) {
@@ -99,7 +102,7 @@ public final class GeometryNormalizer {
             @Override
             public Geometry visit(MultiLine multiLine) {
                 List<Line> lines = new ArrayList<>();
-                GeoLineDecomposer.decomposeMultiLine(multiLine, lines);
+                GeoLineDecomposer.decomposeMultiLine(multiLine, lines, crossingBudget);
                 if (lines.isEmpty()) {
                     return MultiLine.EMPTY;
                 } else if (lines.size() == 1) {
@@ -139,6 +142,10 @@ public final class GeometryNormalizer {
 
             @Override
             public Geometry visit(Point point) {
+                if (point.isEmpty()) {
+                    // Point.EMPTY holds placeholder coordinates, which must not become a real point
+                    return Point.EMPTY;
+                }
                 double[] latlon = new double[] { point.getX(), point.getY() };
                 normalizePoint(latlon);
                 return new Point(latlon[0], latlon[1]);

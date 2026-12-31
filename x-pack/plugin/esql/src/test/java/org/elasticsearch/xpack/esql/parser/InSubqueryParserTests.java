@@ -9,23 +9,26 @@ package org.elasticsearch.xpack.esql.parser;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Lambda;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
@@ -53,18 +56,23 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.in;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class InSubqueryParserTests extends AbstractStatementParserTests {
 
@@ -332,6 +340,155 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
     }
 
     /*
+     * A value list whose first value is a field starting with, or named like, a source command keyword.
+     *
+     * Filter[In[?x, [?ts_start, 2]]] (a single value parses as Equals[?x, ?ts_start])
+     * \_UnresolvedRelation[main_index]
+     */
+    public void testWhereInValueListStartingWithSourceCommandKeyword() {
+        for (String keyword : startKeywords(EsqlBaseParser.RULE_sourceCommand)) {
+            for (String field : List.of(
+                keyword,
+                keyword + "_start",
+                keyword + "2",
+                keyword + ".ip",
+                keyword.toUpperCase(Locale.ROOT) + "_START"
+            )) {
+                for (String before : List.of("", " ", "/* c */ ", "\n")) {
+                    for (String after : List.of(")", " )", "\r\n)", ", 2)", " , 2)", "\t, 2)")) {
+                        String query = "FROM main_index | WHERE x IN (" + before + field + after;
+                        Filter filter = as(query(query), Filter.class);
+                        if (after.contains(",")) {
+                            In in = as(filter.condition(), In.class);
+                            assertEquals(query, "x", as(in.value(), UnresolvedAttribute.class).name());
+                            assertEquals(query, field, as(in.list().getFirst(), UnresolvedAttribute.class).name());
+                            assertEquals(query, 2, in.list().size());
+                        } else {
+                            Equals equals = as(filter.condition(), Equals.class);
+                            assertEquals(query, "x", as(equals.left(), UnresolvedAttribute.class).name());
+                            assertEquals(query, field, as(equals.right(), UnresolvedAttribute.class).name());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public void testWhereNotInValueListStartingWithSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | WHERE x NOT IN (ts_start, 2)");
+        Filter filter = as(plan, Filter.class);
+        Not not = as(filter.condition(), Not.class);
+        In in = as(not.field(), In.class);
+        assertEquals("ts_start", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    public void testWhereInValueListStartingWithCastOfSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | WHERE x IN (ts::long, 2)");
+        Filter filter = as(plan, Filter.class);
+        In in = as(filter.condition(), In.class);
+        ToLong toLong = as(in.list().getFirst(), ToLong.class);
+        assertEquals("ts", as(toLong.field(), UnresolvedAttribute.class).name());
+    }
+
+    public void testWhereInValueListStartingWithDivisionOfSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | WHERE x IN (ts/2, 1)");
+        Filter filter = as(plan, Filter.class);
+        In in = as(filter.condition(), In.class);
+        Div div = as(in.list().getFirst(), Div.class);
+        assertEquals("ts", as(div.left(), UnresolvedAttribute.class).name());
+    }
+
+    /*
+     * Filter[InSubquery[?x, Keep[[?y]] \_Filter[In[?y, [?ts_start, 2]]] \_UnresolvedRelation[sub_index]]]
+     * \_UnresolvedRelation[main_index]
+     */
+    public void testValueListStartingWithSourceCommandKeywordInsideInSubquery() {
+        LogicalPlan plan = query("FROM main_index | WHERE x IN (FROM sub_index | WHERE y IN (ts_start, 2) | KEEP y)");
+        Filter filter = as(plan, Filter.class);
+        InSubquery inSubquery = as(filter.condition(), InSubquery.class);
+        Keep keep = as(inSubquery.subquery(), Keep.class);
+        Filter subqueryFilter = as(keep.child(), Filter.class);
+        In in = as(subqueryFilter.condition(), In.class);
+        assertEquals("ts_start", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    public void testEvalWithValueListStartingWithSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | EVAL b = x IN (eql_host, 2)");
+        Eval eval = as(plan, Eval.class);
+        In in = as(eval.fields().getFirst().child(), In.class);
+        assertEquals("eql_host", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    public void testWhereInSubqueryWithEverySeparatorAfterSourceCommand() {
+        Map<String, Class<? extends LogicalPlan>> sources = Map.ofEntries(
+            Map.entry("FROM sub_index", UnresolvedRelation.class),
+            Map.entry("ROW a = 1", Row.class),
+            Map.entry("TS sub_index", UnresolvedRelation.class),
+            Map.entry("EQL sub_index \"process where true\"", UnresolvedEqlRelation.class)
+        );
+        Set<String> sampled = new TreeSet<>();
+        for (String source : sources.keySet()) {
+            sampled.add(source.split(" ", 2)[0].toLowerCase(Locale.ROOT));
+        }
+        assertEquals("add a sample for every subquery source command", startKeywords(EsqlBaseParser.RULE_subquerySourceCommand), sampled);
+        for (var source : sources.entrySet()) {
+            String[] keywordAndRest = source.getKey().split(" ", 2);
+            for (String separator : List.of(" ", "\t", "\r", "\r\n", "\n", "/* c */", "// c\n")) {
+                String query = "FROM main_index | WHERE x IN (" + keywordAndRest[0] + separator + keywordAndRest[1] + ")";
+                Filter filter = as(query(query), Filter.class);
+                InSubquery inSubquery = as(filter.condition(), InSubquery.class);
+                assertThat(query, inSubquery.subquery(), instanceOf(source.getValue()));
+            }
+        }
+    }
+
+    private static Set<String> startKeywords(int rule) {
+        Set<String> keywords = new TreeSet<>();
+        for (int tokenType : EsqlBaseParser._ATN.nextTokens(EsqlBaseParser._ATN.ruleToStartState[rule]).toList()) {
+            String literal = EsqlBaseParser.VOCABULARY.getLiteralName(tokenType);
+            // ANTLR drops the literal of a lexer rule with a predicate, as for DEV_EXPLAIN
+            keywords.add(
+                literal != null
+                    ? literal.substring(1, literal.length() - 1)
+                    : EsqlBaseParser.VOCABULARY.getSymbolicName(tokenType).replaceFirst("^DEV_", "").toLowerCase(Locale.ROOT)
+            );
+        }
+        return keywords;
+    }
+
+    public void testWhereInSubqueryWithBracketAfterSourceCommand() {
+        Map<String, Class<? extends LogicalPlan>> subqueries = Map.ofEntries(
+            Map.entry("FROM(FROM sub_index) | KEEP y", Keep.class),
+            Map.entry("ROW(1)", Row.class),
+            Map.entry("ROW[1, 2]", Row.class)
+        );
+        for (var subquery : subqueries.entrySet()) {
+            String query = "FROM main_index | WHERE x IN (" + subquery.getKey() + ")";
+            Filter filter = as(query(query), Filter.class);
+            InSubquery inSubquery = as(filter.condition(), InSubquery.class);
+            assertThat(query, inSubquery.subquery(), instanceOf(subquery.getValue()));
+        }
+    }
+
+    public void testValueListStartingWithBareSourceCommandKeywordIsReadAsSubquery() {
+        var e1 = expectThrows(ParsingException.class, () -> query("FROM main_index | WHERE x IN (ts + 1, 2)"));
+        assertThat(e1.getMessage(), containsString("mismatched input '1' expecting {'|', ')'}"));
+        var e2 = expectThrows(ParsingException.class, () -> query("FROM main_index | WHERE x IN (ts /* c */, 2)"));
+        assertThat(e2.getMessage(), containsString("extraneous input ',' expecting {QUOTED_STRING, '(', UNQUOTED_SOURCE}"));
+    }
+
+    public void testValueListStartingWithQuotedSourceCommandKeyword() {
+        Filter filter = as(query("FROM main_index | WHERE x IN (`ts` + 1, 2)"), Filter.class);
+        In in = as(filter.condition(), In.class);
+        Add add = as(in.list().getFirst(), Add.class);
+        assertEquals("ts", as(add.left(), UnresolvedAttribute.class).name());
+
+        filter = as(query("FROM main_index | WHERE x IN (`ts` /* c */, 2)"), Filter.class);
+        in = as(filter.condition(), In.class);
+        assertEquals("ts", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    /*
      * IN value-list with a mix of constants and field references:
      * {@code WHERE x IN (1, y, "hello", z)}
      *
@@ -531,7 +688,7 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
 
         Keep keep = as(inSubquery.subquery(), Keep.class);
         UnresolvedMetadata subMetadata = as(keep.child(), UnresolvedMetadata.class);
-        List<String> metadataFieldNames = subMetadata.metadataFields().stream().map(NamedExpression::name).toList();
+        List<String> metadataFieldNames = subMetadata.metadataFields().stream().map(MetadataAttribute::metadataName).toList();
         assertEquals(List.of("_id", "_index"), metadataFieldNames);
         UnresolvedRelation subRelation = as(subMetadata.child(), UnresolvedRelation.class);
         assertEquals("sub_index", subRelation.indexPattern().indexPattern());
@@ -572,7 +729,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithNestedFromSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = """
             FROM main_index
             | WHERE x IN (FROM sub1, (FROM sub2) | KEEP a)
@@ -636,7 +792,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * \_Subquery[Keep[Filter[InSubquery[?x, Keep[UnresolvedRelation[sub2]]]][UnresolvedRelation[sub1]]]]
      */
     public void testFromSubqueryWithWhereInSubqueryInside() {
-        assumeTrue("Requires FROM subquery support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = """
             FROM main,
                  (FROM sub1 | WHERE x IN (FROM sub2 | KEEP a) | KEEP x)
@@ -722,7 +877,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithDoubleParam() {
-        assumeTrue("double parameters markers for identifiers", EsqlCapabilities.Cap.DOUBLE_PARAMETER_MARKERS_FOR_IDENTIFIERS.isEnabled());
         boolean negated = randomBoolean();
         String notClause = negated ? "NOT " : "";
         Map<String, QueryParam> params = Map.ofEntries(
@@ -1541,10 +1695,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * relating the left index and the lookup index.
      */
     public void testLookupJoinOnRejectsInSubquery() {
-        assumeTrue(
-            "requires LOOKUP JOIN ON boolean expression capability",
-            EsqlCapabilities.Cap.LOOKUP_JOIN_ON_BOOLEAN_EXPRESSION.isEnabled()
-        );
         boolean negated = randomBoolean();
         String notClause = negated ? "NOT " : "";
         String query = "FROM main_index | LOOKUP JOIN lookup_index ON x " + notClause + "IN (FROM sub_index)";
@@ -3596,5 +3746,476 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
         assertEquals("x", as(inSubquery.value(), Attribute.class).name());
         Keep keep = as(inSubquery.subquery(), Keep.class);
         as(keep.child(), Row.class);
+    }
+
+    // ---- FORK scope: a subquery in an IN is a FORK scope of its own, whichever command holds it ----
+
+    /*
+     * EVAL with a (NOT) IN subquery that contains a FORK, and no FORK in the main query:
+     * {@code FROM main_index | EVAL is_match = x IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))}
+     *
+     * Eval[is_match = (NOT) InSubquery[?x, Fork[[]]]]
+     * \_UnresolvedRelation[main_index]
+     *
+     * The Fork of the subquery:
+     * Fork[[]]
+     * |_Eval[[fork1[KEYWORD] AS _fork#5]]
+     * | \_Filter[?a > 1[INTEGER]]
+     * |   \_UnresolvedRelation[sub_index]
+     * \_Eval[[fork2[KEYWORD] AS _fork#5]]
+     *   \_Filter[?a < 0[INTEGER]]
+     *     \_UnresolvedRelation[sub_index]
+     */
+    public void testForkInInSubqueryInEval() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | EVAL is_match = x " + notClause + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))";
+
+        LogicalPlan plan = query(query);
+        Eval eval = as(plan, Eval.class);
+        Alias alias = eval.fields().get(0);
+        assertEquals("is_match", alias.name());
+        InSubquery inSubquery;
+        if (negated) {
+            Not not = as(alias.child(), Not.class);
+            inSubquery = as(not.field(), InSubquery.class);
+        } else {
+            inSubquery = as(alias.child(), InSubquery.class);
+        }
+        assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+        assertForkBranchesOverRelation(as(inSubquery.subquery(), Fork.class), "sub_index");
+
+        UnresolvedRelation mainRelation = as(eval.child(), UnresolvedRelation.class);
+        assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+    }
+
+    /*
+     * STATS aggregation filter with a (NOT) IN subquery that contains a FORK, and no FORK in the main query:
+     * {@code FROM main_index | STATS c = COUNT(*) WHERE x IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))}
+     *
+     * Aggregate[c = COUNT(*) WHERE (NOT) InSubquery[?x, Fork[[]]]]
+     * \_UnresolvedRelation[main_index]
+     *
+     * The Fork of the subquery:
+     * Fork[[]]
+     * |_Eval[[fork1[KEYWORD] AS _fork#5]]
+     * | \_Filter[?a > 1[INTEGER]]
+     * |   \_UnresolvedRelation[sub_index]
+     * \_Eval[[fork2[KEYWORD] AS _fork#5]]
+     *   \_Filter[?a < 0[INTEGER]]
+     *     \_UnresolvedRelation[sub_index]
+     */
+    public void testForkInInSubqueryInStatsAggFilter() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | STATS c = COUNT(*) WHERE x "
+            + notClause
+            + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))";
+
+        LogicalPlan plan = query(query);
+        Aggregate aggregate = as(plan, Aggregate.class);
+        Alias alias = as(aggregate.aggregates().get(0), Alias.class);
+        assertEquals("c", alias.name());
+        FilteredExpression filtered = as(alias.child(), FilteredExpression.class);
+        InSubquery inSubquery;
+        if (negated) {
+            Not not = as(filtered.filter(), Not.class);
+            inSubquery = as(not.field(), InSubquery.class);
+        } else {
+            inSubquery = as(filtered.filter(), InSubquery.class);
+        }
+        assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+        assertForkBranchesOverRelation(as(inSubquery.subquery(), Fork.class), "sub_index");
+
+        UnresolvedRelation mainRelation = as(aggregate.child(), UnresolvedRelation.class);
+        assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+    }
+
+    /*
+     * INLINE STATS aggregation filter with a (NOT) IN subquery that contains a FORK, and no FORK in the main query:
+     * {@code FROM main_index | INLINE STATS c = COUNT(*) WHERE x IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))}
+     *
+     * InlineStats
+     * \_Aggregate[c = COUNT(*) WHERE (NOT) InSubquery[?x, Fork[[]]]]
+     *   \_UnresolvedRelation[main_index]
+     *
+     * The Fork of the subquery:
+     * Fork[[]]
+     * |_Eval[[fork1[KEYWORD] AS _fork#5]]
+     * | \_Filter[?a > 1[INTEGER]]
+     * |   \_UnresolvedRelation[sub_index]
+     * \_Eval[[fork2[KEYWORD] AS _fork#5]]
+     *   \_Filter[?a < 0[INTEGER]]
+     *     \_UnresolvedRelation[sub_index]
+     */
+    public void testForkInInSubqueryInInlineStatsAggFilter() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | INLINE STATS c = COUNT(*) WHERE x "
+            + notClause
+            + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))";
+
+        LogicalPlan plan = query(query);
+        InlineStats inlineStats = as(plan, InlineStats.class);
+        Aggregate aggregate = as(inlineStats.child(), Aggregate.class);
+        Alias alias = as(aggregate.aggregates().get(0), Alias.class);
+        assertEquals("c", alias.name());
+        FilteredExpression filtered = as(alias.child(), FilteredExpression.class);
+        InSubquery inSubquery;
+        if (negated) {
+            Not not = as(filtered.filter(), Not.class);
+            inSubquery = as(not.field(), InSubquery.class);
+        } else {
+            inSubquery = as(filtered.filter(), InSubquery.class);
+        }
+        assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+        assertForkBranchesOverRelation(as(inSubquery.subquery(), Fork.class), "sub_index");
+
+        UnresolvedRelation mainRelation = as(aggregate.child(), UnresolvedRelation.class);
+        assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+    }
+
+    /*
+     * Multi-column (NOT) IN subquery that contains a FORK, and no FORK in the main query:
+     * {@code FROM main_index | WHERE (x, y) IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | KEEP x, y)}
+     *
+     * Filter[(NOT) MultiColumnInSubquery[[?x, ?y], Keep[Fork[[]]]]]
+     * \_UnresolvedRelation[main_index]
+     */
+    public void testForkInMultiColumnInSubquery() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | WHERE (x, y) " + notClause + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | KEEP x, y)";
+
+        LogicalPlan plan = query(query);
+        Filter filter = as(plan, Filter.class);
+        MultiColumnInSubquery mcs;
+        if (negated) {
+            Not not = as(filter.condition(), Not.class);
+            mcs = as(not.field(), MultiColumnInSubquery.class);
+        } else {
+            mcs = as(filter.condition(), MultiColumnInSubquery.class);
+        }
+        assertThat(mcs.values().size(), equalTo(2));
+        Keep keep = as(mcs.subquery(), Keep.class);
+        assertForkBranchesOverRelation(as(keep.child(), Fork.class), "sub_index");
+
+        UnresolvedRelation mainRelation = as(filter.child(), UnresolvedRelation.class);
+        assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+    }
+
+    /*
+     * A FORK in the main query before an IN subquery that contains a FORK:
+     * {@code FROM main_index | FORK (WHERE c > 1) (WHERE c < 0) | WHERE x IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))}
+     *
+     * Filter[(NOT) InSubquery[?x, Fork[[]]]]
+     * \_Fork[[]]
+     *   |_Eval[[fork1[KEYWORD] AS _fork#5]]
+     *   | \_Filter[?c > 1[INTEGER]]
+     *   |   \_UnresolvedRelation[main_index]
+     *   \_Eval[[fork2[KEYWORD] AS _fork#5]]
+     *     \_Filter[?c < 0[INTEGER]]
+     *       \_UnresolvedRelation[main_index]
+     */
+    public void testForkBeforeInSubqueryWithFork() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | FORK (WHERE c > 1) (WHERE c < 0) | WHERE x "
+            + notClause
+            + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))";
+
+        LogicalPlan plan = query(query);
+        Filter filter = as(plan, Filter.class);
+        InSubquery inSubquery;
+        if (negated) {
+            Not not = as(filter.condition(), Not.class);
+            inSubquery = as(not.field(), InSubquery.class);
+        } else {
+            inSubquery = as(filter.condition(), InSubquery.class);
+        }
+        assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+        assertForkBranchesOverRelation(as(inSubquery.subquery(), Fork.class), "sub_index");
+        assertForkBranchesOverRelation(as(filter.child(), Fork.class), "main_index");
+    }
+
+    /*
+     * A FORK in the main query after an IN subquery that contains a FORK. The FORK of the main query repeats the Filter with the
+     * IN subquery, and so the FORK of the subquery, in every branch:
+     * {@code FROM main_index | WHERE x IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0)) | FORK (WHERE c > 1) (WHERE c < 0)}
+     *
+     * Fork[[]]
+     * |_Eval[[fork1[KEYWORD] AS _fork#9]]
+     * | \_Filter[?c > 1[INTEGER]]
+     * |   \_Filter[(NOT) InSubquery[?x, Fork[[]]]]
+     * |     \_UnresolvedRelation[main_index]
+     * \_Eval[[fork2[KEYWORD] AS _fork#9]]
+     *   \_Filter[?c < 0[INTEGER]]
+     *     \_Filter[(NOT) InSubquery[?x, Fork[[]]]]
+     *       \_UnresolvedRelation[main_index]
+     */
+    public void testForkAfterInSubqueryWithFork() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | WHERE x "
+            + notClause
+            + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0)) | FORK (WHERE c > 1) (WHERE c < 0)";
+
+        LogicalPlan plan = query(query);
+        Fork fork = as(plan, Fork.class);
+        assertEquals(2, fork.children().size());
+        for (LogicalPlan branch : fork.children()) {
+            Eval forkEval = as(branch, Eval.class);
+            Filter forkFilter = as(forkEval.child(), Filter.class);
+            Filter filter = as(forkFilter.child(), Filter.class);
+            InSubquery inSubquery;
+            if (negated) {
+                Not not = as(filter.condition(), Not.class);
+                inSubquery = as(not.field(), InSubquery.class);
+            } else {
+                inSubquery = as(filter.condition(), InSubquery.class);
+            }
+            assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+            assertForkBranchesOverRelation(as(inSubquery.subquery(), Fork.class), "sub_index");
+            UnresolvedRelation mainRelation = as(filter.child(), UnresolvedRelation.class);
+            assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+        }
+    }
+
+    /*
+     * An IN subquery that contains a FORK, inside a FORK branch of the main query:
+     * {@code FROM main_index | FORK (WHERE x IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))) (WHERE true)}
+     *
+     * Fork[[]]
+     * |_Eval[[fork1[KEYWORD] AS _fork#9]]
+     * | \_Filter[(NOT) InSubquery[?x, Fork[[]]]]
+     * |   \_UnresolvedRelation[main_index]
+     * \_Eval[[fork2[KEYWORD] AS _fork#9]]
+     *   \_Filter[true[BOOLEAN]]
+     *     \_UnresolvedRelation[main_index]
+     */
+    public void testInSubqueryWithForkInForkBranch() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | FORK (WHERE x "
+            + notClause
+            + "IN (FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0))) (WHERE true)";
+
+        LogicalPlan plan = query(query);
+        Fork fork = as(plan, Fork.class);
+        assertEquals(2, fork.children().size());
+
+        Eval firstEval = as(fork.children().get(0), Eval.class);
+        Filter firstFilter = as(firstEval.child(), Filter.class);
+        InSubquery inSubquery;
+        if (negated) {
+            Not not = as(firstFilter.condition(), Not.class);
+            inSubquery = as(not.field(), InSubquery.class);
+        } else {
+            inSubquery = as(firstFilter.condition(), InSubquery.class);
+        }
+        assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+        assertForkBranchesOverRelation(as(inSubquery.subquery(), Fork.class), "sub_index");
+        UnresolvedRelation firstRelation = as(firstFilter.child(), UnresolvedRelation.class);
+        assertEquals("main_index", firstRelation.indexPattern().indexPattern());
+
+        Eval secondEval = as(fork.children().get(1), Eval.class);
+        Filter secondFilter = as(secondEval.child(), Filter.class);
+        assertEquals(true, as(secondFilter.condition(), Literal.class).value());
+        UnresolvedRelation secondRelation = as(secondFilter.child(), UnresolvedRelation.class);
+        assertEquals("main_index", secondRelation.indexPattern().indexPattern());
+    }
+
+    /*
+     * An IN subquery with a TS source that contains a FORK:
+     * {@code FROM main_index | WHERE x IN (TS sub_index | STATS m = MAX(y) BY z | FORK (WHERE m > 1) (WHERE m < 0) | KEEP z)}
+     *
+     * Filter[(NOT) InSubquery[?x, Keep[Fork[[]]]]]
+     * \_UnresolvedRelation[main_index]
+     *
+     * The Fork of the subquery:
+     * Fork[[]]
+     * |_Eval[[fork1[KEYWORD] AS _fork#7]]
+     * | \_Filter[?m > 1[INTEGER]]
+     * |   \_Aggregate[[?z],[?MAX[?y] AS m#3, ?z]]
+     * |     \_UnresolvedRelation[sub_index]
+     * \_Eval[[fork2[KEYWORD] AS _fork#7]]
+     *   \_Filter[?m < 0[INTEGER]]
+     *     \_Aggregate[[?z],[?MAX[?y] AS m#3, ?z]]
+     *       \_UnresolvedRelation[sub_index]
+     */
+    public void testForkInTsInSubquery() {
+        boolean negated = randomBoolean();
+        String notClause = negated ? "NOT " : "";
+        String query = "FROM main_index | WHERE x "
+            + notClause
+            + "IN (TS sub_index | STATS m = MAX(y) BY z | FORK (WHERE m > 1) (WHERE m < 0) | KEEP z)";
+
+        LogicalPlan plan = query(query);
+        Filter filter = as(plan, Filter.class);
+        InSubquery inSubquery;
+        if (negated) {
+            Not not = as(filter.condition(), Not.class);
+            inSubquery = as(not.field(), InSubquery.class);
+        } else {
+            inSubquery = as(filter.condition(), InSubquery.class);
+        }
+        assertEquals("x", as(inSubquery.value(), Attribute.class).name());
+        Keep keep = as(inSubquery.subquery(), Keep.class);
+        Fork fork = as(keep.child(), Fork.class);
+        assertEquals(2, fork.children().size());
+        for (LogicalPlan branch : fork.children()) {
+            Eval forkEval = as(branch, Eval.class);
+            Filter forkFilter = as(forkEval.child(), Filter.class);
+            Aggregate aggregate = as(forkFilter.child(), Aggregate.class);
+            UnresolvedRelation subqueryRelation = as(aggregate.child(), UnresolvedRelation.class);
+            assertEquals("sub_index", subqueryRelation.indexPattern().indexPattern());
+        }
+        UnresolvedRelation mainRelation = as(filter.child(), UnresolvedRelation.class);
+        assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+    }
+
+    // ---- two FORKs on one pipeline are rejected in an IN subquery, at every command that can hold one ----
+
+    public void testMultipleForksInWhereInSubqueryRejected() {
+        for (String subquery : new String[] {
+            "FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | FORK (WHERE b > 1) (WHERE b < 0)",
+            "FROM sub_index | FORK (FORK (WHERE a > 1) (WHERE a < 0)) (WHERE b > 1)" }) {
+            String query = LoggerMessageFormat.format(
+                null,
+                "FROM main_index | WHERE x {} ({})",
+                randomBoolean() ? "IN" : "NOT IN",
+                subquery
+            );
+
+            expectThrows(
+                VerificationException.class,
+                containsString("Only a single FORK command is supported, but found multiple"),
+                () -> query(query)
+            );
+        }
+    }
+
+    public void testMultipleForksInEvalInSubqueryRejected() {
+        for (String subquery : new String[] {
+            "FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | FORK (WHERE b > 1) (WHERE b < 0)",
+            "FROM sub_index | FORK (FORK (WHERE a > 1) (WHERE a < 0)) (WHERE b > 1)" }) {
+            String query = LoggerMessageFormat.format(
+                null,
+                "FROM main_index | EVAL is_match = x {} ({})",
+                randomBoolean() ? "IN" : "NOT IN",
+                subquery
+            );
+
+            expectThrows(
+                VerificationException.class,
+                containsString("Only a single FORK command is supported, but found multiple"),
+                () -> query(query)
+            );
+        }
+    }
+
+    public void testMultipleForksInStatsAggFilterInSubqueryRejected() {
+        for (String subquery : new String[] {
+            "FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | FORK (WHERE b > 1) (WHERE b < 0)",
+            "FROM sub_index | FORK (FORK (WHERE a > 1) (WHERE a < 0)) (WHERE b > 1)" }) {
+            String query = LoggerMessageFormat.format(
+                null,
+                "FROM main_index | STATS c = COUNT(*) WHERE x {} ({})",
+                randomBoolean() ? "IN" : "NOT IN",
+                subquery
+            );
+
+            expectThrows(
+                VerificationException.class,
+                containsString("Only a single FORK command is supported, but found multiple"),
+                () -> query(query)
+            );
+        }
+    }
+
+    public void testMultipleForksInInlineStatsAggFilterInSubqueryRejected() {
+        for (String subquery : new String[] {
+            "FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | FORK (WHERE b > 1) (WHERE b < 0)",
+            "FROM sub_index | FORK (FORK (WHERE a > 1) (WHERE a < 0)) (WHERE b > 1)" }) {
+            String query = LoggerMessageFormat.format(
+                null,
+                "FROM main_index | INLINE STATS c = COUNT(*) WHERE x {} ({})",
+                randomBoolean() ? "IN" : "NOT IN",
+                subquery
+            );
+
+            expectThrows(
+                VerificationException.class,
+                containsString("Only a single FORK command is supported, but found multiple"),
+                () -> query(query)
+            );
+        }
+    }
+
+    public void testMultipleForksInMultiColumnInSubqueryRejected() {
+        for (String subquery : new String[] {
+            "FROM sub_index | FORK (WHERE a > 1) (WHERE a < 0) | FORK (WHERE b > 1) (WHERE b < 0) | KEEP x, y",
+            "FROM sub_index | FORK (FORK (WHERE a > 1) (WHERE a < 0)) (WHERE b > 1) | KEEP x, y" }) {
+            String query = LoggerMessageFormat.format(
+                null,
+                "FROM main_index | WHERE (x, y) {} ({})",
+                randomBoolean() ? "IN" : "NOT IN",
+                subquery
+            );
+
+            expectThrows(
+                VerificationException.class,
+                containsString("Only a single FORK command is supported, but found multiple"),
+                () -> query(query)
+            );
+        }
+    }
+
+    public void testMultipleForksInTsInSubqueryRejected() {
+        String query = LoggerMessageFormat.format(null, """
+            FROM main_index
+            | WHERE x {} (TS sub_index
+                          | STATS m = MAX(y) BY z
+                          | FORK (WHERE m > 1) (WHERE m < 0)
+                          | FORK (WHERE m > 2) (WHERE m < 1)
+                          | KEEP z)
+            """, randomBoolean() ? "IN" : "NOT IN");
+
+        expectThrows(
+            VerificationException.class,
+            containsString("Only a single FORK command is supported, but found multiple"),
+            () -> query(query)
+        );
+    }
+
+    public void testMultipleForksAroundInSubqueriesRejected() {
+        String in = randomBoolean() ? "IN" : "NOT IN";
+        String query = LoggerMessageFormat.format(null, """
+            FROM main_index
+            | FORK (WHERE c > 1) (WHERE c < 0)
+            | WHERE x {} (FROM sub_index)
+            | EVAL is_match = x {} (FROM sub_index)
+            | INLINE STATS ic = COUNT(*) WHERE x {} (FROM sub_index)
+            | STATS c = COUNT(*) WHERE x {} (FROM sub_index)
+            | FORK (WHERE c > 1) (WHERE c < 0)
+            """, in, in, in, in);
+
+        expectThrows(
+            VerificationException.class,
+            containsString("Only a single FORK command is supported, but found multiple"),
+            () -> query(query)
+        );
+    }
+
+    /** Each branch of the FORK is {@code Eval[_fork] -> Filter -> UnresolvedRelation} of the given index pattern. */
+    private static void assertForkBranchesOverRelation(Fork fork, String indexPattern) {
+        assertEquals(2, fork.children().size());
+        for (LogicalPlan branch : fork.children()) {
+            Eval forkEval = as(branch, Eval.class);
+            assertEquals("_fork", as(forkEval.fields().get(0), Alias.class).name());
+            Filter forkFilter = as(forkEval.child(), Filter.class);
+            UnresolvedRelation relation = as(forkFilter.child(), UnresolvedRelation.class);
+            assertEquals(indexPattern, relation.indexPattern().indexPattern());
+        }
     }
 }

@@ -10,6 +10,7 @@
 package org.elasticsearch.index.codec.tsdb;
 
 import org.apache.lucene.index.NumericDocValues;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 
@@ -33,4 +34,17 @@ public interface SortedOrdinalReader {
      * @return per-doc ordinal doc values
      */
     NumericDocValues ordinals(OrdinalReadContext ctx, long maxOrd) throws IOException;
+
+    /**
+     * Returns a new per-block decoder when the bound field is stored in the blocked ordinal layout, or
+     * {@code null} when it is stored in any other layout.
+     *
+     * <p>The producer prefetches the blocks of a blocked ordinal column itself and needs the decoder to
+     * resolve the ordinals of a batch, which tell it which terms-dictionary blocks to prefetch. A layout
+     * that is not blocked returns {@code null}, and the producer then does not prefetch the field.
+     */
+    @Nullable
+    default OrdinalFieldReader.Decoder blockDecoder() {
+        return null;
+    }
 }

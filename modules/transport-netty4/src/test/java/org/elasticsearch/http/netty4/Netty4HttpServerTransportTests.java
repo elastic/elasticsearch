@@ -97,6 +97,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -301,6 +302,47 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
         }
     }
 
+    public void testDecoderFailureClosesConnection() throws IOException {
+        final var dispatcher = new AggregatingDispatcher() {
+            @Override
+            public void dispatchAggregatedRequest(RestRequest request, RestChannel channel, ThreadContext threadContext) {
+                fail("malformed request was aggregated");
+            }
+
+            @Override
+            public void dispatchBadRequest(RestChannel channel, ThreadContext threadContext, Throwable cause) {
+                channel.sendResponse(new RestResponse(BAD_REQUEST, "bad request"));
+            }
+        };
+        try (
+            var transport = getTestNetty4HttpServerTransport(
+                dispatcher,
+                randomFrom((request, channel, listener) -> listener.onResponse(null), null),
+                (request, context) -> {}
+            )
+        ) {
+            transport.start();
+            final var address = randomFrom(transport.boundAddress().boundAddresses()).address();
+            for (String request : List.of(
+                "POST / HTTP/1.1\r\nContent-Length: invalid\r\n\r\n",
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\ninvalid\r\n",
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\ninvalid\r\n",
+                "POST / HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\ninvalid\r\n",
+                "POST / HTTP/1.1\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\ninvalid\r\n"
+            )) {
+                try (var socket = new Socket(address.getAddress(), address.getPort())) {
+                    socket.setSoTimeout(10000);
+                    socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                    // Reading to EOF also verifies that the server closes the connection without a Connection: close request header.
+                    final var response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+                    final String expectedPrefix = request.contains("Expect:") ? "HTTP/1.1 100 Continue\r\n\r\n" : "";
+                    assertTrue(response, response.startsWith(expectedPrefix + "HTTP/1.1 400 Bad Request"));
+                    assertEquals(response, expectedPrefix.length(), response.lastIndexOf("HTTP/1.1"));
+                }
+            }
+        }
+    }
+
     public void testBadRequest() throws InterruptedException {
         final AtomicReference<Throwable> causeReference = new AtomicReference<>();
         final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
@@ -354,7 +396,7 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
 
             try (Netty4HttpClient client = new Netty4HttpClient()) {
-                final String url = "/" + new String(new byte[maxInitialLineLength], StandardCharsets.UTF_8);
+                final String url = "/" + "a".repeat(maxInitialLineLength);
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, url);
 
                 final FullHttpResponse response = client.send(remoteAddress.address(), request);

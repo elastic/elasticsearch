@@ -33,6 +33,7 @@ import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.SnapshotMetrics;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.repositories.fs.FsRepository;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.snapshots.SnapshotState;
@@ -273,11 +274,19 @@ public class SnapshotDeletionIndexSelectionTests extends ESSingleNodeTestCase {
             Set<SnapshotId> snapshotIds,
             long repositoryDataGeneration,
             IndexVersion minimumNodeVersion,
+            RepositoryDataPublicationHandler repositoryDataPublicationHandler,
             ActionListener<RepositoryData> repositoryDataUpdateListener,
             Runnable onCompletion
         ) {
             touchedIndexIds.clear();
-            super.deleteSnapshots(snapshotIds, repositoryDataGeneration, minimumNodeVersion, repositoryDataUpdateListener, onCompletion);
+            super.deleteSnapshots(
+                snapshotIds,
+                repositoryDataGeneration,
+                minimumNodeVersion,
+                repositoryDataPublicationHandler,
+                repositoryDataUpdateListener,
+                onCompletion
+            );
         }
 
         private class TrackingBlobStore implements BlobStore {

@@ -17,14 +17,11 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.store.MMapDirectory;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.index.codec.vectors.BQVectorUtils;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.ScoringQuery;
-import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -39,12 +36,6 @@ import static org.elasticsearch.simdvec.internal.vectorization.VectorScorerTestU
 
 public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests {
 
-    public enum DirectoryType {
-        NIOFS,
-        MMAP,
-        SNAP
-    }
-
     private final DirectoryType directoryType;
 
     private final VectorSimilarityFunction similarityFunction;
@@ -52,14 +43,6 @@ public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests
     public ES93BinaryQuantizedVectorScorerTests(DirectoryType directoryType, VectorSimilarityFunction similarityFunction) {
         this.directoryType = directoryType;
         this.similarityFunction = similarityFunction;
-    }
-
-    private Directory newParametrizedDirectory() throws IOException {
-        return switch (directoryType) {
-            case NIOFS -> new NIOFSDirectory(createTempDir());
-            case MMAP -> new MMapDirectory(createTempDir());
-            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
-        };
     }
 
     private void createTestFile(
@@ -95,7 +78,7 @@ public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests
         final int vectorLengthInBytes = BQVectorUtils.discretize(dims, 64) / 8;
         final int perVectorBytes = vectorLengthInBytes + BBQ_CORRECTIONS_BYTES;
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             createTestFile(dir, numVectors, vectorValues, centroid, quantizer, dims);
 
             VectorScorerTestUtils.randomVector(random(), vectorValues, similarityFunction);
@@ -152,7 +135,7 @@ public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests
         final int vectorLengthInBytes = BQVectorUtils.discretize(dims, 64) / 8;
         final int perVectorBytes = vectorLengthInBytes + BBQ_CORRECTIONS_BYTES;
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             createTestFile(dir, numVectors, vectorValues, centroid, quantizer, dims);
 
             VectorScorerTestUtils.randomVector(random(), vectorValues, similarityFunction);
@@ -218,7 +201,7 @@ public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests
         final int vectorLengthInBytes = BQVectorUtils.discretize(dims, 64) / 8;
         final int perVectorBytes = vectorLengthInBytes + BBQ_CORRECTIONS_BYTES;
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             createTestFile(dir, numVectors, vectorValues, centroid, quantizer, dims);
 
             VectorScorerTestUtils.VectorData[] queries = new VectorScorerTestUtils.VectorData[2];
@@ -308,7 +291,7 @@ public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests
         int queryVectorLength = (BQVectorUtils.discretize(dims, 64) / 8) * 4;  // B_QUERY = 4
         byte[] queryVector = new byte[queryVectorLength];  // all zeros
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 out.writeBytes(indexVector, indexVector.length);
                 out.writeInt(Float.floatToIntBits(indexLowerInterval));
@@ -390,7 +373,7 @@ public class ES93BinaryQuantizedVectorScorerTests extends BaseVectorizationTests
         int queryVectorLength = (BQVectorUtils.discretize(dims, 64) / 8) * 4;
         byte[] queryVector = new byte[queryVectorLength];
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 out.writeBytes(indexVector, indexVector.length);
                 out.writeInt(Float.floatToIntBits(indexLowerInterval));

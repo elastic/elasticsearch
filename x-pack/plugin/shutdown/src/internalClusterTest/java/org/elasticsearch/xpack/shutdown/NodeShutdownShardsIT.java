@@ -15,6 +15,7 @@ import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodesHelper;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -37,6 +38,7 @@ import org.elasticsearch.test.InternalTestCluster;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -383,11 +385,11 @@ public class NodeShutdownShardsIT extends ESIntegTestCase {
         // All shards for the index should be allocated
         ensureGreen("myindex");
 
-        Map<String, ShardRouting.RecoveryPriority> recoveryPriorities = retrieveRecoveryPrioritiesByTargetNodeName("myindex", 0);
+        Map<String, RecoveryPriority> recoveryPriorities = retrieveRecoveryPrioritiesByTargetNodeName("myindex", 0);
         // Node B got the original replica shard, which should be recovered with UNASSIGNED_EXPECTED priority:
-        assertThat(recoveryPriorities.get(nodeB), equalTo(ShardRouting.RecoveryPriority.UNASSIGNED_EXPECTED));
+        assertThat(recoveryPriorities.get(nodeB), equalTo(RecoveryPriority.UNASSIGNED_EXPECTED));
         // Node C got the replica shard after node A shutdown and its shard failed, so it should be recovered with UNASSIGNED_UNEXPECTED:
-        assertThat(recoveryPriorities.get(nodeC), equalTo(ShardRouting.RecoveryPriority.UNASSIGNED_UNEXPECTED));
+        assertThat(recoveryPriorities.get(nodeC), equalTo(RecoveryPriority.UNASSIGNED_UNEXPECTED));
     }
 
     public void testReallocationForReplicaDuringNodeReplaceAfterShutdownOfReplica() throws Exception {
@@ -416,11 +418,11 @@ public class NodeShutdownShardsIT extends ESIntegTestCase {
         // All shards for the index should be allocated
         ensureGreen("myindex");
 
-        Map<String, ShardRouting.RecoveryPriority> recoveryPriorities = retrieveRecoveryPrioritiesByTargetNodeName("myindex", 0);
+        Map<String, RecoveryPriority> recoveryPriorities = retrieveRecoveryPrioritiesByTargetNodeName("myindex", 0);
         // Node A got the original primary shard, which should be recovered with UNASSIGNED_NEW_PRIMARY priority:
-        assertThat(recoveryPriorities.get(nodeA), equalTo(ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY));
+        assertThat(recoveryPriorities.get(nodeA), equalTo(RecoveryPriority.UNASSIGNED_NEW_PRIMARY));
         // Node C got the replica shard after node B shutdown and its shard failed, so it should be recovered with UNASSIGNED_UNEXPECTED:
-        assertThat(recoveryPriorities.get(nodeC), equalTo(ShardRouting.RecoveryPriority.UNASSIGNED_UNEXPECTED));
+        assertThat(recoveryPriorities.get(nodeC), equalTo(RecoveryPriority.UNASSIGNED_UNEXPECTED));
     }
 
     /**
@@ -517,6 +519,46 @@ public class NodeShutdownShardsIT extends ESIntegTestCase {
         assertIndexSetting("index", "index.number_of_replicas", "0");
     }
 
+    public void testFewerReplicasDuringShutdown() throws Exception {
+        internalCluster().startNodes(4);
+        createIndex("index", indexSettings(1, 3).build());
+        indexRandomData("index");
+        ensureGreen("index");
+
+        var replicas = replicaShards("index");
+        var leaving = replicas.getLast();
+        putNodeShutdown(leaving.currentNodeId(), SingleNodeShutdownMetadata.Type.REMOVE, null);
+        setReplicaCount(2, "index");
+
+        ensureGreen("index");
+        assertThat(allocationIds(replicaShards("index")), equalTo(allocationIds(replicas.subList(0, 2))));
+        assertBusy(() -> assertNodeShutdownStatus(leaving.currentNodeId(), COMPLETE));
+    }
+
+    public void testAutoExpandDuringShutdownAndReplace() throws Exception {
+        internalCluster().startNodes(4);
+        createIndex("index", indexSettings(1, 0).put("index.auto_expand_replicas", "0-all").build());
+        indexRandomData("index");
+        ensureGreen("index");
+        assertIndexSetting("index", "index.number_of_replicas", "3");
+
+        var replicas = replicaShards("index");
+        var replaced = replicas.getFirst();
+        var leaving = replicas.getLast();
+        putNodeShutdown(replaced.currentNodeId(), SingleNodeShutdownMetadata.Type.REPLACE, "node_t4");
+        putNodeShutdown(leaving.currentNodeId(), SingleNodeShutdownMetadata.Type.REMOVE, null);
+
+        ensureGreen("index");
+        assertIndexSetting("index", "index.number_of_replicas", "2");
+        assertThat(allocationIds(replicaShards("index")), equalTo(allocationIds(replicas.subList(0, 2))));
+        assertBusy(() -> assertNodeShutdownStatus(leaving.currentNodeId(), COMPLETE));
+
+        assertThat(internalCluster().startNode(), equalTo("node_t4"));
+        assertBusy(() -> assertNodeShutdownStatus(replaced.currentNodeId(), COMPLETE));
+        ensureGreen("index");
+        assertIndexSetting("index", "index.number_of_replicas", "2");
+    }
+
     public void testNodeShutdownWithUnassignedShards() throws Exception {
         final String nodeA = internalCluster().startNode();
         final String nodeAId = getNodeId(nodeA);
@@ -600,6 +642,15 @@ public class NodeShutdownShardsIT extends ESIntegTestCase {
         assertThat(response.getShutdownStatuses().get(0).migrationStatus().getStatus(), equalTo(status));
     }
 
+    private static List<ShardRouting> replicaShards(String index) {
+        var state = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).clear().setRoutingTable(true).get().getState();
+        return state.routingTable().index(index).shard(0).replicaShards();
+    }
+
+    private static Set<String> allocationIds(List<ShardRouting> shards) {
+        return shards.stream().map(shard -> shard.allocationId().getId()).collect(Collectors.toSet());
+    }
+
     private void assertIndexPrimaryShardsAreAllocatedOnNode(String indexName, String nodeId) {
         var state = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).clear().setRoutingTable(true).get().getState();
         var indexRoutingTable = state.routingTable().index(indexName);
@@ -646,7 +697,7 @@ public class NodeShutdownShardsIT extends ESIntegTestCase {
         assertThat(response.getSetting(index, setting), equalTo(expectedValue));
     }
 
-    private static Map<String, ShardRouting.RecoveryPriority> retrieveRecoveryPrioritiesByTargetNodeName(String index, int id) {
+    private static Map<String, RecoveryPriority> retrieveRecoveryPrioritiesByTargetNodeName(String index, int id) {
         return admin().indices()
             .prepareRecoveries(index)
             .get()

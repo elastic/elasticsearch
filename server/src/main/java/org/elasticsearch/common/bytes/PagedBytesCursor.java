@@ -9,6 +9,7 @@
 
 package org.elasticsearch.common.bytes;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.util.ByteArray;
@@ -76,6 +77,9 @@ public class PagedBytesCursor {
      */
     private byte[][] singlePageHolder; // TODO solve this the same way we solve the view allocation?
 
+    /** Backing array handed out by {@link #scratchBytes}, kept so it can be reused. */
+    private byte[] scratchBytes;
+
     /**
      * Make an empty cursor, pointing at nothing. Use a variant of
      * {@link #init} to point it at something.
@@ -115,6 +119,18 @@ public class PagedBytesCursor {
         this.pageOffset = pageOffset;
         this.remaining = remaining;
         this.recyclerSizedPages = bytes.length <= BYTE_PAGE_SIZE;
+    }
+
+    /**
+     * A byte array owned by this cursor, of at least {@code minLength} bytes, for a producer that has to copy a value out of
+     * non-heap storage before pointing the cursor at it with {@link #init(byte[], int, int)}. It is reused by later calls, so
+     * the copy is valid only until the cursor is next initialized or this method is called again.
+     */
+    public byte[] scratchBytes(int minLength) {
+        if (scratchBytes == null || scratchBytes.length < minLength) {
+            scratchBytes = new byte[ArrayUtil.oversize(minLength, Byte.BYTES)];
+        }
+        return scratchBytes;
     }
 
     /**

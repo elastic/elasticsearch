@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesToLifecyc
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
+import org.elasticsearch.xpack.esql.expression.function.scalar.Clamp;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Cast;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
@@ -45,7 +46,10 @@ public class ClampMax extends EsqlScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "ClampMax", ClampMax::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(ClampMax.class).binary(ClampMax::new).name("clamp_max");
     public static final PromqlFunctionDefinition PROMQL_DEFINITION = PromqlFunctionDefinition.def()
-        .binaryValueTransformation(PromqlFunctionDefinition.MAX_SCALAR, ClampMax::new)
+        .binaryValueTransformation(
+            PromqlFunctionDefinition.MAX_SCALAR,
+            (source, field, bound) -> new ClampMax(source, Clamp.promqlField(source, field), bound)
+        )
         .description("Clamps the sample values of all elements to have an upper limit of max.")
         .example("clamp_max(http_requests_total, 100)")
         .stack(PromqlFunctionDefinition.STACK_PREVIEW_9_4_GA_9_5)
@@ -66,7 +70,7 @@ public class ClampMax extends EsqlScalarFunction implements AnyNullIsNull {
         @Param(
             name = "field",
             type = { "double", "integer", "long", "unsigned_long", "double", "keyword", "ip", "boolean", "date", "version" },
-            description = "field to clamp."
+            description = "Expression to clamp. If `null`, the function returns `null`."
         ) Expression field,
         @Param(
             name = "max",
@@ -95,7 +99,15 @@ public class ClampMax extends EsqlScalarFunction implements AnyNullIsNull {
 
     @Override
     public DataType dataType() {
-        if (resolvedType == null && resolveType().resolved() == false) {
+        DataType cached = resolvedType;
+        return cached != null ? cached : resolveDataType();
+    }
+
+    /**
+     * {@link #resolveType} assigns {@link #resolvedType}. Reading it after this thread assigned it can't see {@code null}.
+     */
+    private DataType resolveDataType() {
+        if (resolveType().resolved() == false) {
             throw new EsqlIllegalArgumentException("Unable to resolve data type for clamp_max");
         }
         return resolvedType;

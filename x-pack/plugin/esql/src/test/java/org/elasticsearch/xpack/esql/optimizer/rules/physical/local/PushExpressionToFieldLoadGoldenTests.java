@@ -20,6 +20,7 @@ public class PushExpressionToFieldLoadGoldenTests extends GoldenTestCase {
     private static final String DIMENSION_VALUES = "dimension_values";
     private static final String ESQL_SUM_LONG_OVERFLOW_FIX = "esql_sum_long_overflow_fix";
     private static final String PACK_DIMS_AGG = "pack_dims_agg";
+    private static final String ESQL_TIME_SERIES_SINGLE_PASS = "esql_time_series_single_pass";
 
     private static final EnumSet<Stage> STAGES = EnumSet.of(
         Stage.ANALYSIS,
@@ -208,6 +209,17 @@ public class PushExpressionToFieldLoadGoldenTests extends GoldenTestCase {
             .run();
     }
 
+    public void testSinglePassRate() {
+        goldenTest("""
+            TS k8s
+            | STATS m = max(rate(network.total_bytes_in)) BY pod, time_bucket = BUCKET(@timestamp, 5minute)
+            """).singleConcreteIndex()
+            .expectationChangesAt(DIMENSION_VALUES)
+            .expectationChangesAt(PACK_DIMS_AGG)
+            .expectationChangesAt(ESQL_TIME_SERIES_SINGLE_PASS)
+            .run();
+    }
+
     // ---- Reduction plan tests ----
 
     public void testReductionPlanForTopNWithPushedDownFunctions() {
@@ -250,9 +262,6 @@ public class PushExpressionToFieldLoadGoldenTests extends GoldenTestCase {
     // ---- Subquery test ----
 
     public void testPushableFunctionsInSubqueries() {
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled());
-
         runGoldenTest("""
             from all_types, (from all_types | eval s = length(text) | keep s)
             | eval t = v_dot_product(dense_vector, [1, 2, 3])

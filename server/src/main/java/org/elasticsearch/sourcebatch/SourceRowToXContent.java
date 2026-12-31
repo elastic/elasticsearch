@@ -12,6 +12,7 @@ package org.elasticsearch.sourcebatch;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentString;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 
@@ -79,7 +80,13 @@ public final class SourceRowToXContent {
             // holds for any value stored as FLOAT.
             case SourceValueType.FLOAT -> builder.field(leafName, (double) row.getFloatValue(leafIdx));
             case SourceValueType.LONG -> builder.field(leafName, row.getLongValue(leafIdx));
-            case SourceValueType.DOUBLE -> builder.field(leafName, row.getDoubleValue(leafIdx));
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                if (builder.contentType() == XContentType.JSON) {
+                    writeDoubleText(builder.field(leafName), row.getDoubleValue(leafIdx), row.getStringValue(leafIdx).string());
+                } else {
+                    builder.field(leafName, row.getDoubleValue(leafIdx));
+                }
+            }
             case SourceValueType.STRING -> {
                 builder.field(leafName);
                 row.getStringValue(leafIdx).toXContent(builder, null);
@@ -103,6 +110,19 @@ public final class SourceRowToXContent {
         }
     }
 
+    /**
+     * Writes a double to a JSON builder as the raw token {@code text}: the client's spelling when the batch kept one, else the
+     * canonical rendering. Only the JSON generator writes a raw token. The canonical rendering of a non-finite value
+     * ({@code Infinity}, {@code -Infinity}, {@code NaN}) is not a JSON number, so the generator writes that value itself.
+     */
+    private static void writeDoubleText(XContentBuilder builder, double value, String text) throws IOException {
+        if (Double.isFinite(value) || text.equals(Double.toString(value)) == false) {
+            builder.rawValue(text);
+        } else {
+            builder.value(value);
+        }
+    }
+
     static void writeArray(ArrayReader reader, XContentBuilder builder) throws IOException {
         builder.startArray();
         while (reader.next()) {
@@ -116,7 +136,13 @@ public final class SourceRowToXContent {
             case SourceValueType.INT -> builder.value(array.intValue());
             case SourceValueType.FLOAT -> builder.value((double) array.floatValue());
             case SourceValueType.LONG -> builder.value(array.longValue());
-            case SourceValueType.DOUBLE -> builder.value(array.doubleValue());
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                if (builder.contentType() == XContentType.JSON) {
+                    writeDoubleText(builder, array.doubleValue(), array.textValue().string());
+                } else {
+                    builder.value(array.doubleValue());
+                }
+            }
             case SourceValueType.STRING -> {
                 XContentString.UTF8Bytes bytes = array.textValue().bytes();
                 builder.utf8Value(bytes.bytes(), bytes.offset(), bytes.length());
@@ -145,6 +171,14 @@ public final class SourceRowToXContent {
             case SourceValueType.FLOAT -> builder.value((double) kv.floatValue());
             case SourceValueType.LONG -> builder.value(kv.longValue());
             case SourceValueType.DOUBLE -> builder.value(kv.doubleValue());
+            case SourceValueType.DOUBLE_TEXT -> {
+                // The client's spelling is a JSON number token; only the JSON generator writes one raw (see writeLeafValue).
+                if (builder.contentType() == XContentType.JSON) {
+                    writeDoubleText(builder, kv.doubleValue(), kv.stringValue());
+                } else {
+                    builder.value(kv.doubleValue());
+                }
+            }
             case SourceValueType.STRING -> builder.value(kv.stringValue());
             case SourceValueType.TRUE -> builder.value(true);
             case SourceValueType.FALSE -> builder.value(false);

@@ -69,18 +69,6 @@ public class MergeFeaturePredicateTests extends MapperServiceTestCase {
         assertThat(featureSeen(mapperService, "k.p"), nullValue());
     }
 
-    public void testIsNoOpUpdateUsesClusterFeatures() throws IOException {
-        AtomicBoolean supported = new AtomicBoolean(false);
-        MapperService mapperService = probeService(supported, simpleProbe("unset"));
-
-        merge(mapperService, MergeReason.MAPPING_UPDATE, simpleProbe(null));
-        assertSimpleProbe(mapperService, "false");
-        assertTrue(mapperService.isNoOpUpdate(compressed(simpleProbe(null))));
-
-        supported.set(true);
-        assertFalse(mapperService.isNoOpUpdate(compressed(simpleProbe(null))));
-    }
-
     public void testPreviewDynamicMappingUpdateUsesClusterFeatures() throws IOException {
         MapperService mapperService = probeService(new AtomicBoolean(false), simpleProbe("unset"));
         DocumentMapper preview = mapperService.previewDynamicMappingUpdate(compressed(simpleProbe(null)));

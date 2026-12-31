@@ -20,6 +20,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
@@ -88,12 +89,8 @@ public class FallbackSyntheticSourceBlockLoaderTests extends MapperServiceTestCa
             CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(4));
             BlockLoader loader = loader(mapperService);
             var docValues = ctx.reader().getBinaryDocValues(IgnoredSourceFieldMapper.NAME);
-            assertThat(
-                "the doc values must reach the TSDB reader for the bound to be known",
-                docValues,
-                instanceOf(BlockLoader.OptionalDecodeMemoryUsageEstimator.class)
-            );
-            long bound = ((BlockLoader.OptionalDecodeMemoryUsageEstimator) docValues).maxDecodeBytes();
+            assertThat("the doc values must reach the TSDB reader for the bound to be known", docValues, instanceOf(BytesChargeable.class));
+            long bound = ((BytesChargeable) docValues).bytesToCharge();
             assertThat("a block holds at least one value", bound, greaterThan(2048L));
 
             try (BlockLoader.RowStrideReader reader = loader.rowStrideReader(breaker, ctx)) {

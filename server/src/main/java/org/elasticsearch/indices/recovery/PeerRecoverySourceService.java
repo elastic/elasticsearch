@@ -611,7 +611,8 @@ public class PeerRecoverySourceService extends AbstractLifecycleComponent implem
                     recoverySettings.getMaxConcurrentOperations(),
                     recoverySettings.getMaxConcurrentSnapshotFileDownloads(),
                     recoverySettings.getUseSnapshotsDuringRecovery(),
-                    recoveryPlannerService
+                    recoveryPlannerService,
+                    recoverySettings.getMaxPreloadedSourceSize().getBytes()
                 );
                 return Tuple.tuple(handler, recoveryTarget);
             }

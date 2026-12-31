@@ -9,9 +9,15 @@ package org.elasticsearch.xpack.stateless.cache;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.blobcache.BlobCacheMetrics;
+import org.elasticsearch.blobcache.common.ByteRange;
+import org.elasticsearch.blobcache.common.SparseFileTracker;
+import org.elasticsearch.blobcache.shared.SharedBytes;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedSupplier;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -20,12 +26,15 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.Store;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -37,6 +46,7 @@ import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryPlugin;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
+import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.action.GetVirtualBatchedCompoundCommitChunkRequest;
 import org.elasticsearch.xpack.stateless.action.GetVirtualBatchedCompoundCommitChunkResponse;
@@ -44,32 +54,41 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportGetVirtualBatchedCompoundCommitChunkAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.BCCPreFetchedOffset;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
+import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
+import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
+import org.junit.After;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.blobcache.BlobCacheUtils.toPageAlignedSize;
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING;
@@ -90,6 +109,13 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCase {
+
+    private static volatile boolean captureFetches = false;
+
+    @After
+    public void resetCaptureFetches() {
+        captureFetches = false;
+    }
 
     @Override
     protected boolean addMockFsRepository() {
@@ -147,7 +173,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         var latestCommitGeneration = client().admin().indices().prepareStats(indexName).get().getAt(0).getCommitStats().getGeneration();
         var vBCCGen = latestCommitGeneration + 1;
         var shardId = new ShardId(resolveIndex(indexName), 0);
-        var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(vBCCGen);
+        var bccBlobName = BccBlob.blobNameFromGeneration(vBCCGen);
 
         var bytesReadFromBlobStore = meterBlobStoreReadsForBCC(searchNode, bccBlobName);
         var bytesReadFromIndexingNode = meterIndexingNodeReadsForBCC(indexNode, shardId, vBCCGen);
@@ -255,7 +281,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             });
 
         ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class, DiscoveryNodeRole.SEARCH_ROLE);
-        String prewarmThreadPool = StatelessPlugin.PREWARM_THREAD_POOL;
+        String prewarmThreadPool = StatelessThreadPools.PREWARM_THREAD_POOL;
         // number of completed tasks in the prewarming threadpool before we start indexing
         long preIngestTasksPrewarmingPool = getNumberOfCompletedTasks(threadPool, prewarmThreadPool);
         // number of completed tasks in the refresh pool before we start indexing
@@ -318,7 +344,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         var latestCommitGeneration = client().admin().indices().prepareStats(indexName).get().getAt(0).getCommitStats().getGeneration();
         var vBCCGen = latestCommitGeneration + 1;
         var shardId = new ShardId(resolveIndex(indexName), 0);
-        var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(vBCCGen);
+        var bccBlobName = BccBlob.blobNameFromGeneration(vBCCGen);
 
         var bytesReadFromBlobStore = meterBlobStoreReadsForBCC(searchNode, bccBlobName);
         var bytesReadFromIndexingNode = meterIndexingNodeReadsForBCC(indexNode, shardId, vBCCGen);
@@ -330,7 +356,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
 
         var numberOfCommits = randomIntBetween(5, 8);
         ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class, DiscoveryNodeRole.SEARCH_ROLE);
-        String prewarmThreadPool = StatelessPlugin.PREWARM_THREAD_POOL;
+        String prewarmThreadPool = StatelessThreadPools.PREWARM_THREAD_POOL;
         // number of completed tasks in the prewarming threadpool before we start indexing
         long preIngestTasksPrewarmingPool = getNumberOfCompletedTasks(threadPool, prewarmThreadPool);
         // number of completed tasks in the refresh pool before we start indexing
@@ -413,7 +439,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         var latestCommitGeneration = client().admin().indices().prepareStats(indexName).get().getAt(0).getCommitStats().getGeneration();
         var vBCCGen = latestCommitGeneration + 1;
         var shardId = new ShardId(resolveIndex(indexName), 0);
-        var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(vBCCGen);
+        var bccBlobName = BccBlob.blobNameFromGeneration(vBCCGen);
 
         var bytesReadFromBlobStore = meterBlobStoreReadsForBCC(searchNode, bccBlobName);
         var bytesReadFromIndexingNode = meterIndexingNodeReadsForBCC(indexNode, shardId, vBCCGen);
@@ -494,7 +520,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         var latestCommitGeneration = client().admin().indices().prepareStats(indexName).get().getAt(0).getCommitStats().getGeneration();
         var vBCCGen = latestCommitGeneration + 1;
         var shardId = new ShardId(resolveIndex(indexName), 0);
-        var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(vBCCGen);
+        var bccBlobName = BccBlob.blobNameFromGeneration(vBCCGen);
 
         var bytesReadFromBlobStore = meterBlobStoreReadsForBCC(searchNode, bccBlobName);
         var bytesReadFromIndexingNode = meterIndexingNodeReadsForBCC(indexNode, shardId, vBCCGen);
@@ -552,7 +578,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
 
         var latestCommitGeneration = client().admin().indices().prepareStats(indexName).get().getAt(0).getCommitStats().getGeneration();
         var vBCCGen = latestCommitGeneration + 1;
-        var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(vBCCGen);
+        var bccBlobName = BccBlob.blobNameFromGeneration(vBCCGen);
 
         var bytesReadFromBlobStore = meterBlobStoreReadsForBCC(searchNode, bccBlobName);
         var bytesReadFromIndexingNode = meterIndexingNodeReadsForBCC(indexNode, shardId, vBCCGen);
@@ -651,7 +677,7 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         var initialCommitGeneration = client().admin().indices().prepareStats(indexName).get().getAt(0).getCommitStats().getGeneration();
         var vBCCGen = initialCommitGeneration + 1;
         var shardId = new ShardId(resolveIndex(indexName), 0);
-        var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(vBCCGen);
+        var bccBlobName = BccBlob.blobNameFromGeneration(vBCCGen);
 
         var bytesReadFromBlobStore = meterBlobStoreReadsForBCC(searchNode, bccBlobName);
         var bytesReadFromIndexingNode = meterIndexingNodeReadsForBCC(indexNode, shardId, vBCCGen);
@@ -813,8 +839,9 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
             .put(SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(1))
             .put(SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(1))
             .build();
+        captureFetches = true;
         var indexNode = startMasterAndIndexNode(nodeSettings);
-        startSearchNode(nodeSettings);
+        var searchNode = startSearchNode(nodeSettings);
 
         var indexName = randomIdentifier();
         createIndex(indexName, indexSettings(1, 1).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1).build());
@@ -860,13 +887,13 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         var bccBlobs = IndexDirectory.unwrapDirectory(findIndexShard(indexName).store().directory())
             .getBlobStoreCacheDirectory()
             .getBlobContainer(primaryTerm)
-            .listBlobs(OperationPurpose.INDICES);
+            .listBlobsByPrefix(OperationPurpose.INDICES, BccBlob.PREFIX);
 
         var bccBlobsTotalSizeInBytes = bccBlobs.entrySet()
             .stream()
             // We have to exclude the first BCC (empty) because that one is not a candidate for prefetching,
             // it's the base commit for recovery.
-            .filter(entry -> entry.getKey().equals(BatchedCompoundCommit.blobNameFromGeneration(initialCommitGeneration)) == false)
+            .filter(entry -> entry.getKey().equals(BccBlob.blobNameFromGeneration(initialCommitGeneration)) == false)
             // We prefetch data from the indexing node and we prefetch page aligned chunks, that's why we need to get the page aligned size.
             .mapToLong(entry -> toPageAlignedSize(entry.getValue().length()))
             .sum();
@@ -886,11 +913,28 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         // the amount of data prefetched.
         allNewCommitNotificationsProcessedFuture.get(10, TimeUnit.SECONDS);
 
-        if (forcePrefetch) {
-            assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(equalTo(bccBlobsTotalSizeInBytes))));
-        } else {
-            assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(lessThan(bccBlobsTotalSizeInBytes))));
-        }
+        var cacheService = (CapturingCacheService) internalCluster().getInstance(
+            StatelessPlugin.SharedBlobCacheServiceSupplier.class,
+            searchNode
+        ).get();
+        // Each commit sends two commit notifications, the second one after the upload. If the second one is delayed, and another commit
+        // notification evicts the region, then the second one can fetch the region again, overcounting the bytes fetched.
+        LongSupplier excessBytes = () -> cacheService.bytesWritten.values()
+            .stream()
+            .flatMap(bytesPerFetch -> bytesPerFetch.stream().skip(1))
+            .mapToLong(Long::longValue)
+            .sum();
+        assertBusy(() -> {
+            long excess = excessBytes.getAsLong();
+            long totalPrefetched = searchEngine.getTotalPrefetchedBytes();
+            long bytesFetched = totalPrefetched - excess;
+            var msg = Strings.format("total prefetched=[%d], excess=[%d]", totalPrefetched, excess);
+            if (forcePrefetch) {
+                assertThat(msg, bytesFetched, is(equalTo(bccBlobsTotalSizeInBytes)));
+            } else {
+                assertThat(msg, bytesFetched, is(lessThan(bccBlobsTotalSizeInBytes)));
+            }
+        });
     }
 
     public void testUpdateDynamicSettings() throws Exception {
@@ -1032,8 +1076,8 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
                     @Override
                     public int read(byte[] b, int off, int len) throws IOException {
                         var bytesRead = super.read(b, off, len);
-                        if (bytesRead > 0 && BatchedCompoundCommit.startsWithBlobPrefix(blobName)) {
-                            prefetchedGenerations.add(BatchedCompoundCommit.parseGenerationFromBlobName(blobName));
+                        if (bytesRead > 0 && BccBlob.startsWithBlobPrefix(blobName)) {
+                            prefetchedGenerations.add(BccBlob.parseGenerationFromBlobName(blobName));
                         }
                         return bytesRead;
                     }
@@ -1083,10 +1127,101 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         }
     }
 
+    static final class CapturingCacheService extends StatelessSharedBlobCacheService {
+        // For each blob, the bytes written by each fetch
+        final Map<String, List<Long>> bytesWritten = new ConcurrentHashMap<>();
+
+        CapturingCacheService(
+            NodeEnvironment nodeEnvironment,
+            Settings settings,
+            ThreadPool threadPool,
+            BlobCacheMetrics blobCacheMetrics,
+            ClusterService clusterService,
+            IndicesService indicesService,
+            PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricHolder
+        ) {
+            super(nodeEnvironment, settings, threadPool, blobCacheMetrics, clusterService, indicesService, metricHolder);
+        }
+
+        @Override
+        public void fetchRange(
+            FileCacheKey cacheKey,
+            int region,
+            ByteRange range,
+            long blobLength,
+            RangeMissingHandler writer,
+            Executor fetchExecutor,
+            boolean force,
+            long timestampMillis,
+            boolean awaitPendingFill,
+            ActionListener<Boolean> listener
+        ) {
+            final var bytesWrittenByThisFetch = new AtomicLong();
+            super.fetchRange(cacheKey, region, range, blobLength, new RangeMissingHandler() {
+                @Override
+                public SourceInputStreamFactory sharedInputStreamFactory(List<SparseFileTracker.Gap> gaps) {
+                    return writer.sharedInputStreamFactory(gaps);
+                }
+
+                @Override
+                public void fillCacheRange(
+                    SharedBytes.IO channel,
+                    int channelPos,
+                    SourceInputStreamFactory streamFactory,
+                    int relativePos,
+                    int length,
+                    IntConsumer progressUpdater,
+                    ActionListener<Void> completionListener
+                ) throws IOException {
+                    writer.fillCacheRange(channel, channelPos, streamFactory, relativePos, length, written -> {
+                        bytesWrittenByThisFetch.addAndGet(written);
+                        progressUpdater.accept(written);
+                    }, completionListener);
+                }
+            }, fetchExecutor, force, timestampMillis, awaitPendingFill, ActionListener.runBefore(listener, () -> {
+                if (bytesWrittenByThisFetch.get() > 0) {
+                    bytesWritten.computeIfAbsent(cacheKey.fileName(), k -> new CopyOnWriteArrayList<>()).add(bytesWrittenByThisFetch.get());
+                }
+            }));
+        }
+    }
+
     public static final class TestStatelessPluginNoRecoveryPrewarming extends TestUtils.StatelessPluginWithTrialLicense {
 
         public TestStatelessPluginNoRecoveryPrewarming(Settings settings) {
             super(settings);
+        }
+
+        @Override
+        protected StatelessSharedBlobCacheService createSharedBlobCacheService(
+            NodeEnvironment nodeEnvironment,
+            Settings settings,
+            ThreadPool threadPool,
+            BlobCacheMetrics blobCacheMetrics,
+            ClusterService clusterService,
+            IndicesService indicesService,
+            PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricHolder
+        ) {
+            if (captureFetches) {
+                return new CapturingCacheService(
+                    nodeEnvironment,
+                    settings,
+                    threadPool,
+                    blobCacheMetrics,
+                    clusterService,
+                    indicesService,
+                    metricHolder
+                );
+            }
+            return super.createSharedBlobCacheService(
+                nodeEnvironment,
+                settings,
+                threadPool,
+                blobCacheMetrics,
+                clusterService,
+                indicesService,
+                metricHolder
+            );
         }
 
         @Override
@@ -1106,14 +1241,26 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                protected void warmCache(
-                    Type type,
+                protected void warmCacheForShardOpen(
+                    WarmingType type,
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
+                    ActionListener<Void> listener
+                ) {
+                    listener.onResponse(null);
+                }
+
+                @Override
+                protected void warmSearchCacheOffline(
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
-                    boolean preWarmForIdLookup,
+                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);

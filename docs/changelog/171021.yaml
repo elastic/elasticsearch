@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171021
+summary: "ESQL:DS: Prune cached split ranges past the filtered-LIMIT plan wave"
+type: enhancement

@@ -49,6 +49,7 @@ import org.apache.lucene.util.compress.LZ4;
 import org.apache.lucene.util.packed.DirectMonotonicReader;
 import org.apache.lucene.util.packed.PackedInts;
 import org.elasticsearch.core.Assertions;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
@@ -56,6 +57,10 @@ import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BlockDocValuesReader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.CustomBinaryDocValuesReader;
 import org.elasticsearch.lucene.queries.BinaryDocValuesContainsTermQuery;
+import org.elasticsearch.lucene.store.DocRanks;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
+import org.elasticsearch.lucene.store.PrefetchSteps;
+import org.elasticsearch.lucene.store.PrefetchableDocValues;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
@@ -70,7 +75,7 @@ import java.util.Arrays;
  * per-field readers and decoders that the wire-format code drives during segment open and
  * value iteration.
  */
-public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
+public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer implements DocValuesDiskUsage {
 
     final IntObjectHashMap<NumericEntry> numerics;
     final IntObjectHashMap<BinaryEntry> binaries;
@@ -285,6 +290,16 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                     final BytesRef bytes = new BytesRef(new byte[length], 0, length);
 
                     @Override
+                    public long bytesToCharge() {
+                        return length;
+                    }
+
+                    @Override
+                    PrefetchableDocValues newPrefetcher() throws IOException {
+                        return fixedLengthBinaryPrefetcher(entry);
+                    }
+
+                    @Override
                     public BytesRef binaryValue() throws IOException {
                         bytesSlice.readBytes((long) doc * length, bytes.bytes, 0, length);
                         return bytes;
@@ -350,6 +365,16 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                 final LongValues addresses = DirectMonotonicReader.getInstance(entry.addressesMeta, addressesData, merging);
                 return new DenseBinaryDocValues(maxDoc) {
                     final BytesRef bytes = new BytesRef(new byte[entry.maxLength], 0, entry.maxLength);
+
+                    @Override
+                    public long bytesToCharge() {
+                        return entry.maxLength;
+                    }
+
+                    @Override
+                    PrefetchableDocValues newPrefetcher() {
+                        return variableLengthBinaryPrefetcher(entry);
+                    }
 
                     @Override
                     public BytesRef binaryValue() throws IOException {
@@ -443,6 +468,16 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                     final BytesRef bytes = new BytesRef(new byte[length], 0, length);
 
                     @Override
+                    public long bytesToCharge() {
+                        return length;
+                    }
+
+                    @Override
+                    PrefetchableDocValues newPrefetcher() throws IOException {
+                        return fixedLengthBinaryPrefetcher(entry);
+                    }
+
+                    @Override
                     public BytesRef binaryValue() throws IOException {
                         bytesSlice.readBytes((long) disi.index() * length, bytes.bytes, 0, length);
                         return bytes;
@@ -459,6 +494,16 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                 final LongValues addresses = DirectMonotonicReader.getInstance(entry.addressesMeta, addressesData, merging);
                 return new SparseBinaryDocValues(disi) {
                     final BytesRef bytes = new BytesRef(new byte[entry.maxLength], 0, entry.maxLength);
+
+                    @Override
+                    public long bytesToCharge() {
+                        return entry.maxLength;
+                    }
+
+                    @Override
+                    PrefetchableDocValues newPrefetcher() {
+                        return variableLengthBinaryPrefetcher(entry);
+                    }
 
                     @Override
                     public BytesRef binaryValue() throws IOException {
@@ -489,6 +534,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
             final RandomAccessInput docOffsetsData = this.data.randomAccessSlice(entry.docOffsetsOffset, entry.docOffsetLength);
             final DirectMonotonicReader docOffsets = DirectMonotonicReader.getInstance(entry.docOffsetMeta, docOffsetsData);
             return new DenseBinaryDocValues(maxDoc) {
+                @Override
+                PrefetchableDocValues newPrefetcher() throws IOException {
+                    return compressedBinaryPrefetcher(entry);
+                }
+
                 final BinaryDecoder decoder = new BinaryDecoder(
                     entry.compression.compressionMode().newDecompressor(),
                     addresses,
@@ -500,7 +550,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                 );
 
                 @Override
-                public long maxDecodeBytes() {
+                public long bytesToCharge() {
                     return entry.maxUncompressedChunkSize + (long) Integer.BYTES * (entry.maxNumDocsInAnyBlock + 1);
                 }
 
@@ -593,6 +643,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
             final RandomAccessInput docOffsetsData = this.data.randomAccessSlice(entry.docOffsetsOffset, entry.docOffsetLength);
             final DirectMonotonicReader docOffsets = DirectMonotonicReader.getInstance(entry.docOffsetMeta, docOffsetsData);
             return new SparseBinaryDocValues(disi) {
+                @Override
+                PrefetchableDocValues newPrefetcher() throws IOException {
+                    return compressedBinaryPrefetcher(entry);
+                }
+
                 final BinaryDecoder decoder = new BinaryDecoder(
                     entry.compression.compressionMode().newDecompressor(),
                     addresses,
@@ -604,7 +659,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                 );
 
                 @Override
-                public long maxDecodeBytes() {
+                public long bytesToCharge() {
                     return entry.maxUncompressedChunkSize + (long) Integer.BYTES * (entry.maxNumDocsInAnyBlock + 1);
                 }
 
@@ -1078,7 +1133,23 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
         implements
             BlockLoader.OptionalColumnAtATimeReader,
             BlockLoader.OptionalLengthReader,
-            BlockLoader.OptionalDecodeMemoryUsageEstimator {
+            BytesChargeable,
+            PrefetchableDocValues {
+
+        private PrefetchableDocValues prefetcher;
+
+        /** This column's prefetch, created on first use. */
+        PrefetchableDocValues newPrefetcher() throws IOException {
+            return NO_PREFETCH;
+        }
+
+        @Override
+        public final boolean prefetch(int stage, int[] docs, int from, int to) throws IOException {
+            if (prefetcher == null) {
+                prefetcher = newPrefetcher();
+            }
+            return prefetcher.prefetch(stage, docs, from, to);
+        }
 
         /**
          * Returns the raw compressed block backing the value this iterator is currently positioned
@@ -1369,6 +1440,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
         return new BaseSortedDocValues(entry) {
 
             @Override
+            PrefetchableDocValues newPrefetcher() throws IOException {
+                return sortedPrefetcher(entry);
+            }
+
+            @Override
             public RandomAccessNumericValues tryRandomAccess() throws IOException {
                 // A sorted column holds its ordinals on a numeric column.
                 return ords instanceof RandomAccessNumericValues.Provider provider ? provider.tryRandomAccess() : null;
@@ -1493,11 +1569,27 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
         implements
             BlockLoader.OptionalColumnAtATimeReader,
             PartitionedDocValues,
-            RandomAccessNumericValues.Provider {
+            RandomAccessNumericValues.Provider,
+            PrefetchableDocValues {
 
         @Override
         public RandomAccessNumericValues tryRandomAccess() throws IOException {
             return null;
+        }
+
+        private PrefetchableDocValues prefetcher;
+
+        /** This column's prefetch, created on first use. */
+        PrefetchableDocValues newPrefetcher() throws IOException {
+            return NO_PREFETCH;
+        }
+
+        @Override
+        public final boolean prefetch(int stage, int[] docs, int from, int to) throws IOException {
+            if (prefetcher == null) {
+                prefetcher = newPrefetcher();
+            }
+            return prefetcher.prefetch(stage, docs, from, to);
         }
 
         final SortedEntry entry;
@@ -1588,7 +1680,24 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
     public abstract static class BaseDenseNumericValues extends NumericDocValues
         implements
             BlockLoader.OptionalColumnAtATimeReader,
-            RandomAccessNumericValues.Provider {
+            RandomAccessNumericValues.Provider,
+            PrefetchableDocValues {
+
+        private PrefetchableDocValues prefetcher;
+
+        /** This column's prefetch, created on first use. */
+        PrefetchableDocValues newPrefetcher() throws IOException {
+            return NO_PREFETCH;
+        }
+
+        @Override
+        public final boolean prefetch(int stage, int[] docs, int from, int to) throws IOException {
+            if (prefetcher == null) {
+                prefetcher = newPrefetcher();
+            }
+            return prefetcher.prefetch(stage, docs, from, to);
+        }
+
         private final int maxDoc;
         protected int doc = -1;
 
@@ -1667,8 +1776,26 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
         abstract RangeOrdinalReader rangeOrdinalReader();
     }
 
-    abstract static class BaseSparseNumericValues extends NumericDocValues implements BlockLoader.OptionalColumnAtATimeReader {
+    abstract static class BaseSparseNumericValues extends NumericDocValues
+        implements
+            BlockLoader.OptionalColumnAtATimeReader,
+            PrefetchableDocValues {
         protected final IndexedDISI disi;
+
+        private PrefetchableDocValues prefetcher;
+
+        /** This column's prefetch, created on first use. */
+        PrefetchableDocValues newPrefetcher() throws IOException {
+            return NO_PREFETCH;
+        }
+
+        @Override
+        public final boolean prefetch(int stage, int[] docs, int from, int to) throws IOException {
+            if (prefetcher == null) {
+                prefetcher = newPrefetcher();
+            }
+            return prefetcher.prefetch(stage, docs, from, to);
+        }
 
         BaseSparseNumericValues(IndexedDISI disi) {
             this.disi = disi;
@@ -2082,6 +2209,104 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
     }
 
     @Override
+    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
+        final long metadataLength = switch (field.getDocValuesType()) {
+            case NUMERIC -> {
+                final NumericEntry entry = numerics.get(field.number);
+                if (entry == null) {
+                    yield -1;
+                }
+                visitNumeric(entry, visitor);
+                yield entry.metadataLength;
+            }
+            case SORTED_NUMERIC -> {
+                final SortedNumericEntry entry = sortedNumerics.get(field.number);
+                if (entry == null) {
+                    yield -1;
+                }
+                visitSortedNumeric(entry, visitor);
+                yield entry.metadataLength;
+            }
+            case BINARY -> {
+                final BinaryEntry entry = binaries.get(field.number);
+                if (entry == null) {
+                    yield -1;
+                }
+                visitBinary(entry, visitor);
+                yield entry.metadataLength;
+            }
+            case SORTED -> {
+                final SortedEntry entry = sorted.get(field.number);
+                if (entry == null) {
+                    yield -1;
+                }
+                visitSorted(entry, visitor);
+                yield entry.metadataLength;
+            }
+            case SORTED_SET -> {
+                final SortedSetEntry entry = sortedSets.get(field.number);
+                if (entry == null) {
+                    yield -1;
+                }
+                visitSortedSet(entry, visitor);
+                yield entry.metadataLength;
+            }
+            case NONE -> -1;
+        };
+        if (metadataLength < 0) {
+            return false;
+        }
+        visitor.docValuesMetadata(metadataLength);
+        final DocValuesSkipperEntry skipperEntry = skippers.get(field.number);
+        if (skipperEntry != null) {
+            visitor.docValuesSkipperData(skipperEntry.length);
+        }
+        return true;
+    }
+
+    private static void visitNumeric(NumericEntry entry, Visitor visitor) {
+        visitor.docValuesData("docsWithField", entry.docsWithFieldLength);
+        visitor.docValuesData("index", entry.indexLength);
+        visitor.docValuesData("values", entry.valuesLength);
+    }
+
+    private static void visitSortedNumeric(SortedNumericEntry entry, Visitor visitor) {
+        visitNumeric(entry, visitor);
+        visitor.docValuesData("addresses", entry.addressesLength);
+    }
+
+    private static void visitBinary(BinaryEntry entry, Visitor visitor) {
+        visitor.docValuesData("values", entry.dataLength);
+        visitor.docValuesData("docsWithField", entry.docsWithFieldLength);
+        visitor.docValuesData("addresses", entry.addressesLength);
+        visitor.docValuesData("docOffsets", entry.docOffsetLength);
+    }
+
+    private static void visitSorted(SortedEntry entry, Visitor visitor) {
+        visitNumeric(entry.ordsEntry, visitor);
+        visitTermsDict(entry.termsDictEntry, visitor);
+        if (entry instanceof PrefixPartitionedEntry partitioned) {
+            visitor.docValuesData("partitions", partitioned.partitionDataLength);
+        }
+    }
+
+    private static void visitSortedSet(SortedSetEntry entry, Visitor visitor) {
+        if (entry.singleValueEntry != null) {
+            visitSorted(entry.singleValueEntry, visitor);
+            return;
+        }
+        visitSortedNumeric(entry.ordsEntry, visitor);
+        visitTermsDict(entry.termsDictEntry, visitor);
+    }
+
+    private static void visitTermsDict(TermsDictEntry entry, Visitor visitor) {
+        visitor.docValuesData("termsData", entry.termsDataLength);
+        visitor.docValuesData("termsAddresses", entry.termsAddressesLength);
+        visitor.docValuesData("termsIndex", entry.termsIndexLength);
+        visitor.docValuesData("termsIndexAddresses", entry.termsIndexAddressesLength);
+    }
+
+    @Override
     public DocValuesSkipper getSkipper(FieldInfo field) throws IOException {
         final DocValuesSkipperEntry entry = skippers.get(field.number);
 
@@ -2227,6 +2452,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
 
     private void readFields(IndexInput meta, FieldInfos infos, int version, int numericBlockShift) throws IOException {
         for (int fieldNumber = meta.readInt(); fieldNumber != -1; fieldNumber = meta.readInt()) {
+            final long entryStart = meta.getFilePointer() - Integer.BYTES;
             FieldInfo info = infos.fieldInfo(fieldNumber);
             if (info == null) {
                 throw new CorruptIndexException("Invalid field number: " + fieldNumber, meta);
@@ -2236,27 +2462,37 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                 skippers.put(info.number, readDocValueSkipperMeta(meta, version));
             }
             if (type == AbstractTSDBDocValuesConsumer.NUMERIC) {
-                numerics.put(info.number, readNumeric(meta, numericBlockShift));
+                final NumericEntry numeric = readNumeric(meta, numericBlockShift);
+                numerics.put(info.number, numeric);
+                numeric.metadataLength = meta.getFilePointer() - entryStart;
             } else if (type == AbstractTSDBDocValuesConsumer.BINARY) {
-                binaries.put(info.number, readBinary(meta, version));
+                final BinaryEntry binary = readBinary(meta, version);
+                binaries.put(info.number, binary);
+                binary.metadataLength = meta.getFilePointer() - entryStart;
             } else if (type == AbstractTSDBDocValuesConsumer.SORTED) {
-                sorted.put(
-                    info.number,
-                    readSorted(version, meta, numericBlockShift, formatConfig.termsBlockLz4Shift(), info.number == primarySortFieldNumber)
+                final SortedEntry sortedEntry = readSorted(
+                    version,
+                    meta,
+                    numericBlockShift,
+                    formatConfig.termsBlockLz4Shift(),
+                    info.number == primarySortFieldNumber
                 );
+                sorted.put(info.number, sortedEntry);
+                sortedEntry.metadataLength = meta.getFilePointer() - entryStart;
             } else if (type == AbstractTSDBDocValuesConsumer.SORTED_SET) {
-                sortedSets.put(
-                    info.number,
-                    readSortedSet(
-                        version,
-                        meta,
-                        numericBlockShift,
-                        formatConfig.termsBlockLz4Shift(),
-                        info.number == primarySortFieldNumber
-                    )
+                final SortedSetEntry sortedSet = readSortedSet(
+                    version,
+                    meta,
+                    numericBlockShift,
+                    formatConfig.termsBlockLz4Shift(),
+                    info.number == primarySortFieldNumber
                 );
+                sortedSets.put(info.number, sortedSet);
+                sortedSet.metadataLength = meta.getFilePointer() - entryStart;
             } else if (type == AbstractTSDBDocValuesConsumer.SORTED_NUMERIC) {
-                sortedNumerics.put(info.number, readSortedNumeric(meta, numericBlockShift));
+                final SortedNumericEntry sortedNumeric = readSortedNumeric(meta, numericBlockShift);
+                sortedNumerics.put(info.number, sortedNumeric);
+                sortedNumeric.metadataLength = meta.getFilePointer() - entryStart;
             } else {
                 throw new CorruptIndexException("invalid type: " + type, meta);
             }
@@ -2466,6 +2702,264 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
         entry.termsIndexAddressesLength = meta.readLong();
     }
 
+    private static final PrefetchableDocValues NO_PREFETCH = (stage, docs, from, to) -> false;
+
+    /**
+     * Prefetches {@code [offset, offset + length)} of {@code in}; a table of length {@code 0}, which its metadata alone
+     * describes, has nothing to prefetch.
+     *
+     * @return whether it prefetched anything
+     */
+    private static boolean prefetchTable(IndexInput in, long offset, long length) throws IOException {
+        if (length == 0) {
+            return false;
+        }
+        in.prefetch(offset, length);
+        return true;
+    }
+
+    /** The ranks of a column whose presence starts at {@code offset}, or of a dense column when it is {@code -1}. */
+    private static DocRanks ranks(IndexInput in, long offset, long length, short jumpTableEntryCount, byte denseRankPower, long cost) {
+        return offset == -1 ? DocRanks.dense() : DocRanks.sparse(in, offset, length, jumpTableEntryCount, denseRankPower, cost);
+    }
+
+    /** A numeric column: its presence and block index, then the blocks holding the batch's values. */
+    private final class NumericPrefetch {
+        private final NumericEntry entry;
+        private final long maxOrd;
+        @Nullable
+        private final OrdinalFieldReader.Decoder ordinalDecoder;
+        private final IndexInput in;
+        private final DocRanks ranks;
+        private final int blockShift;
+        private final long numBlocks;
+        private DirectMonotonicReader index;
+        private NumericValues values;
+
+        /**
+         * @param ordinalDecoder the per-block decoder of an ordinal column in the blocked layout, or {@code null} for a
+         *                       numeric column
+         */
+        NumericPrefetch(NumericEntry entry, long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder) {
+            this.entry = entry;
+            this.maxOrd = maxOrd;
+            this.ordinalDecoder = ordinalDecoder;
+            this.in = data.clone();
+            this.ranks = ranks(
+                in,
+                entry.docsWithFieldOffset,
+                entry.docsWithFieldLength,
+                entry.jumpTableEntryCount,
+                entry.denseRankPower,
+                entry.numValues
+            );
+            this.blockShift = Integer.numberOfTrailingZeros(entry.blockSize);
+            this.numBlocks = (entry.numValues + entry.blockSize - 1) >>> blockShift;
+        }
+
+        boolean prefetchPresenceAndIndex() throws IOException {
+            return ranks.prefetchPresence() | prefetchTable(in, entry.indexOffset, entry.indexLength);
+        }
+
+        boolean prefetchBlocks(int[] docs, int from, int to) throws IOException {
+            ranks.resolve(docs, from, to);
+            if (index == null) {
+                index = DirectMonotonicReader.getInstance(entry.indexMeta, in.randomAccessSlice(entry.indexOffset, entry.indexLength));
+            }
+            long last = -1;
+            for (int i = 0; i < ranks.count(); i++) {
+                long block = ranks.ranks()[i] >>> blockShift;
+                if (block != last) {
+                    last = block;
+                    long start = index.get(block);
+                    long end = block + 1 < numBlocks ? index.get(block + 1) : entry.valuesLength;
+                    in.prefetch(entry.valuesOffset + start, end - start);
+                }
+            }
+            return last != -1;
+        }
+
+        /** The value at {@code rank}, from a block that was prefetched. */
+        long valueAt(long rank) throws IOException {
+            if (values == null) {
+                values = getValues(entry, maxOrd, ordinalDecoder);
+            }
+            return values.advance(rank);
+        }
+    }
+
+    private PrefetchableDocValues numericPrefetcher(NumericEntry entry, long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder) {
+        if (entry.indexMeta == null) {
+            return NO_PREFETCH;
+        }
+        NumericPrefetch numeric = new NumericPrefetch(entry, maxOrd, ordinalDecoder);
+        return new PrefetchSteps((docs, from, to) -> numeric.prefetchPresenceAndIndex(), numeric::prefetchBlocks);
+    }
+
+    /**
+     * A single-valued sorted column: its ordinals as a numeric column, and the terms-dictionary addresses, then the blocks of
+     * the terms of the batch's ordinals.
+     */
+    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry) {
+        // Only the blocked ordinal layout is prefetched: its reader hands out the per-block decoder that resolves the
+        // batch's ordinals. Other layouts, such as a run table, return no decoder and are not prefetched.
+        if (entry.ordsEntry.sortedOrdinals != null) {
+            return NO_PREFETCH;
+        }
+        final OrdinalFieldReader.Decoder ordinalDecoder = entry.ordinalsReader.blockDecoder();
+        if (ordinalDecoder == null) {
+            return NO_PREFETCH;
+        }
+        final TermsDictEntry terms = entry.termsDictEntry;
+        // A column of a single term stores no ordinal.
+        final NumericPrefetch ords = entry.ordsEntry.indexMeta == null
+            ? null
+            : new NumericPrefetch(entry.ordsEntry, terms.termsDictSize, ordinalDecoder);
+        final IndexInput in = data.clone();
+        // Without ordinals there is still the presence of a sparse column, which reading it needs.
+        final DocRanks presence = ords != null
+            ? null
+            : ranks(
+                in,
+                entry.ordsEntry.docsWithFieldOffset,
+                entry.ordsEntry.docsWithFieldLength,
+                entry.ordsEntry.jumpTableEntryCount,
+                entry.ordsEntry.denseRankPower,
+                entry.ordsEntry.numValues
+            );
+        final int blockShift = formatConfig.termsBlockLz4Shift();
+        final long numBlocks = ((terms.termsDictSize - 1) >>> blockShift) + 1;
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> (ords != null
+            ? ords.prefetchPresenceAndIndex()
+            : presence.prefetchPresence()) | prefetchTable(in, terms.termsAddressesOffset, terms.termsAddressesLength);
+        PrefetchSteps.Step prefetchOrds = (docs, from, to) -> ords != null && ords.prefetchBlocks(docs, from, to);
+        PrefetchSteps.Step prefetchTerms = (docs, from, to) -> {
+            long[] blocks = new long[ords == null ? 1 : ords.ranks.count()];
+            for (int i = 0; i < blocks.length; i++) {
+                blocks[i] = ords == null ? 0 : ords.valueAt(ords.ranks.ranks()[i]) >>> blockShift;
+            }
+            Arrays.sort(blocks);
+            DirectMonotonicReader addresses = DirectMonotonicReader.getInstance(
+                terms.termsAddressesMeta,
+                in.randomAccessSlice(terms.termsAddressesOffset, terms.termsAddressesLength)
+            );
+            long last = -1;
+            for (long block : blocks) {
+                if (block != last) {
+                    last = block;
+                    long start = addresses.get(block);
+                    long end = block + 1 < numBlocks ? addresses.get(block + 1) : terms.termsDataLength;
+                    in.prefetch(terms.termsDataOffset + start, end - start);
+                }
+            }
+            return last != -1;
+        };
+        return new PrefetchSteps(prefetchTables, prefetchOrds, prefetchTerms);
+    }
+
+    /** A compressed binary column: its presence and the two tables that locate blocks, then the blocks of the batch. */
+    private PrefetchableDocValues compressedBinaryPrefetcher(BinaryEntry entry) {
+        final IndexInput in = data.clone();
+        final DocRanks ranks = ranks(
+            in,
+            entry.docsWithFieldOffset,
+            entry.docsWithFieldLength,
+            entry.jumpTableEntryCount,
+            entry.denseRankPower,
+            entry.numDocsWithField
+        );
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ranks.prefetchPresence() | prefetchTable(
+            in,
+            entry.docOffsetsOffset,
+            entry.docOffsetLength
+        ) | prefetchTable(in, entry.addressesOffset, entry.addressesLength);
+        PrefetchSteps.Step prefetchBlocks = (docs, from, to) -> {
+            ranks.resolve(docs, from, to);
+            // The first document of each block, and where each block starts.
+            DirectMonotonicReader starts = DirectMonotonicReader.getInstance(
+                entry.docOffsetMeta,
+                in.randomAccessSlice(entry.docOffsetsOffset, entry.docOffsetLength)
+            );
+            DirectMonotonicReader addresses = DirectMonotonicReader.getInstance(
+                entry.addressesMeta,
+                in.randomAccessSlice(entry.addressesOffset, entry.addressesLength)
+            );
+            long block = -1;
+            long limit = -1;
+            for (int i = 0; i < ranks.count(); i++) {
+                long rank = ranks.ranks()[i];
+                if (rank < limit) {
+                    continue;
+                }
+                long found = starts.binarySearch(block + 1, entry.numCompressedBlocks, rank);
+                block = found < 0 ? -2 - found : found;
+                limit = starts.get(block + 1);
+                long start = addresses.get(block);
+                in.prefetch(start, addresses.get(block + 1) - start);
+            }
+            return block != -1;
+        };
+        return new PrefetchSteps(prefetchTables, prefetchBlocks);
+    }
+
+    /** An uncompressed binary column of values of different lengths: its presence and addresses, then the batch's values. */
+    private PrefetchableDocValues variableLengthBinaryPrefetcher(BinaryEntry entry) {
+        final IndexInput in = data.clone();
+        final DocRanks ranks = ranks(
+            in,
+            entry.docsWithFieldOffset,
+            entry.docsWithFieldLength,
+            entry.jumpTableEntryCount,
+            entry.denseRankPower,
+            entry.numDocsWithField
+        );
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ranks.prefetchPresence() | prefetchTable(
+            in,
+            entry.addressesOffset,
+            entry.addressesLength
+        );
+        PrefetchSteps.Step prefetchValues = (docs, from, to) -> {
+            ranks.resolve(docs, from, to);
+            DirectMonotonicReader addresses = DirectMonotonicReader.getInstance(
+                entry.addressesMeta,
+                in.randomAccessSlice(entry.addressesOffset, entry.addressesLength)
+            );
+            boolean prefetched = false;
+            for (int i = 0; i < ranks.count(); i++) {
+                long start = addresses.get(ranks.ranks()[i]);
+                long length = addresses.get(ranks.ranks()[i] + 1) - start;
+                if (length > 0) {
+                    in.prefetch(entry.dataOffset + start, length);
+                    prefetched = true;
+                }
+            }
+            return prefetched;
+        };
+        return new PrefetchSteps(prefetchTables, prefetchValues);
+    }
+
+    /** An uncompressed binary column of values of one length: its presence, then the batch's values. */
+    private PrefetchableDocValues fixedLengthBinaryPrefetcher(BinaryEntry entry) {
+        final IndexInput in = data.clone();
+        final DocRanks ranks = ranks(
+            in,
+            entry.docsWithFieldOffset,
+            entry.docsWithFieldLength,
+            entry.jumpTableEntryCount,
+            entry.denseRankPower,
+            entry.numDocsWithField
+        );
+        final long length = entry.maxLength;
+        PrefetchSteps.Step prefetchValues = (docs, from, to) -> {
+            ranks.resolve(docs, from, to);
+            for (int i = 0; i < ranks.count(); i++) {
+                in.prefetch(entry.dataOffset + ranks.ranks()[i] * length, length);
+            }
+            return ranks.count() > 0 && length > 0;
+        };
+        return new PrefetchSteps((docs, from, to) -> ranks.prefetchPresence(), prefetchValues);
+    }
+
     @FunctionalInterface
     private interface NumericValues {
         long advance(long index) throws IOException;
@@ -2485,6 +2979,27 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
             final NumericFieldReader.Decoder decoder = numericFieldReader.decoder(entry.pipelineDescriptor);
             final int blockSize = entry.blockSize;
             return (input, values) -> decoder.decodeBlock(input, values, blockSize);
+        }
+    }
+
+    /** Random access over a dense range encoded column, where {@code startDocs} holds the first document of every value. */
+    record RangeEncodedRandomAccess(DirectMonotonicReader startDocs, long maxOrd) implements RandomAccessNumericValues {
+
+        @Override
+        public long valueAt(int docID) {
+            long index = startDocs.binarySearch(0, maxOrd, docID);
+            return index < 0 ? -2 - index : index;
+        }
+
+        @Override
+        public int firstDocWithValueAtLeast(long value, int from, int to) {
+            if (value <= 0) {
+                return from;
+            }
+            if (value >= maxOrd) {
+                return to;
+            }
+            return (int) Math.max(from, Math.min(startDocs.get(value), to));
         }
     }
 
@@ -2609,8 +3124,15 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
             // dense
             return new BaseDenseNumericValues(maxDoc) {
                 private final BlockDecoder decoder = blockDecoder(entry, maxOrd, ordinalDecoder);
+
+                @Override
+                PrefetchableDocValues newPrefetcher() throws IOException {
+                    return numericPrefetcher(entry, maxOrd, ordinalDecoder);
+                }
+
                 private long currentBlockIndex = -1;
                 private final long[] currentBlock = new long[numericBlockSize];
+                private long[] gatherValues;
                 private final FixedBitSet matches = new FixedBitSet(numericBlockSize);
                 // Its own NumericValues, so random access does not evict the iterator's decoded block.
                 private RandomAccessNumericValues randomAccess;
@@ -2716,17 +3238,20 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
                             decoder.decode(valuesData, currentBlock);
                         }
 
-                        int length = 1;
-                        int remainingBlockLength = Math.min(numericBlockSize - blockInIndex, docsCount - i);
-                        for (int newLength = remainingBlockLength; newLength > 1; newLength = newLength >> 1) {
-                            int lastIndex = i + newLength - 1;
-                            if (isDense(index, docs.get(lastIndex), newLength)) {
-                                length = newLength;
-                                break;
+                        final int remainingBlockLength = Math.min(numericBlockSize - blockInIndex, docsCount - i);
+                        if (isDense(index, docs.get(i + remainingBlockLength - 1), remainingBlockLength)) {
+                            builder.appendLongs(currentBlock, blockInIndex, remainingBlockLength);
+                            i += remainingBlockLength;
+                        } else {
+                            if (gatherValues == null) {
+                                gatherValues = new long[numericBlockSize];
                             }
+                            int count = 0;
+                            do {
+                                gatherValues[count++] = currentBlock[index & numericBlockMask];
+                            } while (++i < docsCount && (index = docs.get(i)) >>> numericBlockShift == blockIndex);
+                            builder.appendLongs(gatherValues, 0, count);
                         }
-                        builder.appendLongs(currentBlock, blockInIndex, length);
-                        i += length;
                     }
                     return builder.build();
                 }
@@ -2768,6 +3293,12 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
             );
             return new BaseSparseNumericValues(disi) {
                 private final BlockDecoder decoder = blockDecoder(entry, maxOrd, ordinalDecoder);
+
+                @Override
+                PrefetchableDocValues newPrefetcher() throws IOException {
+                    return numericPrefetcher(entry, maxOrd, ordinalDecoder);
+                }
+
                 private IndexedDISI lookAheadDISI;
                 private long currentBlockIndex = -1;
                 private final long[] currentBlock = new long[numericBlockSize];
@@ -2869,6 +3400,17 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
         );
         if (entry.docsWithFieldOffset == -1) {
             return new BaseDenseNumericValues(maxDoc) {
+                private RandomAccessNumericValues randomAccess;
+
+                @Override
+                public RandomAccessNumericValues tryRandomAccess() {
+                    if (randomAccess == null) {
+                        // Stateless reads over the same start docs, so the iterator's current range is unaffected.
+                        randomAccess = new RangeEncodedRandomAccess(rangeOrdinalReader.startDocs, maxOrd);
+                    }
+                    return randomAccess;
+                }
+
                 @Override
                 long lookAheadValueAt(int targetDoc) {
                     return rangeOrdinalReader.lookAheadValue(targetDoc);
@@ -3108,6 +3650,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
     ) {}
 
     public static class NumericEntry {
+        long metadataLength;
         public long docsWithFieldOffset;
         public long docsWithFieldLength;
         public short jumpTableEntryCount;
@@ -3129,6 +3672,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
     }
 
     static class BinaryEntry {
+        long metadataLength;
         final BinaryDVCompressionMode compression;
 
         long dataOffset;
@@ -3162,6 +3706,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
     }
 
     static class SortedEntry {
+        long metadataLength;
         NumericEntry ordsEntry;
         // bound to ordsEntry by the sorted codec at segment-open time; opens the per-doc ordinals
         SortedOrdinalReader ordinalsReader;
@@ -3175,6 +3720,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer {
     }
 
     static class SortedSetEntry {
+        long metadataLength;
         SortedEntry singleValueEntry;
         SortedNumericEntry ordsEntry;
         // bound to ordsEntry by the sorted-set codec at segment-open time; opens the per-doc ordinals

@@ -47,6 +47,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     private static final int ID_SIZE = Integer.BYTES;
 
     static final int INITIAL_CAPACITY = PageCacheRecycler.PAGE_SIZE_IN_BYTES / KEY_SIZE;
+    static final int MAX_SIZE = (int) (MAX_CAPACITY * BigCore.FILL_FACTOR);
 
     static {
         if (PageCacheRecycler.PAGE_SIZE_IN_BYTES >> PAGE_SHIFT != 1) {
@@ -170,6 +171,19 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     }
 
     @Override
+    public void bulkAddRaw(long[] key1s, long[] key2s, int[] rawIds, int length) {
+        // Fall back to scalar insertion when the worst-case batch could reach nextGrowSize so duplicate-only
+        // batches never trigger speculative growth or breaker trips where scalar add() would succeed.
+        if (bigCore == null || nextGrowSize <= bulkThreshold || nextGrowSize <= (long) size + length) {
+            for (int i = 0; i < length; i++) {
+                rawIds[i] = Math.toIntExact(add(key1s[i], key2s[i]));
+            }
+            return;
+        }
+        bigCore.batchAddRaw(key1s, key2s, rawIds, length);
+    }
+
+    @Override
     public Status status() {
         return smallCore != null ? smallCore.status() : bigCore.status();
     }
@@ -185,6 +199,10 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     @Override
     public Itr iterator() {
         return smallCore != null ? smallCore.iterator() : bigCore.iterator();
+    }
+
+    byte[][] keyPages() {
+        return keyPages;
     }
 
     /**
@@ -223,12 +241,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     private int growTracking() {
         // Juggle constants for the new page size
-        growCount++;
         int oldCapacity = capacity;
-        capacity <<= 1;
-        if (capacity < 0) {
-            throw new IllegalArgumentException("overflow: oldCapacity=" + oldCapacity + ", new capacity=" + capacity);
-        }
+        capacity = nextCapacity(capacity);
+        growCount++;
         mask = capacity - 1;
         nextGrowSize = (int) (capacity * BigCore.FILL_FACTOR);
         return oldCapacity;
@@ -309,6 +324,18 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             for (int i = 0; i < len; i++) {
                 long k1 = keys[i * 2];
                 long k2 = keys[i * 2 + 1];
+                long hash = hash(k1, k2);
+                int id = add(k1, k2, hash);
+                ids[i] = id >= 0 ? id : -1 - id;
+            }
+            return size == preSize + len;
+        }
+
+        boolean mergeKeys(int[] key1s, int[] key1Map, long[] key2s, int[] ids, int len) {
+            final int preSize = size;
+            for (int i = 0; i < len; i++) {
+                long k1 = key1Map[key1s[i]];
+                long k2 = key2s[i];
                 long hash = hash(k1, k2);
                 int id = add(k1, k2, hash);
                 ids[i] = id >= 0 ? id : -1 - id;
@@ -434,13 +461,13 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
             boolean success = false;
             try {
-                final int keyPagesNeeded = requiredPages(nextGrowSize, KEY_SIZE);
+                final int keyPagesNeeded = pagesNeeded(nextGrowSize, KEY_SIZE);
                 var initialKeyPages = keyPages;
                 keyPages = new byte[keyPagesNeeded][];
                 for (int i = 0; i < keyPagesNeeded; i++) {
                     keyPages[i] = (i < initialKeyPages.length) ? initialKeyPages[i] : grabKeyPage();
                 }
-                int idPagesNeeded = requiredPages(capacity, ID_AND_HASH);
+                int idPagesNeeded = pagesNeeded(capacity, ID_AND_HASH);
                 idPages = new byte[idPagesNeeded][];
                 for (int i = 0; i < idPagesNeeded; i++) {
                     idPages[i] = grabPage();
@@ -452,11 +479,6 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                     close();
                 }
             }
-        }
-
-        private static int requiredPages(long numElements, int elementSize) {
-            final int elementsPerPage = PageCacheRecycler.PAGE_SIZE_IN_BYTES / elementSize;
-            return Math.toIntExact((numElements + elementsPerPage - 1) / elementsPerPage);
         }
 
         private int find(final long key1, final long key2, final long hash, final byte control) {
@@ -512,12 +534,36 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                 for (int i = 0; i < chunkSize; i++) {
                     final int group = ((int) batchHashes[i]) & mask;
                     dummy ^= controlData[group];
-                    dummy ^= batchPagesRefs[i][idOffset(group) & PAGE_MASK];
+                    dummy ^= batchPagesRefs[i][(int) (idOffset(group) & PAGE_MASK)];
                 }
                 // insert using pre-computed hashes
                 for (int r = 0; r < chunkSize; r++) {
                     final int id = addImpl(key1s[offset + r], key2s[offset + r], batchHashes[r]);
                     ids[offset + r] = id >= 0 ? id : -1 - id;
+                }
+                offset += chunkSize;
+            }
+            SINK_HANDLE.setOpaque(this, dummy);
+        }
+
+        private void batchAddRaw(long[] key1s, long[] key2s, int[] rawIds, int length) {
+            int offset = 0;
+            long dummy = 0;
+            while (offset < length) {
+                final int chunkSize = Math.min(length - offset, CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    final int absIdx = offset + i;
+                    final long hash = hash(key1s[absIdx], key2s[absIdx]);
+                    batchHashes[i] = hash;
+                    batchPagesRefs[i] = idPages[((int) hash & mask) >> ID_PAGE_SHIFT];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int group = ((int) batchHashes[i]) & mask;
+                    dummy ^= controlData[group];
+                    dummy ^= batchPagesRefs[i][(int) (idOffset(group) & PAGE_MASK)];
+                }
+                for (int r = 0; r < chunkSize; r++) {
+                    rawIds[offset + r] = addImpl(key1s[offset + r], key2s[offset + r], batchHashes[r]);
                 }
                 offset += chunkSize;
             }
@@ -547,8 +593,8 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                     final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
                     final int id = size++;
                     final long packed = ((long) id << 32) | Integer.toUnsignedLong(storedHash);
-                    final int idOffset = idOffset(insertSlot);
-                    LONG_HANDLE.set(idPages[idOffset >> PAGE_SHIFT], idOffset & PAGE_MASK, packed);
+                    final long idOffset = idOffset(insertSlot);
+                    LONG_HANDLE.set(idPages[(int) (idOffset >> PAGE_SHIFT)], (int) (idOffset & PAGE_MASK), packed);
                     insertAtSlot(insertSlot, control);
                     setKeys(keyOffset(id), key1, key2);
                     return id;
@@ -634,8 +680,8 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                         final int insertSlot = (group + j) & mask;
                         insertAtSlot(insertSlot, control);
                         final long packed = ((long) id << 32) | Integer.toUnsignedLong(hash);
-                        final int idOff = idOffset(insertSlot);
-                        LONG_HANDLE.set(idPages[idOff >> PAGE_SHIFT], idOff & PAGE_MASK, packed);
+                        final long idOff = idOffset(insertSlot);
+                        LONG_HANDLE.set(idPages[(int) (idOff >> PAGE_SHIFT)], (int) (idOff & PAGE_MASK), packed);
                         return;
                     }
                 }
@@ -690,6 +736,39 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             return size == preSize + len;
         }
 
+        boolean mergeKeys(int[] key1s, int[] key1Map, long[] key2s, int[] ids, int len) {
+            final int preSize = size;
+            if (preSize == 0) {
+                int pageIndex = 0;
+                byte[] keyPage = keyPages[0];
+                int indexInPage = 0;
+                for (int id = 0; id < len; id++) {
+                    long key1 = key1Map[key1s[id]];
+                    long key2 = key2s[id];
+                    long hash = hash(key1, key2);
+                    insert((int) hash, control(hash), id);
+                    if (indexInPage == PageCacheRecycler.PAGE_SIZE_IN_BYTES) {
+                        keyPage = keyPages[++pageIndex];
+                        indexInPage = 0;
+                    }
+                    LONG_HANDLE.set(keyPage, indexInPage, key1);
+                    LONG_HANDLE.set(keyPage, indexInPage + Long.BYTES, key2);
+                    indexInPage += KEY_SIZE;
+                    ids[id] = id;
+                }
+                size = len;
+                return true;
+            }
+            for (int i = 0; i < len; i++) {
+                long k1 = key1Map[key1s[i]];
+                long k2 = key2s[i];
+                long hash = hash(k1, k2);
+                int id = addImpl(k1, k2, hash);
+                ids[i] = id >= 0 ? id : -1 - id;
+            }
+            return size == preSize + len;
+        }
+
         private boolean equalKeys(final long keyOffset, final long key1, final long key2) {
             final byte[] page = keyPages[(int) (keyOffset >> PAGE_SHIFT)];
             final int indexInPage = (int) (keyOffset & PAGE_MASK);
@@ -716,13 +795,13 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             LONG_HANDLE.set(page, keyPageMask + Long.BYTES, key2);
         }
 
-        private int idOffset(final int slot) {
-            return slot * ID_AND_HASH;
+        static long idOffset(final int slot) {
+            return (long) slot * ID_AND_HASH;
         }
 
         private long idAndHash(final int slot) {
-            final int idOffset = idOffset(slot);
-            return (long) LONG_HANDLE.get(idPages[idOffset >> PAGE_SHIFT], idOffset & PAGE_MASK);
+            final long idOffset = idOffset(slot);
+            return (long) LONG_HANDLE.get(idPages[(int) (idOffset >> PAGE_SHIFT)], (int) (idOffset & PAGE_MASK));
         }
 
         @Override
@@ -769,7 +848,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     @Override
     public long ramBytesUsed() {
-        return BASE_RAM_BYTES_USED + (smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed());
+        return BASE_RAM_BYTES_USED + usedBytesByKeyPages + (smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed());
     }
 
     static final class LongLongPartitionedHashKeys implements PartitionedHashKeys {
@@ -898,6 +977,16 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         return partitionedKeys;
     }
 
+    boolean mergeKeys(int[] key1s, int[] key1Map, long[] key2s, int[] ids, int len) {
+        Objects.checkFromIndexSize(0, len, key1s.length);
+        Objects.checkFromIndexSize(0, len, key2s.length);
+        Objects.checkFromIndexSize(0, len, ids.length);
+        ensureCapacity(Math.addExact(size, len));
+        return smallCore != null
+            ? smallCore.mergeKeys(key1s, key1Map, key2s, ids, len)
+            : bigCore.mergeKeys(key1s, key1Map, key2s, ids, len);
+    }
+
     @Override
     public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
         Objects.requireNonNull(resultIds);
@@ -918,6 +1007,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
      * Grows this table so it can hold at least {@code minSize} entries without future resizing
      */
     public void ensureCapacity(int minSize) {
+        if (minSize > MAX_SIZE) {
+            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded: requested [" + minSize + "]");
+        }
         if (nextGrowSize < minSize) {
             if (smallCore != null) {
                 smallCore.transitionToBigCore(minSize);

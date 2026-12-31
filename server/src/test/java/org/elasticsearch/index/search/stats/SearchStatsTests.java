@@ -9,10 +9,16 @@
 
 package org.elasticsearch.index.search.stats;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.index.search.stats.SearchStats.Stats;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 
+import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class SearchStatsTests extends ESTestCase {
@@ -22,9 +28,9 @@ public class SearchStatsTests extends ESTestCase {
         // let's create two dummy search stats with groups
         Map<String, Stats> groupStats1 = new HashMap<>();
         Map<String, Stats> groupStats2 = new HashMap<>();
-        groupStats2.put("group1", new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0));
-        SearchStats searchStats1 = new SearchStats(new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0), 0, groupStats1);
-        SearchStats searchStats2 = new SearchStats(new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0), 0, groupStats2);
+        groupStats2.put("group1", new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0, 1.0, 1.0));
+        SearchStats searchStats1 = new SearchStats(new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0, 1.0, 1.0), 0, groupStats1);
+        SearchStats searchStats2 = new SearchStats(new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0, 1.0, 1.0), 0, groupStats2);
 
         // adding these two search stats and checking group stats are correct
         searchStats1.add(searchStats2);
@@ -55,6 +61,64 @@ public class SearchStatsTests extends ESTestCase {
         assertEquals(equalTo, stats.getSuggestCount());
         assertEquals(equalTo, stats.getSuggestTimeInMillis());
         assertEquals(equalTo, stats.getSuggestCurrent());
+        assertEquals(equalTo, stats.getSearchLoadRate(), 0d);
+        assertEquals(equalTo, stats.getSearchWaitingRate(), 0d);
+        assertEquals(equalTo, stats.getSearchCpuRate(), 0d);
+    }
+
+    public void testSerialization() throws IOException {
+        Stats stats = new Stats(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1.5, 2.5, 0.5);
+        NamedWriteableRegistry registry = new NamedWriteableRegistry(List.of());
+        assertEquals(stats, copyWriteable(stats, registry, Stats::readStats));
+
+        TransportVersion beforeCpu = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_query_cpu"));
+        Stats withoutCpu = copyWriteable(stats, registry, Stats::readStats, beforeCpu);
+        assertEquals(1.5, withoutCpu.getSearchLoadRate(), 0d);
+        assertEquals(2.5, withoutCpu.getSearchWaitingRate(), 0d);
+        assertEquals(0.0, withoutCpu.getSearchCpuRate(), 0d);
+
+        TransportVersion beforeWaiting = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_query_waiting"));
+        Stats old = copyWriteable(stats, registry, Stats::readStats, beforeWaiting);
+        assertEquals(1.5, old.getSearchLoadRate(), 0d);
+        assertEquals(0.0, old.getSearchWaitingRate(), 0d);
+        assertEquals(0.0, old.getSearchCpuRate(), 0d);
+    }
+
+    public void testCoordinatorRatesSerialization() throws IOException {
+        Stats stats = new Stats(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1.5, 2.5, 0.5, 3.5, 4.5, 1.25);
+        NamedWriteableRegistry registry = new NamedWriteableRegistry(List.of());
+        assertEquals(stats, copyWriteable(stats, registry, Stats::readStats));
+
+        TransportVersion beforeCoordinator = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_coordinator_load"));
+        Stats old = copyWriteable(stats, registry, Stats::readStats, beforeCoordinator);
+        assertEquals(0.5, old.getSearchCpuRate(), 0d);
+        assertEquals(0.0, old.getCoordinatorLoadRate(), 0d);
+        assertEquals(0.0, old.getCoordinatorWaitingRate(), 0d);
+        assertEquals(0.0, old.getCoordinatorCpuRate(), 0d);
+    }
+
+    /**
+     * The coordinator rates only exist for an index on the node that coordinates its queries, so other stats do not show them.
+     */
+    public void testCoordinatorRatesAreRenderedOnlyWhenSet() throws IOException {
+        assertFalse(
+            Strings.toString(new Stats(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1.5, 2.5, 0.5, 0.0, 0.0, 0.0))
+                .contains("recent_coordinator")
+        );
+
+        String rendered = Strings.toString(Stats.coordinator(1.5, 2.5, 0.5));
+        assertTrue(rendered.contains("\"recent_coordinator_load\":1.5"));
+        assertTrue(rendered.contains("\"recent_coordinator_waiting\":2.5"));
+        assertTrue(rendered.contains("\"recent_coordinator_cpu\":0.5"));
+    }
+
+    public void testAddSumsCoordinatorRates() {
+        Stats total = Stats.coordinator(1.0, 2.0, 0.5);
+        total.add(new Stats(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.0, 1.0, 1.0, 3.0, 1.0, 0.25));
+        assertEquals(4.0, total.getCoordinatorLoadRate(), 0d);
+        assertEquals(3.0, total.getCoordinatorWaitingRate(), 0d);
+        assertEquals(0.75, total.getCoordinatorCpuRate(), 0d);
+        assertEquals(1.0, total.getSearchLoadRate(), 0d);
     }
 
 }

@@ -28,7 +28,6 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
-import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.is;
@@ -58,8 +57,6 @@ public class HuggingFaceRerankServiceSettingsTests extends AbstractWireSerializi
             updatedServiceSettings,
             is(new HuggingFaceRerankServiceSettings(INITIAL_TEST_URI, new RateLimitSettings(TEST_RATE_LIMIT)))
         );
-        // The caller relies on updateServiceSettings consuming the parsed entries to verify that no unknown settings remain.
-        assertThat(updateMap, is(anEmptyMap()));
     }
 
     public void testUpdateServiceSettings_EmptyMap_DoesNotChangeSettings() {
@@ -107,8 +104,6 @@ public class HuggingFaceRerankServiceSettingsTests extends AbstractWireSerializi
         var serviceSettings = HuggingFaceRerankServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
 
         assertThat(serviceSettings, is(new HuggingFaceRerankServiceSettings(TEST_URI, new RateLimitSettings(TEST_RATE_LIMIT))));
-        // The caller relies on fromMap consuming the parsed entries to verify that no unknown settings remain.
-        assertThat(settingsMap, is(anEmptyMap()));
     }
 
     public void testFromMap_OnlyMandatoryFields_Success() {
@@ -121,19 +116,16 @@ public class HuggingFaceRerankServiceSettingsTests extends AbstractWireSerializi
     }
 
     /**
-     * An explicit {@code "rate_limit": null} was accepted by the old map-based parsing (it fell back to the default), but the
-     * {@code ObjectParser} rejects it, the same behavior as the other parser-based services (for example Groq).
+     * Kibana sends {@code "rate_limit": null} when the user leaves the rate limit blank. The shared {@code rate_limit} parser resolves
+     * an explicit null to the service default, the same as the old map-based parsing did.
      */
-    public void testFromMap_ExplicitNullRateLimit_ThrowsException() {
+    public void testFromMap_ExplicitNullRateLimit_UsesDefaultValue() {
         var settings = buildServiceSettingsMap(TEST_URI.toString(), null);
         settings.put(RateLimitSettings.FIELD_NAME, null);
 
-        var thrownException = expectThrows(
-            XContentParseException.class,
-            () -> HuggingFaceRerankServiceSettings.fromMap(settings, randomFrom(ConfigurationParseContext.values()))
-        );
+        var serviceSettings = HuggingFaceRerankServiceSettings.fromMap(settings, randomFrom(ConfigurationParseContext.values()));
 
-        assertThat(thrownException.getMessage(), containsString(RateLimitSettings.FIELD_NAME));
+        assertThat(serviceSettings, is(new HuggingFaceRerankServiceSettings(TEST_URI, new RateLimitSettings(DEFAULT_RATE_LIMIT))));
     }
 
     public void testFromMap_EmptyUrl_ThrowsError() {

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.tsdb.es95;
 
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesProducer.NumericEntry;
 import org.elasticsearch.index.codec.tsdb.BlockOrdinalsFactory;
@@ -17,6 +18,7 @@ import org.elasticsearch.index.codec.tsdb.NumericWriteContext;
 import org.elasticsearch.index.codec.tsdb.OrdinalBlockCodec;
 import org.elasticsearch.index.codec.tsdb.OrdinalFieldReader;
 import org.elasticsearch.index.codec.tsdb.OrdinalFieldWriter;
+import org.elasticsearch.index.codec.tsdb.OrdinalReadContext;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalCodec;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalReader;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalWriter;
@@ -61,10 +63,19 @@ public final class ES95DefaultSortedCodec implements SortedOrdinalCodec {
         int numericBlockShift
     ) throws IOException {
         ordinalBlockCodec.createReader(ctx).readFieldEntry(meta, entry, numericBlockShift);
-        // The block codec's decoders carry per-block buffers, so each opened doc values gets its own.
-        // TODO: assuming OrdinalFieldReader is stateless for every OrdinalBlockCodec can we create it
-        // once above and capture it here, so each open only calls decoder()?
-        return (readCtx, maxOrd) -> readCtx.blockOrdinals()
-            .sorted(entry, maxOrd, ordinalBlockCodec.createReader(ctx).decoder(entry.blockSize));
+        return new SortedOrdinalReader() {
+            @Override
+            public NumericDocValues ordinals(final OrdinalReadContext readCtx, long maxOrd) throws IOException {
+                return readCtx.blockOrdinals().sorted(entry, maxOrd, blockDecoder());
+            }
+
+            // The block codec's decoders carry per-block buffers, so each opened doc values gets its own.
+            // TODO: assuming OrdinalFieldReader is stateless for every OrdinalBlockCodec can we create it
+            // once above and capture it here, so each open only calls decoder()?
+            @Override
+            public OrdinalFieldReader.Decoder blockDecoder() {
+                return ordinalBlockCodec.createReader(ctx).decoder(entry.blockSize);
+            }
+        };
     }
 }

@@ -55,8 +55,8 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 
 /**
- * Rewrites {@code FROM <dataset>} into the same {@link UnresolvedExternalRelation} the
- * {@code EXTERNAL} command produces, so both paths converge at the existing resolver + analyzer.
+ * Rewrites {@code FROM <dataset>} into an {@link UnresolvedExternalRelation}, which the external source resolver and the
+ * analyzer then resolve.
  * Runs once on the parsed plan before pre-analysis.
  *
  * <p>Pattern expansion (wildcards, exclusions, date math, hidden flag) is <b>not</b> done here. It happens in the
@@ -325,9 +325,7 @@ public final class DatasetRewriter {
      *
      * <p>Throws {@link VerificationException} for: non-{@code STANDARD} {@link IndexMode} on a dataset, or
      * branch-cap exceeded. Designed
-     * to run once on the parsed plan before pre-analysis (so the analyzer sees a uniform
-     * {@code UnresolvedExternalRelation} tree regardless of whether the user wrote {@code FROM <dataset>} or inline
-     * {@code EXTERNAL}).
+     * to run once on the parsed plan before pre-analysis, so the analyzer sees {@code UnresolvedExternalRelation} leaves.
      *
      * @param resolutions per-relation resolution keyed by relation identity (see {@link DatasetResolver}). A relation
      *                    absent from the map (e.g. remote-prefixed, or no pattern could match a dataset name) is left
@@ -414,7 +412,26 @@ public final class DatasetRewriter {
             throw new VerificationException("Unknown index [" + resolution.explicitUnauthorized().iterator().next() + "]");
         }
 
-        List<String> datasetNames = new ArrayList<>(resolution.resolvedExternalDatasets());
+        // A closed dataset, or one whose data source is closed, is refused when the FROM names it, and silently skipped when only
+        // a wildcard reaches it, as a closed index is. The refusal is not a cluster block, so it is not the error a closed index gives.
+        Set<String> namedInRelation = exactNames(patternsOf(relation));
+        List<String> datasetNames = new ArrayList<>();
+        for (String name : resolution.resolvedExternalDatasets()) {
+            if (datasets.get(name) == null) {
+                // Resolved from the cluster state at resolution time, but created after this query took its snapshot. A wildcard
+                // skips it, as if it had been created a moment later. A name the query gave cannot be dropped silently: the
+                // other targets would answer alone, so it fails as an unknown index, like a lone FROM <name> does.
+                if (namedInRelation.contains(name)) {
+                    throw new VerificationException("Unknown index [" + name + "]");
+                }
+                continue;
+            }
+            if (isClosed(name, datasets, dataSources) == false) {
+                datasetNames.add(name);
+            } else if (namedInRelation.contains(name)) {
+                throw new DatasetClosedException(name);
+            }
+        }
 
         if (datasetNames.isEmpty()) {
             // Nothing resolved here: the relation flows through to index resolution unchanged. Note this
@@ -619,6 +636,23 @@ public final class DatasetRewriter {
         return hasPositiveWildcard ? preserved : List.of();
     }
 
+    /**
+     * Whether an admin closed {@code name}, or its data source. A dataset whose data source is not registered is not closed:
+     * {@link #buildDatasetBranch} reports that state. This is the one definition of "closed" for queries, for the view warning
+     * and for the {@code effective_state} of the dataset GET, so they cannot disagree.
+     */
+    public static boolean isClosed(String name, DatasetMetadata datasets, DataSourceMetadata dataSources) {
+        Dataset dataset = datasets.get(name);
+        if (dataset == null) {
+            return false;
+        }
+        if (dataset.enabled() == false) {
+            return true;
+        }
+        DataSource parent = dataSources.get(dataset.dataSource().getName());
+        return parent != null && parent.enabled() == false;
+    }
+
     private static LogicalPlan buildDatasetBranch(
         String name,
         DatasetMetadata datasets,
@@ -642,10 +676,8 @@ public final class DatasetRewriter {
     /**
      * The query-time config a dataset is read under: its own settings, its data source's settings under
      * {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context, and the
-     * {@link DefinitionVersion} of the two definitions. The single builder for both the coordinator, which
-     * puts it on the relation here, and the executing node, which rebuilds it from its own cluster state
-     * ({@link DatasetConfigResolver}) instead of trusting the copy that arrived with the plan. One builder,
-     * so the two cannot diverge.
+     * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, and carried in the plan;
+     * the executing node reads it as carried.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset) {
         Map<String, Object> merged = mergeSettings(parent, dataset);

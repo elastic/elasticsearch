@@ -9,10 +9,12 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.PrimitiveType;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Footer estimate of the Parquet decode working set that sits beside I/O buffers: grow-only
@@ -46,12 +48,23 @@ final class ParquetDecodeWorkingSet {
      * contribute 0; the live dest/dict charges {@link ParquetDecodeBudget#consume} any shortfall.
      */
     static long estimateBytes(BlockMetaData block, Set<String> projectedColumns) {
+        return estimateBytesMatching(
+            block,
+            projectedColumns == null ? path -> true : path -> projectedColumns.contains(path.toDotString())
+        );
+    }
+
+    static long estimateBytesForPaths(BlockMetaData block, Set<ColumnPath> projectedColumns) {
+        return estimateBytesMatching(block, projectedColumns == null ? path -> true : projectedColumns::contains);
+    }
+
+    private static long estimateBytesMatching(BlockMetaData block, Predicate<ColumnPath> includes) {
         if (block == null || block.getColumns() == null || block.getColumns().isEmpty()) {
             return 0L;
         }
         long total = 0L;
         for (ColumnChunkMetaData column : block.getColumns()) {
-            if (projectedColumns != null && projectedColumns.contains(column.getPath().toDotString()) == false) {
+            if (includes.test(column.getPath()) == false) {
                 continue;
             }
             total = addSaturating(total, uncompressedDestBytes(column));

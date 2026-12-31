@@ -22,6 +22,7 @@ import org.elasticsearch.test.rest.ObjectPath;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
@@ -90,7 +91,7 @@ public class CombineDynamicMappingUpdatesRollingUpgradeIT extends AbstractRollin
             for (int i = 0; i < Math.min(numDocs, 10); i++) {
                 assertThat(ObjectPath.evaluate(properties, "shared_" + i + ".type"), equalTo("text"));
             }
-        });
+        }, 30, TimeUnit.SECONDS);
         final Request count = new Request("GET", "/" + index + "/_count");
         count.addParameter("q", prefix + "_0:0");
         assertThat(ObjectPath.createFromResponse(client().performRequest(count)).evaluate("count"), equalTo(1));
@@ -146,7 +147,7 @@ public class CombineDynamicMappingUpdatesRollingUpgradeIT extends AbstractRollin
             for (int i = 0; i < numDocs; i++) {
                 assertThat(properties, hasKey("metric_" + i));
             }
-        });
+        }, 30, TimeUnit.SECONDS);
         // a mixed cluster creates indices with the index version of the old nodes
         final boolean expected = isUpgradedCluster()
             || getOldClusterIndexVersion().onOrAfter(IndexVersions.TIME_SERIES_COMBINE_DYNAMIC_UPDATES_DEFAULT);

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.common.util;
 
+import org.apache.lucene.util.Accountable;
 import org.elasticsearch.core.Releasable;
 
 /**
@@ -16,7 +17,7 @@ import org.elasticsearch.core.Releasable;
  * primitive long type. The id's start at 0, and increment monotonically as
  * unique keys are added.
  */
-public interface LongHashTable extends Releasable {
+public interface LongHashTable extends Releasable, Accountable {
 
     /** Gets a key from the given id value. */
     long get(long id);
@@ -33,6 +34,16 @@ public interface LongHashTable extends Releasable {
      * present in the table.
      */
     long add(long key);
+
+    /**
+     * Adds {@code length} keys in bulk, writing each entry's raw signed id into {@code rawIds}:
+     * non-negative when newly inserted, or {@code -1 - id} when already present (including intra-batch duplicates).
+     */
+    default void bulkAddRaw(long[] keys, int[] rawIds, int length) {
+        for (int i = 0; i < length; i++) {
+            rawIds[i] = Math.toIntExact(add(keys[i]));
+        }
+    }
 
     /** Returns the size (number of key/value pairs) in the table.*/
     long size();

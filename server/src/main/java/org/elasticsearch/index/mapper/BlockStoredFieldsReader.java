@@ -280,8 +280,15 @@ public abstract class BlockStoredFieldsReader implements BlockLoader.RowStrideRe
      * Load {@link BytesRef} blocks from stored {@link String}s.
      */
     public static class IdBlockLoader extends StoredFieldsBlockLoader {
-        public IdBlockLoader() {
+        private final boolean stripSlice;
+
+        /**
+         * @param stripSlice whether the stored {@code _id} is the compound {@code id#slice} identity term of a
+         *                   slice-enabled index, from which the slice must be removed to expose the plain {@code _id}
+         */
+        public IdBlockLoader(boolean stripSlice) {
             super(IdFieldMapper.NAME);
+            this.stripSlice = stripSlice;
         }
 
         @Override
@@ -291,20 +298,26 @@ public abstract class BlockStoredFieldsReader implements BlockLoader.RowStrideRe
 
         @Override
         public RowStrideReader rowStrideReader(CircuitBreaker breaker, LeafReaderContext context) throws IOException {
-            return new Id(breaker);
+            return new Id(breaker, stripSlice);
         }
     }
 
     private static class Id extends BlockStoredFieldsReader {
         private final BytesRef scratch = new BytesRef();
+        private final boolean stripSlice;
 
-        protected Id(CircuitBreaker breaker) {
+        protected Id(CircuitBreaker breaker, boolean stripSlice) {
             super(breaker);
+            this.stripSlice = stripSlice;
         }
 
         @Override
         public void read(int docId, BlockLoader.StoredFields storedFields, BlockLoader.Builder builder) throws IOException {
-            ((BytesRefBuilder) builder).appendBytesRef(BlockSourceReader.toBytesRef(scratch, storedFields.id()));
+            String id = storedFields.id();
+            if (stripSlice) {
+                id = SliceIdFieldMapper.stripSlice(id);
+            }
+            ((BytesRefBuilder) builder).appendBytesRef(BlockSourceReader.toBytesRef(scratch, id));
         }
 
         @Override

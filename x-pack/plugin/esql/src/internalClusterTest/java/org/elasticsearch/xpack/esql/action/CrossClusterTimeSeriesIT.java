@@ -55,7 +55,7 @@ public class CrossClusterTimeSeriesIT extends AbstractCrossClusterTestCase {
 
         try (
             EsqlQueryResponse resp = runQuery(
-                "TS hosts, cluster-a:hosts METADATA _tsid | WHERE host IS NOT NULL | STATS cnt = count_distinct(_tsid)",
+                "TS hosts, cluster-a:hosts METADATA _tsid | WHERE host IS NOT NULL | STATS cpu = max(last_over_time(cpu))",
                 Boolean.TRUE
             )
         ) {

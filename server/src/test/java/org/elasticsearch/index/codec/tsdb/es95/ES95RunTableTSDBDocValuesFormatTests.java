@@ -88,6 +88,23 @@ public class ES95RunTableTSDBDocValuesFormatTests extends AbstractTSDBDocValuesF
         return codec;
     }
 
+    @Override
+    protected Codec getCodecWithPrefixPartitions(boolean writePrefixPartitions) {
+        final DocValuesFormat format = new ES95RunTableTSDBDocValuesFormat(
+            NUMERIC_BLOCK_SHIFT,
+            writePrefixPartitions,
+            ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_BYTES_THRESHOLD_DEFAULT,
+            ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_COUNT_THRESHOLD_DEFAULT,
+            ALL_DIMENSIONS
+        );
+        return new Elasticsearch93Lucene104Codec() {
+            @Override
+            public DocValuesFormat getDocValuesFormatForField(String field) {
+                return format;
+            }
+        };
+    }
+
     /** The expected value of a field for the {@code seq}-th doc of series {@code series}, or {@code null} if it has none. */
     @FunctionalInterface
     private interface ExpectedValue {

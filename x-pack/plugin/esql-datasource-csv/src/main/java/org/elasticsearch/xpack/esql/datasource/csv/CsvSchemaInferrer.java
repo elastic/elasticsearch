@@ -7,22 +7,23 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.TemporalInference;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
+import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -102,7 +103,13 @@ public class CsvSchemaInferrer {
      *
      * @param row 1-based row number within the sample or window this inference call was given
      */
-    record Widening(int column, DataType fromType, DataType toType, String value, int row) {}
+    record Widening(int column, DataType fromType, DataType toType, String value, int row) {
+        Widening {
+            // Cap before storing so streaming inference does not retain an unbounded cell value
+            // after refunding the row's transient reservation.
+            value = Strings.cleanTruncate(value, WidenedColumn.MAX_VALUE_LENGTH);
+        }
+    }
 
     /**
      * Infers schema from column names and sample data rows.
@@ -115,7 +122,7 @@ public class CsvSchemaInferrer {
      *                          (see {@link #TYPE_CANDIDATES}), so an all-digit column stays numeric regardless.
      * @return list of attributes with inferred types
      */
-    static List<Attribute> inferSchema(String[] columnNames, List<String[]> sampleRows, @Nullable DateFormatter datetimeFormatter) {
+    static List<DatasetField> inferSchema(String[] columnNames, List<String[]> sampleRows, @Nullable DateFormatter datetimeFormatter) {
         return inferSchema(columnNames, sampleRows, datetimeFormatter, new boolean[columnNames.length], new ArrayList<>());
     }
 
@@ -123,38 +130,109 @@ public class CsvSchemaInferrer {
      * As above, reporting per column whether the sample held a timestamp the date_nanos rail cannot parse,
      * and reporting every within-sample widen worth surfacing to the user into {@code widenings}.
      */
-    static List<Attribute> inferSchema(
+    static List<DatasetField> inferSchema(
         String[] columnNames,
         List<String[]> sampleRows,
         @Nullable DateFormatter datetimeFormatter,
         boolean[] sawUndecodableTemporal,
         List<Widening> widenings
     ) {
-        int numCols = columnNames.length;
-        int[] candidateIdx = new int[numCols];
+        RowAccumulator accumulator = new RowAccumulator(columnNames.length, datetimeFormatter, sawUndecodableTemporal, widenings);
+        for (String[] row : sampleRows) {
+            accumulator.accept(row);
+            if (accumulator.allKeyword()) {
+                break;
+            }
+        }
+        return accumulator.build(columnNames);
+    }
+
+    /**
+     * Single-pass per-column inference state so callers that do not replay the sample can infer a
+     * schema row by row in {@code O(columns)} memory instead of buffering every sampled row.
+     */
+    static final class RowAccumulator {
+        /** Conservative per-column estimate for the primitive arrays held by this accumulator. */
+        static final long BYTES_PER_COLUMN = 16L;
+
+        private final @Nullable DateFormatter datetimeFormatter;
+        private final List<Widening> widenings;
+        private int numCols;
+        private int[] candidateIdx;
         // Whether the column's current candidate type was confirmed by at least one matching value
-        boolean[] typeConfirmed = new boolean[numCols];
+        private boolean[] typeConfirmed;
         // Whether the column has seen at least one non-null value
-        boolean[] seenValue = new boolean[numCols];
+        private boolean[] seenValue;
         // Whether a long/double merge has already been reported for this column — see narrowCandidate's
         // "already DOUBLE" branch, which can fire on more than one row for the same column and must only
         // report the first.
-        boolean[] sawLongDoubleMerge = new boolean[numCols];
+        private boolean[] sawLongDoubleMerge;
         // Whether this column has seen a long-shaped value whose magnitude a double cannot represent
         // exactly (see isPrecisionLosingLong). Gates the long/double merge report so an ordinary column
         // mixing whole numbers and decimals (e.g. a price column: "9.99", "10", "12.5") does not get
         // flagged — nothing is actually lost there, since every value involved round-trips through
         // double exactly.
-        boolean[] sawPrecisionLosingLong = new boolean[numCols];
+        private boolean[] sawPrecisionLosingLong;
+        private boolean[] sawUndecodableTemporal;
         // Columns not yet pinned to the terminal KEYWORD rung. Once this hits zero nothing left in the
         // sample can move anything, so the rest of it is not worth walking — the same short-circuit the
         // pre-merge widenSchema used over its own window (see nonKeywordCount there, before the two
         // sampling windows were merged into this single pass).
-        int nonKeywordCount = numCols;
+        private int nonKeywordCount;
+        private int rowNumber;
 
-        int rowNumber = 0;
-        outer: for (String[] row : sampleRows) {
+        RowAccumulator(int initialCols, @Nullable DateFormatter datetimeFormatter, List<Widening> widenings) {
+            this(initialCols, datetimeFormatter, new boolean[initialCols], widenings);
+        }
+
+        private RowAccumulator(
+            int initialCols,
+            @Nullable DateFormatter datetimeFormatter,
+            boolean[] sawUndecodableTemporal,
+            List<Widening> widenings
+        ) {
+            this.datetimeFormatter = datetimeFormatter;
+            this.widenings = widenings;
+            this.numCols = initialCols;
+            this.candidateIdx = new int[initialCols];
+            this.typeConfirmed = new boolean[initialCols];
+            this.seenValue = new boolean[initialCols];
+            this.sawLongDoubleMerge = new boolean[initialCols];
+            this.sawPrecisionLosingLong = new boolean[initialCols];
+            this.sawUndecodableTemporal = sawUndecodableTemporal;
+            this.nonKeywordCount = initialCols;
+        }
+
+        int columnCount() {
+            return numCols;
+        }
+
+        boolean allKeyword() {
+            return nonKeywordCount == 0;
+        }
+
+        /** Expands per-column tracking when a headerless sample encounters a wider row. */
+        void growTo(int newCols) {
+            if (newCols <= numCols) {
+                return;
+            }
+            candidateIdx = Arrays.copyOf(candidateIdx, newCols);
+            typeConfirmed = Arrays.copyOf(typeConfirmed, newCols);
+            seenValue = Arrays.copyOf(seenValue, newCols);
+            sawLongDoubleMerge = Arrays.copyOf(sawLongDoubleMerge, newCols);
+            sawPrecisionLosingLong = Arrays.copyOf(sawPrecisionLosingLong, newCols);
+            sawUndecodableTemporal = Arrays.copyOf(sawUndecodableTemporal, newCols);
+            nonKeywordCount += newCols - numCols;
+            numCols = newCols;
+        }
+
+        void accept(String[] row) {
             rowNumber++;
+            if (row.length == 0 || nonKeywordCount == 0) {
+                // A row withheld from the vote keeps its place in the sample so row numbers stay true, but carries
+                // no value for any column: walking every header column to find that out costs a sweep per row.
+                return;
+            }
             for (int col = 0; col < numCols; col++) {
                 if (candidateIdx[col] >= TYPE_CANDIDATES.length - 1) {
                     continue;
@@ -188,19 +266,18 @@ public class CsvSchemaInferrer {
                     nonKeywordCount--;
                 }
             }
-            if (nonKeywordCount == 0) {
-                break outer;
-            }
         }
 
-        List<Attribute> attributes = new ArrayList<>(numCols);
-        for (int col = 0; col < numCols; col++) {
-            String name = columnNames[col].trim();
-            DataType type = seenValue[col] ? TYPE_CANDIDATES[candidateIdx[col]] : DataType.KEYWORD;
-            type = demoteIfDialectCannotDecode(type, sawUndecodableTemporal[col]);
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false));
+        List<DatasetField> build(String[] columnNames) {
+            List<DatasetField> attributes = new ArrayList<>(numCols);
+            for (int col = 0; col < numCols; col++) {
+                String name = columnNames[col].trim();
+                DataType type = seenValue[col] ? TYPE_CANDIDATES[candidateIdx[col]] : DataType.KEYWORD;
+                type = demoteIfDialectCannotDecode(type, sawUndecodableTemporal[col]);
+                attributes.add(DatasetField.value(name, type, true));
+            }
+            return attributes;
         }
-        return attributes;
     }
 
     /**
@@ -386,6 +463,9 @@ public class CsvSchemaInferrer {
     }
 
     private static boolean canParseInt(String value) {
+        if (DeclaredTypeCoercions.isPlainNumberText(value) == false) {
+            return false;
+        }
         try {
             Integer.parseInt(value);
             return true;
@@ -395,6 +475,9 @@ public class CsvSchemaInferrer {
     }
 
     private static boolean canParseLong(String value) {
+        if (DeclaredTypeCoercions.isPlainNumberText(value) == false) {
+            return false;
+        }
         try {
             Long.parseLong(value);
             return true;
@@ -405,7 +488,7 @@ public class CsvSchemaInferrer {
 
     private static boolean canParseDouble(String value) {
         try {
-            Double.parseDouble(value);
+            DeclaredTypeCoercions.parseDoubleText(value);
             return true;
         } catch (NumberFormatException e) {
             return false;

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.cluster.metadata;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.alias.Alias;
@@ -22,14 +23,18 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.health.node.selection.HealthNodeTaskExecutor;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettingProviders;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MapperParsingException;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.IndexTemplateMissingException;
 import org.elasticsearch.indices.IndicesService;
@@ -472,6 +477,66 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
             IllegalArgumentException.class,
             () -> metadataIndexTemplateService.addComponentTemplate(throwState, true, "foo2", componentTemplate4)
         );
+    }
+
+    /**
+     * A component template without {@code index.mode} may get its mode from another component, so mappings that are valid only in a
+     * columnar mode are accepted. Setting {@code index.mode} turns that off, and a mapping valid in no mode fails with the standard error.
+     */
+    public void testAddComponentTemplateWithColumnarOnlyMappings() throws Exception {
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        String field = randomAlphaOfLength(8);
+        String columnarOnlyMapping = Strings.format("""
+            {"properties":{"%s":{"type":"keyword","multi_value":false}}}""", field);
+
+        Template template = new Template(Settings.EMPTY, new CompressedXContent(columnarOnlyMapping), null);
+        project = service.addComponentTemplate(project, true, "columnar-only", new ComponentTemplate(template, null, null));
+        assertNotNull(project.componentTemplates().get("columnar-only"));
+
+        // The component is accepted alone, but a composed template that does not resolve to a columnar mode still rejects it.
+        ProjectMetadata finalProject = project;
+        ComposableIndexTemplate composedTemplate = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("columnar-composed*"))
+            .componentTemplates(List.of("columnar-only"))
+            .build();
+        IllegalArgumentException composedFailure = expectThrows(
+            IllegalArgumentException.class,
+            () -> service.addIndexTemplateV2(finalProject, true, "composed", composedTemplate)
+        );
+        assertThat(
+            ExceptionsHelper.unwrap(composedFailure, MapperParsingException.class).getMessage(),
+            containsString("parameter [multi_value] can only be used in columnar index modes")
+        );
+
+        Template standardTemplate = new Template(
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.STANDARD.getName()).build(),
+            new CompressedXContent(columnarOnlyMapping),
+            null
+        );
+        MapperParsingException e = expectThrows(
+            MapperParsingException.class,
+            () -> service.addComponentTemplate(finalProject, true, "standard", new ComponentTemplate(standardTemplate, null, null))
+        );
+        assertThat(e.getMessage(), containsString("parameter [multi_value] can only be used in columnar index modes"));
+
+        // Disabled _source fails in the columnar mode, so this mapping is valid in neither mode and both errors are returned.
+        Template invalidTemplate = new Template(Settings.EMPTY, new CompressedXContent(Strings.format("""
+            {"_source":{"enabled":false},"properties":{"%s":{"type":"keyword","multi_value":false}}}""", field)), null);
+        e = expectThrows(
+            MapperParsingException.class,
+            () -> service.addComponentTemplate(finalProject, true, "invalid", new ComponentTemplate(invalidTemplate, null, null))
+        );
+        assertThat(e.getMessage(), containsString("parameter [multi_value] can only be used in columnar index modes"));
+        assertThat(e.getSuppressed().length, equalTo(1));
+        assertThat(e.getSuppressed()[0].getMessage(), containsString("_source can not be disabled in index using [columnar] index mode"));
+
+        // A field next to a dotted field under its name fails in the standard mode with an error that does not mention columnar, while
+        // the columnar mode keeps both as flat names. So the retry must not depend on what the standard mode error says.
+        Template flatTemplate = new Template(Settings.EMPTY, new CompressedXContent(Strings.format("""
+            {"properties":{"%s":{"type":"keyword"},"%s.%s":{"type":"keyword"}}}""", field, field, randomAlphaOfLength(8))), null);
+        project = service.addComponentTemplate(project, true, "flat", new ComponentTemplate(flatTemplate, null, null));
+        assertNotNull(project.componentTemplates().get("flat"));
     }
 
     public void testUpdateComponentTemplateWithIndexHiddenSetting() throws Exception {
@@ -2426,6 +2491,78 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
         service.addIndexTemplateV2(project, false, "foo", it);
 
         assertWarnings("index template [foo] uses deprecated component template [ct]");
+    }
+
+    private static String ignoreDynamicBeyondLimitWarning(String type, String name) {
+        return "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] in "
+            + type
+            + " ["
+            + name
+            + "] is ignored in columnar index modes, because fields beyond the limit can't be kept in _source. "
+            + "Documents that exceed the limit are rejected instead.";
+    }
+
+    private static Settings ignoreDynamicBeyondLimitSettings(@Nullable IndexMode mode) {
+        Settings.Builder settings = Settings.builder().put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true);
+        if (mode != null) {
+            settings.put(IndexSettings.MODE.getKey(), mode.getName());
+        }
+        return settings.build();
+    }
+
+    public void testComponentTemplateIgnoreDynamicBeyondLimitWarnsInColumnarMode() throws Exception {
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        Template template = new Template(
+            ignoreDynamicBeyondLimitSettings(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)),
+            null,
+            null
+        );
+        service.addComponentTemplate(project, true, "ct", new ComponentTemplate(template, null, null));
+        assertWarnings(ignoreDynamicBeyondLimitWarning("component template", "ct"));
+    }
+
+    public void testComponentTemplateIgnoreDynamicBeyondLimitDoesNotWarnWithoutColumnarMode() throws Exception {
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        // No mode in the component, so it can't be known to be columnar. A non-strict columnar mode legitimately uses true.
+        Template noMode = new Template(ignoreDynamicBeyondLimitSettings(null), null, null);
+        service.addComponentTemplate(project, true, "no-mode", new ComponentTemplate(noMode, null, null));
+        Template logsdb = new Template(ignoreDynamicBeyondLimitSettings(IndexMode.LOGSDB), null, null);
+        service.addComponentTemplate(project, true, "logsdb", new ComponentTemplate(logsdb, null, null));
+    }
+
+    public void testIndexTemplateIgnoreDynamicBeyondLimitWarnsInColumnarMode() throws Exception {
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        ComposableIndexTemplate columnar = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("columnar*"))
+            .template(new Template(ignoreDynamicBeyondLimitSettings(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)), null, null))
+            .build();
+        service.addIndexTemplateV2(project, true, "it", columnar);
+        assertWarnings(ignoreDynamicBeyondLimitWarning("index template", "it"));
+
+        ComposableIndexTemplate logsdb = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("logsdb*"))
+            .template(new Template(ignoreDynamicBeyondLimitSettings(IndexMode.LOGSDB), null, null))
+            .build();
+        service.addIndexTemplateV2(project, true, "logsdb-it", logsdb);
+    }
+
+    public void testIndexTemplateIgnoreDynamicBeyondLimitFromComponentDoesNotWarn() throws Exception {
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).build();
+        // A built-in component like logs@settings sets true. The index template composes it with a columnar mode and sets nothing itself.
+        Template component = new Template(ignoreDynamicBeyondLimitSettings(null), null, null);
+        project = service.addComponentTemplate(project, true, "logs-like", new ComponentTemplate(component, null, null));
+        ComposableIndexTemplate composed = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("composed*"))
+            .componentTemplates(List.of("logs-like"))
+            .template(
+                new Template(Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB_COLUMNAR.getName()).build(), null, null)
+            )
+            .build();
+        service.addIndexTemplateV2(project, true, "composed", composed);
     }
 
     public void testComponentTemplateNoUpdateWhenNoChange() throws Exception {

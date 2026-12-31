@@ -194,6 +194,44 @@ public abstract class LuceneQueryEvaluatorTests<T extends Block, U extends Block
         }
     }
 
+    public void testRepeatedDocsInOneSegment() throws IOException {
+        try (
+            BaseDirectoryWrapper dir = newDirectory();
+            RandomIndexWriter writer = new RandomIndexWriter(random(), dir, newIndexWriterConfig().setMergePolicy(newLogMergePolicy()))
+        ) {
+            for (int i = 0; i < 3; i++) {
+                writer.addDocument(List.of(new KeywordField(FIELD, i % 2 == 0 ? "even" : "odd", Field.Store.NO)));
+            }
+            writer.forceMerge(1);
+            try (DirectoryReader reader = writer.getReader()) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                BlockFactory blockFactory = blockFactory();
+                var shards = new IndexedByShardIdFromSingleton<>(
+                    new LuceneQueryEvaluator.ShardConfig(new TermQuery(new Term(FIELD, "even")), searcher)
+                );
+                try (ExpressionEvaluator evaluator = createEvaluator(blockFactory, shards)) {
+                    int[] docs = { 0, 0, 2 };
+                    DocVector docVector = new DocVector(
+                        AlwaysReferencedIndexedByShardId.INSTANCE,
+                        blockFactory.newConstantIntVector(0, docs.length),
+                        blockFactory.newConstantIntVector(0, docs.length),
+                        blockFactory.newIntArrayVector(docs, docs.length),
+                        DocVector.config().mayContainDuplicates(true)
+                    );
+                    Page page = new Page(docVector.asBlock());
+                    try (@SuppressWarnings("unchecked")
+                    T matches = (T) evaluator.eval(page)) {
+                        for (int i = 0; i < docs.length; i++) {
+                            assertEvaluatedResultMatch(matches, i, true);
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Checks that the result of {@link #createEvaluator} at the given position corresponds to a match or no match.
      */

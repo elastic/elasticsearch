@@ -23,6 +23,7 @@ A subquery starts with one of the following source commands:
 - [`FROM`](/reference/query-languages/esql/commands/from.md): read from an index pattern.
 - [`TS`](/reference/query-languages/esql/commands/ts.md): read from a time series index pattern.
 - [`ROW`](/reference/query-languages/esql/commands/row.md): synthesize rows from literal values.
+- [`EQL`](/reference/query-languages/esql/commands/eql.md) {applies_to}`serverless: preview` {applies_to}`stack: ga 9.7`: run an EQL query and read its matches.
 
 ## Supported processing commands
 
@@ -51,3 +52,4 @@ The source command can be followed by zero or more piped processing commands:
 
 * [Use subqueries in a `FROM` command](/reference/query-languages/esql/esql-from-subquery.md): combine result sets from independently processed sources.
 * [Use subqueries with `IN` and `NOT IN`](/reference/query-languages/esql/esql-in-subquery.md): filter or evaluate rows against another query.
+* [Runtime search](/reference/query-languages/esql/esql-runtime-search.md#esql-runtime-search-scoring): how a full-text search after a `FROM` with subqueries contributes to `_score`.

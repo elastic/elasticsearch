@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: ga
-```
-
 The `FROM` source command returns a table with data from an
 [index](docs-content://manage-data/data-store/index-basics.md),
 [data stream](docs-content://manage-data/data-store/data-streams.md),
@@ -98,6 +93,22 @@ Use comma-separated lists or wildcards to
 ```esql
 FROM employees-00001,other-employees-*
 ```
+
+### Query a dataset
+```{applies_to}
+stack: preview 9.6+, experimental =9.5
+serverless: preview
+```
+
+Use a [dataset](/reference/query-languages/esql/esql-data-federation-datasets.md) name to query external data through [{{esql}} Data Federation](/reference/query-languages/esql/esql-data-federation.md):
+
+```esql
+FROM my_s3_dataset
+```
+
+{applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` By default, a wildcard doesn't match datasets. To include datasets in a wildcard, refer to [](/reference/query-languages/esql/esql-data-federation-querying.md#match-datasets-with-wildcards).
+
+{applies_to}`stack: experimental =9.5` {applies_to}`serverless: unavailable` A wildcard also matches datasets, so registering a dataset can change what an existing wildcard query reads.
 
 ### Query remote clusters
 ```{applies_to}

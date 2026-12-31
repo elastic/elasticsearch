@@ -183,8 +183,13 @@ public abstract class AnyOperatorTestCase extends ComputeTestCase {
      * Extracts and asserts the operator status.
      */
     protected final void assertOperatorStatus(Operator operator, List<Page> input, List<Page> output) {
-        Operator.Status status = operator.status();
+        assertOperatorStatus(operator.status(), input, output);
+    }
 
+    /**
+     * Converts the status to XContent the way the profile does, then asserts it.
+     */
+    protected final void assertOperatorStatus(@Nullable Operator.Status status, List<Page> input, List<Page> output) {
         if (status == null) {
             assertStatus(null, input, output);
             return;

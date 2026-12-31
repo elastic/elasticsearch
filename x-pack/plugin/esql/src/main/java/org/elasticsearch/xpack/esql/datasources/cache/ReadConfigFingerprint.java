@@ -9,9 +9,9 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -93,20 +93,25 @@ public final class ReadConfigFingerprint {
     public static final String MIXED = "mixed";
 
     /**
-     * Hashed into every fingerprint. Bump it whenever a reader starts decoding the same bytes into different values
-     * under an unchanged column name, type, date format and binding mode: no other hashed component moves then, so a
-     * statistic harvested under the old decode would match a read under the new one. The window is a rolling upgrade,
-     * where a data node on an older build that already computes this fingerprint contributes to an upgraded
-     * coordinator's cache. It only separates statistics; the rows such a node reads still follow its own decode.
+     * Hashed into every fingerprint. Bump it whenever a reader starts making something different of the same bytes
+     * under an unchanged column name, type, date format and binding mode -- decoding a value differently, or keeping
+     * a row it used to drop or dropping one it used to keep. No other hashed component moves then, so a statistic
+     * harvested under the old reading would match a read under the new one. The window is a rolling upgrade, where a
+     * data node on an older build that already computes this fingerprint contributes to an upgraded coordinator's
+     * cache. It only separates statistics; the rows such a node reads still follow its own decode.
+     *
+     * <p>Revision 2: a CSV or TSV row short of the width its file states is a row error rather than being read with
+     * its missing trailing fields as null, so an older node's row count for such a file no longer describes what
+     * this one reads.
      */
-    static final int DECODE_SEMANTICS_REVISION = 1;
+    static final int DECODE_SEMANTICS_REVISION = 2;
 
     /**
      * Computes the fingerprint of one file's resolved read configuration. {@code readSchema} is the per-file effective schema the
      * reader will bind, in <b>logical</b> names as the resolution produced them; renames are applied here so both
      * sides agree on a physical-name encoding. Returns {@link #UNKNOWN} when there is no schema to describe.
      */
-    public static String of(@Nullable List<Attribute> readSchema, @Nullable DeclaredReadSpec spec) {
+    public static String of(@Nullable List<DatasetField> readSchema, @Nullable DeclaredReadSpec spec) {
         if (readSchema == null || readSchema.isEmpty()) {
             return UNKNOWN;
         }
@@ -120,14 +125,14 @@ public final class ReadConfigFingerprint {
      * has no configuration to describe, which is {@link #UNKNOWN}, and only {@link #of} can decide what to return
      * in its place.
      */
-    private static MurmurHash3.Hash128 hash128(List<Attribute> readSchema, @Nullable DeclaredReadSpec spec) {
+    private static MurmurHash3.Hash128 hash128(List<DatasetField> readSchema, @Nullable DeclaredReadSpec spec) {
         DeclaredReadSpec readSpec = spec == null ? DeclaredReadSpec.NONE : spec;
         Map<String, String> renames = readSpec.renames();
         Map<String, String> dateFormats = readSpec.dateFormats();
 
         StringBuilder encoded = new StringBuilder();
         appendLengthPrefixed(encoded, Integer.toString(DECODE_SEMANTICS_REVISION));
-        for (Attribute attribute : readSchema) {
+        for (DatasetField attribute : readSchema) {
             String logicalName = attribute.name();
             // Physicalize both the name and the date-format lookup with the same mapping the reader boundary uses
             // (FileSourceFactory#physicalDateFormats), so a rename shifts nothing in the encoding.

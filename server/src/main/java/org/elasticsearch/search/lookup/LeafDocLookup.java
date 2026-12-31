@@ -17,6 +17,7 @@ import org.elasticsearch.index.fielddata.SourceValueFetcherIndexFieldData;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.script.field.DocValuesScriptFieldFactory;
 import org.elasticsearch.script.field.Field;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Collection;
@@ -28,12 +29,23 @@ import java.util.function.Function;
 import static org.elasticsearch.index.mapper.MappedFieldType.FielddataOperation.SCRIPT;
 import static org.elasticsearch.index.mapper.MappedFieldType.FielddataOperation.SEARCH;
 
+/**
+ * The {@code doc} map that scripts use to read doc values for the current document.
+ * <p>
+ * Fields are resolved lazily by name, so this map has no set of entries to enumerate. The read and enumeration
+ * methods that would need one ({@link #size}, {@link #isEmpty}, {@link #containsValue}, {@link #keySet},
+ * {@link #values} and {@link #entrySet}) throw an {@link IllegalArgumentException}: reaching them means a script
+ * enumerated or returned the whole map, which is a mistake in the request. The mutators throw an
+ * {@link UnsupportedOperationException}, as any unmodifiable map does.
+ */
 public class LeafDocLookup implements Map<String, ScriptDocValues<?>> {
+
+    private static final String SCRIPT_DOC_VALUES_LABEL_PREFIX = "script_doc_values:";
 
     private final Function<String, MappedFieldType> fieldTypeLookup;
     private final BiFunction<MappedFieldType, MappedFieldType.FielddataOperation, IndexFieldData<?>> fieldDataLookup;
     private final LeafReaderContext reader;
-    private final ScriptFieldMemoryEstimator scriptFieldMemoryEstimator;
+    private final LeafCharger leafCharger;
 
     /*
       Field factories require a privileged action to advance to docids (files could be loaded). This wrapper
@@ -78,19 +90,19 @@ public class LeafDocLookup implements Map<String, ScriptDocValues<?>> {
         BiFunction<MappedFieldType, MappedFieldType.FielddataOperation, IndexFieldData<?>> fieldDataLookup,
         LeafReaderContext reader
     ) {
-        this(fieldTypeLookup, fieldDataLookup, reader, ScriptFieldMemoryEstimator.NO_OP);
+        this(fieldTypeLookup, fieldDataLookup, reader, LeafCharger.NONE);
     }
 
     LeafDocLookup(
         Function<String, MappedFieldType> fieldTypeLookup,
         BiFunction<MappedFieldType, MappedFieldType.FielddataOperation, IndexFieldData<?>> fieldDataLookup,
         LeafReaderContext reader,
-        ScriptFieldMemoryEstimator scriptFieldMemoryEstimator
+        LeafCharger leafCharger
     ) {
         this.fieldTypeLookup = fieldTypeLookup;
         this.fieldDataLookup = fieldDataLookup;
         this.reader = reader;
-        this.scriptFieldMemoryEstimator = scriptFieldMemoryEstimator;
+        this.leafCharger = leafCharger;
     }
 
     public void setDocument(int docId) {
@@ -130,15 +142,12 @@ public class LeafDocLookup implements Map<String, ScriptDocValues<?>> {
     }
 
     /**
-     * Accounts the decode buffer a newly opened reader retains, if it reports one, against the request circuit breaker.
-     * Called once per reader opened by this leaf lookup; the accounted memory is released when the leaf is done being
-     * collected, or at the latest when the request ends. See {@link ScriptFieldMemoryEstimator}.
+     * Reserves the heap a newly opened reader needs, as reported by the factory, on the request
+     * circuit breaker. Called once per reader opened by this leaf lookup; the reservation is attributed
+     * to the leaf, and released when the leaf is done being collected.
      */
     private void accountDecodeMemory(String fieldName, FieldFactoryWrapper wrapper) {
-        long decodeBytes = wrapper.factory.maxDecodeBytes();
-        if (decodeBytes > 0) {
-            scriptFieldMemoryEstimator.account(decodeBytes, fieldName, reader);
-        }
+        leafCharger.charge(reader, wrapper.factory, SCRIPT_DOC_VALUES_LABEL_PREFIX + fieldName);
     }
 
     public Field<?> getScriptField(String fieldName) {
@@ -209,17 +218,17 @@ public class LeafDocLookup implements Map<String, ScriptDocValues<?>> {
 
     @Override
     public int size() {
-        throw new UnsupportedOperationException();
+        throw notEnumerable("size");
     }
 
     @Override
     public boolean isEmpty() {
-        throw new UnsupportedOperationException();
+        throw notEnumerable("isEmpty");
     }
 
     @Override
     public boolean containsValue(Object value) {
-        throw new UnsupportedOperationException();
+        throw notEnumerable("containsValue");
     }
 
     @Override
@@ -244,16 +253,22 @@ public class LeafDocLookup implements Map<String, ScriptDocValues<?>> {
 
     @Override
     public Set<String> keySet() {
-        throw new UnsupportedOperationException();
+        throw notEnumerable("keySet");
     }
 
     @Override
     public Collection<ScriptDocValues<?>> values() {
-        throw new UnsupportedOperationException();
+        throw notEnumerable("values");
     }
 
     @Override
     public Set<Map.Entry<String, ScriptDocValues<?>>> entrySet() {
-        throw new UnsupportedOperationException();
+        throw notEnumerable("entrySet");
+    }
+
+    private static IllegalArgumentException notEnumerable(String method) {
+        return new IllegalArgumentException(
+            "[doc] does not support [" + method + "]; access fields by name, e.g. doc['field'], and check them with containsKey"
+        );
     }
 }

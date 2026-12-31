@@ -2,15 +2,31 @@
 // analyze step (which classifies every batch job from its rc + JUnit XML) and
 // its unit tests.
 
-export type FlakinessOutcome = "clean_pass" | "flaky_detected" | "timeout" | "hang" | "infra_fail" | "not_applicable" | "build_failed";
+export type FlakinessOutcome =
+  | "clean_pass"
+  | "flaky_detected"
+  | "exempted"
+  | "timeout"
+  | "hang"
+  | "infra_fail"
+  | "not_applicable"
+  | "build_failed";
 
 export interface OutcomeInput {
   // Wrapped command's return code (124 = our SIGTERM timeout, 137 = SIGKILL).
   rc: number;
   // Wall-clock seconds the wrapped command ran (captured by the wrapper).
   durationSec: number;
-  // Real (non-suite-timeout, non-temp-dir-exhausted) failing test cases recorded in this job's XML.
+  // Real (non-suite-timeout, non-temp-dir-exhausted) failing test cases recorded in this job's XML,
+  // excluding those of tests on the non-blocking list.
   realFailures: number;
+  // Failing test cases of tests on the non-blocking list (NON_BLOCKING_TESTS in domain.ts) that would
+  // otherwise be real failures.
+  exemptedFailures: number;
+  // Suite-timeout and temp-dir-exhausted marker cases recorded in this job's XML. Either makes Gradle exit
+  // non-zero on its own, so a job with a non-zero rc is not `exempted` even when a listed test also failed.
+  suiteTimeoutMarkers?: number;
+  tempDirExhaustedMarkers?: number;
   // Total <testcase> elements recorded in this job's XML.
   totalCases: number;
   // rc 137 at/after this many seconds is treated as our own `timeout`
@@ -38,8 +54,8 @@ export interface DerivedOutcome {
   outcome: FlakinessOutcome;
   // True when the job hit the wrapper's wall-clock timeout (rc 124, or rc 137 from the kill-after).
   // Set independently of `outcome`, which can be:
-  // - `timeout`: no test failed, so this is a false positive.
-  // - `flaky_detected`: a test failed before the timeout, so flakiness is already proven.
+  // - `timeout`: no real test failed, so this is a false positive. Failures of listed tests do not change that.
+  // - `flaky_detected`: a real test failed before the timeout, so flakiness is already proven.
   // - `infra_fail`/`oom`: a test JVM ran out of heap and got stuck until the timeout.
   timedOut: boolean;
   // "oom_killed": the kernel OOM-killer sent SIGKILL (rc 137 on a short run).
@@ -53,12 +69,19 @@ export interface DerivedOutcome {
  * Classify a batch job's outcome from its return code, duration and JUnit
  * counts, in priority order (see README "Outcome taxonomy"). A proven flaky
  * failure outranks everything, including a concurrent timeout, because that is
- * what matters for the false-positive metric.
+ * what matters for the false-positive metric. A failure of a test on the
+ * non-blocking list proves nothing, so it only replaces the outcomes it causes
+ * itself: the plain `infra_fail` of Gradle's non-zero exit and `clean_pass`.
+ * A timeout, an OOM, or a suite-timeout or temp-dir-exhausted marker behind a
+ * non-zero exit keeps its outcome, and `exempted` never has `timedOut`.
  */
 export function deriveOutcome({
   rc,
   durationSec,
   realFailures,
+  exemptedFailures,
+  suiteTimeoutMarkers = 0,
+  tempDirExhaustedMarkers = 0,
   totalCases,
   timeoutThresholdSec,
   oomDetected,
@@ -83,12 +106,19 @@ export function deriveOutcome({
       ? { outcome: "timeout", timedOut: true }
       : { outcome: "infra_fail", timedOut: false, infraSubtype: "oom_killed" };
   }
-  if (rc !== 0) {
+  if (rc !== 0 && oomDetected) {
     // A JVM-heap OutOfMemoryError exits here (rc=1, not SIGKILL); the heap-dump
     // signal lets us subtype it as `oom` instead of a generic infra_fail.
-    return oomDetected
-      ? { outcome: "infra_fail", timedOut: false, infraSubtype: "oom" }
-      : { outcome: "infra_fail", timedOut: false };
+    return { outcome: "infra_fail", timedOut: false, infraSubtype: "oom" };
+  }
+  if (exemptedFailures > 0 && (rc === 0 || (suiteTimeoutMarkers === 0 && tempDirExhaustedMarkers === 0))) {
+    // Gradle exits 1 when a test fails, so the listed failures explain a non-zero rc here; with rc 0 they
+    // still have to be reported, so this is not a clean pass either. A marker explains a non-zero rc on
+    // its own, so with one the job stays `infra_fail`.
+    return { outcome: "exempted", timedOut: false };
+  }
+  if (rc !== 0) {
+    return { outcome: "infra_fail", timedOut: false };
   }
   if (totalCases !== 0) {
     return { outcome: "clean_pass", timedOut: false };

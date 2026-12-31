@@ -120,7 +120,10 @@ public class GroupKeyEncoder implements Accountable, Releasable {
             case NULL -> {
                 // already handled by isNull above; nothing extra to write
             }
-            default -> throw new IllegalArgumentException("unsupported element type for group key encoding: " + type);
+            case DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE ->
+                throw new IllegalArgumentException("unsupported element type for group key encoding: " + type);
+            // case null makes this an exhaustive switch. Without it, a new element type still compiles and skips this encoder.
+            case null -> throw new NullPointerException();
         }
     }
 

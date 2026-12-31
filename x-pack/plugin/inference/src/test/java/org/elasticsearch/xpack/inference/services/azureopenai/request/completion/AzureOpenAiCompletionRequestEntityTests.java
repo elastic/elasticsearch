@@ -29,7 +29,7 @@ public class AzureOpenAiCompletionRequestEntityTests extends ESTestCase {
         String xContentResult = Strings.toString(builder);
 
         assertThat(xContentResult, is("""
-            {"messages":[{"role":"user","content":"input"}],"n":1}"""));
+            {"messages":[{"role":"user","content":"input"}]}"""));
     }
 
     public void testXContent_WritesSingleMessage_WriteUserWhenItIsNull() throws IOException {
@@ -40,6 +40,6 @@ public class AzureOpenAiCompletionRequestEntityTests extends ESTestCase {
         String xContentResult = Strings.toString(builder);
 
         assertThat(xContentResult, is("""
-            {"messages":[{"role":"user","content":"input"}],"n":1,"user":"user"}"""));
+            {"messages":[{"role":"user","content":"input"}],"user":"user"}"""));
     }
 }

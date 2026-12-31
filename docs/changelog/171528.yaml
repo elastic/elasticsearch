@@ -1,0 +1,7 @@
+area: Search
+issues:
+ - 170152
+pr: 171528
+summary: Find relocated PIT readers by their id when they return to the node that
+  opened them
+type: bug

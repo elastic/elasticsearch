@@ -379,6 +379,53 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
             .build();
     }
 
+    /**
+     * Runs the aggregation the way {@code SPARKLINE} companions and aggregations pushed through {@code UnionAll} run: wrapped in
+     * {@link ToPartialGroupingAggregatorFunction} through {@code INITIAL -> FINAL}, then in
+     * {@link FromPartialGroupingAggregatorFunction} through {@code INITIAL -> FINAL}. Each stage emits one group per page,
+     * so the wrappers evaluate many slices of the delegate's prepared state and must release it.
+     */
+    public final void testToPartialFromPartial() {
+        var runner = new TestDriverRunner().builder(driverContext()).collectDeepCopy();
+        int end = between(50, 60);
+        runner.input(simpleInput(runner.blockFactory(), end));
+        List<Page> results = runner.run(
+            partialFactory(AggregatorMode.INITIAL, true),
+            partialFactory(AggregatorMode.FINAL, true),
+            partialFactory(AggregatorMode.INITIAL, false),
+            partialFactory(AggregatorMode.FINAL, false)
+        );
+        assertSimpleOutput(runner.deepCopy(), results);
+    }
+
+    private Operator.OperatorFactory partialFactory(AggregatorMode mode, boolean toPartial) {
+        List<Integer> rawChannels = channels(AggregatorMode.SINGLE);
+        List<Integer> intermediateChannels = range(0, aggregatorIntermediateBlockCount()).boxed().toList();
+        GroupingAggregator.Factory factory = new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext driverContext) {
+                if (toPartial) {
+                    List<Integer> delegateChannels = mode.isInputPartial() ? intermediateChannels : rawChannels;
+                    GroupingAggregatorFunction delegate = aggregatorFunction().groupingAggregator(driverContext, delegateChannels);
+                    return new GroupingAggregator(new ToPartialGroupingAggregatorFunction(delegate, List.of(1)), mode);
+                }
+                GroupingAggregatorFunction delegate = aggregatorFunction().groupingAggregator(driverContext, intermediateChannels);
+                return new GroupingAggregator(new FromPartialGroupingAggregatorFunction(delegate, 1), mode);
+            }
+
+            @Override
+            public String describe() {
+                return (toPartial ? "to_partial(" : "from_partial(") + aggregatorFunction().describe() + ")";
+            }
+        };
+        return HashAggregationOperatorTests.randomBuilder()
+            .groups(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)))
+            .mode(mode)
+            .aggregators(List.of(factory))
+            .maxPageSize(1)
+            .build();
+    }
+
     private SourceOperator nullValues(SourceOperator source, BlockFactory blockFactory) {
         return new NullInsertingSourceOperator(source, blockFactory) {
             @Override
@@ -947,7 +994,8 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
 
         @Override
         protected BlockHash wrapBlockHash(DriverContext driverContext, BlockHash hash) {
-            return new BlockHashWrapper(driverContext.blockFactory(), hash) {
+            final BlockFactory blockFactory = driverContext.blockFactory();
+            return new BlockHashWrapper(blockFactory, hash) {
                 @Override
                 public void add(Page page, GroupingAggregatorFunction.AddInput addInput) {
                     blockHash.add(page, new GroupingAggregatorFunction.AddInput() {
@@ -969,7 +1017,32 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
 
                         @Override
                         public void add(int positionOffset, IntVector groupIds) {
-                            add(positionOffset, groupIds.asBlock());
+                            if (groupIds.getPositionCount() > 0 && randomInt(2) == 0) {
+                                addAsRuns(positionOffset, groupIds);
+                            } else {
+                                add(positionOffset, groupIds.asBlock());
+                            }
+                        }
+
+                        /**
+                         * Hand the same ids over the way a hash does when its keys come in runs, so that every aggregator
+                         * is checked on {@code addRuns}: the ones that combine a run, and the default that expands it.
+                         */
+                        private void addAsRuns(int positionOffset, IntVector groupIds) {
+                            final GroupRuns runs = new GroupRuns(blockFactory);
+                            try {
+                                int start = 0;
+                                for (int p = 1; p <= groupIds.getPositionCount(); p++) {
+                                    if (p == groupIds.getPositionCount() || groupIds.getInt(p) != groupIds.getInt(start)) {
+                                        runs.appendRunEnd(p);
+                                        runs.setGroupId(runs.runCount() - 1, groupIds.getInt(start));
+                                        start = p;
+                                    }
+                                }
+                                addInput.addRuns(positionOffset, runs);
+                            } finally {
+                                runs.release();
+                            }
                         }
 
                         @Override

@@ -44,7 +44,6 @@ import org.elasticsearch.script.UpdateScript;
 import org.elasticsearch.script.UpsertCtxMap;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.lookup.Source;
-import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -338,7 +337,7 @@ public class UpdateHelper {
     ) {
         final IndexRequest currentRequest = request.doc();
         final String routing = calculateRouting(getResult, currentRequest, request.routing());
-        final Tuple<XContentType, Map<String, Object>> sourceAndContent = XContentHelper.convertToMap(getResult.internalSourceRef(), true);
+        final Tuple<XContentType, Map<String, Object>> sourceAndContent = parseSource(getResult);
         final XContentType updateSourceContentType = sourceAndContent.v1();
         final Map<String, Object> updatedSourceAsMap = sourceAndContent.v2();
 
@@ -398,7 +397,7 @@ public class UpdateHelper {
     ) {
         final IndexRequest currentRequest = request.doc();
         final String routing = calculateRouting(getResult, currentRequest, request.routing());
-        final Tuple<XContentType, Map<String, Object>> sourceAndContent = XContentHelper.convertToMap(getResult.internalSourceRef(), true);
+        final Tuple<XContentType, Map<String, Object>> sourceAndContent = parseSource(getResult);
         final XContentType updateSourceContentType = sourceAndContent.v1();
 
         UpdateCtxMap ctxMap = executeScript(
@@ -471,6 +470,12 @@ public class UpdateHelper {
         }
     }
 
+    private static Tuple<XContentType, Map<String, Object>> parseSource(GetResult getResult) {
+        final BytesReference source = getResult.internalSourceRef();
+        // the type is null for a compressed source, which convertToMap decompresses before it detects the type
+        return XContentHelper.convertToMap(source, true, XContentHelper.xContentTypeOfSource(source));
+    }
+
     private <T extends UpdateCtxMap> T executeScript(Script script, T ctxMap) {
         try {
             if (scriptService != null) {
@@ -482,6 +487,14 @@ public class UpdateHelper {
             throw new IllegalArgumentException("failed to execute script", e);
         }
         return ctxMap;
+    }
+
+    /**
+     * Whether the response returns a filtered {@code _source}, which is the only case where {@link #extractGetResult} reads the source
+     * map. Callers use it to decide whether they need to keep the map, so they can't drift from what that method reads.
+     */
+    static boolean returnsFilteredSource(UpdateRequest request) {
+        return request.fetchSource() != null && request.fetchSource().fetchSource() && request.fetchSource().filter() != null;
     }
 
     /**
@@ -503,9 +516,8 @@ public class UpdateHelper {
             return null;
         }
         BytesReference sourceFilteredAsBytes = sourceAsBytes;
-        SourceFilter sourceFilter = request.fetchSource().filter();
-        if (sourceFilter != null) {
-            sourceFilteredAsBytes = Source.fromMap(source, sourceContentType).filter(sourceFilter).internalSourceRef();
+        if (returnsFilteredSource(request)) {
+            sourceFilteredAsBytes = Source.fromMap(source, sourceContentType).filter(request.fetchSource().filter()).internalSourceRef();
         }
 
         // TODO when using delete/none, we can still return the source as bytes by generating it (using the sourceContentType)

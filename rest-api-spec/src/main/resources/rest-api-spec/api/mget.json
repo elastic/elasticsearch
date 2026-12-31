@@ -1,7 +1,7 @@
 {
   "mget": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-mget",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-mget",
       "description": "Get multiple documents"
     },
     "stability": "stable",
@@ -49,8 +49,7 @@
             },
             "_slice": {
               "type": "string",
-              "description": "Default slice identifier for a slice-enabled index (`index.slice.enabled=true`); applied to items that don't provide their own",
-              "feature_flag": "es.slice_indexing_feature_flag_enabled"
+              "description": "Default slice identifier for a slice-enabled index (`index.slice.enabled=true`); applied to items that don't provide their own"
             }
           }
         }

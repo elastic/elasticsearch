@@ -221,4 +221,9 @@ public class CpuTracker {
             cpuNanos.add(deltaNanos);
         }
     }
+
+    /** Current thread CPU clock reading in nanoseconds, or negative when unsupported. */
+    protected final long currentCpuNanos() {
+        return cpuClock.getAsLong();
+    }
 }

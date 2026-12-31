@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169940
+pr: 170217
+summary: Truncate tiny `unsigned_long` values to zero
+type: bug

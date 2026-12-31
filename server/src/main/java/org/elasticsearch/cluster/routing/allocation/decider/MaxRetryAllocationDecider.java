@@ -27,6 +27,12 @@ import org.elasticsearch.common.settings.Setting;
  */
 public class MaxRetryAllocationDecider extends AllocationDecider {
 
+    /// The maximum number of failed allocation attempts (or failed relocations) of a shard, after which the allocator stops trying to
+    /// allocate (or relocate) it until a manual retry (`POST /_cluster/reroute?retry_failed`) or the failure counts are otherwise reset.
+    ///
+    /// Despite the name, this counts *attempts*, not retries: the first attempt is never blocked, and the shard is blocked from further
+    /// allocation once it has failed this many times. So the default of 5 allows the initial attempt plus four retries, and the values
+    /// 0 and 1 both allow a single attempt and no retries.
     public static final Setting<Integer> SETTING_ALLOCATION_MAX_RETRY = Setting.intSetting(
         "index.allocation.max_retries",
         5,

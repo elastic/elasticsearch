@@ -151,7 +151,7 @@ public class MockRepository extends FsRepository {
      * Allows blocking on writing the index-N blob and subsequently failing it on unblock.
      * This is a way to enforce blocking the finalization of a snapshot, while permitting other IO operations to proceed unblocked.
      */
-    private volatile boolean blockAndFailOnWriteIndexFile;
+    private volatile Predicate<String> blockAndFailOnWriteIndexFile;
 
     /**
      * Same as {@link #blockAndFailOnWriteIndexFile} but proceeds without error after unblock.
@@ -271,7 +271,7 @@ public class MockRepository extends FsRepository {
         blockOnDataFiles = false;
         blockAndFailOnDataFiles = false;
         blockOnAnyFiles = false;
-        blockAndFailOnWriteIndexFile = false;
+        blockAndFailOnWriteIndexFile = null;
         blockOnWriteIndexFile = false;
         blockAndFailOnWriteSnapFile = false;
         blockedIndexId = null;
@@ -334,11 +334,17 @@ public class MockRepository extends FsRepository {
 
     public void setBlockAndFailOnWriteIndexFile() {
         assert blockOnWriteIndexFile == false : "Either fail or wait after blocking on index-N not both";
-        blockAndFailOnWriteIndexFile = true;
+        blockAndFailOnWriteIndexFile = ignored -> true;
+    }
+
+    /** Blocks and fails a specific root blob write while allowing other generations to be written. */
+    public void setBlockAndFailOnWriteIndexFile(long generation) {
+        assert blockOnWriteIndexFile == false : "Either fail or wait after blocking on index-N not both";
+        blockAndFailOnWriteIndexFile = getRepositoryDataBlobName(generation)::equals;
     }
 
     public void setBlockOnWriteIndexFile() {
-        assert blockAndFailOnWriteIndexFile == false : "Either fail or wait after blocking on index-N not both";
+        assert blockAndFailOnWriteIndexFile == null : "Either fail or wait after blocking on index-N not both";
         blockOnWriteIndexFile = true;
     }
 
@@ -404,7 +410,7 @@ public class MockRepository extends FsRepository {
             while (blockAndFailOnDataFiles
                 || blockOnDataFiles
                 || blockOnAnyFiles
-                || blockAndFailOnWriteIndexFile
+                || blockAndFailOnWriteIndexFile != null
                 || blockOnWriteIndexFile
                 || blockAndFailOnWriteSnapFile
                 || blockOnDeleteIndexN
@@ -733,7 +739,8 @@ public class MockRepository extends FsRepository {
                     throw new IOException("Random IOException");
                 }
                 if (blobName.startsWith(BlobStoreRepository.INDEX_FILE_PREFIX)) {
-                    if (blockAndFailOnWriteIndexFile) {
+                    final var blockAndFail = blockAndFailOnWriteIndexFile;
+                    if (blockAndFail != null && blockAndFail.test(blobName)) {
                         blockExecutionAndFail(blobName);
                     } else if (blockOnWriteIndexFile) {
                         blockExecutionAndMaybeWait(blobName);

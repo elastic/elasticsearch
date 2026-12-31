@@ -1,5 +1,8 @@
 ---
 navigation_title: "Recover Failure Document"
+applies_to:
+  stack: ga 9.2+
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/recover_failure_document-processor.html
 ---

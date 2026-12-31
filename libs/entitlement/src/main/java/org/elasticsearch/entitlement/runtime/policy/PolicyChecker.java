@@ -81,6 +81,8 @@ public interface PolicyChecker {
 
     void checkURLFileRead(Class<?> callerClass, URL url);
 
+    void checkWriteAllSystemProperties(Class<?> callerClass);
+
     void checkWriteProperty(Class<?> callerClass, String property);
 
     void checkWriteStoreAttributes(Class<?> callerClass);

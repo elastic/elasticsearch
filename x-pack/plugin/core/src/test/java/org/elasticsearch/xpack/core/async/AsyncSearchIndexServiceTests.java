@@ -32,6 +32,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.search.SearchService.ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING;
 import static org.elasticsearch.search.SearchService.ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING;
@@ -418,6 +419,81 @@ public class AsyncSearchIndexServiceTests extends ESSingleNodeTestCase {
             updateSettingsRequest.transientSettings(Settings.builder().put("search.max_async_search_response_size", (String) null));
             assertAcked(clusterAdmin().updateSettings(updateSettingsRequest).actionGet());
         }
+    }
+
+    public void testFailureStoredInPlaceOfARejectedResponseIsReleased() {
+        try {
+            AsyncExecutionId executionId = new AsyncExecutionId(
+                Long.toString(randomNonNegativeLong()),
+                new TaskId(randomAlphaOfLength(10), randomNonNegativeLong())
+            );
+            PlainActionFuture<DocWriteResponse> createFuture = new PlainActionFuture<>();
+            indexService.createResponse(executionId.getDocId(), Map.of(), new TestAsyncResponse("initial", randomLong()), createFuture);
+            createFuture.actionGet();
+            updateClusterSettings(Settings.builder().put(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey(), "100b").build());
+
+            // convertToFailure hands over a new reference, which the store releases once it has serialized the failure, on this
+            // thread and before updateResponse returns. Only the index request is sent asynchronously.
+            AtomicInteger failureDecRefs = new AtomicInteger();
+            TestAsyncResponse tooLarge = new TestAsyncResponse(randomAlphaOfLength(130), randomLong()) {
+                @Override
+                public TestAsyncResponse convertToFailure(Exception exc) {
+                    return new TestAsyncResponse(test, expirationTimeMillis, exc.getMessage()) {
+                        @Override
+                        public boolean decRef() {
+                            failureDecRefs.incrementAndGet();
+                            return true;
+                        }
+                    };
+                }
+            };
+            PlainActionFuture<UpdateResponse> updateFuture = new PlainActionFuture<>();
+            indexService.updateResponse(executionId.getDocId(), Map.of(), tooLarge, updateFuture);
+            assertThat(failureDecRefs.get(), equalTo(1));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, updateFuture::actionGet);
+            assertThat(e.getMessage(), equalTo(tooLargeMessage(100)));
+
+            PlainActionFuture<TestAsyncResponse> getFuture = new PlainActionFuture<>();
+            indexService.getResponse(executionId, randomBoolean(), getFuture);
+            assertThat(getFuture.actionGet().failure, equalTo(tooLargeMessage(100)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()).build());
+        }
+    }
+
+    public void testRejectedResponseWithoutAFailureFormStillFailsTheUpdate() {
+        try {
+            AsyncExecutionId executionId = new AsyncExecutionId(
+                Long.toString(randomNonNegativeLong()),
+                new TaskId(randomAlphaOfLength(10), randomNonNegativeLong())
+            );
+            PlainActionFuture<DocWriteResponse> createFuture = new PlainActionFuture<>();
+            indexService.createResponse(executionId.getDocId(), Map.of(), new TestAsyncResponse("initial", randomLong()), createFuture);
+            createFuture.actionGet();
+            updateClusterSettings(Settings.builder().put(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey(), "100b").build());
+
+            // Like a response that keeps the default of AsyncResponse, which has no failure form.
+            TestAsyncResponse tooLarge = new TestAsyncResponse(randomAlphaOfLength(130), randomLong()) {
+                @Override
+                public TestAsyncResponse convertToFailure(Exception exc) {
+                    return null;
+                }
+            };
+            PlainActionFuture<UpdateResponse> updateFuture = new PlainActionFuture<>();
+            indexService.updateResponse(executionId.getDocId(), Map.of(), tooLarge, updateFuture);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, updateFuture::actionGet);
+            assertThat(e.getMessage(), equalTo(tooLargeMessage(100)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()).build());
+        }
+    }
+
+    private static String tooLargeMessage(long limit) {
+        return "Can't store an async search response larger than ["
+            + limit
+            + "] bytes. This limit can be set by changing the ["
+            + MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()
+            + "] setting.";
     }
 
     public void testResolveKeepAlive() {

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170603
+summary: Plan paged external splits in parallel
+type: enhancement

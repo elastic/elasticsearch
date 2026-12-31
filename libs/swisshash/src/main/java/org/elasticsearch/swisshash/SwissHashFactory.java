@@ -36,6 +36,13 @@ public abstract class SwissHashFactory {
 
     public abstract BytesRefSwissHash newBytesRefSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker, BigArrays bigArrays);
 
+    public abstract FixedLongsSwissHash newFixedLongsSwissHash(
+        PageCacheRecycler recycler,
+        CircuitBreaker breaker,
+        int wordCount,
+        boolean useLongNullMask
+    );
+
     private static final class SwissHashFactoryImpl extends SwissHashFactory {
         @Override
         public LongSwissHash newLongSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker) {
@@ -50,6 +57,16 @@ public abstract class SwissHashFactory {
         @Override
         public BytesRefSwissHash newBytesRefSwissHash(PageCacheRecycler recycler, CircuitBreaker breaker, BigArrays bigArrays) {
             return new BytesRefSwissHash(recycler, breaker, bigArrays);
+        }
+
+        @Override
+        public FixedLongsSwissHash newFixedLongsSwissHash(
+            PageCacheRecycler recycler,
+            CircuitBreaker breaker,
+            int wordCount,
+            boolean useLongNullMask
+        ) {
+            return new FixedLongsSwissHash(recycler, breaker, wordCount, useLongNullMask);
         }
     }
 

@@ -42,7 +42,7 @@ public class QueryTranslatorFailTests extends AbstractQueryTranslatorTestCase {
 
         for (String query : queries) {
             ParsingException e = expectThrows(ParsingException.class, () -> plan(query));
-            assertEquals("line 1:16: error building [between]: expects three or four arguments", e.getMessage());
+            assertEquals("line 1:15: error building [between]: expects three or four arguments", e.getMessage());
         }
     }
 
@@ -85,7 +85,7 @@ public class QueryTranslatorFailTests extends AbstractQueryTranslatorTestCase {
     public void testCIDRMatchMissingValue() {
         ParsingException e = expectThrows(ParsingException.class, () -> plan("process where cidrMatch(source_address)"));
         String msg = e.getMessage();
-        assertEquals("line 1:16: error building [cidrmatch]: expects at least two arguments", msg);
+        assertEquals("line 1:15: error building [cidrmatch]: expects at least two arguments", msg);
     }
 
     public void testCIDRMatchNonIPField() {
@@ -211,12 +211,12 @@ public class QueryTranslatorFailTests extends AbstractQueryTranslatorTestCase {
 
     public void testSequenceWithBeforeBy() {
         String msg = errorParsing("sequence with maxspan=1s by key [a where true] [b where true]");
-        assertEquals("1:2: Please specify sequence [by] before [with] not after", msg);
+        assertEquals("1:1: Please specify sequence [by] before [with] not after", msg);
     }
 
     public void testSequenceWithNoTimeUnit() {
         String msg = errorParsing("sequence with maxspan=30 [a where true] [b where true]");
-        assertEquals("1:24: No time unit specified, did you mean [s] as in [30s]?", msg);
+        assertEquals("1:23: No time unit specified, did you mean [s] as in [30s]?", msg);
     }
 
     public void testStartsWithFunctionWithInexact() {
@@ -233,12 +233,12 @@ public class QueryTranslatorFailTests extends AbstractQueryTranslatorTestCase {
 
     public void testStringContainsWrongParams() {
         assertEquals(
-            "1:16: error building [stringcontains]: expects exactly two arguments",
+            "1:15: error building [stringcontains]: expects exactly two arguments",
             errorParsing("process where stringContains()")
         );
 
         assertEquals(
-            "1:16: error building [stringcontains]: expects exactly two arguments",
+            "1:15: error building [stringcontains]: expects exactly two arguments",
             errorParsing("process where stringContains(process_name)")
         );
 
@@ -258,47 +258,47 @@ public class QueryTranslatorFailTests extends AbstractQueryTranslatorTestCase {
 
     public void testSequenceWithTooLittleQueries() throws Exception {
         String s = errorParsing("sequence [any where true]");
-        assertEquals("1:2: A sequence requires a minimum of 2 queries, found [1]", s);
+        assertEquals("1:1: A sequence requires a minimum of 2 queries, found [1]", s);
     }
 
     public void testSequenceWithTooLittleQueriesWithUntil() throws Exception {
         String s = errorParsing("sequence [any where true] until [any where true]");
-        assertEquals("1:2: A sequence requires a minimum of 2 queries (excluding UNTIL clause), found [1]", s);
+        assertEquals("1:1: A sequence requires a minimum of 2 queries (excluding UNTIL clause), found [1]", s);
         plan("sequence [any where true] [any where true] until [any where true]");
     }
 
     public void testSequenceWithOnlyMissingEventsAndUntil() throws Exception {
         String s = errorParsing("sequence with maxspan=1h ![process where true] until [process where true]");
-        assertEquals("1:2: A sequence requires a minimum of 2 queries (excluding UNTIL clause), found [1]", s);
+        assertEquals("1:1: A sequence requires a minimum of 2 queries (excluding UNTIL clause), found [1]", s);
     }
 
     public void testSequenceWithIncorrectOption() throws Exception {
         EqlClientException e = expectThrows(EqlClientException.class, () -> plan("sequence [any where true] with repeat=123"));
         String msg = e.getMessage();
-        assertEquals("line 1:33: Unrecognized option [repeat], expecting [runs]", msg);
+        assertEquals("line 1:32: Unrecognized option [repeat], expecting [runs]", msg);
     }
 
     public void testSampleWithTooFewQueries() throws Exception {
         String s = errorParsing("sample [any where true]");
-        assertEquals("1:2: A sample requires a minimum of 2 queries, found [1]", s);
+        assertEquals("1:1: A sample requires a minimum of 2 queries, found [1]", s);
     }
 
     public void testSampleWithTooManyQueries() throws Exception {
         String s = errorParsing(
             "sample [any where true] [any where true] [any where true] [any where true] [any where true] [any where true]"
         );
-        assertEquals("1:94: A sample cannot contain more than 5 queries, found [6]", s);
+        assertEquals("1:93: A sample cannot contain more than 5 queries, found [6]", s);
     }
 
     public void testSampleWithNoJoinKeys() throws Exception {
         String s = errorParsing("sample [any where true] [any where true]");
-        assertEquals("1:9: A sample must have at least one join key, found none", s);
+        assertEquals("1:8: A sample must have at least one join key, found none", s);
     }
 
     public void testSampleWithPipes() throws Exception {
         String pipe = randomFrom(" | head 1", " | tail 1", " | head 1 | tail 1");
         String s = errorParsing("sample by host [any where true] [any where true]" + pipe);
-        assertEquals("1:51: Samples do not support pipes yet", s);
+        assertEquals("1:50: Samples do not support pipes yet", s);
     }
 
     public void testSamplesWithIncorrectOptions() {
@@ -324,11 +324,11 @@ public class QueryTranslatorFailTests extends AbstractQueryTranslatorTestCase {
     public void testSampleWithDuplicateKeys() {
         assertThat(
             errorParsing("sample by ?x, host [success where true] by ?x [failure where true] by ?y"),
-            startsWith("1:42: Join keys must be used only once, found duplicates: [x]")
+            startsWith("1:41: Join keys must be used only once, found duplicates: [x]")
         );
         assertThat(
             errorParsing("sample by host [success where true] by ?x [failure where true] by host"),
-            startsWith("1:65: Join keys must be used only once, found duplicates: [host]")
+            startsWith("1:64: Join keys must be used only once, found duplicates: [host]")
         );
     }
 

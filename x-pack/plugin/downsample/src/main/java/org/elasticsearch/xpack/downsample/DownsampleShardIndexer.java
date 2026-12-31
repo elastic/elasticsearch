@@ -25,6 +25,7 @@ import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.Rounding;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -132,7 +133,7 @@ class DownsampleShardIndexer {
         this.downsampleMetrics = downsampleMetrics;
         this.indexShard = indexService.getShard(shardId.id());
         this.downsampleIndex = downsampleIndex;
-        this.searcher = indexShard.acquireSearcher("downsampling");
+        this.searcher = indexShard.acquireExternalSearcher("downsampling", SplitShardCountSummary.IRRELEVANT);
         this.state = state;
         Closeable toClose = searcher;
         try {
@@ -736,10 +737,13 @@ class DownsampleShardIndexer {
         private void flushIfNotEmpty() throws IOException {
             if (downsampleBucketBuilder.isEmpty() == false) {
                 downsampleBucketBuilder.updateResetDataPoints();
+                // The document is built before the reset documents are indexed because its doc count depends on them.
                 XContentBuilder downsampleDocument = downsampleBucketBuilder.buildDownsampleDocument();
-                indexBucket(downsampleDocument);
 
+                // Reset documents are within the bucket interval, so they are newer than the bucket start. To keep all the documents
+                // of a _tsid sorted from the newest to the oldest timestamp, we index them (newest first) before the bucket document.
                 downsampleBucketBuilder.flushResetDocumentsIfNeeded(this::indexBucket);
+                indexBucket(downsampleDocument);
             }
         }
 
@@ -791,7 +795,7 @@ class DownsampleShardIndexer {
         private int tsidOrd = -1;
         private long timestamp;
         private int docCount;
-        private ResetDataPoints resetDataPoints;
+        private final ResetDataPoints resetDataPoints;
         private boolean dimensionsCollected = false;
         // A list of all the downsamplers so we can reset them before moving on to the next bucket
         private final List<AbstractFieldDownsampler<?>> fieldDownsamplers;
@@ -814,6 +818,8 @@ class DownsampleShardIndexer {
             this.dimensionDownsamplers = dimensionDownsamplers;
             this.aggregateCounterDownsamplers = aggregateCounterDownsamplers;
             this.aggregateHistogramDownsamplers = aggregateHistogramDownsamplers;
+            boolean needResetTracking = aggregateCounterDownsamplers.length > 0 || aggregateHistogramDownsamplers.length > 0;
+            this.resetDataPoints = needResetTracking ? new ResetDataPoints() : null;
             /*
              * The field downsamplers for aggregate_metric_double all share the same name (this is
              * the name they will be serialized in the target index). We group all field downsamplers by
@@ -859,8 +865,9 @@ class DownsampleShardIndexer {
             for (AbstractFieldDownsampler<?> downsampler : fieldDownsamplers) {
                 downsampler.reset();
             }
-            boolean needResetTracking = aggregateCounterDownsamplers.length > 0 || aggregateHistogramDownsamplers.length > 0;
-            this.resetDataPoints = needResetTracking ? new ResetDataPoints() : null;
+            if (resetDataPoints != null) {
+                resetDataPoints.clear();
+            }
             if (logger.isTraceEnabled()) {
                 logger.trace(
                     "New bucket for _tsid: [{}], @timestamp: [{}]",

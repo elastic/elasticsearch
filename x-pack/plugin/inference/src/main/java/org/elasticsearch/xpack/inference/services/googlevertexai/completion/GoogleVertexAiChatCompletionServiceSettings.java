@@ -194,9 +194,9 @@ public class GoogleVertexAiChatCompletionServiceSettings extends FilteredXConten
     ) {
         // GOOGLE is the default provider, so if provider is null, we treat it as GOOGLE
         boolean isNonGoogleProvider = provider != null && provider != GoogleModelGardenProvider.GOOGLE;
-        // If using a non-Google provider, at least one URL must be provided
         boolean hasAnyUrl = uri != null || streamingUri != null;
-        // For Google Vertex AI, project_id and model_id are required.
+        boolean hasBothUrls = uri != null && streamingUri != null;
+        // Without URLs, project_id and model_id are required to build the Google Vertex AI URLs.
         boolean hasRequiredVertexFields = projectId != null && modelId != null;
 
         if (isNonGoogleProvider) {
@@ -211,14 +211,19 @@ public class GoogleVertexAiChatCompletionServiceSettings extends FilteredXConten
                 );
             }
         } else if (hasAnyUrl) {
-            // If using Google Vertex AI, URLs must not be provided
-            validationException.addValidationError(String.format(Locale.ROOT, """
-                [provider] is either [GOOGLE] or null. For Google Vertex AI models [uri] and [streaming_uri] must not be provided. \
-                Remove [url] and [streaming_url] fields. Provided values: [uri] is [%s], [streaming_uri] is [%s]""", uri, streamingUri));
+            // Google Vertex AI models may provide the URLs directly (e.g. to target multi-region endpoints such as
+            // aiplatform.eu.rep.googleapis.com). Unlike some Model Garden providers, Google Vertex AI serves non-streaming
+            // (:generateContent) and streaming (:streamGenerateContent?alt=sse) requests from different URLs with different
+            // response formats, so a single URL can't be reused for both and both must be provided.
+            if (hasBothUrls == false) {
+                validationException.addValidationError(String.format(Locale.ROOT, """
+                    For Google Vertex AI models, [url] and [streaming_url] must either both be provided or both be omitted. \
+                    Provided values: [url] is [%s], [streaming_url] is [%s]""", uri, streamingUri));
+            }
         } else if (hasRequiredVertexFields == false) {
-            // If using Google Vertex AI, project_id and model_id must be provided
+            // Without URLs, project_id and model_id are required to build the URLs.
             validationException.addValidationError(String.format(Locale.ROOT, """
-                For Google Vertex AI models, you must provide [project_id] and [model_id]. \
+                For Google Vertex AI models, you must provide either [url] and [streaming_url], or [project_id] and [model_id]. \
                 Provided values: [project_id] is [%s], [model_id] is [%s]""", projectId, modelId));
         }
     }

@@ -15,6 +15,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -425,8 +426,20 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
         }
 
         try {
-            this.source = CompressorFactory.uncompressIfNeeded(this.source);
+            final BytesReference compressed = this.source;
+            this.source = CompressorFactory.uncompressIfNeeded(compressed);
+            if (this.source != compressed && compressed instanceof RefCounted releasable) {
+                // The uncompressed copy doesn't depend on the compressed bytes so release the reference
+                releasable.decRef();
+            }
             return this.source;
+        } catch (NotXContentException e) {
+            // Not compressed, and not detectable as plain xcontent either -- but check whether it's YAML stored without its leading
+            // "---": `_source` is always an object, so a successful parse that way is safe to accept here.
+            if (XContentHelper.xContentTypeOfSource(this.source) != null) {
+                return this.source;
+            }
+            throw e;
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to decompress source", e);
         }
@@ -469,7 +482,17 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             return null;
         }
         try {
-            return XContentHelper.convertToJson(getSourceRef(), false);
+            BytesReference bytes = getSourceRef();
+            XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
+            if (sourceType == null) {
+                // Genuinely undetectable: preserve the original failure, rather than the NullPointerException that
+                // convertToJson's own, non-source-aware detection would otherwise throw.
+                throw new NotXContentException(
+                    "Compressor detection can only be called on some xcontent bytes or compressed xcontent bytes"
+                );
+            }
+            // JSON that starts with a comment is rewritten too, so that the string is JSON
+            return XContentHelper.convertToJson(bytes, XContentHelper.xContentType(bytes) == null, sourceType);
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to convert source to a json string");
         }
@@ -911,7 +934,7 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             }
         }
         if (source != null) {
-            XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+            XContentHelper.writeRawSourceField(SourceFieldMapper.NAME, source, builder, params);
         }
         if (documentFields.isEmpty() == false &&
         // ignore fields all together if they are all empty

@@ -12511,6 +12511,161 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    /**
+     * Covers the interleaving where a demand breaker trip starts shedding a buffered speculative page
+     * and a later in-flight slot completes while the shed refund is still blocked: the tripped demand
+     * slot must stay claimed (never redispatched as speculative), the later slot's page must be dropped,
+     * and the single demand retry must run only after both the shed refund and later-slot drain finish.
+     */
+    public void testDemandBreakerTripClaimsSlotAndDropsLaterSlotCompletionDuringShed() throws Exception {
+        String pattern = "s3://bucket/part=*/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/part=0/f0.csv"),
+            entry("s3://bucket/part=1/f1_0.csv"),
+            entry("s3://bucket/part=1/f1_1.csv"),
+            entry("s3://bucket/part=2/f2_0.csv"),
+            entry("s3://bucket/part=2/f2_1.csv"),
+            entry("s3://bucket/part=2/f2_2.csv"),
+            entry("s3://bucket/part=3/f3_0.csv"),
+            entry("s3://bucket/part=3/f3_1.csv"),
+            entry("s3://bucket/part=3/f3_2.csv"),
+            entry("s3://bucket/part=3/f3_3.csv"),
+            entry("s3://bucket/part=3/f3_4.csv")
+        );
+        List<GlobExpander.Slot> slots = List.of(
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=0/"), ""),
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=1/"), ""),
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=2/"), ""),
+            new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/part=3/"), "")
+        );
+        long unit = FileList.LISTING_BYTES_PER_ENTRY;
+        LimitedBreaker breaker = new LimitedBreaker("test-shed-claim-race", ByteSizeValue.ofBytes(32L * unit));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        AtomicInteger slot1Calls = new AtomicInteger();
+        AtomicInteger slot1ReserveAttempts = new AtomicInteger();
+        AtomicBoolean shedClosed = new AtomicBoolean();
+        AtomicBoolean slot3Closed = new AtomicBoolean();
+        AtomicBoolean retrySawShedAndSlot3Done = new AtomicBoolean();
+        CountDownLatch slot1FirstEntered = new CountDownLatch(1);
+        CountDownLatch allowSlot1First = new CountDownLatch(1);
+        CountDownLatch slot3Entered = new CountDownLatch(1);
+        CountDownLatch allowSlot3 = new CountDownLatch(1);
+        CountDownLatch shedCloseEntered = new CountDownLatch(1);
+        CountDownLatch allowShedClose = new CountDownLatch(1);
+        CountDownLatch slot3Refunded = new CountDownLatch(1);
+        PlanningMemory memory = new PlanningMemory() {
+            @Override
+            public void reserve(long bytes) {
+                run.reserve(bytes);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                if (bytes == 2L * unit) {
+                    int attempt = slot1ReserveAttempts.incrementAndGet();
+                    if (attempt <= 2) {
+                        throw new CircuitBreakingException("forced demand LIST trip", bytes, 0L, CircuitBreaker.Durability.PERMANENT);
+                    }
+                    retrySawShedAndSlot3Done.set(shedClosed.get() && slot3Closed.get());
+                    return run.reservePage(bytes);
+                }
+                Releasable real = run.reservePage(bytes);
+                if (bytes == 3L * unit) {
+                    AtomicBoolean closed = new AtomicBoolean();
+                    return () -> {
+                        if (closed.compareAndSet(false, true)) {
+                            shedCloseEntered.countDown();
+                            awaitQuietly(allowShedClose);
+                            try {
+                                real.close();
+                            } finally {
+                                shedClosed.set(true);
+                            }
+                        }
+                    };
+                }
+                // slotTable is 4 * unit, so part=3 uses 5 files (5 * unit) to keep reservation sizes distinct.
+                if (bytes == 5L * unit) {
+                    AtomicBoolean closed = new AtomicBoolean();
+                    return () -> {
+                        if (closed.compareAndSet(false, true)) {
+                            try {
+                                real.close();
+                            } finally {
+                                slot3Closed.set(true);
+                                slot3Refunded.countDown();
+                            }
+                        }
+                    };
+                }
+                return real;
+            }
+        };
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        harness.setOnListObjectsPageExit(prefix -> {
+            if (prefix.contains("part=1")) {
+                if (slot1Calls.incrementAndGet() == 1) {
+                    slot1FirstEntered.countDown();
+                    awaitQuietly(allowSlot1First);
+                }
+            } else if (prefix.contains("part=3")) {
+                slot3Entered.countDown();
+                awaitQuietly(allowSlot3);
+            }
+        });
+        ExecutorService io = Executors.newFixedThreadPool(4);
+        try (StorageProviderRegistry reg = registry(harness)) {
+            FileSplitProvider.SlotListingCoordinator coord = newCoordinator(reg, pattern, slots, memory, 3);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern).withLive(() -> false, memory);
+            List<String> got = new ArrayList<>();
+            try {
+                FileSplitProvider.ListedPage p0 = awaitPage(coord, 0, null, ctx, io);
+                collectAndRelease(p0, got);
+                assertTrue(slot1FirstEntered.await(10, TimeUnit.SECONDS));
+                assertTrue("later speculative part=3 must be in flight", slot3Entered.await(10, TimeUnit.SECONDS));
+                assertBusy(() -> assertEquals(1, coord.pageSnapshotForTest().buffered()));
+
+                PlainActionFuture<FileSplitProvider.ListedPage> p1Future = new PlainActionFuture<>();
+                coord.nextPage(1, null, ctx, io, null, null, p1Future);
+                allowSlot1First.countDown();
+                assertTrue("part=2 shed refund must start after part=1 demand trip", shedCloseEntered.await(10, TimeUnit.SECONDS));
+
+                // Complete later slot part=3 while part=2's shed refund is still blocked.
+                allowSlot3.countDown();
+                assertTrue("part=3 completion must be dropped and refunded during shed", slot3Refunded.await(10, TimeUnit.SECONDS));
+                assertEquals("slot 1 must remain claimed and not redispatched as speculative", 2, slot1Calls.get());
+                assertEquals("slot 1 must not start another demand attempt while shed is refunding", 2, slot1ReserveAttempts.get());
+                assertEquals("later slot completion during shed must not buffer", 0, coord.bufferedSpeculativePageCount());
+                assertEquals("only the claimed demand slot should remain in flight", 1, coord.inFlightFolderCount());
+                assertFalse("demand waiter must not complete while shed is refunding", p1Future.isDone());
+
+                allowShedClose.countDown();
+                FileSplitProvider.ListedPage p1 = p1Future.actionGet(10, TimeUnit.SECONDS);
+                collectAndRelease(p1, got);
+                assertTrue("demand retry must start only after shed refund and later-slot drain finish", retrySawShedAndSlot3Done.get());
+                assertEquals(3, slot1Calls.get());
+                assertEquals(3, slot1ReserveAttempts.get());
+
+                FileSplitProvider.ListedPage p2 = awaitPage(coord, 2, null, ctx, io);
+                collectAndRelease(p2, got);
+                FileSplitProvider.ListedPage p3 = awaitPage(coord, 3, null, ctx, io);
+                collectAndRelease(p3, got);
+            } finally {
+                allowSlot1First.countDown();
+                allowSlot3.countDown();
+                allowShedClose.countDown();
+                coord.close();
+            }
+            assertEquals(files.stream().map(e -> e.path().toString()).toList(), got);
+            assertEquals(0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
     private static FileSplitProvider.SlotListingCoordinator newCoordinator(
         StorageProviderRegistry reg,
         String pattern,

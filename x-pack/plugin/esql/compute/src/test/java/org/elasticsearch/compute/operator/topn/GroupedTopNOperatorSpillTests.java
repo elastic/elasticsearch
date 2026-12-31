@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator.topn;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -15,6 +16,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
@@ -585,6 +587,61 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
                 assertThat("not armed at page [" + p + "]", before, lessThan(min + min / 8));
             }
             fail("never armed");
+        }
+    }
+
+    /**
+     * Rows that grow in place create no row: wide rows that take the place of narrow ones in queues that are full. The
+     * operator's own size follows them all the same, and it arms within a few pages of holding the minimum.
+     */
+    public void testRowsThatGrowInPlaceArmTheOperator() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        long min = ByteSizeValue.ofMb(1).getBytes();
+        DriverContext ctx = spillingDriverContext(BUDGET, min, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // half way to the budget: the pressure that arms an operator past the minimum
+        pastBudget(ctx, false);
+        BlockFactory blockFactory = ctx.blockFactory();
+        int limit = 4;
+        int groups = 16;
+        long sort = 1_000_000;
+        int pastTheMinimumAt = -1;
+        GroupedTopNOperator.GroupedTopNOperatorFactory factory = new GroupedTopNOperator.GroupedTopNOperatorFactory(
+            limit,
+            List.of(ElementType.LONG, ElementType.LONG, ElementType.BYTES_REF),
+            List.of(TopNEncoder.DEFAULT_SORTABLE, TopNEncoder.DEFAULT_UNSORTABLE, TopNEncoder.DEFAULT_UNSORTABLE),
+            ASC,
+            List.of(1),
+            100,
+            Long.MAX_VALUE,
+            GroupedTopNOperator.OutputOrdering.NOT_SORTED
+        );
+        try (GroupedTopNOperator op = factory.get(ctx)) {
+            for (int p = 0; p < 40; p++) {
+                if (pastTheMinimumAt < 0 && op.ramBytesUsed() >= min) {
+                    pastTheMinimumAt = p;
+                }
+                // the first page fills every queue with narrow rows; each later row beats its group's top and is wide
+                int rows = p == 0 ? limit * groups : groups;
+                byte[] payload = new byte[p == 0 ? 8 : 64 * 1024];
+                long[] sorts = new long[rows];
+                long[] keys = new long[rows];
+                try (BytesRefBlock.Builder payloads = blockFactory.newBytesRefBlockBuilder(rows)) {
+                    for (int i = 0; i < rows; i++) {
+                        sorts[i] = sort--;
+                        keys[i] = i % groups;
+                        payloads.appendBytesRef(new BytesRef(payload));
+                    }
+                    Page page = page(blockFactory, sorts, keys);
+                    op.addInput(page.appendBlock(payloads.build()));
+                }
+                if (store.operationsAccepted() > 0) {
+                    assertThat("not armed below the minimum", pastTheMinimumAt, greaterThan(0));
+                    // a sample reads one row of each queue, another at every page: in as many pages as a queue holds rows
+                    assertThat("armed soon after", p, lessThanOrEqualTo(pastTheMinimumAt + limit));
+                    return;
+                }
+            }
+            fail("never armed, holding [" + op.ramBytesUsed() + "] bytes with a minimum of [" + min + "]");
         }
     }
 

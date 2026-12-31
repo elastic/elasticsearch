@@ -155,7 +155,9 @@ public abstract class KeyedSpill implements Releasable {
 
     /**
      * The operator's own state size: what decides when headroom is acquired, and whether a crossing is the operator's
-     * to spill. Asked before the freeze only: under pressure once per page until armed, and once per page once armed.
+     * to spill. Asked before the freeze only, at most once per page: until armed only while the query is under
+     * pressure and holds the own-state minimum on this node, and then at every page. So a page pays for one answer,
+     * which must not cost more with the rows the operator holds: an estimate from a bounded sample will do.
      */
     protected abstract long ownBytes();
 
@@ -238,8 +240,9 @@ public abstract class KeyedSpill implements Releasable {
     /**
      * Takes the reserve and asks for the writer once the scope says the operator may arm, see {@link QueryScope#mayArm},
      * creates the encoder once the writer landed, and returns whether the operator may freeze. Called once per page;
-     * until armed it costs one {@code mayArm} without the operator's size, which is asked for only under pressure, and
-     * the operator holds nothing it would not hold without spilling, so a trip fails the query as it does then.
+     * until armed it costs one {@code mayArm} with what the query holds on this node in place of the operator's size,
+     * which is asked for only once the query is under pressure and holds the minimum, and the operator holds nothing
+     * it would not hold without spilling, so a trip fails the query as it does then.
      */
     public final boolean acquireHeadroom() {
         if (ready) {
@@ -249,9 +252,10 @@ public abstract class KeyedSpill implements Releasable {
             return false;
         }
         if (reserved == false) {
-            // the pressure first, which a query far from its budget answers with a read of its peak, and only then the
-            // operator's own size, which may take more to work out
-            if (scope.mayArm(Long.MAX_VALUE) == false || ownBytes() < scope.minSpillBytes()) {
+            // first with all the query holds on this node, which the operator's state is a part of: a query that holds
+            // less than an operator has to, or is under no pressure, answers with a comparison and a read or two, and
+            // only then the operator's own size, which may take a sample to work out
+            if (scope.mayArm(scope.usedBytes()) == false || ownBytes() < scope.minSpillBytes()) {
                 return false;
             }
             try {

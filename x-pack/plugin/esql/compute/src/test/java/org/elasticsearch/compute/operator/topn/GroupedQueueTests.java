@@ -27,6 +27,7 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 public class GroupedQueueTests extends ESTestCase {
@@ -55,6 +56,85 @@ public class GroupedQueueTests extends ESTestCase {
 
             addRows(queue, 1, 10, 20, 30);
             assertThat("RAM should grow with more groups", queue.ramBytesUsed(), greaterThan(oneGroupSize));
+        }
+    }
+
+    /**
+     * The sample reads sixteen rows however many are held, comes to what a walk comes to where the rows are alike, and
+     * reaches every group over its turns.
+     */
+    public void testSampledBytesReadsAFixedNumberOfRows() {
+        int topCount = between(1, 3);
+        int groups = between(GroupedQueue.SAMPLE_ROWS, 400);
+        int[] reads = new int[1];
+        Set<Long> read = new HashSet<>();
+        try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, topCount) {
+            @Override
+            TopNQueue queueOrNull(long groupId) {
+                reads[0]++;
+                read.add(groupId);
+                return super.queueOrNull(groupId);
+            }
+        }) {
+            for (int group = 0; group < groups; group++) {
+                for (int row = 0; row < topCount; row++) {
+                    addRow(queue, group, row);
+                }
+            }
+            long walked = queue.ramBytesUsed();
+            int spacing = groups / GroupedQueue.SAMPLE_ROWS;
+            for (int turn = 0; turn < spacing; turn++) {
+                reads[0] = 0;
+                long sampled = queue.sampledBytes(groups, turn);
+                assertThat(reads[0], equalTo(GroupedQueue.SAMPLE_ROWS));
+                // but for the queue's own few bytes and a byte per group the mean may lose
+                assertThat(sampled, lessThanOrEqualTo(walked));
+                assertThat(sampled, greaterThan(walked - 1024));
+            }
+            assertThat("every group up to the last full spacing came up", read.size(), equalTo(spacing * GroupedQueue.SAMPLE_ROWS));
+        }
+    }
+
+    /**
+     * With fewer groups than rows to sample every group is read, with its share of the rows.
+     */
+    public void testSampledBytesOfAFewGroups() {
+        int topCount = between(4, 8);
+        int groups = between(1, 3);
+        try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, topCount)) {
+            for (int group = 0; group < groups; group++) {
+                for (int row = 0; row < topCount; row++) {
+                    addRow(queue, group, row);
+                }
+            }
+            long walked = queue.ramBytesUsed();
+            for (int turn = 0; turn < 2 * topCount; turn++) {
+                long sampled = queue.sampledBytes(groups, turn);
+                assertThat(sampled, lessThanOrEqualTo(walked));
+                assertThat(sampled, greaterThan(walked - 1024));
+            }
+        }
+    }
+
+    /**
+     * A group that holds much more than the others: the turn that reads it takes it for a sixteenth of the groups, the
+     * turn that does not misses it, and both turns come.
+     */
+    public void testSampledBytesOfAGroupUnlikeTheRest() {
+        int groups = 2 * GroupedQueue.SAMPLE_ROWS;
+        try (GroupedQueue queue = new GroupedQueue(breaker, bigArrays, 1)) {
+            for (int group = 0; group < groups; group++) {
+                addRow(queue, group, group);
+            }
+            long alike = queue.sampledBytes(groups, 0);
+            assertThat(queue.sampledBytes(groups, 1), equalTo(alike));
+            TopNRow wide = queue.queueOrNull(between(0, groups - 1)).slot(1);
+            wide.values.grow(16 * 1024);
+            long walked = queue.ramBytesUsed();
+            long low = Math.min(queue.sampledBytes(groups, 0), queue.sampledBytes(groups, 1));
+            long high = Math.max(queue.sampledBytes(groups, 0), queue.sampledBytes(groups, 1));
+            assertThat("the turn that misses the group", low, equalTo(alike));
+            assertThat("the turn that reads the group", high, greaterThan(walked));
         }
     }
 

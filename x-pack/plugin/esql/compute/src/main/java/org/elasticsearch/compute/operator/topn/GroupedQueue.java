@@ -86,6 +86,48 @@ class GroupedQueue implements Accountable, Releasable {
         return queues.ramBytesUsed();
     }
 
+    /** The rows {@link #sampledBytes} reads: enough for an estimate, too few for a page to notice. */
+    static final int SAMPLE_ROWS = 16;
+
+    /**
+     * An estimate of what the array of queues, the queues of the group ids below {@code groups} and their rows hold,
+     * going by {@link #SAMPLE_ROWS} rows: of that many groups spread evenly over all of them, one row each, or of
+     * every group with its share of the rows where there are fewer groups, and their mean for every group. It reads
+     * that many rows however many are held, where {@link #ramBytesUsed} reads them all. Every {@code turn} starts at
+     * other groups and at other rows of their queues, so over the turns every group comes up, a row that grew in
+     * place is seen, and none stays out of sight. Where a few groups hold much more than the rest, one turn misses
+     * them or takes them for all.
+     */
+    long sampledBytes(int groups, long turn) {
+        long bytes = slotBytes();
+        if (groups == 0) {
+            return bytes;
+        }
+        int sampled = Math.min(groups, SAMPLE_ROWS);
+        int rowsPerQueue = SAMPLE_ROWS / sampled;
+        int spacing = groups / sampled;
+        // every start below the spacing comes up once in as many turns, and not in the order of the groups
+        long start = Math.floorMod(turn * 0x9E3779B1L, spacing);
+        long queueBytes = 0;
+        for (int i = 0; i < sampled; i++) {
+            TopNQueue queue = queueOrNull(start + (long) i * spacing);
+            if (queue == null) {
+                continue;
+            }
+            queueBytes += TopNQueue.sizeOf(topCount);
+            int size = queue.size();
+            int take = Math.min(size, rowsPerQueue);
+            long rowBytes = 0;
+            for (int k = 0; k < take; k++) {
+                rowBytes += queue.slot(1 + Math.floorMod(turn + (long) k * size / take, size)).ramBytesUsed();
+            }
+            if (take > 0) {
+                queueBytes += rowBytes / take * size;
+            }
+        }
+        return bytes + queueBytes / sampled * groups;
+    }
+
     /**
      * Removes the rows of {@code groupId} into {@code target} and closes its queue, if it has one. The rows come in the
      * order of the queue's heap, so that a queue that takes them in that order, as a replay of them does, is the same

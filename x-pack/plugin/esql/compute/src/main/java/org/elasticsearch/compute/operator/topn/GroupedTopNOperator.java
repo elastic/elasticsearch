@@ -157,11 +157,6 @@ public class GroupedTopNOperator implements Operator, Accountable {
     private RowKeyHash keys;
     private GroupedQueue inputQueue;
     private TopNRow spare;
-    /**
-     * The rows the input path created: every row a queue holds, and the spare. Counted where a row is created, which
-     * the queues' slots bound, not per row offered; what a spilling operator's own size is extrapolated with.
-     */
-    private long rowsCreated;
 
     private ReleasableIterator<Page> output;
 
@@ -321,7 +316,6 @@ public class GroupedTopNOperator implements Operator, Accountable {
     private void processRow(TopNOperator.RowFiller rowFiller, int position, long groupId) {
         if (spare == null) {
             spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
-            rowsCreated++;
         } else {
             spare.clear();
         }
@@ -909,30 +903,29 @@ public class GroupedTopNOperator implements Operator, Accountable {
             return out;
         }
 
-        /** What the queues and their rows held at the last walk over them, and the rows created then. */
-        private long walkedQueueBytes;
-        private long rowsAtWalk;
+        /** The page the queues were last sampled at, what the sample made of them, and how many samples were taken. */
+        private int sampledAtPage = -1;
+        private long sampledQueueBytes;
+        private long samples;
 
         /**
-         * The keys, exactly, and the queues with their rows: walked again once the rows created grew by an eighth since
-         * the last walk, and extrapolated from it by the rows created since. A walk visits every row, so walks cost
-         * under ten visits per row created over the operator's life, and they happen only once the scope says memory
-         * is under pressure, see {@link KeyedSpill#acquireHeadroom}: a query far from its budget never walks. Rows only
-         * come and grow before the freeze, which is as long as this is asked; a row that grew in place since the last
-         * walk is the part the extrapolation misses.
+         * The keys, which report their size without a walk, and an estimate of the queues with their rows, from a
+         * sample taken once per page that asks, see {@link GroupedQueue#sampledBytes}. No row is counted and no queue
+         * walked for it: an operator that holds a million rows pays what one that holds twenty does. Being an
+         * estimate, it lets the operator arm, or spill, somewhat before or after it holds the own-state minimum where
+         * a few groups hold much more than the rest. Nothing else follows from it: an operator that is not armed
+         * fails on a trip as it does without spilling, and one armed early holds its headroom early.
          */
         @Override
         protected long ownBytes() {
             if (inputQueue == null) {
                 return keys == null ? 0 : keys.ramBytesUsed();
             }
-            long rows = rowsCreated;
-            if (rowsAtWalk == 0 || rows - rowsAtWalk > rowsAtWalk / 8) {
-                walkedQueueBytes = inputQueue.ramBytesUsed();
-                rowsAtWalk = rows;
+            if (sampledAtPage != pagesReceived) {
+                sampledAtPage = pagesReceived;
+                sampledQueueBytes = inputQueue.sampledBytes(keys.numKeys(), samples++);
             }
-            long sinceWalk = rowsAtWalk == 0 ? 0 : (rows - rowsAtWalk) * (walkedQueueBytes / rowsAtWalk);
-            return keys.ramBytesUsed() + walkedQueueBytes + sinceWalk;
+            return keys.ramBytesUsed() + sampledQueueBytes;
         }
 
         @Override

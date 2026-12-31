@@ -14,7 +14,6 @@ import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.client.internal.node.NodeClient;
-import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.rest.BaseRestHandler;
 import org.elasticsearch.rest.RestChannel;
@@ -27,7 +26,6 @@ import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.List;
 
 import static org.elasticsearch.rest.RestRequest.Method.GET;
@@ -84,10 +82,7 @@ public class RestGetSourceAction extends BaseRestHandler {
             checkResource(response);
 
             final XContentBuilder builder = channel.newBuilder(request.getXContentType(), false);
-            final BytesReference source = response.getSourceInternal();
-            try (InputStream stream = source.streamInput()) {
-                builder.rawValue(stream, XContentHelper.xContentType(source));
-            }
+            XContentHelper.writeRawSourceValue(response.getSourceInternal(), builder);
             return new RestResponse(OK, builder);
         }
 

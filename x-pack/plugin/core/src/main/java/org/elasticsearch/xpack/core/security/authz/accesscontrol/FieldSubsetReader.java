@@ -890,7 +890,12 @@ public final class FieldSubsetReader extends SequentialStoredFieldsLeafReader {
             if (SourceFieldMapper.NAME.equals(fieldInfo.name)) {
                 // for _source, parse, filter out the fields we care about, and serialize back downstream
                 BytesReference bytes = new BytesArray(value);
-                Tuple<XContentType, Map<String, Object>> result = XContentHelper.convertToMap(bytes, true);
+                // the type is null for a compressed source, which convertToMap decompresses before it detects the type
+                Tuple<XContentType, Map<String, Object>> result = XContentHelper.convertToMap(
+                    bytes,
+                    true,
+                    XContentHelper.xContentTypeOfSource(bytes)
+                );
                 Map<String, Object> transformedSource = filter(result.v2(), filter, 0);
                 XContentBuilder xContentBuilder = XContentBuilder.builder(result.v1().xContent()).map(transformedSource);
                 visitor.binaryField(fieldInfo, BytesReference.toBytes(BytesReference.bytes(xContentBuilder)));

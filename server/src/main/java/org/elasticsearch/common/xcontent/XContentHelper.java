@@ -16,6 +16,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.Compressor;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
@@ -602,6 +603,57 @@ public class XContentHelper {
             try (InputStream stream = source.streamInput()) {
                 builder.rawField(field, stream, xContentType);
             }
+        }
+    }
+
+    /**
+     * Writes a stored {@code _source} as a field. Same as {@link #writeRawField(String, BytesReference, XContentBuilder, Params)}, but
+     * also accepts the sources that only {@link #xContentTypeOfSource(BytesReference)} recognises. Bytes that are not recognised as
+     * any format still fail with a {@link NotXContentException}.
+     */
+    @SuppressWarnings("deprecation") // the content type of a stored _source is not known
+    public static void writeRawSourceField(String field, BytesReference source, XContentBuilder builder, ToXContent.Params params)
+        throws IOException {
+        // The sniff returns null for compressed bytes too, but writeRawField decompresses those before it detects their type.
+        if (xContentType(source) == null && CompressorFactory.compressor(source) == null) {
+            XContentType sourceType = xContentTypeOfSource(source);
+            if (sourceType != null) {
+                builder.field(field);
+                copySource(source, sourceType, builder);
+                return;
+            }
+        }
+        writeRawField(field, source, builder, params);
+    }
+
+    /**
+     * Writes an uncompressed stored {@code _source} as a value. Accepts the same sources as
+     * {@link #writeRawSourceField(String, BytesReference, XContentBuilder, Params)}, except for compressed ones.
+     */
+    @SuppressWarnings("deprecation") // the content type of a stored _source is not known
+    public static void writeRawSourceValue(BytesReference source, XContentBuilder builder) throws IOException {
+        XContentType type = xContentType(source);
+        if (type != null) {
+            try (InputStream stream = source.streamInput()) {
+                builder.rawValue(stream, type);
+            }
+            return;
+        }
+        XContentType sourceType = xContentTypeOfSource(source);
+        if (sourceType == null) {
+            throw new NotXContentException("The content type of the source cannot be detected");
+        }
+        copySource(source, sourceType, builder);
+    }
+
+    /**
+     * Writes the tokens of a source instead of its bytes, since copying the bytes of JSON that starts with a comment would put the
+     * comment into the response and make it invalid JSON.
+     */
+    private static void copySource(BytesReference source, XContentType sourceType, XContentBuilder builder) throws IOException {
+        try (XContentParser parser = createParserNotCompressed(XContentParserConfiguration.EMPTY, source, sourceType)) {
+            parser.nextToken();
+            builder.copyCurrentStructure(parser);
         }
     }
 

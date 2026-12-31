@@ -52,6 +52,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.asyncEsqlQueryRequest;
@@ -2213,5 +2214,254 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(response), equalTo(List.of(List.of(1, "1"), List.of(2, "us"))));
         }
         awaitRequestBreakerZero(coordinator);
+    }
+
+    /**
+     * Guards that Hive partition values past {@code partition_sample_size = 1} stay populated whenever
+     * the path carries the sampled key and its value fits the sampled type, across flat, keyed, and
+     * globstar patterns, {@code hive}/{@code auto} detection, row, sort, top-N, filter, and stats
+     * queries, multi-level folders with shadowed physical columns, Parquet, and eager scans. Only
+     * non-fitting values (e.g. {@code p=us} under inferred {@code integer}) read {@code null}. Each
+     * query shape runs against its own copied temp root and freshly registered dataset so the
+     * listing cache is cold on every shape.
+     */
+    public void testHivePartitionValuesPastSampleAllQueryShapes() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+        Path root = createTempDir();
+        for (int p = 1; p <= 6; p++) {
+            Path folder = root.resolve("p=" + p);
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("part-0.csv"), "id,v\n" + p + ",row" + p + "\n", StandardCharsets.UTF_8);
+        }
+        List<List<Object>> allRowsByP = List.of(List.of(1, 1), List.of(2, 2), List.of(3, 3), List.of(4, 4), List.of(5, 5), List.of(6, 6));
+        String[] patternSuffixes = new String[] { "/*/*.csv", "/p=*/*.csv", "/**" + "/*.csv" };
+        String[] detections = new String[] { "hive", "auto" };
+        for (int pi = 0; pi < patternSuffixes.length; pi++) {
+            for (String detection : detections) {
+                Map<String, Object> opts = new HashMap<>();
+                opts.put("format", "csv");
+                opts.put("schema_resolution", "first_file_wins");
+                opts.put("partition_sample_size", 1);
+                opts.put("partition_detection", detection);
+                String dsPrefix = "hive_past_sample_" + pi + "_" + detection;
+                String label = "pattern=" + patternSuffixes[pi] + " detection=" + detection;
+
+                String ds = registerColdDataset(dsPrefix + "_keep_sort", root, patternSuffixes[pi], opts);
+                assertThat(
+                    label + " KEEP+SORT p",
+                    queryColdPaged(coordinator, "FROM " + ds + " | KEEP p, id | SORT p", label + " KEEP+SORT"),
+                    equalTo(allRowsByP)
+                );
+                ds = registerColdDataset(dsPrefix + "_topn", root, patternSuffixes[pi], opts);
+                assertThat(
+                    label + " TopN p",
+                    queryColdPaged(coordinator, "FROM " + ds + " | SORT p DESC | LIMIT 2 | KEEP p, id", label + " TopN"),
+                    equalTo(List.of(List.of(6, 6), List.of(5, 5)))
+                );
+                ds = registerColdDataset(dsPrefix + "_where", root, patternSuffixes[pi], opts);
+                assertThat(
+                    label + " WHERE p + id == 10",
+                    queryColdPaged(coordinator, "FROM " + ds + " | WHERE p + id == 10 | KEEP p, id", label + " WHERE"),
+                    equalTo(List.of(List.of(5, 5)))
+                );
+                ds = registerColdDataset(dsPrefix + "_stats", root, patternSuffixes[pi], opts);
+                assertThat(
+                    label + " STATS COUNT(p)",
+                    queryColdEagerStats(coordinator, "FROM " + ds + " | STATS c = COUNT(p), n = COUNT(*)", label + " STATS"),
+                    equalTo(List.of(List.of(6L, 6L)))
+                );
+                awaitRequestBreakerZero(coordinator);
+            }
+        }
+        // Mixed-type p=1, p=2, p=us with partition_sample_size=1:
+        // p=2 carries a valid integer past the sample -> must NOT read null even when p=us does!
+        Path mixedRoot = createTempDir();
+        String[] mixedVals = new String[] { "1", "2", "us" };
+        for (int i = 0; i < mixedVals.length; i++) {
+            Path folder = mixedRoot.resolve("p=" + mixedVals[i]);
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("part-0.csv"), "id,v\n" + (i + 1) + ",r\n", StandardCharsets.UTF_8);
+        }
+        Map<String, Object> mixedOpts = Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1);
+        String mixedDs = registerColdDataset("hive_past_sample_mixed_keep_sort", mixedRoot, "/*/*.csv", mixedOpts);
+        assertThat(
+            "mixed KEEP+SORT",
+            queryColdPaged(coordinator, "FROM " + mixedDs + " | KEEP id, p | SORT id", "mixed KEEP+SORT"),
+            equalTo(Arrays.asList(List.of(1, 1), List.of(2, 2), Arrays.asList(3, null)))
+        );
+        mixedDs = registerColdDataset("hive_past_sample_mixed_where", mixedRoot, "/*/*.csv", mixedOpts);
+        assertThat(
+            "mixed WHERE p + id == 4",
+            queryColdPaged(coordinator, "FROM " + mixedDs + " | WHERE p + id == 4 | KEEP id, p", "mixed WHERE"),
+            equalTo(List.of(List.of(2, 2)))
+        );
+        mixedDs = registerColdDataset("hive_past_sample_mixed_stats", mixedRoot, "/*/*.csv", mixedOpts);
+        assertThat(
+            "mixed STATS COUNT(p)",
+            queryColdEagerStats(coordinator, "FROM " + mixedDs + " | STATS c = COUNT(p), n = COUNT(*)", "mixed STATS"),
+            equalTo(List.of(List.of(2L, 3L)))
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        // Plain row query (no SORT/STATS), LIMIT, STATS BY p, STATS COUNT(p) BY v, multi-level Hive, shadowed physical p.
+        Path multiRoot = createTempDir();
+        for (int p = 1; p <= 4; p++) {
+            Path folder = multiRoot.resolve("p=" + p).resolve("q=" + (p * 10));
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("a.csv"), "p,id,v\n" + (p * 100) + "," + (p * 10) + ",g\n", StandardCharsets.UTF_8);
+            Files.writeString(folder.resolve("b.csv"), "p,id,v\n" + (p * 100 + 1) + "," + (p * 10 + 1) + ",g\n", StandardCharsets.UTF_8);
+        }
+        List<List<Object>> expectedMultiRows = List.of(
+            List.of(1, 10, 10),
+            List.of(1, 10, 11),
+            List.of(2, 20, 20),
+            List.of(2, 20, 21),
+            List.of(3, 30, 30),
+            List.of(3, 30, 31),
+            List.of(4, 40, 40),
+            List.of(4, 40, 41)
+        );
+        Map<String, Object> multiOpts = Map.of(
+            "format",
+            "csv",
+            "schema_resolution",
+            "first_file_wins",
+            "partition_sample_size",
+            1,
+            "partition_detection",
+            "hive"
+        );
+        String multiDs = registerColdDataset("hive_past_sample_multi_keep", multiRoot, "/*/*/*.csv", multiOpts);
+        {
+            List<List<Object>> rows = new ArrayList<>(queryColdPaged(coordinator, "FROM " + multiDs + " | KEEP p, q, id", "multi KEEP"));
+            rows.sort((a, b) -> Integer.compare((Integer) a.get(2), (Integer) b.get(2)));
+            assertThat("multi plain KEEP", rows, equalTo(expectedMultiRows));
+        }
+        multiDs = registerColdDataset("hive_past_sample_multi_limit", multiRoot, "/*/*/*.csv", multiOpts);
+        {
+            List<List<Object>> rows = new ArrayList<>(
+                queryColdPaged(coordinator, "FROM " + multiDs + " | KEEP p, q, id | LIMIT 8", "multi LIMIT")
+            );
+            rows.sort((a, b) -> Integer.compare((Integer) a.get(2), (Integer) b.get(2)));
+            assertThat("multi LIMIT", rows, equalTo(expectedMultiRows));
+        }
+        multiDs = registerColdDataset("hive_past_sample_multi_stats_by_p", multiRoot, "/*/*/*.csv", multiOpts);
+        assertThat(
+            "multi STATS BY p",
+            queryColdPaged(coordinator, "FROM " + multiDs + " | STATS c = COUNT(*) BY p | SORT p", "multi STATS BY p"),
+            equalTo(List.of(List.of(2L, 1), List.of(2L, 2), List.of(2L, 3), List.of(2L, 4)))
+        );
+        multiDs = registerColdDataset("hive_past_sample_multi_stats_by_v", multiRoot, "/*/*/*.csv", multiOpts);
+        assertThat(
+            "multi STATS COUNT(p,q) BY v",
+            queryColdPaged(
+                coordinator,
+                "FROM " + multiDs + " | STATS cp = COUNT(p), cq = COUNT(q), n = COUNT(*) BY v",
+                "multi STATS COUNT(p,q) BY v"
+            ),
+            equalTo(List.of(List.of(8L, 8L, 8L, "g")))
+        );
+        multiDs = registerColdDataset("hive_past_sample_multi_where", multiRoot, "/*/*/*.csv", multiOpts);
+        assertThat(
+            "multi WHERE p + q == 33 AND p + id >= 33",
+            queryColdPaged(coordinator, "FROM " + multiDs + " | WHERE p + q == 33 AND p + id >= 33 | KEEP id | SORT id", "multi WHERE"),
+            equalTo(List.of(List.of(30), List.of(31)))
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        // Parquet homogeneous past sample (partition_sample_size=1).
+        Path pqRoot = createTempDir();
+        for (int p = 1; p <= 5; p++) {
+            Path folder = pqRoot.resolve("p=" + p);
+            Files.createDirectories(folder);
+            int pv = p;
+            writeParquet(
+                folder.resolve("part-0.parquet"),
+                "message test { required int64 id; }",
+                1,
+                64 * 1024,
+                (g, r) -> g.append("id", (long) pv)
+            );
+        }
+        Map<String, Object> pqOpts = Map.of(
+            "schema_resolution",
+            "first_file_wins",
+            "partition_sample_size",
+            1,
+            "partition_detection",
+            "hive"
+        );
+        String pqDs = registerColdDataset("hive_past_sample_pq_keep_sort", pqRoot, "/*/*.parquet", pqOpts);
+        assertThat(
+            "pq KEEP+SORT p",
+            queryColdPaged(coordinator, "FROM " + pqDs + " | KEEP p, id | SORT p", "pq KEEP+SORT"),
+            equalTo(List.of(List.of(1, 1L), List.of(2, 2L), List.of(3, 3L), List.of(4, 4L), List.of(5, 5L)))
+        );
+        pqDs = registerColdDataset("hive_past_sample_pq_where", pqRoot, "/*/*.parquet", pqOpts);
+        assertThat(
+            "pq WHERE p + id == 8",
+            queryColdPaged(coordinator, "FROM " + pqDs + " | WHERE p + id == 8 | KEEP p, id", "pq WHERE"),
+            equalTo(List.of(List.of(4, 4L)))
+        );
+        pqDs = registerColdDataset("hive_past_sample_pq_stats", pqRoot, "/*/*.parquet", pqOpts);
+        assertThat(
+            "pq STATS COUNT(p)",
+            queryColdEagerStats(coordinator, "FROM " + pqDs + " | STATS c = COUNT(p), n = COUNT(*)", "pq STATS"),
+            equalTo(List.of(List.of(5L, 5L)))
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        // Also check eagerPragmas() (external_paged_reducers=false) on fresh cold multi-level datasets.
+        String eagerMultiDs = registerColdDataset("hive_past_sample_eager_multi_keep_sort", multiRoot, "/*/*/*.csv", multiOpts);
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerMultiDs + " | KEEP p, q, id | SORT id", eagerPragmas())) {
+            assertThat("eager multi KEEP+SORT", getValuesList(r), equalTo(expectedMultiRows));
+        }
+        eagerMultiDs = registerColdDataset("hive_past_sample_eager_multi_where", multiRoot, "/*/*/*.csv", multiOpts);
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerMultiDs + " | WHERE p == 4 | STATS c = COUNT(p)", eagerPragmas())) {
+            assertThat("eager multi WHERE p==4", getValuesList(r), equalTo(List.of(List.of(2L))));
+        }
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    private List<List<Object>> queryColdPaged(String coordinator, String q, String label) {
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, q, pagedReducers())) {
+            EsqlQueryProfile profile = r.getExecutionInfo().queryProfile();
+            assertEquals(label + " listing mode", EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL, profile.externalListingMode());
+            assertThat(label + " refill pages", profile.externalListingRefillPages(), greaterThan(0));
+            return getValuesList(r);
+        }
+    }
+
+    // Ungrouped STATS COUNT(p) on a sampled Hive dataset runs EAGER_STATS (full Phase-1 listing).
+    private List<List<Object>> queryColdEagerStats(String coordinator, String q, String label) {
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, q, pagedReducers())) {
+            EsqlQueryProfile profile = r.getExecutionInfo().queryProfile();
+            assertEquals(label + " listing mode", EsqlQueryProfile.ExternalListingMode.EAGER, profile.externalListingMode());
+            assertEquals(label + " refill pages", 0, profile.externalListingRefillPages());
+            return getValuesList(r);
+        }
+    }
+
+    private String registerColdDataset(String name, Path sourceRoot, String patternSuffix, Map<String, Object> opts) throws IOException {
+        Path copyRoot = createTempDir();
+        try (Stream<Path> paths = Files.walk(sourceRoot)) {
+            for (Path src : paths.toList()) {
+                Path dst = copyRoot.resolve(sourceRoot.relativize(src));
+                if (Files.isDirectory(src)) {
+                    Files.createDirectories(dst);
+                } else {
+                    Files.copy(src, dst);
+                }
+            }
+        }
+        return registerDataset(name, CountingStorageProvider.location(copyRoot) + patternSuffix, opts);
     }
 }

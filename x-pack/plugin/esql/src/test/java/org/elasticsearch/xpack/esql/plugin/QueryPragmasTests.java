@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -18,6 +19,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
@@ -174,5 +176,24 @@ public class QueryPragmasTests extends ESTestCase {
         );
         assertThat(timeSeriesOnly.timeSeriesTargetChunkRows(10_000), equalTo(999));
         assertThat(timeSeriesOnly.partialAggregationEmitKeysThreshold(100_000), equalTo(100_000));
+    }
+
+    public void testAggregationBlockHashRunCombineEnabledPragma() {
+        String key = PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey();
+        QueryPragmas unset = new QueryPragmas(Settings.EMPTY);
+        assertThat(unset.aggregationBlockHashRunCombineEnabled(true), equalTo(true));
+        assertThat(unset.aggregationBlockHashRunCombineEnabled(false), equalTo(false));
+
+        QueryPragmas overrideFalse = new QueryPragmas(Settings.builder().put(key, false).build());
+        QueryPragmas overrideTrue = new QueryPragmas(Settings.builder().put(key, true).build());
+        if (Build.current().isSnapshot()) {
+            assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(key));
+            assertThat(overrideFalse.aggregationBlockHashRunCombineEnabled(true), equalTo(false));
+            assertThat(overrideTrue.aggregationBlockHashRunCombineEnabled(false), equalTo(true));
+        } else {
+            assertThat(QueryPragmas.VALID_PRAGMA_NAMES, not(hasItem(key)));
+            assertThat(overrideFalse.aggregationBlockHashRunCombineEnabled(true), equalTo(true));
+            assertThat(overrideTrue.aggregationBlockHashRunCombineEnabled(false), equalTo(false));
+        }
     }
 }

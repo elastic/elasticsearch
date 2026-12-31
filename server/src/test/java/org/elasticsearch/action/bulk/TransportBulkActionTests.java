@@ -273,6 +273,15 @@ public class TransportBulkActionTests extends ESTestCase {
         assertEquals("index", bulkResponses[0].getFailure().getIndex());
     }
 
+    public void testIndexIntoMissingIndexDoesNotCreateItWhenTold() {
+        BulkRequest bulkRequest = new BulkRequest().autoCreateIndex(false).add(new IndexRequest("index").id("id").source("field", "value"));
+
+        PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
+        ActionTestUtils.execute(bulkAction, null, bulkRequest, future);
+        future.actionGet();
+        assertFalse(bulkAction.indexCreated);
+    }
+
     public void testDeleteNonExistingDocExternalVersionCreatesIndex() throws Exception {
         BulkRequest bulkRequest = new BulkRequest().add(new DeleteRequest("index").id("id").versionType(VersionType.EXTERNAL).version(0));
 

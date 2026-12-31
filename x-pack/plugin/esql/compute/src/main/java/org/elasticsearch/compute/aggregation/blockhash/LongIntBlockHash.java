@@ -42,29 +42,48 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     private final boolean reverseOutput;
     final LongLongHashTable hash;
 
+    private static final int RUN_COMBINE_BATCH_SIZE = 128;
+
     private final long batchUsedBytes;
     private final long[] batchKeys1;
     private final long[] batchKeys2;
     final int[] batchIds;
+    private final boolean runCombineEnabled;
+    private final byte[] runHeadIdx;
+    private final int[] runHeadIds;
     // defaults to false, switch to true if we ever see input blocks
     boolean seenBlocks = false;
 
     public LongIntBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
+        this(specs, blockFactory, emitBatchSize, reverseOutput, true);
+    }
+
+    public LongIntBlockHash(
+        List<GroupSpec> specs,
+        BlockFactory blockFactory,
+        int emitBatchSize,
+        boolean reverseOutput,
+        boolean runCombineEnabled
+    ) {
         super(blockFactory);
         this.longChannel = reverseOutput ? specs.get(1).channel() : specs.get(0).channel();
         this.intChannel = reverseOutput ? specs.get(0).channel() : specs.get(1).channel();
         // The emit size should be at least 256 so that prefetch taking effect.
         var emitVectorSize = Math.max(emitBatchSize, 256);
         this.reverseOutput = reverseOutput;
-        final long bytes = (Integer.BYTES + Long.BYTES * 2) * (long) emitVectorSize;
+        this.runCombineEnabled = runCombineEnabled;
+        final long scratchBytes = runCombineEnabled ? RUN_COMBINE_BATCH_SIZE + (long) RUN_COMBINE_BATCH_SIZE * Integer.BYTES : 0L;
+        final long bytes = (Integer.BYTES + Long.BYTES * 2) * (long) emitVectorSize + scratchBytes;
         blockFactory.adjustBreaker(bytes);
         this.batchUsedBytes = bytes;
-        boolean success = false;
-        batchKeys1 = new long[emitVectorSize];
-        batchKeys2 = new long[emitVectorSize];
-        batchIds = new int[emitVectorSize];
         this.emitBatchSize = emitVectorSize;
+        boolean success = false;
         try {
+            this.batchKeys1 = new long[emitVectorSize];
+            this.batchKeys2 = new long[emitVectorSize];
+            this.batchIds = new int[emitVectorSize];
+            this.runHeadIdx = runCombineEnabled ? new byte[RUN_COMBINE_BATCH_SIZE] : null;
+            this.runHeadIds = runCombineEnabled ? new int[RUN_COMBINE_BATCH_SIZE] : null;
             this.hash = HashImplFactory.newLongLongHash(blockFactory);
             success = true;
         } finally {
@@ -108,19 +127,76 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     private void addBatch(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
         final int position = longVector.getPositionCount();
+        final boolean combinePage = runCombineEnabled && position >= 2 && hasEarlyRepeat(longVector, intVector, position);
         int offset = 0;
         while (offset < position) {
             final int batchSize = Math.min(batchIds.length, position - offset);
-            longVector.copyTo(offset, batchKeys1, 0, batchSize);
-            for (int i = 0; i < batchSize; i++) {
-                batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
+            if (combinePage == false || batchSize < 2) {
+                longVector.copyTo(offset, batchKeys1, 0, batchSize);
+                for (int i = 0; i < batchSize; i++) {
+                    batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
+                }
+                hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
+            } else {
+                int chunkOff = 0;
+                while (chunkOff < batchSize) {
+                    final int chunkSize = Math.min(RUN_COMBINE_BATCH_SIZE, batchSize - chunkOff);
+                    final int absOff = offset + chunkOff;
+                    longVector.copyTo(absOff, batchKeys1, 0, chunkSize);
+                    long prev1 = batchKeys1[0];
+                    long prev2 = intVector.getInt(absOff) & WIDEN;
+                    batchKeys2[0] = prev2;
+                    runHeadIdx[0] = 0;
+                    int u = 1;
+                    for (int i = 1; i < chunkSize; i++) {
+                        final long k1 = batchKeys1[i];
+                        final long k2 = intVector.getInt(absOff + i) & WIDEN;
+                        if (k1 != prev1 || k2 != prev2) {
+                            batchKeys1[u] = k1;
+                            batchKeys2[u] = k2;
+                            prev1 = k1;
+                            prev2 = k2;
+                            u++;
+                        }
+                        runHeadIdx[i] = (byte) (u - 1);
+                    }
+                    if (u == chunkSize) {
+                        if (chunkOff == 0) {
+                            hash.bulkAdd(batchKeys1, batchKeys2, batchIds, chunkSize);
+                        } else {
+                            hash.bulkAdd(batchKeys1, batchKeys2, runHeadIds, chunkSize);
+                            System.arraycopy(runHeadIds, 0, batchIds, chunkOff, chunkSize);
+                        }
+                    } else {
+                        hash.bulkAdd(batchKeys1, batchKeys2, runHeadIds, u);
+                        for (int i = 0; i < chunkSize; i++) {
+                            batchIds[chunkOff + i] = runHeadIds[runHeadIdx[i]];
+                        }
+                    }
+                    chunkOff += chunkSize;
+                }
             }
-            hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
             try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
                 addInput.add(offset, groupIds);
             }
             offset += batchSize;
         }
+    }
+
+    private static boolean hasEarlyRepeat(LongVector longVector, IntVector intVector, int position) {
+        final int probeEnd = Math.min(position, 64);
+        long prev1 = longVector.getLong(0);
+        int prev2 = intVector.getInt(0);
+        for (int i = 1; i < probeEnd; i++) {
+            final long k1 = longVector.getLong(i);
+            final int k2 = intVector.getInt(i);
+            if (k1 == prev1 && k2 == prev2) {
+                return true;
+            }
+            prev1 = k1;
+            prev2 = k2;
+        }
+        return false;
     }
 
     private void addVectorOneAtTime(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
@@ -130,11 +206,22 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
         while (offset < position) {
             final int batchSize = Math.min(batchIds.length, position - offset);
             try (var groupIdsBuilder = blockFactory.newIntVectorFixedBuilder(batchSize, true)) {
+                long prev1 = 0;
+                long prev2 = 0;
+                int prevGroupId = -1;
                 for (int i = 0; i < batchSize; i++) {
                     long longKey = longVector.getLong(offset + i);
                     long intValue = intVector.getInt(offset + i) & WIDEN;
-                    long ord = hashOrdToGroup(hash.add(longKey, intValue));
-                    groupIdsBuilder.appendInt(i, Math.toIntExact(ord));
+                    int groupId;
+                    if (runCombineEnabled && i > 0 && longKey == prev1 && intValue == prev2) {
+                        groupId = prevGroupId;
+                    } else {
+                        groupId = Math.toIntExact(hashOrdToGroup(hash.add(longKey, intValue)));
+                        prev1 = longKey;
+                        prev2 = intValue;
+                        prevGroupId = groupId;
+                    }
+                    groupIdsBuilder.appendInt(i, groupId);
                 }
                 try (var groupIds = groupIdsBuilder.build()) {
                     addInput.add(offset, groupIds);

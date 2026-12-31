@@ -997,7 +997,7 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             for (List<ElementType> keys : shapes) {
                 int k = keys.size();
                 List<BlockHash.GroupSpec> groups = IntStream.range(0, k).mapToObj(i -> new BlockHash.GroupSpec(i, keys.get(i))).toList();
-                try (BlockHash hash = BlockHash.build(groups, ctx.blockFactory(), 1024, false)) {
+                try (BlockHash hash = BlockHash.build(groups, ctx.blockFactory(), 1024, false, true)) {
                     assertThat("keys " + keys, BlockHash.buildsPartitioned(groups), equalTo(hash instanceof PartitionedBlockHash));
                 }
                 for (AggregatorMode mode : AggregatorMode.values()) {

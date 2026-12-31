@@ -234,6 +234,8 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION = new NodeFeature(
         "mapper.component_template.columnar_fallback_validation"
     );
+    /** A {@code regexp} query on a {@code wildcard} field reads {@code ~} as complement instead of failing. */
+    public static final NodeFeature WILDCARD_REGEXP_COMPLEMENT_FIX = new NodeFeature("mapper.wildcard.regexp_complement_fix");
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -369,7 +371,8 @@ public class MapperFeatures implements FeatureSpecification {
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
             EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
             DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS,
-            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION
+            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION,
+            WILDCARD_REGEXP_COMPLEMENT_FIX
         );
     }
 }

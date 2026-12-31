@@ -58,7 +58,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
     private boolean seenNulls;
     private BytesRefHashTable bytesHash;
     private final int emitBatchSize;
-    private LongIntBlockHash longIntHash;
+    LongIntBlockHash longIntHash;
     private BytesRefSwissHash packedKeysHash;
     private AddBytesBatchWork addBytesBatchWork = null;
     private final boolean reverseOutput;
@@ -68,6 +68,16 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
     private long ordinalLookups;
 
     public LongBytesRefBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
+        this(specs, blockFactory, emitBatchSize, reverseOutput, true);
+    }
+
+    public LongBytesRefBlockHash(
+        List<GroupSpec> specs,
+        BlockFactory blockFactory,
+        int emitBatchSize,
+        boolean reverseOutput,
+        boolean runCombineEnabled
+    ) {
         super(blockFactory);
         this.longChannel = reverseOutput ? specs.get(1).channel() : specs.get(0).channel();
         this.bytesChannel = reverseOutput ? specs.get(0).channel() : specs.get(1).channel();
@@ -75,7 +85,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         this.bytesHash = HashImplFactory.newBytesRefHash(blockFactory);
         boolean success = false;
         try {
-            this.longIntHash = new LongIntBlockHash(specs, blockFactory, emitBatchSize, false);
+            this.longIntHash = new LongIntBlockHash(specs, blockFactory, emitBatchSize, false, runCombineEnabled);
             this.emitBatchSize = longIntHash.effectiveEmitBatchSize();
             success = true;
         } finally {

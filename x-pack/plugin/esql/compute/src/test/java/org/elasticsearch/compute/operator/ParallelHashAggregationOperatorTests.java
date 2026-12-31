@@ -163,7 +163,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 }
             });
             var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
             // 1 MiB threshold -> FINAL state trigger is 128 KiB, while ValuesLong state (~736 KiB incl. keyPages)
             // stays below 1 MiB and IntBlockHash key bytes for 16 keys are < 1 KiB.
             long threshold = 1024L * 1024L;
@@ -268,7 +268,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -334,7 +334,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -398,7 +398,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -1397,7 +1397,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator hash = new HashAggregationOperator(
             AggregatorMode.SINGLE,
             List.of(factory),
-            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 128, false),
+            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 128, false, true),
             1024,
             0.5,
             1024,
@@ -1753,7 +1753,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         return new HashAggregationOperator(
             AggregatorMode.SINGLE,
             List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(1))),
-            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 128, false),
+            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 128, false, true),
             1024,
             0.5,
             1024,
@@ -1916,7 +1916,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         return new HashAggregationOperator(
             mode,
             List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(mode, channels)),
-            dc -> BlockHash.build(groups, dc.blockFactory(), 1024, false),
+            dc -> BlockHash.build(groups, dc.blockFactory(), 1024, false, true),
             HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
             HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
             1024,
@@ -2074,7 +2074,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator hash = new HashAggregationOperator(
             AggregatorMode.SINGLE,
             aggregatorFactories(AggregatorMode.SINGLE, 1),
-            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false),
+            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true),
             1024,
             0.5,
             1024,
@@ -2135,7 +2135,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             aggregatorFactories(AggregatorMode.SINGLE, 1),
             dc -> {
                 built.incrementAndGet();
-                return BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+                return BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
             },
             1024,
             0.5,
@@ -2201,7 +2201,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator op = new HashAggregationOperator(
             AggregatorMode.SINGLE,
             List.of(factory),
-            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false),
+            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true),
             1024,
             0.5,
             1024,
@@ -2332,7 +2332,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator hash = new HashAggregationOperator(
             AggregatorMode.SINGLE,
             List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of(1))),
-            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 1024, false),
+            dc -> BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)), dc.blockFactory(), 1024, false, true),
             HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
             HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
             1024,
@@ -2491,7 +2491,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator hash = new HashAggregationOperator(
             AggregatorMode.SINGLE,
             aggregatorFactories(AggregatorMode.SINGLE, 0),
-            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false),
+            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true),
             1024,
             0.5,
             1024,
@@ -2642,7 +2642,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         final DriverStatus status;
         final Function<DriverContext, BlockHash> blockHashSupplier;
         if (randomBoolean()) {
-            blockHashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), between(128, 1024), false);
+            blockHashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), between(128, 1024), false, true);
         } else {
             blockHashSupplier = dc -> BlockHash.buildPackedValuesBlockHash(groupSpecs, dc.blockFactory(), between(128, 1024));
         }
@@ -2907,7 +2907,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 }
             });
             var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
             var parallelConfig = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 4, 8, 1, Long.MAX_VALUE);
             HashAggregationOperator op = new HashAggregationOperator(
                 AggregatorMode.FINAL,
@@ -3149,7 +3149,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             }
         });
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         return new HashAggregationOperator(
             AggregatorMode.FINAL,
             aggs,
@@ -3199,7 +3199,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         long threshold = 1024L * 1024L;
         int valuesPerPage = 16_384;
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext dc) {
@@ -3402,7 +3402,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     ) {
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF));
-        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true);
         List<GroupingAggregator.Factory> aggs = List.of(
             CountAggregatorFunction.supplier().groupingAggregatorFactory(AggregatorMode.SINGLE, List.of())
         );

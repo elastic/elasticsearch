@@ -2194,7 +2194,8 @@ public class BlockHashTests extends BlockHashTestCase {
             List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF), new BlockHash.GroupSpec(1, ElementType.LONG)),
             blockFactory,
             32 * 1024,
-            forcePackedHash
+            forcePackedHash,
+            true
         );
         int numPages = between(1, 100);
         int globalTsid = -1;
@@ -2623,6 +2624,6 @@ public class BlockHashTests extends BlockHashTestCase {
         }
         return forcePackedHash
             ? new PackedValuesBlockHash(specs, blockFactory, emitBatchSize)
-            : BlockHash.build(specs, blockFactory, emitBatchSize, true);
+            : BlockHash.build(specs, blockFactory, emitBatchSize, true, true);
     }
 }

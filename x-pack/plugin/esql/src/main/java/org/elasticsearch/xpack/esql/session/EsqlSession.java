@@ -50,6 +50,7 @@ import org.elasticsearch.compute.operator.FailureCollector;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
@@ -4238,9 +4239,17 @@ public class EsqlSession {
         if (destination == null || destination.getWriteIndex() == null) {
             return;
         }
-        String writeIndex = destination.getWriteIndex().getName();
+        // Documents that fail to index are redirected to the failure store, so reading it is reading what the query writes
+        Index writeFailureIndex = destination.getWriteFailureIndex(projectMetadata);
+        Set<String> writtenIndices = new HashSet<>();
+        writtenIndices.add(destination.getWriteIndex().getName());
+        if (writeFailureIndex != null) {
+            writtenIndices.add(writeFailureIndex.getName());
+        }
         for (EsRelation source : into.child().collect(EsRelation.class)) {
-            if (source.concreteQualifiedIndices().contains(writeIndex)) {
+            // The indices this relation reads on this cluster, listed whether or not they have mappings
+            List<String> read = source.concreteIndices().getOrDefault(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, List.of());
+            if (read.stream().anyMatch(writtenIndices::contains)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
                 throw new VerificationException(
                     List.of(new DestinationIsReadFailure(into, message, into.destination(), source.indexPattern()))

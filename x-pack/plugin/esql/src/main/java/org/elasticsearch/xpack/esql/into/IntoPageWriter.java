@@ -87,6 +87,8 @@ public final class IntoPageWriter {
         + "\": \""
         + IntoOptions.Collisions.REPLACE.optionValue()
         + "\"";
+    /** Added to the failure of a row that stayed rejected with 429 through the retries. */
+    private static final String OVERLOADED_HINT = "; the destination stayed overloaded through the retries of the write";
     /** What is shown of the values of a multi-valued {@code _id}, which can be many and large, and is only there to point at the row. */
     private static final int MAX_ID_PREVIEW_BYTES = 256;
     private static final int MAX_ID_PREVIEW_VALUES = 10;
@@ -232,7 +234,7 @@ public final class IntoPageWriter {
                         cause,
                         destination,
                         cause.getMessage(),
-                        hint ? COLLISIONS_HINT : ""
+                        hint ? COLLISIONS_HINT : refused.getStatus() == RestStatus.TOO_MANY_REQUESTS ? OVERLOADED_HINT : ""
                     );
                     failure.compareAndSet(null, failed);
                     return failed;
@@ -735,6 +737,9 @@ public final class IntoPageWriter {
             sink.writer.close();
             closeProducer();
             releaseAsyncAction();
+        } else if (producer != null && sink.settled == false) {
+            // closed before its bulks settled: the query failed or was cancelled, so drop what waits for a retry
+            sink.writer.close();
         }
     }
 

@@ -933,6 +933,63 @@ public class FileSplitProvider implements SplitProvider {
         }
         // When depthExample fired alongside an empty scanned metadata, fall through so matching-depth
         // non-fitting values still emit their type-fit diagnostics while mismatched-depth paths return null.
+        collectPartitionValueFitWarnings(conformed, listed, partitionConfig, checkMissingHiveKeys, location, warnings, responses);
+        return responses;
+    }
+
+    /**
+     * Emits missing-key and type-fit warnings for {@code conformed} over {@code listed}.
+     * Shared by Phase-2 discovery and Phase-1 eager Hive sample overlay so metadata-folded queries
+     * warn identically to {@code WHERE TRUE}. When {@code throttle} is non-null, node logs are also
+     * written once per throttle window.
+     */
+    static List<String> collectPartitionValueFitWarnings(
+        PartitionMetadata conformed,
+        FileList listed,
+        PartitionConfig partitionConfig,
+        boolean checkMissingHiveKeys,
+        String location,
+        @Nullable NodeWarningThrottle throttle
+    ) {
+        List<String> responses = new ArrayList<>(3);
+        if (listed.fileCount() == 0 || conformed.isEmpty()) {
+            return responses;
+        }
+        if (checkMissingHiveKeys && hasAnyConformedValue(conformed, listed) == false) {
+            String response = Strings.format(
+                "the dataset's partition columns %s were detected over a sample of its paths and the full listing "
+                    + "agrees with none of them, so every row reads null for them. Raise [%s], or the dataset has no "
+                    + "partition columns to report.",
+                conformed.partitionColumns().keySet(),
+                PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
+            );
+            responses.add(response);
+            if (throttle != null
+                && throttle.firstInWindow(location + "|shares-no-partition-key|" + conformed.partitionColumns().keySet())) {
+                LOGGER.warn(
+                    "[{}]: the dataset's partition columns {} were detected over a sample of its paths, and the full "
+                        + "listing agrees with none of them, so every file reads null for them. Either those paths do not "
+                        + "share one key set, in which case the dataset has no partition columns to report, or [{}] is too "
+                        + "small to have reached the ones they do share.",
+                    location,
+                    conformed.partitionColumns().keySet(),
+                    PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
+                );
+            }
+        }
+        collectPartitionValueFitWarnings(conformed, listed, partitionConfig, checkMissingHiveKeys, location, throttle, responses);
+        return responses;
+    }
+
+    private static void collectPartitionValueFitWarnings(
+        PartitionMetadata conformed,
+        FileList listed,
+        PartitionConfig partitionConfig,
+        boolean checkMissingHiveKeys,
+        String location,
+        @Nullable NodeWarningThrottle throttle,
+        List<String> responses
+    ) {
         // One example per column is what a reader needs to find the folder; the walk stops once every column has
         // one, so a dataset whose values all fit pays one pass and a dataset whose values do not pays less.
         Map<String, Object> examples = new LinkedHashMap<>();
@@ -980,7 +1037,7 @@ public class FileSplitProvider implements SplitProvider {
                 PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE,
                 PartitionConfig.CONFIG_PARTITIONING_DETECTION
             );
-            if (warnings.firstInWindow(location + "|lacks-partition-key|" + missingKeys.keySet())) {
+            if (throttle != null && throttle.firstInWindow(location + "|lacks-partition-key|" + missingKeys.keySet())) {
                 LOGGER.warn("[{}]: {}", location, response);
             }
             responses.add(response);
@@ -991,13 +1048,13 @@ public class FileSplitProvider implements SplitProvider {
                 PartitionConfig.CONFIG_PARTITION_TYPES,
                 declaredExamples
             );
-            if (warnings.firstInWindow(location + "|does-not-fit-declared|" + declaredExamples.keySet())) {
+            if (throttle != null && throttle.firstInWindow(location + "|does-not-fit-declared|" + declaredExamples.keySet())) {
                 LOGGER.warn("[{}]: {}", location, response);
             }
             responses.add(response);
         }
         if (examples.isEmpty()) {
-            return responses;
+            return;
         }
         String response = Strings.format(
             "partition values outside the sampled paths do not fit the type the sample produced, so those rows read "
@@ -1005,7 +1062,7 @@ public class FileSplitProvider implements SplitProvider {
             examples,
             PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
         );
-        if (warnings.firstInWindow(location + "|does-not-fit|" + examples.keySet())) {
+        if (throttle != null && throttle.firstInWindow(location + "|does-not-fit|" + examples.keySet())) {
             LOGGER.warn(
                 "[{}]: partition values outside the sampled paths do not fit the type the sample produced, so those "
                     + "files read null for them: {}. Raise [{}] so the type is decided over them.",
@@ -1015,7 +1072,6 @@ public class FileSplitProvider implements SplitProvider {
             );
         }
         responses.add(response);
-        return responses;
     }
 
     private static boolean hasAnyConformedValue(PartitionMetadata conformed, FileList listed) {

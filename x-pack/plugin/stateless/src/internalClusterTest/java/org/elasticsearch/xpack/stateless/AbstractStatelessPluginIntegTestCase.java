@@ -95,6 +95,7 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationS
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
+import org.elasticsearch.xpack.stateless.cache.WarmingType;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionStrategy;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
@@ -400,7 +401,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
 
         @Override
         protected void warmCacheForShardOpen(
-            Type type,
+            WarmingType type,
             IndexShard indexShard,
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory blobStoreCacheDirectory,
@@ -1476,6 +1477,12 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
 
     protected static long getTotalLongCounterValue(String name, TestTelemetryPlugin telemetryPlugin) {
         return telemetryPlugin.getLongCounterMeasurement(name).stream().mapToLong(Measurement::getLong).sum();
+    }
+
+    protected static Measurement getSingleLongCounterMeasurement(String name, TestTelemetryPlugin telemetryPlugin) {
+        final List<Measurement> measurements = telemetryPlugin.getLongCounterMeasurement(name);
+        assertThat("Metric [" + name + "] should be recorded once", measurements, hasSize(1));
+        return measurements.getFirst();
     }
 
     protected static long getTotalLongUpDownCounterValue(String name, TestTelemetryPlugin telemetryPlugin) {

@@ -45,7 +45,9 @@ import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.TestWarningsSource;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
+import org.elasticsearch.swisshash.LongLongSwissHash;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -202,6 +204,213 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
             int[] enabled = collectIds(varSpecs, List.of(page), true);
             assertThat(enabled, equalTo(disabled));
         }
+    }
+
+    public void testLongIntBulkAddPathParity() throws Exception {
+        final int prefillBatch = 4_096;
+        final int maxPrefillKeys = 200_000;
+        final int[] mixedChunkPageSizes = { 549, 300, 128, 37 };
+        for (boolean reverse : new boolean[] { false, true }) {
+            List<BlockHash.GroupSpec> liSpecs = reverse
+                ? List.of(new BlockHash.GroupSpec(0, ElementType.INT), new BlockHash.GroupSpec(1, ElementType.LONG))
+                : List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.INT));
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(64));
+            BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            try (
+                LongIntBlockHash disabled = new LongIntBlockHash(liSpecs, bf, EMIT_BATCH_SIZE, reverse, false);
+                LongIntBlockHash enabled = new LongIntBlockHash(liSpecs, bf, EMIT_BATCH_SIZE, reverse, true)
+            ) {
+                int nextKey = 0;
+                while (disabled.hash.supportBulkAdd() == false && nextKey < maxPrefillKeys) {
+                    long[] ls = new long[prefillBatch];
+                    int[] is = new int[prefillBatch];
+                    for (int i = 0; i < prefillBatch; i++) {
+                        ls[i] = nextKey;
+                        is[i] = nextKey;
+                        nextKey++;
+                    }
+                    try (Page prefill = reverse ? new Page(intVec(bf, is), longVec(bf, ls)) : new Page(longVec(bf, ls), intVec(bf, is))) {
+                        disabled.add(prefill, NoopAddInput.INSTANCE);
+                        enabled.add(prefill, NoopAddInput.INSTANCE);
+                    }
+                }
+                if (disabled.hash instanceof LongLongSwissHash) {
+                    assertTrue("disabled LongInt must reach bulkAdd", disabled.hash.supportBulkAdd());
+                    assertTrue("enabled LongInt must reach bulkAdd", enabled.hash.supportBulkAdd());
+                }
+
+                // Page 0: triggers early repeat in rows 0..3, then compressed chunk, all-unique 128-row chunk,
+                // mixed runs, and a partial last chunk (549 = 4 * 128 + 37).
+                // Page 1: first 64 rows unique (combinePage == false), remaining rows repeating.
+                // Remaining pages exercise short/partial and all-unique slices.
+                for (int p = 0; p < mixedChunkPageSizes.length; p++) {
+                    int size = mixedChunkPageSizes[p];
+                    long[] ls = new long[size];
+                    int[] is = new int[size];
+                    if (p == 0) {
+                        for (int i = 0; i < size; i++) {
+                            int group;
+                            if (i < 128) {
+                                group = i / 16; // compressed chunk (8 runs of 16)
+                            } else if (i < 256) {
+                                group = 1_000 + i; // all-unique 128-row chunk with chunkOff > 0
+                            } else if (i < 384) {
+                                group = 2_000 + (i / 4); // mixed runs
+                            } else if (i < 512) {
+                                group = 3_000; // fully compressed chunk
+                            } else {
+                                group = 4_000 + (i / 5); // partial 37-row tail chunk
+                            }
+                            ls[i] = group;
+                            is[i] = group & 0xFFFF;
+                        }
+                    } else if (p == 1) {
+                        for (int i = 0; i < size; i++) {
+                            int group = i < 64 ? 10_000 + i : 10_100 + (i / 8);
+                            ls[i] = group;
+                            is[i] = group & 0xFFFF;
+                        }
+                    } else if (p == 2) {
+                        for (int i = 0; i < size; i++) {
+                            ls[i] = 20_000L + i;
+                            is[i] = i;
+                        }
+                    } else {
+                        for (int i = 0; i < size; i++) {
+                            ls[i] = 30_000L + (i / 7);
+                            is[i] = i / 7;
+                        }
+                    }
+                    try (Page page = reverse ? new Page(intVec(bf, is), longVec(bf, ls)) : new Page(longVec(bf, ls), intVec(bf, is))) {
+                        int[] offIds = new int[size];
+                        int[] onIds = new int[size];
+                        disabled.add(page, recordingAddInput(offIds));
+                        enabled.add(page, recordingAddInput(onIds));
+                        assertThat("LongInt bulk reverse=" + reverse + " page=" + p, onIds, equalTo(offIds));
+                    }
+                }
+            }
+            assertThat("LongInt bulk breaker balance reverse=" + reverse, breaker.getUsed(), equalTo(0L));
+        }
+
+        // Delegation through LongBytesRefBlockHash with backing LongIntBlockHash in bulk mode.
+        Field longIntField = LongBytesRefBlockHash.class.getDeclaredField("longIntHash");
+        longIntField.setAccessible(true);
+        for (boolean reverse : new boolean[] { false, true }) {
+            List<BlockHash.GroupSpec> lbSpecs = reverse
+                ? List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF), new BlockHash.GroupSpec(1, ElementType.LONG))
+                : List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.BYTES_REF));
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(64));
+            BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            try (
+                LongBytesRefBlockHash disabled = new LongBytesRefBlockHash(lbSpecs, bf, EMIT_BATCH_SIZE, reverse, false);
+                LongBytesRefBlockHash enabled = new LongBytesRefBlockHash(lbSpecs, bf, EMIT_BATCH_SIZE, reverse, true)
+            ) {
+                LongIntBlockHash disabledInner = (LongIntBlockHash) longIntField.get(disabled);
+                LongIntBlockHash enabledInner = (LongIntBlockHash) longIntField.get(enabled);
+                String[] dict = { "s0", "s1", "s2", "s3" };
+                int nextKey = 0;
+                while (disabledInner.hash.supportBulkAdd() == false && nextKey < maxPrefillKeys) {
+                    long[] ls = new long[prefillBatch];
+                    int[] ords = new int[prefillBatch];
+                    for (int i = 0; i < prefillBatch; i++) {
+                        ls[i] = nextKey;
+                        ords[i] = nextKey & 3;
+                        nextKey++;
+                    }
+                    try (
+                        Page prefill = reverse
+                            ? new Page(ordBlock(bf, ords, dict), longVec(bf, ls))
+                            : new Page(longVec(bf, ls), ordBlock(bf, ords, dict))
+                    ) {
+                        disabled.add(prefill, NoopAddInput.INSTANCE);
+                        enabled.add(prefill, NoopAddInput.INSTANCE);
+                    }
+                }
+                if (disabledInner.hash instanceof LongLongSwissHash) {
+                    assertTrue("disabled LongBytesRef backing LongInt must reach bulkAdd", disabledInner.hash.supportBulkAdd());
+                    assertTrue("enabled LongBytesRef backing LongInt must reach bulkAdd", enabledInner.hash.supportBulkAdd());
+                }
+
+                // Mixed compressed, unique-128, and partial 37-row tail chunk (549 rows).
+                int size = 549;
+                long[] ls = new long[size];
+                int[] ords = new int[size];
+                for (int i = 0; i < size; i++) {
+                    int g;
+                    if (i < 128) {
+                        g = i / 8;
+                    } else if (i < 256) {
+                        g = 5_000 + i;
+                    } else if (i < 512) {
+                        g = 6_000 + (i / 16);
+                    } else {
+                        g = 7_000 + (i / 5);
+                    }
+                    ls[i] = g;
+                    ords[i] = g & 3;
+                }
+                try (
+                    Page page = reverse
+                        ? new Page(ordBlock(bf, ords, dict), longVec(bf, ls))
+                        : new Page(longVec(bf, ls), ordBlock(bf, ords, dict))
+                ) {
+                    int[] offIds = new int[size];
+                    int[] onIds = new int[size];
+                    disabled.add(page, recordingAddInput(offIds));
+                    enabled.add(page, recordingAddInput(onIds));
+                    assertThat("LongBytesRef bulk reverse=" + reverse, onIds, equalTo(offIds));
+                }
+            }
+            assertThat("LongBytesRef bulk breaker balance reverse=" + reverse, breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    private static Block longVec(BlockFactory bf, long[] vals) {
+        return bf.newLongArrayVector(vals, vals.length).asBlock();
+    }
+
+    private static Block intVec(BlockFactory bf, int[] vals) {
+        return bf.newIntArrayVector(vals, vals.length).asBlock();
+    }
+
+    private static Block ordBlock(BlockFactory bf, int[] ords, String[] dictVals) {
+        try (BytesRefBlock.Builder db = bf.newBytesRefBlockBuilder(dictVals.length)) {
+            for (String v : dictVals) {
+                db.appendBytesRef(new BytesRef(v.getBytes(StandardCharsets.UTF_8)));
+            }
+            BytesRefBlock dict = db.build();
+            IntVector ordVec = bf.newIntArrayVector(ords, ords.length);
+            return new OrdinalBytesRefVector(ordVec, dict.asVector()).asBlock();
+        }
+    }
+
+    private static GroupingAggregatorFunction.AddInput recordingAddInput(int[] out) {
+        return new GroupingAggregatorFunction.AddInput() {
+            @Override
+            public void add(int positionOffset, IntArrayBlock groupIds) {
+                for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                    out[positionOffset + i] = groupIds.getInt(i);
+                }
+            }
+
+            @Override
+            public void add(int positionOffset, IntBigArrayBlock groupIds) {
+                for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                    out[positionOffset + i] = groupIds.getInt(i);
+                }
+            }
+
+            @Override
+            public void add(int positionOffset, IntVector groupIds) {
+                for (int i = 0; i < groupIds.getPositionCount(); i++) {
+                    out[positionOffset + i] = groupIds.getInt(i);
+                }
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 
     public void testLongIntAndLongBytesRefParityAndRepeatedOrdinals() {

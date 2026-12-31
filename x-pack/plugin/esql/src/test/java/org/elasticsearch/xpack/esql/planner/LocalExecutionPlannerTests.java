@@ -18,6 +18,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -253,6 +254,7 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -4746,6 +4748,74 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             ),
             nullValue()
         );
+    }
+
+    public void testAggregationBlockHashRunCombineWiring() throws Exception {
+        Attribute g1 = keywordField("g1");
+        Attribute g2 = longField("g2");
+        Alias countAll = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        ExternalSourceExec source = externalParquetSource(List.of(g1, g2), List.of(fileSplit("s3://bucket/a.parquet", List.of(g1, g2))));
+        AggregateExec agg = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(g1, g2),
+            List.of(g1, g2, countAll),
+            AggregatorMode.SINGLE,
+            List.of(g1, g2, countAll.toAttribute()),
+            64
+        );
+        Field flagField = HashAggregationOperator.Factory.class.getDeclaredField("runCombineEnabled");
+        flagField.setAccessible(true);
+
+        String key = PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey();
+        QueryPragmas unset = QueryPragmas.EMPTY;
+        QueryPragmas pragmaFalse = new QueryPragmas(Settings.builder().put(key, false).build());
+        QueryPragmas pragmaTrue = new QueryPragmas(Settings.builder().put(key, true).build());
+
+        assertThat(
+            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), unset, flagField),
+            equalTo(true)
+        );
+        assertThat(
+            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), unset, flagField),
+            equalTo(false)
+        );
+        assertThat(
+            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), pragmaFalse, flagField),
+            equalTo(Build.current().isSnapshot() == false)
+        );
+        assertThat(
+            runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), pragmaTrue, flagField),
+            equalTo(Build.current().isSnapshot())
+        );
+    }
+
+    private boolean runCombineFlagFor(AggregateExec agg, PlannerSettings plannerSettings, QueryPragmas queryPragmas, Field flagField)
+        throws Exception {
+        SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
+            new NoopStorageProvider(),
+            new NoopFormatReader(),
+            StoragePath.of("s3://bucket/*.parquet"),
+            context.attributes(),
+            100,
+            10,
+            Runnable::run
+        ).build();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
+        LocalExecutionPlanner testPlanner = planner(registry, Settings.EMPTY, queryPragmas);
+        LocalExecutionPlanner.LocalExecutionPlan plan = testPlanner.plan(
+            "test",
+            FoldContext.small(),
+            plannerSettings,
+            agg,
+            EmptyIndexedByShardId.instance(),
+            false
+        );
+        HashAggregationOperator.Factory factory = findOperatorFactory(
+            plan.driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories,
+            HashAggregationOperator.Factory.class
+        );
+        return flagField.getBoolean(factory);
     }
 
     public void testTopAggregationMultiKeyExecutionPrunesAndPreservesWinningTies() throws IOException {

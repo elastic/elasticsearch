@@ -541,6 +541,43 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
         assertFalse(gateStaysOpen("stats", " | STATS f = first(mv_first(a), ts)", SINGLE_VALUE_ROWS));
     }
 
+    // -----------------------------------------------------------------------
+    // updateDeterminismGate — strings derived from spatial values
+    // -----------------------------------------------------------------------
+
+    private static final List<Column> SPATIAL_SCHEMA = List.of(
+        new Column("location", "cartesian_point", List.of()),
+        new Column("abbrev", "keyword", List.of())
+    );
+
+    private static boolean gateStaysOpenWithSchema(String commandName, String command, List<Column> previousSchema) {
+        List<List<Object>> rows = List.of(List.of("POINT (-437732.64923689933 585738.5549131387)", "ABJ"));
+        QueryExecuted previous = new QueryExecuted("FROM idx", 0, previousSchema, rows, null);
+        QueryExecuted current = new QueryExecuted("FROM idx" + command, 1, previousSchema, rows, null);
+        CommandDescription description = new CommandDescription(commandName, null, command, Map.of());
+        return updateDeterminismGate(true, description, current, previous);
+    }
+
+    /**
+     * Columnar mode loads {@code POINT (-437732.64923689933 585738.5549131387)} as
+     * {@code POINT (-437732.65625 585738.5625)}, so a later {@code GROK} on the string extracts different digits.
+     */
+    public void testToStringOnSpatialColumnClosesGate() {
+        assertFalse(gateStaysOpenWithSchema("eval", " | EVAL s = to_string(location)", SPATIAL_SCHEMA));
+        assertFalse(gateStaysOpenWithSchema("eval", " | EVAL s = to_str(location)", SPATIAL_SCHEMA));
+        assertFalse(gateStaysOpenWithSchema("eval", " | EVAL s = location::keyword", SPATIAL_SCHEMA));
+        assertFalse(gateStaysOpenWithSchema("where", " | WHERE location::string == \"POINT (1 2)\"", SPATIAL_SCHEMA));
+        assertFalse(gateStaysOpenWithSchema("eval", " | EVAL s = to_string(`location`)", SPATIAL_SCHEMA));
+    }
+
+    public void testToStringOnNonSpatialColumnKeepsGateOpen() {
+        assertTrue(gateStaysOpenWithSchema("eval", " | EVAL s = to_string(abbrev)", SPATIAL_SCHEMA));
+        assertTrue(gateStaysOpenWithSchema("eval", " | EVAL s = location", SPATIAL_SCHEMA));
+        assertTrue(
+            gateStaysOpenWithSchema("eval", " | EVAL s = to_string(location)", List.of(new Column("location", "keyword", List.of())))
+        );
+    }
+
     public void testJoinClosesGate() {
         assertFalse(
             gateStaysOpen(

@@ -493,6 +493,29 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         return false;
     }
 
+    /** Column types whose values columnar mode reconstructs from doc values with lower precision. */
+    private static final Set<String> SPATIAL_TYPES = Set.of("geo_point", "cartesian_point", "geo_shape", "cartesian_shape");
+
+    /** Matches {@code TO_STRING(}, its alias {@code TO_STR(}, and casts to a string type, in upper-cased command text. */
+    private static final Pattern STRING_CONVERSION = Pattern.compile("(?<![A-Z_])TO_STR(?:ING)?\\(|::\\s*(?:KEYWORD|STRING|TEXT)\\b");
+
+    /**
+     * Returns {@code true} if the command converts values to strings and mentions a spatial column of the
+     * previous step's result. Matching the column name is a heuristic: it may close the gate for a
+     * conversion of another column, which only costs coverage.
+     */
+    private static boolean stringifiesSpatialColumn(String upperCaseCmdText, QueryExecuted prev) {
+        if (prev == null || prev.outputSchema() == null || STRING_CONVERSION.matcher(upperCaseCmdText).find() == false) {
+            return false;
+        }
+        for (Column column : prev.outputSchema()) {
+            if (SPATIAL_TYPES.contains(column.type()) && upperCaseCmdText.contains(column.name().toUpperCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** A {@code flattened} cell is a map, so look for arrays inside it too. */
     private static boolean containsList(Object cell) {
         if (cell instanceof List<?>) {
@@ -557,6 +580,13 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
                 || cmdText.contains("MV_CONCAT(")
                 || cmdText.contains("MV_DIFFERENCE(")
                 || cmdText.contains("MV_ZIP("))) {
+            return false;
+        }
+        // Spatial values come back from doc values with lower precision in columnar mode (cartesian points are
+        // stored as floats). Spatial cells absorb that through normalizeSpatialCoords, but once a spatial column
+        // is converted to a string, commands such as GROK, DISSECT or SUBSTRING expose the lost digits as
+        // plain text that no canonical rounding can reconcile.
+        if (stringifiesSpatialColumn(cmdText, prevRef)) {
             return false;
         }
         // LEAST / GREATEST applied to multi-value fields are element-wise: they pair up values by

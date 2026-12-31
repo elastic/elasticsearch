@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/hash.svg
-:alt: Embedded
+:alt: Syntax diagram for the HASH function
 :class: text-center
 :::
+
+```esql
+HASH(algorithm, input)
+```
 
 
 :::{include} ../parameters/hash.md

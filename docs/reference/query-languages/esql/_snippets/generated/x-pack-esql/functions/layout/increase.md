@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/increase.svg
-:alt: Embedded
+:alt: Syntax diagram for the INCREASE function
 :class: text-center
 :::
+
+```esql
+INCREASE(field[, window])
+```
 
 
 :::{include} ../parameters/increase.md

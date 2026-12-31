@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/knn.svg
-:alt: Embedded
+:alt: Syntax diagram for the KNN function
 :class: text-center
 :::
+
+```esql
+KNN(field, query[, options])
+```
 
 
 :::{include} ../parameters/knn.md

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171791
+summary: Log views after view resolution to see final integrated plan
+type: enhancement

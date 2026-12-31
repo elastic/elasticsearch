@@ -7,8 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.cache;
 
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 
 /// The details of the warming that just completed
-public record CompletedWarmingDetails(Type type, StatelessCompoundCommit commit) {}
+public record CompletedWarmingDetails(WarmingType type, StatelessCompoundCommit commit) {}

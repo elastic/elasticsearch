@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/v_l1_norm.svg
-:alt: Embedded
+:alt: Syntax diagram for the V_L1_NORM function
 :class: text-center
 :::
+
+```esql
+V_L1_NORM(left, right)
+```
 
 
 :::{include} ../parameters/v_l1_norm.md

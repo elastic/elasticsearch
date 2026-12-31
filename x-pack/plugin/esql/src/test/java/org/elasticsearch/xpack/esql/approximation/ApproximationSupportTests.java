@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DefaultTimeSeriesAggregateFunction;
@@ -277,6 +278,7 @@ public class ApproximationSupportTests extends ESTestCase {
         // For more details, see:
         // - https://arxiv.org/pdf/2202.02800
         CountDistinct.class,
+        CountDistinctExact.class,
 
         // Aggs that produce minimums or maximums, firsts or lasts, presence or absence
         // don't behave well under approximation (bad convergence under CLT).

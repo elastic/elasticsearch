@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Delta;
@@ -703,6 +704,8 @@ public class EsqlFunctionRegistry {
                 Delay.DEFINITION,
                 // TSTEP is new enough that we only want to expose it on snapshot builds for now.
                 TStep.DEFINITION,
+                // COUNT_DISTINCT_EXACT is snapshot-only while its public surface is still open.
+                CountDistinctExact.DEFINITION,
                 // dense vector functions
                 Magnitude.DEFINITION,
                 WindowFunnel.DEFINITION } };

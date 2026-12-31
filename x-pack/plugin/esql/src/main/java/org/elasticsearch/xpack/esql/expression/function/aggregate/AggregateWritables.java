@@ -19,6 +19,7 @@ public class AggregateWritables {
             Count.ENTRY,
             CountApproximate.ENTRY,
             CountDistinct.ENTRY,
+            CountDistinctExact.ENTRY,
             First.ENTRY,
             Max.ENTRY,
             Median.ENTRY,

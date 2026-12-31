@@ -544,6 +544,20 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(files.attributes().get(ExternalSourceMetrics.SCHEMA_RESOLUTION_ATTRIBUTE), equalTo("first_file_wins"));
     }
 
+    /** Both gather instruments ride the discovery attributes, so they join the pass's files_scanned sample. */
+    public void testRecordGatherInstrumentsCarryDiscoveryAttributes() {
+        metrics.recordDiscovery(1L, 24L, 64L, "s3a", FormatReader.SchemaResolution.FIRST_FILE_WINS, false);
+        metrics.recordMetadataFilesResolved(3L, "s3a", FormatReader.SchemaResolution.FIRST_FILE_WINS, false);
+        metrics.recordSchemaFanOutRefused("s3a", FormatReader.SchemaResolution.FIRST_FILE_WINS, false);
+        Measurement files = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_FILES_SCANNED);
+        Measurement resolved = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_METADATA_FILES_RESOLVED);
+        assertThat(resolved.getLong(), equalTo(3L));
+        assertThat(resolved.attributes(), equalTo(files.attributes()));
+        Measurement refused = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL);
+        assertThat(refused.getLong(), equalTo(1L));
+        assertThat(refused.attributes(), equalTo(files.attributes()));
+    }
+
     public void testRecordDiscoveryFailure() {
         // Raw "s3a" folds to the canonical "s3" series.
         metrics.recordDiscoveryFailure("s3a", DataSourceUsageAccumulator.ERROR_TYPE_STORAGE_AUTH, "400");

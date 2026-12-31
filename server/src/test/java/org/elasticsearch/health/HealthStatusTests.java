@@ -70,7 +70,7 @@ public class HealthStatusTests extends AbstractWireSerializingTestCase<HealthSta
 
     @Override
     protected HealthStatus mutateInstance(HealthStatus instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        return randomValueOtherThan(instance, this::createTestInstance);
     }
 
     @Override

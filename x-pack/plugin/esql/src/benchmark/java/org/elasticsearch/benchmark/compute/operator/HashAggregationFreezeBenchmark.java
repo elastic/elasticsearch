@@ -84,12 +84,12 @@ public class HashAggregationFreezeBenchmark {
                 for (String mode : Utils.possibleValues(HashAggregationFreezeBenchmark.class, "mode")) {
                     try (AggregationSpillHarness harness = new AggregationSpillHarness(mode, 0, 0, 0)) {
                         String what = "[" + keys + "] in [" + mode + "]";
-                        long[] result = harness.run(
-                            AggregationSpillHarness.finalAggregation(keys, null),
-                            pages,
-                            AggregationSpillHarness.keyColumns(keys),
-                            true
-                        );
+                        HashAggregationOperator.Factory factory = AggregationSpillHarness.finalAggregation(keys, null);
+                        if (factory.reservesMemory() == false) {
+                            // then its driver would not allocate on the scope, and the scopes would measure no credit breaker
+                            throw new AssertionError(what + " does not reserve memory");
+                        }
+                        long[] result = harness.run(factory, pages, AggregationSpillHarness.keyColumns(keys), true);
                         AggregationSpillHarness.checkResult(result, SELF_TEST_GROUPS, what);
                         if (result[2] > 0) {
                             throw new AssertionError(what + " spilled");

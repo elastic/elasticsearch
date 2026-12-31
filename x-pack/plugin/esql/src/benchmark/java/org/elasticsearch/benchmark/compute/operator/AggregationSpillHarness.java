@@ -241,18 +241,26 @@ final class AggregationSpillHarness implements Releasable {
     /**
      * Runs {@code factory}'s operator over {@code pages} in a driver of its own, as one query's reduction, and returns the
      * number of groups, the sum of their counts and, if {@code inspect}, whether the operator reports a spill.
+     * <p>
+     * The driver allocates as the planner has it allocate. In a query scope only a driver with an operator that
+     * {@linkplain HashAggregationOperator.Factory#reservesMemory reserves memory} gets an allocation of the scope, and
+     * with it the credit breaker: the aggregation that may freeze. One that partitions does not reserve, so its driver
+     * allocates on a local breaker as it does without a scope, and its context only carries the scope.
+     * </p>
      */
     long[] run(HashAggregationOperator.Factory factory, List<Page> pages, int keyColumns, boolean inspect) {
         QueryScope.DriverAllocation allocation = null;
         LocalCircuitBreaker localBreaker = null;
         DriverContext driverContext;
-        if (scope == null) {
-            localBreaker = new LocalCircuitBreaker(nodeFactory.breaker(), sizes.overReservedBytes(), sizes.maxOverReservedBytes());
-            BlockFactory factoryOfDriver = nodeFactory.newChildFactory(localBreaker);
-            driverContext = new DriverContext(factoryOfDriver.bigArrays(), factoryOfDriver, sizes);
-        } else {
+        if (scope != null && factory.reservesMemory()) {
             allocation = scope.newDriverAllocation(sizes);
             driverContext = new DriverContext(allocation.bigArrays(), allocation.blockFactory(), sizes, "benchmark", scope);
+        } else {
+            localBreaker = new LocalCircuitBreaker(nodeFactory.breaker(), sizes.overReservedBytes(), sizes.maxOverReservedBytes());
+            BlockFactory factoryOfDriver = nodeFactory.newChildFactory(localBreaker);
+            driverContext = scope == null
+                ? new DriverContext(factoryOfDriver.bigArrays(), factoryOfDriver, sizes)
+                : new DriverContext(factoryOfDriver.bigArrays(), factoryOfDriver, sizes, "benchmark", scope);
         }
         AtomicLong groups = new AtomicLong();
         AtomicLong counts = new AtomicLong();

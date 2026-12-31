@@ -273,28 +273,36 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                 }
                 writer.commit();
             }
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                assertThat(reader.leaves().size(), equalTo(1));
-                final SegmentReader segmentReader = (SegmentReader) reader.leaves().get(0).reader();
-                assertThat(segmentReader.getDocValuesReader(), instanceOf(DocValuesDiskUsage.class));
-                final var diskUsage = (DocValuesDiskUsage) segmentReader.getDocValuesReader();
+            assertVisitDiskUsageAccountsForAllFileBytes(dir);
+        }
+    }
 
-                final DiskUsageTotals totals = new DiskUsageTotals();
-                for (FieldInfo field : segmentReader.getFieldInfos()) {
-                    final DiskUsageTotals fieldTotals = new DiskUsageTotals();
-                    assertTrue(field.name, diskUsage.visitDiskUsage(field, fieldTotals));
-                    assertThat(field.name, fieldTotals.dataBytes, greaterThan(0L));
-                    if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
-                        assertThat(field.name, fieldTotals.skipperBytes, equalTo(0L));
-                    } else {
-                        assertThat(field.name, fieldTotals.skipperBytes, greaterThan(0L));
-                    }
-                    totals.dataBytes += fieldTotals.dataBytes;
-                    totals.metadataBytes += fieldTotals.metadataBytes;
-                    totals.skipperBytes += fieldTotals.skipperBytes;
+    /**
+     * Checks that the single segment of {@code dir}, written without compound files, reports data bytes for every
+     * field and that the reported sizes account for every byte of its doc values files.
+     */
+    protected static void assertVisitDiskUsageAccountsForAllFileBytes(Directory dir) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(dir)) {
+            assertThat(reader.leaves().size(), equalTo(1));
+            final SegmentReader segmentReader = (SegmentReader) reader.leaves().get(0).reader();
+            assertThat(segmentReader.getDocValuesReader(), instanceOf(DocValuesDiskUsage.class));
+            final var diskUsage = (DocValuesDiskUsage) segmentReader.getDocValuesReader();
+
+            final DiskUsageTotals totals = new DiskUsageTotals();
+            for (FieldInfo field : segmentReader.getFieldInfos()) {
+                final DiskUsageTotals fieldTotals = new DiskUsageTotals();
+                assertTrue(field.name, diskUsage.visitDiskUsage(field, fieldTotals));
+                assertThat(field.name, fieldTotals.dataBytes, greaterThan(0L));
+                if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
+                    assertThat(field.name, fieldTotals.skipperBytes, equalTo(0L));
+                } else {
+                    assertThat(field.name, fieldTotals.skipperBytes, greaterThan(0L));
                 }
-                assertAccountsForAllFileBytes(dir, segmentReader, totals);
+                totals.dataBytes += fieldTotals.dataBytes;
+                totals.metadataBytes += fieldTotals.metadataBytes;
+                totals.skipperBytes += fieldTotals.skipperBytes;
             }
+            assertAccountsForAllFileBytes(dir, segmentReader, totals);
         }
     }
 

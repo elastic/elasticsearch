@@ -70,7 +70,15 @@ public final class SortedSetRunTableLayout {
         long dataStart,
         long startDocsLength,
         long setOffsetsLength
-    ) {}
+    ) {
+        /**
+         * Byte length of the field's run table in the data file: {@code startDoc[]} and {@code setOffset[]} followed by
+         * {@code ordStream[]}.
+         */
+        public long dataLength() {
+            return startDocsLength + setOffsetsLength + DirectWriter.bytesRequired(numOrds, bitsPerOrd(valueCount));
+        }
+    }
 
     /** Writes the runs collected by {@code runTable}. */
     public static void encode(

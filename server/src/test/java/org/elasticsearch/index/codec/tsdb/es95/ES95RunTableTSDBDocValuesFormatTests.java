@@ -21,6 +21,7 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
@@ -406,6 +407,37 @@ public class ES95RunTableTSDBDocValuesFormatTests extends AbstractTSDBDocValuesF
                 assertTrue(isRunTable(merged));
                 assertSortedSetValues(leaf, "dims", dims);
             }
+        }
+    }
+
+    /**
+     * The disk usage reported for fields in the run-table layout, single-valued and multi-valued, must account for
+     * the bytes of their run tables, which the blocked layout's index and values lengths do not cover.
+     */
+    public void testVisitDiskUsageAccountsForRunTables() throws IOException {
+        // enough runs that their tables are larger than the bytes the check tolerates as unattributed
+        final int numSeries = randomIntBetween(1000, 2000);
+        final int docsPerSeries = randomIntBetween(3, 5);
+        final IndexWriterConfig config = getTimeSeriesIndexWriterConfig(TSID_FIELD, TIMESTAMP_FIELD).setUseCompoundFile(false);
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int series = 0; series < numSeries; series++) {
+                    for (int seq = 0; seq < docsPerSeries; seq++) {
+                        final Document document = seriesDocument(series, seq);
+                        document.add(new SortedDocValuesField("host", new BytesRef("host-" + series)));
+                        document.add(new SortedSetDocValuesField("tags", new BytesRef("tag-" + series)));
+                        document.add(new SortedSetDocValuesField("tags", new BytesRef("tag-z")));
+                        writer.addDocument(document);
+                    }
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final LeafReader leaf = reader.leaves().get(0).reader();
+                assertTrue(isRunTable(DocValues.getSorted(leaf, "host")));
+                assertTrue(isRunTable(DocValues.getSortedSet(leaf, "tags")));
+            }
+            assertVisitDiskUsageAccountsForAllFileBytes(dir);
         }
     }
 

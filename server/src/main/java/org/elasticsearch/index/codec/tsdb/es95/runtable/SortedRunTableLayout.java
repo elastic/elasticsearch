@@ -62,7 +62,12 @@ public final class SortedRunTableLayout {
         DirectMonotonicReader.Meta startDocsMeta,
         long dataStart,
         long startDocsLength
-    ) {}
+    ) {
+        /** Byte length of the field's run table in the data file: {@code startDoc[]} followed by {@code ordPerRun[]}. */
+        public long dataLength() {
+            return startDocsLength + DirectWriter.bytesRequired(numRuns, DirectWriter.bitsRequired(maxOrd));
+        }
+    }
 
     /** Writes the runs collected by {@code runTable}. */
     public static void encode(

@@ -137,6 +137,9 @@ final class RunTableSortedCodec implements SortedOrdinalCodec {
                 // -1 keeps the producer off its empty-field shortcut, which a run table never needs.
                 entry.docsWithFieldOffset = -1;
                 entry.blockSize = 1 << numericBlockShift;
+                // The producer reports a field's disk usage from its entry, so the whole run table counts as its values.
+                entry.valuesOffset = runTable.dataStart();
+                entry.valuesLength = runTable.dataLength();
                 yield new RunTableReader(runTable);
             }
             case RunTableLayout.LAYOUT_DEFAULT -> fallback.readOrdinalMeta(ctx, meta, entry, numericBlockShift);

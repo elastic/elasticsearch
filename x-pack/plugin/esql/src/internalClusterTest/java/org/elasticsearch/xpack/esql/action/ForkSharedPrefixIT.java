@@ -221,4 +221,70 @@ public class ForkSharedPrefixIT extends AbstractEsqlIntegTestCase {
         assertThat(shared.rows, equalTo(off.rows));
         assertThat(shared.documentsFound, lessThan(off.documentsFound));
     }
+
+    /**
+     * When another branch does not share the prefix, the matching subset still shares one scan while the unrelated branch runs on its own.
+     */
+    public void testSubsetPrefixSharing() {
+        String query = """
+            FROM events
+            | FORK (STATS n = COUNT(*), slow = MAX(duration) BY session | SORT slow DESC, session | LIMIT 5)
+                   (STATS n = COUNT(*), slow = MAX(duration) BY session | STATS sessions = COUNT(*), events = SUM(n))
+                   (STATS n = COUNT(*), slow = MAX(duration) BY session | STATS avg_slow = AVG(slow))
+                   (WHERE duration > 500 | STATS raw_slow = COUNT(*) BY country)
+            """;
+        Outcome off = run(query, QueryPragmas.ForkSharePrefix.OFF, 2);
+        Outcome shared = run(query, QueryPragmas.ForkSharePrefix.BOUNDED, 2);
+        assertThat(shared.rows, equalTo(off.rows));
+        assertThat(shared.documentsFound, lessThan(off.documentsFound));
+    }
+
+    /**
+     * When every branch shares the same filter directly above the prefix after optimization, pushing it into the prefix preserves results.
+     */
+    public void testCommonBranchFilterPushdown() {
+        String query = """
+            FROM events
+            | STATS n = COUNT(*), browser = MAX(browser), country = MAX(country), slow = MAX(duration) BY session
+            | FORK (EVAL b = browser | WHERE b == "chrome" | STATS sessions = COUNT(*), events = SUM(n) BY country)
+                   (WHERE browser == "chrome" | STATS max_slow = MAX(slow))
+                   (WHERE browser == "chrome" AND 1 == 1 | STATS avg_slow = AVG(slow))
+            """;
+        Outcome off = run(query, QueryPragmas.ForkSharePrefix.OFF, 2);
+        Outcome shared = run(query, QueryPragmas.ForkSharePrefix.BOUNDED, 2);
+        assertThat(shared.rows, equalTo(off.rows));
+        assertThat(shared.documentsFound, equalTo(off.documentsFound / 3));
+    }
+
+    /**
+     * A shared prefix inside a query that also opens a {@code QuerySnapshot} (e.g. a {@code FORK} with a shared prefix alongside
+     * another index read in a {@code FORK} or {@code UNION}) must have its relation visible to snapshot planning so its shards
+     * are never silently skipped.
+     */
+    public void testSharedPrefixVisibleToQuerySnapshot() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("other_events")
+                .setSettings(Settings.builder().put("index.number_of_shards", 2).put("index.number_of_replicas", 0))
+                .setMapping("browser", "type=keyword", "n", "type=long")
+        );
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        bulk.add(client().prepareIndex("other_events").setSource("browser", "opera", "n", 7L));
+        assertFalse(bulk.get().hasFailures());
+
+        // The outer FORK reads other_events in both branches (triggering QuerySnapshots.needed == true), while the inner FORK
+        // (kept unflattened by LIMIT 100) shares its prefix over events. Without WithSharedPrefix exposing events to
+        // PlannerUtils.snapshotRelations, the snapshot would cover only other_events and silently skip all shards of events.
+        String query = """
+            FROM (FROM other_events | FORK (STATS c = COUNT(*) BY browser) (STATS c = SUM(n) BY browser) | LIMIT 100),
+                 (FROM events | STATS n = COUNT(*), browser = MAX(browser) BY session
+                  | FORK (STATS c = COUNT(*) BY browser) (STATS c = SUM(n) BY browser) | LIMIT 100)
+            | KEEP browser, c
+            """;
+        Outcome off = run(query, QueryPragmas.ForkSharePrefix.OFF, 2);
+        Outcome shared = run(query, QueryPragmas.ForkSharePrefix.BOUNDED, 2);
+        assertThat(shared.rows, equalTo(off.rows));
+        assertThat(shared.documentsFound, lessThan(off.documentsFound));
+    }
 }

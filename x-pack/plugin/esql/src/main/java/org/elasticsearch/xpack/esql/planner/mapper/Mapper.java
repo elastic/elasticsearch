@@ -45,6 +45,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.WithSharedPrefix;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -70,7 +71,9 @@ import org.elasticsearch.xpack.esql.plan.physical.TsInfoExec;
 import org.elasticsearch.xpack.esql.session.Versioned;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * <p>This class is part of the planner</p>
@@ -105,19 +108,21 @@ public class Mapper {
     public PhysicalPlan map(Versioned<LogicalPlan> versionedPlan) {
         // We ignore the version for now, but it's fine to use later for plans that work
         // differently from some version and up.
-        return mapInner(versionedPlan.inner());
+        return mapInner(versionedPlan.inner(), Map.of());
     }
 
-    private PhysicalPlan mapInner(LogicalPlan p) {
+    private PhysicalPlan mapInner(LogicalPlan p, Map<String, PhysicalPlan> sharedPrefixes) {
         PhysicalPlan mapped;
-        if (p instanceof LeafPlan leaf) {
-            mapped = mapLeaf(leaf);
+        if (p instanceof WithSharedPrefix withShared) {
+            mapped = mapWithSharedPrefix(withShared, sharedPrefixes);
+        } else if (p instanceof LeafPlan leaf) {
+            mapped = mapLeaf(leaf, sharedPrefixes);
         } else if (p instanceof UnaryPlan unary) {
-            mapped = mapUnary(unary);
+            mapped = mapUnary(unary, sharedPrefixes);
         } else if (p instanceof BinaryPlan binary) {
-            mapped = mapBinary(binary);
+            mapped = mapBinary(binary, sharedPrefixes);
         } else if (p instanceof MergePlan merge) {
-            mapped = mapMergePlan(merge);
+            mapped = mapMergePlan(merge, sharedPrefixes);
         } else {
             mapped = MapperUtils.unsupported(p);
         }
@@ -126,7 +131,22 @@ public class Mapper {
         return MapperUtils.stampOrigin(mapped, p);
     }
 
-    private PhysicalPlan mapLeaf(LeafPlan leaf) {
+    /**
+     * Maps each shared prefix plan once and makes it available while mapping the consumer plan.
+     */
+    private PhysicalPlan mapWithSharedPrefix(WithSharedPrefix withShared, Map<String, PhysicalPlan> outerShared) {
+        Map<String, PhysicalPlan> nextShared = new HashMap<>(outerShared);
+        for (Map.Entry<String, LogicalPlan> entry : withShared.prefixes().entrySet()) {
+            PhysicalPlan prefix = mapInner(entry.getValue(), outerShared);
+            if (prefix instanceof FragmentExec) {
+                prefix = new ExchangeExec(prefix.source(), prefix);
+            }
+            nextShared.put(entry.getKey(), prefix);
+        }
+        return mapInner(withShared.consumer(), nextShared);
+    }
+
+    private PhysicalPlan mapLeaf(LeafPlan leaf, Map<String, PhysicalPlan> sharedPrefixes) {
         if (leaf instanceof EsRelation esRelation) {
             return new FragmentExec(esRelation);
         }
@@ -136,32 +156,29 @@ public class Mapper {
         }
 
         if (leaf instanceof SharedPrefixRef ref) {
-            return mapSharedPrefix(ref);
+            return mapSharedPrefix(ref, sharedPrefixes);
         }
 
         return MapperUtils.mapLeaf(leaf);
     }
 
     /**
-     * A {@code FORK} branch reads the plan it shares with the other branches through a merge of its own, whose one child is that plan.
-     * Every branch maps the same plan, and the executor runs the plans of the merges that name the same prefix once, for all of them,
-     * see {@code SubPlansExecutor}. The branch above the merge is a coordinator plan: it reads the rows of the prefix from an exchange,
-     * and not from the data nodes.
-     * <p>
-     * The columns of the reference are those of the prefix by position, though not the same attributes: the branch has its own.
+     * A {@code FORK} branch reads the plan it shares with sibling branches through a {@link MergeExec.Kind#SHARED} merge whose
+     * sole child is the already-mapped shared plan. {@code SubPlansExecutor} runs that plan once for every merge sharing the
+     * same {@code sharedId}, broadcasting its pages to each branch.
      */
-    private PhysicalPlan mapSharedPrefix(SharedPrefixRef ref) {
-        PhysicalPlan prefix = mapInner(ref.prefix().plan());
+    private PhysicalPlan mapSharedPrefix(SharedPrefixRef ref, Map<String, PhysicalPlan> sharedPrefixes) {
+        PhysicalPlan prefix = sharedPrefixes.get(ref.prefixId());
+        if (prefix == null) {
+            throw new EsqlIllegalArgumentException("missing shared prefix [" + ref.prefixId() + "]");
+        }
         assert prefix.output().size() == ref.output().size()
             : "a shared prefix and its reference have the same columns, got " + prefix.output() + " and " + ref.output();
-        if (prefix instanceof FragmentExec) {
-            prefix = new ExchangeExec(prefix.source(), prefix);
-        }
-        return new MergeExec(ref.source(), List.of(prefix), ref.output(), MergeExec.Kind.SHARED, ref.prefix().id());
+        return new MergeExec(ref.source(), List.of(prefix), ref.output(), MergeExec.Kind.SHARED, ref.prefixId());
     }
 
-    private PhysicalPlan mapUnary(UnaryPlan unary) {
-        PhysicalPlan mappedChild = mapInner(unary.child());
+    private PhysicalPlan mapUnary(UnaryPlan unary, Map<String, PhysicalPlan> sharedPrefixes) {
+        PhysicalPlan mappedChild = mapInner(unary.child(), sharedPrefixes);
 
         if (mappedChild instanceof FragmentExec) {
             // COORDINATOR enrich must not be included to the fragment as it has to be executed on the coordinating node
@@ -300,9 +317,9 @@ public class Mapper {
         return MapperUtils.mapUnary(unary, mappedChild);
     }
 
-    private PhysicalPlan mapBinary(BinaryPlan bp) {
+    private PhysicalPlan mapBinary(BinaryPlan bp, Map<String, PhysicalPlan> sharedPrefixes) {
         if (bp instanceof HashJoin hashJoin) {
-            PhysicalPlan left = mapInner(bp.left());
+            PhysicalPlan left = mapInner(bp.left(), sharedPrefixes);
             if (left instanceof FragmentExec) {
                 if (hashJoin.executesOn() != ExecuteLocation.COORDINATOR && bp.right() instanceof LocalRelation) {
                     // The join runs next to the left side's rows, with its build side's data sent along in the fragment.
@@ -311,7 +328,7 @@ public class Mapper {
                 // The join runs on the coordinator: bring the left side's rows here, as for a coordinator LOOKUP JOIN.
                 left = new ExchangeExec(left.source(), left);
             }
-            PhysicalPlan right = mapInner(bp.right());
+            PhysicalPlan right = mapInner(bp.right(), sharedPrefixes);
             if (right instanceof LocalSourceExec localData) {
                 return MapperUtils.mapHashJoin(hashJoin, left, localData);
             }
@@ -335,7 +352,7 @@ public class Mapper {
                 return new FragmentExec(bp);
             }
 
-            PhysicalPlan left = mapInner(bp.left());
+            PhysicalPlan left = mapInner(bp.left(), sharedPrefixes);
 
             // only broadcast joins supported for now - hence push down as a streaming operator
             if (left instanceof FragmentExec) {
@@ -347,7 +364,7 @@ public class Mapper {
                 }
             }
 
-            PhysicalPlan right = mapInner(bp.right());
+            PhysicalPlan right = mapInner(bp.right(), sharedPrefixes);
             // if the right is data we can use a hash join directly
             if (right instanceof LocalSourceExec localData) {
                 boolean inlineStats = join instanceof InlineJoin;
@@ -398,7 +415,7 @@ public class Mapper {
         return isIndexModeLookup;
     }
 
-    private PhysicalPlan mapMergePlan(MergePlan merge) {
+    private PhysicalPlan mapMergePlan(MergePlan merge, Map<String, PhysicalPlan> sharedPrefixes) {
         // after removing the implicit limit attached to each branch, the branch plan may not have a coordinator plan anymore, however
         // ComputeService.executePlan has trouble with executing plan without coordinator plan, adding exchange solves the issue
         int childSize = merge.children().size();
@@ -415,7 +432,7 @@ public class Mapper {
         List<String> viewKeys = isBranchPlan ? vua.namedSubqueries().keySet().stream().toList() : null;
 
         for (int i = 0; i < childSize; i++) {
-            PhysicalPlan child = mapInner(logicalChildren.get(i));
+            PhysicalPlan child = mapInner(logicalChildren.get(i), sharedPrefixes);
             if (isBranchPlan && vua.isViewBranch(viewKeys.get(i))) {
                 // Actual view branch: mark every FragmentExec in the subtree so integrateEsFilterIntoFragment skips them.
                 // Bare-index branches (key "main") and literal-subquery branches ("unnamed_view_<hash>") are excluded.

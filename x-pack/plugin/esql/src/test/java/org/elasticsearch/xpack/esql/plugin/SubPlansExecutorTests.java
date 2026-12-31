@@ -1353,4 +1353,159 @@ public class SubPlansExecutorTests extends ESTestCase {
         );
         return new SubPlan.Merge(stub, List.of(innerA, innerB), MergeExec.Kind.UNION);
     }
+
+    /**
+     * One FORK merge whose {@code sharedBranches} children read one shared prefix, plus {@code unsharedLeaves} regular leaves.
+     */
+    private static SubPlan.Merge forkWithSharedGroup(int sharedBranches, int unsharedLeaves) {
+        PhysicalPlan stub = new LocalSourceExec(org.elasticsearch.xpack.esql.core.tree.Source.EMPTY, List.of(), EmptyLocalSupplier.EMPTY);
+        List<SubPlan> children = new ArrayList<>(sharedBranches + unsharedLeaves);
+        for (int i = 0; i < sharedBranches; i++) {
+            children.add(new SubPlan.Merge(stub, List.of(new SubPlan.Leaf(stub, "fork_prefix_1")), MergeExec.Kind.SHARED));
+        }
+        for (int i = 0; i < unsharedLeaves; i++) {
+            children.add(new SubPlan.Leaf(stub));
+        }
+        return new SubPlan.Merge(stub, children, MergeExec.Kind.FORK);
+    }
+
+    public void testSharedGroupRunsPrefixOnceAndStartsAllBranchesWithDegreeOne() throws Exception {
+        AtomicInteger executePlanCalls = new AtomicInteger();
+        AtomicInteger runComputeCalls = new AtomicInteger();
+
+        doAnswer(inv -> {
+            runComputeCalls.incrementAndGet();
+            ComputeContext ctx = inv.getArgument(1);
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            ExchangeSource source = ctx.exchangeSourceSupplier().get();
+            ExchangeSink sink = ctx.exchangeSinkSupplier() != null ? ctx.exchangeSinkSupplier().get() : null;
+            completeWhenSourceFinished(source, () -> {
+                if (sink != null) {
+                    sink.finish();
+                }
+                listener.onResponse(DriverCompletionInfo.EMPTY);
+            });
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+
+        doAnswer(inv -> {
+            executePlanCalls.incrementAndGet();
+            Configuration cfg = inv.getArgument(4);
+            ActionListener<Result> listener = inv.getArgument(8);
+            Supplier<ExchangeSink> sinkSupplier = inv.getArgument(9);
+            ExchangeSink sink = sinkSupplier.get();
+            sink.finish();
+            listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        QueryPragmas degreeOne = new QueryPragmas(Settings.builder().put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build());
+        PlainActionFuture<Result> future = new PlainActionFuture<>();
+        buildAndExecute(forkWithSharedGroup(3, 1), degreeOne, future);
+        future.get(10, TimeUnit.SECONDS);
+
+        // 1 shared prefix + 1 unshared leaf = 2 executePlan calls; root merge + 3 shared branches = 4 runCompute calls.
+        assertThat(executePlanCalls.get(), equalTo(2));
+        assertThat(runComputeCalls.get(), equalTo(4));
+        assertTrue("root exchange must be deregistered", exchangeFullyEmpty());
+    }
+
+    public void testSharedGroupProducerFailureFailsQueryAndCleansUp() throws Exception {
+        doAnswer(inv -> {
+            ComputeContext ctx = inv.getArgument(1);
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            ExchangeSource source = ctx.exchangeSourceSupplier().get();
+            ExchangeSink sink = ctx.exchangeSinkSupplier() != null ? ctx.exchangeSinkSupplier().get() : null;
+            completeWhenSourceFinished(source, () -> {
+                if (sink != null) {
+                    sink.finish();
+                }
+                listener.onResponse(DriverCompletionInfo.EMPTY);
+            });
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+
+        doAnswer(inv -> {
+            ActionListener<Result> listener = inv.getArgument(8);
+            listener.onFailure(new RuntimeException("shared producer failed"));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        PlainActionFuture<Result> future = new PlainActionFuture<>();
+        buildAndExecute(forkWithSharedGroup(3, 0), new QueryPragmas(Settings.EMPTY), future);
+        ExecutionException ex = expectThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+        assertThat(ex.getCause().getMessage(), equalTo("shared producer failed"));
+        assertTrue("root exchange must be deregistered", exchangeFullyEmpty());
+    }
+
+    public void testSharedGroupBranchFailureCancelsProducerAndFailsQuery() throws Exception {
+        CancellableTask rootTask = new CancellableTask(1, "esql", "esql", "test", TaskId.EMPTY_TASK_ID, Map.of());
+        when(computeService.cancelQueryOnFailure(any())).thenAnswer(inv -> new RunOnce(() -> {
+            cancelled.set(true);
+            TaskCancelHelper.cancel(rootTask, "branch failed");
+        }));
+        AtomicInteger branchCount = new AtomicInteger();
+
+        doAnswer(inv -> {
+            ComputeContext ctx = inv.getArgument(1);
+            ActionListener<DriverCompletionInfo> listener = ActionListener.notifyOnce(inv.getArgument(6));
+            ExchangeSource source = ctx.exchangeSourceSupplier().get();
+            ExchangeSink sink = ctx.exchangeSinkSupplier() != null ? ctx.exchangeSinkSupplier().get() : null;
+            if (sink != null && branchCount.incrementAndGet() == 1) {
+                // First shared branch fails immediately and closes its source/sink.
+                source.finish();
+                sink.finish();
+                listener.onFailure(new RuntimeException("branch failed"));
+                return null;
+            }
+            completeWhenSourceFinished(source, () -> {
+                if (sink != null) {
+                    sink.finish();
+                }
+                listener.onResponse(DriverCompletionInfo.EMPTY);
+            });
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+
+        doAnswer(inv -> {
+            ActionListener<Result> listener = ActionListener.notifyOnce(inv.getArgument(8));
+            Supplier<ExchangeSink> sinkSupplier = inv.getArgument(9);
+            ExchangeSink sink = sinkSupplier.get();
+            rootTask.addListener(() -> {
+                sink.finish();
+                listener.onFailure(rootTask.getTaskCancelledException());
+            });
+            if (rootTask.isCancelled()) {
+                sink.finish();
+                listener.onFailure(rootTask.getTaskCancelledException());
+            }
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        PlainActionFuture<Result> future = new PlainActionFuture<>();
+        buildAndExecute(forkWithSharedGroup(3, 0), rootTask, future);
+        ExecutionException ex = expectThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+        assertThat(ex.getCause().getMessage(), equalTo("branch failed"));
+        assertTrue(rootTask.isCancelled());
+        assertTrue("root exchange must be deregistered", exchangeFullyEmpty());
+    }
+
+    public void testSharedGroupStopsCleanlyOnAsyncStop() throws Exception {
+        // Root merge + 3 shared branches + 1 shared producer = 5 parked computations.
+        CountDownLatch parked = new CountDownLatch(5);
+        stubParkUntilExchangeCloses(parked);
+
+        StartedQuery started = startQuery(forkWithSharedGroup(3, 0), new QueryPragmas(Settings.EMPTY));
+        assertTrue("all shared-group nodes should park", parked.await(10, TimeUnit.SECONDS));
+
+        PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
+        exchangeService.finishSessionEarly(started.sessionId(), started.execInfo()::markPartial, stopped);
+        assertTrue(stopped.get(10, TimeUnit.SECONDS));
+
+        started.future().get(10, TimeUnit.SECONDS);
+        assertTrue("root exchange must be deregistered", exchangeFullyEmpty());
+    }
 }

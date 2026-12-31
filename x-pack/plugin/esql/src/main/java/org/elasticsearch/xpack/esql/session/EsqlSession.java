@@ -1042,20 +1042,23 @@ public class EsqlSession {
                     SubscribableListener.<LogicalPlan>newForked(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
                         .<LogicalPlan>andThen((l, p) -> {
                             assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
-                            // FORK branches that start with the same plan read it once: see SharedForkPrefix
-                            // Approximation rewrites the plan between its runs, and finds the branches of a FORK in it, where a shared
-                            // prefix
-                            // is not. A query that is approximated keeps a copy of the prefix in each branch.
-                            LogicalPlan sharedPrefixes = ApproximationSettings.isOn(
+                            // FORK branches that start with the same plan read it once: see SharedForkPrefix.
+                            // Approximation rewrites the plan between its runs and expects each branch to carry its own source.
+                            SharedForkPrefix.Shared shared = ApproximationSettings.isOn(
                                 QuerySettings.APPROXIMATION.get(finalConfiguration.resolvedSettings())
-                            ) ? p : SharedForkPrefix.share(p, finalConfiguration.pragmas().forkSharePrefix());
-                            LogicalPlan optimized = optimizedPlan(sharedPrefixes, logicalPlanOptimizer, planTimeProfile);
-                            if (sharedPrefixes != p) {
+                            )
+                                ? new SharedForkPrefix.Shared(p, Map.of())
+                                : SharedForkPrefix.share(p, finalConfiguration.pragmas().forkSharePrefix());
+                            LogicalPlan optimized = optimizedPlan(shared.plan(), logicalPlanOptimizer, planTimeProfile);
+                            if (shared.hasShared()) {
                                 LogicalPlan withPrefixes = SharedForkPrefix.canRun(optimized)
-                                    ? SharedForkPrefix.optimizePrefixes(optimized, logicalPlanOptimizer::optimize)
+                                    ? SharedForkPrefix.optimizePrefixes(
+                                        optimized,
+                                        shared.prefixes(),
+                                        prefix -> optimizeSharedPrefix(prefix, logicalPlanOptimizer, planTimeProfile)
+                                    )
                                     : null;
-                                // Not every plan can run with its prefixes shared. Then it is the plan with a copy of the prefix in each
-                                // branch, as it was.
+                                // Fall back to the unshared plan if optimization revealed a shape that cannot run shared.
                                 optimized = withPrefixes != null ? withPrefixes : optimizedPlan(p, logicalPlanOptimizer, planTimeProfile);
                             }
                             preMapper.preMapper(new Versioned<>(optimized, minimumVersion), planningCpu.meteredCpu(l));
@@ -4293,6 +4296,19 @@ public class EsqlSession {
         checkIntoColumnsAddedByOptimization(logicalPlan, plan);
         LOGGER.debug("Optimized logicalPlan plan:\n{}", plan);
         PlanJsonLog.debug(PlanJsonLog.Stage.OPTIMIZED_LOGICAL, plan);
+        return plan;
+    }
+
+    private LogicalPlan optimizeSharedPrefix(
+        LogicalPlan prefix,
+        LogicalPlanOptimizer logicalPlanOptimizer,
+        PlanTimeProfile planTimeProfile
+    ) {
+        long start = planTimeProfile == null ? 0L : System.nanoTime();
+        var plan = logicalPlanOptimizer.optimize(prefix);
+        if (planTimeProfile != null) {
+            planTimeProfile.addLogicalOptimizationPlanTime(System.nanoTime() - start);
+        }
         return plan;
     }
 

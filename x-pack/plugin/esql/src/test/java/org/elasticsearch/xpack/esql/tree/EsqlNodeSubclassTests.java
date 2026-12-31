@@ -82,9 +82,9 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.SharedPrefix;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
+import org.elasticsearch.xpack.esql.plan.logical.WithSharedPrefix;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DecisionTestUtils;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
@@ -97,8 +97,6 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
-import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
-import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramFraction;
@@ -616,9 +614,6 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             // BranchIdentity is a record (final), so the mock fallback cannot proxy it; build a real one. BranchPlan's
             // constructor normalizes the identity map against the branch map, so random keys are fine.
             return randomFrom(BranchIdentity.INDEX, BranchIdentity.SUBQUERY, BranchIdentity.view(randomIdentifier()));
-        } else if (argClass == SharedPrefix.class) {
-            // not a node: the plan that FORK branches share, kept outside the branches that refer to it
-            return new SharedPrefix(randomIdentifier(), new LocalRelation(Source.EMPTY, List.of(), EmptyLocalSupplier.EMPTY));
         } else if (argClass == Integer.class) {
             return randomInt();
         } else if (argClass == Double.class) {
@@ -630,7 +625,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             // ResolvingProject's ctor asserts at most one _unmapped_fields in the child output. randomResolvedExpression can draw
             // UnmappedFieldsAttribute for any Attribute arg, letting the random tree stack two — a shape the analyzer never builds.
             return randomEsRelation();
-        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, BranchPlan.class).contains(toBuildClass)
+        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, BranchPlan.class, WithSharedPrefix.class).contains(toBuildClass)
             && argType == LogicalPlan.class) {
                 // limit recursion of plans, in order to prevent stackoverflow errors
                 return randomEsRelation();

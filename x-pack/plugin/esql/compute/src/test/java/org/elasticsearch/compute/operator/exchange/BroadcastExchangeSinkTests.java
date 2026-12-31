@@ -235,4 +235,19 @@ public class BroadcastExchangeSinkTests extends ESTestCase {
     public void testNeedsASink() {
         expectThrows(IllegalArgumentException.class, () -> new BroadcastExchangeSink(List.of()));
     }
+
+    public void testAllSinksFinishedReleasesPageWithoutLeak() {
+        var blockFactory = blockFactory();
+        LocalExchange first = new LocalExchange(4);
+        LocalExchange second = new LocalExchange(4);
+        BroadcastExchangeSink broadcast = new BroadcastExchangeSink(List.of(first.exchangeSink(() -> {}), second.exchangeSink(() -> {})));
+        first.exchangeSource().finish();
+        second.exchangeSource().finish();
+        assertTrue(broadcast.isFinished());
+        // Adding a page after every sink finished must release its blocks cleanly.
+        broadcast.addPage(page(blockFactory, 0, 5));
+        broadcast.finish();
+        blockFactory.ensureAllBlocksAreReleased();
+        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+    }
 }

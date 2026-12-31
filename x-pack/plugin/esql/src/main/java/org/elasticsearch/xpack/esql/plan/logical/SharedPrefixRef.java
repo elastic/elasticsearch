@@ -17,23 +17,20 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * What a {@code FORK} branch reads in place of the plan it shares with the other branches: the rows of a {@link SharedPrefix}.
+ * What a {@code FORK} branch reads in place of a plan it shares with sibling branches: the rows of the prefix named by
+ * {@link #prefixId()} on the enclosing {@link WithSharedPrefix}.
  * <p>
- * The output is the attributes the branch had for those rows, so the rest of the branch is as it was. They match the output of the
- * prefix by position, and there may be fewer of them: once the branches are optimized, the prefix is cut to the columns that any of
- * them reads.
- * <p>
- * The prefix is not a child, so the rules that walk the plan do not see it. A reference exists only on the coordinator, between the
- * analysis of the query and its mapping to a physical plan.
+ * The output carries the branch's own attributes for those rows, matching the shared prefix's output by position. Exists only
+ * on the coordinator, between analysis and physical mapping.
  */
 public final class SharedPrefixRef extends LeafPlan {
 
-    private final SharedPrefix prefix;
+    private final String prefixId;
     private final List<Attribute> output;
 
-    public SharedPrefixRef(Source source, SharedPrefix prefix, List<Attribute> output) {
+    public SharedPrefixRef(Source source, String prefixId, List<Attribute> output) {
         super(source);
-        this.prefix = prefix;
+        this.prefixId = Objects.requireNonNull(prefixId);
         this.output = output;
     }
 
@@ -47,8 +44,8 @@ public final class SharedPrefixRef extends LeafPlan {
         throw new UnsupportedOperationException("not serialized");
     }
 
-    public SharedPrefix prefix() {
-        return prefix;
+    public String prefixId() {
+        return prefixId;
     }
 
     @Override
@@ -63,12 +60,12 @@ public final class SharedPrefixRef extends LeafPlan {
 
     @Override
     protected NodeInfo<SharedPrefixRef> info() {
-        return NodeInfo.create(this, SharedPrefixRef::new, prefix, output);
+        return NodeInfo.create(this, SharedPrefixRef::new, prefixId, output);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(SharedPrefixRef.class, prefix, output);
+        return Objects.hash(SharedPrefixRef.class, prefixId, output);
     }
 
     @Override
@@ -80,6 +77,6 @@ public final class SharedPrefixRef extends LeafPlan {
             return false;
         }
         SharedPrefixRef other = (SharedPrefixRef) obj;
-        return prefix.equals(other.prefix) && Objects.equals(output, other.output);
+        return prefixId.equals(other.prefixId) && Objects.equals(output, other.output);
     }
 }

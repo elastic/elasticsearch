@@ -14,7 +14,6 @@ import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Releasables;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -22,13 +21,13 @@ import java.util.List;
  * that each need all of its rows. This is what lets {@code FORK} branches that share a prefix read it once.
  * <p>
  * Each consumer has an exchange of its own, with a buffer of its own, so a slow consumer slows the producer down by the
- * ordinary backpressure of its buffer and no consumer can take a page from another. The pages are not copied: every sink
+ * ordinary backpressure of its buffer and no consumer can take a page from another. The pages are not copied: every active sink
  * gets a {@link Page#shallowCopy() shallow copy} over the same blocks, which each consumer releases on its own, and the blocks
  * are freed, and their memory given back, when the last consumer has released them.
  * <p>
  * The producer is blocked as long as any one of the sinks is. It is finished only when all of them are: a consumer that stops
- * early (a branch that has its {@code LIMIT}) drops its pages, and no longer holds the producer back, but the producer must go on
- * for the consumers that still read.
+ * early (a branch that has its {@code LIMIT}) is skipped on subsequent pages, avoiding shallow copies and queue churn, while
+ * the producer continues for the consumers that still read.
  * <p>
  * As for any exchange sink, the pages must be {@link Page#allowPassingToDifferentDriver() passable to another driver} when they are
  * added, which {@link org.elasticsearch.compute.operator.SinkOperator} does: the consumers release them on threads of their own.
@@ -37,7 +36,10 @@ import java.util.List;
  * the producer then waits for it for ever; the caller owns that scheduling.
  */
 public final class BroadcastExchangeSink implements ExchangeSink {
-    private final List<ExchangeSink> sinks;
+    private final ExchangeSink[] sinks;
+    // Scratch buffers owned by the single producer driver thread; avoids per-page allocations.
+    private final ExchangeSink[] activeSinks;
+    private final Page[] pagesToAdd;
 
     /**
      * @param sinks one sink for each consumer, at least one
@@ -46,33 +48,66 @@ public final class BroadcastExchangeSink implements ExchangeSink {
         if (sinks.isEmpty()) {
             throw new IllegalArgumentException("a broadcast needs at least one sink");
         }
-        this.sinks = List.copyOf(sinks);
+        this.sinks = sinks.toArray(ExchangeSink[]::new);
+        this.activeSinks = new ExchangeSink[this.sinks.length];
+        this.pagesToAdd = new Page[this.sinks.length];
     }
 
     @Override
     public void addPage(Page page) {
-        final int last = sinks.size() - 1;
-        // The copies are all made before the first page is handed over: whatever a sink does with its page, the original is intact
-        // until it goes to the last sink, and a failure part way leaves nothing but the pages not yet handed over to release.
-        final List<Page> toAdd = new ArrayList<>(sinks.size());
-        try {
-            for (int i = 0; i < last; i++) {
-                toAdd.add(page.shallowCopy());
+        int activeCount = 0;
+        for (ExchangeSink sink : sinks) {
+            if (sink.isFinished() == false) {
+                activeSinks[activeCount++] = sink;
             }
-            toAdd.add(page);
+        }
+        if (activeCount == 0) {
+            page.releaseBlocks();
+            return;
+        }
+        if (activeCount == 1) {
+            ExchangeSink sole = activeSinks[0];
+            activeSinks[0] = null;
+            sole.addPage(page);
+            return;
+        }
+
+        // Make all shallow copies before handing the first page over: whatever a sink does with its page, the original stays
+        // intact until the last active sink receives it, and a partial failure only has not-yet-handed pages to release.
+        final int last = activeCount - 1;
+        int copied = 0;
+        try {
+            for (; copied < last; copied++) {
+                pagesToAdd[copied] = page.shallowCopy();
+            }
+            pagesToAdd[last] = page;
         } catch (RuntimeException e) {
-            Releasables.closeExpectNoException(toAdd);
+            for (int i = 0; i < copied; i++) {
+                Releasables.closeExpectNoException(pagesToAdd[i]);
+                pagesToAdd[i] = null;
+            }
+            for (int i = 0; i < activeCount; i++) {
+                activeSinks[i] = null;
+            }
             page.releaseBlocks();
             throw e;
         }
         int added = 0;
         try {
-            for (; added < sinks.size(); added++) {
-                sinks.get(added).addPage(toAdd.get(added));
+            for (; added < activeCount; added++) {
+                ExchangeSink sink = activeSinks[added];
+                Page toAdd = pagesToAdd[added];
+                activeSinks[added] = null;
+                pagesToAdd[added] = null;
+                sink.addPage(toAdd);
             }
         } catch (RuntimeException e) {
-            // the sink that threw owns its page, as for any other sink, the ones after it were not given theirs
-            Releasables.closeExpectNoException(toAdd.subList(added + 1, toAdd.size()));
+            // The sink that threw owns its page; release the ones after it that were never handed over.
+            for (int i = added + 1; i < activeCount; i++) {
+                Releasables.closeExpectNoException(pagesToAdd[i]);
+                pagesToAdd[i] = null;
+                activeSinks[i] = null;
+            }
             throw e;
         }
     }

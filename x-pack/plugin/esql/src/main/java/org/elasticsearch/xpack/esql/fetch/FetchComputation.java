@@ -21,9 +21,6 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
-import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
@@ -34,6 +31,7 @@ import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.Default
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.ShardContext;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
@@ -93,9 +91,7 @@ final class FetchComputation {
         );
         SearchStats stats = SearchContextStats.fromShards(shards);
         FoldContext foldCtx = configuration.newFoldContext();
-        var context = new LocalPhysicalOptimizerContext(plannerSettings, flags, configuration, foldCtx, stats);
-        plan = new PushExpressionsToFieldLoad(true).apply(plan, context);
-        plan = new InsertFieldExtraction().apply(plan, context);
+        plan = PlannerUtils.pushToFieldLoading(plannerSettings, flags, configuration, foldCtx, plan, 0, stats);
 
         List<Attribute> loaded = new ArrayList<>();
         List<Alias> evaluated = new ArrayList<>();

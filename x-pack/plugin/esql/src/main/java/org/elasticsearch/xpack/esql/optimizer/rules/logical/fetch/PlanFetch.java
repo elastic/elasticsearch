@@ -73,6 +73,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
@@ -1349,13 +1350,11 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             indicesByCluster(candidate.relation())
         );
 
-        LogicalPlan afterTheFetch = candidate.relabeled().isEmpty() ? fetch : new Eval(cut.source(), fetch, candidate.relabeled());
-
         // the query returns what it returned before, never _doc
-        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? afterTheFetch : node);
-        if (computeInTheFetch) {
-            rewritten = computeInTheFetch(rewritten, plan.output());
-        }
+        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? fetch : node);
+        rewritten = computeInTheFetch
+            ? computeInTheFetch(rewritten, plan.output(), candidate.relabeled())
+            : relabelAfterTheFetch(rewritten, candidate.relabeled());
         if (sameIds(rewritten.output(), plan.output()) == false) {
             rewritten = new Project(plan.source(), rewritten, plan.output());
         }
@@ -1367,10 +1366,12 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * An {@code EVAL} after the fetch that holds a call a field loader evaluates moves into the fetch, so the columns it reads
      * never leave the nodes. A column that nothing else reads is no longer fetched.
      */
-    private static LogicalPlan computeInTheFetch(LogicalPlan plan, List<Attribute> output) {
-        LogicalPlan computing = plan.transformUp(Eval.class, PlanFetch::absorbIntoTheFetchBelow);
-        if (computing == plan) {
-            return plan;
+    private static LogicalPlan computeInTheFetch(LogicalPlan plan, List<Attribute> output, List<Alias> relabeled) {
+        Set<String> relabeledNames = relabeled.stream().map(Alias::name).collect(Collectors.toSet());
+        LogicalPlan absorbed = plan.transformUp(Eval.class, eval -> absorbIntoTheFetchBelow(eval, relabeledNames));
+        LogicalPlan computing = relabelAfterTheFetch(absorbed, relabeled);
+        if (absorbed == plan) {
+            return computing;
         }
         AttributeSet.Builder read = AttributeSet.builder();
         computing.forEachDown(node -> read.addAll(node.references()));
@@ -1390,12 +1391,20 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         );
     }
 
+    /** Puts the columns computed from the fetched ones right on top of the fetch, where the commands above read them. */
+    private static LogicalPlan relabelAfterTheFetch(LogicalPlan plan, List<Alias> relabeled) {
+        if (relabeled.isEmpty()) {
+            return plan;
+        }
+        return plan.transformUp(Fetch.class, fetch -> new Eval(fetch.source(), fetch, relabeled));
+    }
+
     /**
      * The aliases of an {@code EVAL} that the nodes can compute move into the fetch, and the others stay in an {@code EVAL}
      * above. Below a {@code WHERE} or a {@code LIMIT} only the calls a field loader evaluates move, so the other columns never
      * run on a row the {@code WHERE} or the {@code LIMIT} dropped.
      */
-    private static LogicalPlan absorbIntoTheFetchBelow(Eval eval) {
+    private static LogicalPlan absorbIntoTheFetchBelow(Eval eval, Set<String> relabeledNames) {
         List<UnaryPlan> rowDroppers = new ArrayList<>();
         LogicalPlan below = eval.child();
         while (below instanceof Filter || below instanceof Limit) {
@@ -1406,7 +1415,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return eval;
         }
         List<Alias> kept = new ArrayList<>();
-        LogicalPlan absorbed = absorb(eval, (Fetch) below, rowDroppers.isEmpty() == false, kept);
+        LogicalPlan absorbed = absorb(eval, (Fetch) below, relabeledNames, rowDroppers.isEmpty() == false, kept);
         if (absorbed == eval) {
             return eval;
         }
@@ -1420,27 +1429,32 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @param callsOnly whether only the calls a field loader evaluates move. The aliases that don't move, because the nodes can't
      *                  compute them or because of {@code callsOnly}, are added to {@code kept}.
      */
-    private static LogicalPlan absorb(Eval eval, Fetch fetch, boolean callsOnly, List<Alias> kept) {
+    private static LogicalPlan absorb(Eval eval, Fetch fetch, Set<String> relabeledNames, boolean callsOnly, List<Alias> kept) {
         // the nodes read fields of the documents, not columns that crossed the exchange
         Map<NameId, Attribute> fields = new HashMap<>();
         fetch.fetchedAttributes().stream().filter(FieldAttribute.class::isInstance).forEach(field -> fields.put(field.id(), field));
         AttributeSet.Builder computedSoFar = AttributeSet.builder();
         fetch.computed().forEach(alias -> computedSoFar.add(alias.toAttribute()));
         // an alias named like a column of the fetch would hide it, which the fetch output cannot express
-        Set<String> names = new HashSet<>();
+        Set<String> names = new HashSet<>(relabeledNames);
         fetch.output().forEach(column -> names.add(column.name()));
         if (eval.fields().stream().anyMatch(alias -> names.contains(alias.name()))) {
             return eval;
         }
+        Set<String> seenNames = new HashSet<>();
         List<Alias> absorbed = new ArrayList<>();
         boolean hoistable = false;
+        // each alias moves into the fetch when the nodes can compute it from the fetched fields and the aliases before it
         for (Alias alias : eval.fields()) {
             AttributeSet computedNow = computedSoFar.build();
             Expression child = alias.child().transformUp(Attribute.class, attribute -> fields.getOrDefault(attribute.id(), attribute));
             boolean computable = child.references()
                 .stream()
                 .allMatch(read -> read instanceof FieldAttribute && fields.containsKey(read.id()) || computedNow.contains(read));
-            if (computable == false || (callsOnly && EvaluatedOnDataNodes.hoistable(child) == false)) {
+            // the fetch output holds one column of a name, so an alias that redefines an earlier one stays above
+            if (seenNames.add(alias.name()) == false
+                || computable == false
+                || (callsOnly && EvaluatedOnDataNodes.hoistable(child) == false)) {
                 kept.add(alias);
                 continue;
             }

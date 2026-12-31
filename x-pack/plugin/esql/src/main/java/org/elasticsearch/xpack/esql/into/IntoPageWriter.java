@@ -180,6 +180,7 @@ public final class IntoPageWriter {
                     client,
                     breaker,
                     destination,
+                    false,
                     bulks.defaultPolicy().alignedToPages(pageBytes),
                     this::onResponse,
                     this::onCapacity
@@ -370,9 +371,6 @@ public final class IntoPageWriter {
          */
         public static void requireBatchDestinationUnchanged(boolean batchIndexingSupported, ProjectMetadata project, String target) {
             requireBatchIndexing(batchIndexingSupported, target);
-            // TODO: this does not notice a destination that was deleted since the coordinator checked it, which the first bulk then
-            // creates again. A node cannot tell a deleted destination from a cluster state that it has not applied yet. Bulk needs an
-            // option to fail instead of creating the index, see https://github.com/elastic/elasticsearch/issues/167559
             try {
                 requireEligibleDestination(project, target);
             } catch (ElasticsearchStatusException e) {

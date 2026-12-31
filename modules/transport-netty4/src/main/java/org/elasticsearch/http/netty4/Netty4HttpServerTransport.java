@@ -36,6 +36,7 @@ import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.util.AttributeKey;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ResourceLeakDetector;
 
 import org.apache.logging.log4j.LogManager;
@@ -435,7 +436,12 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     if (msg instanceof HttpRequest request) {
                         currentUri = request.uri();
                     }
-                    super.decode(ctx, msg, out);
+                    if (msg.decoderResult().isFailure()) {
+                        // Decompression may replace a failed last chunk with a successful one.
+                        out.add(ReferenceCountUtil.retain(msg));
+                    } else {
+                        super.decode(ctx, msg, out);
+                    }
                 }
 
                 @Override

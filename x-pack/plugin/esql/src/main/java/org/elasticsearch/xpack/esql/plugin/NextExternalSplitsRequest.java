@@ -7,12 +7,15 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 
 import java.io.IOException;
 import java.util.Map;
@@ -23,17 +26,26 @@ import java.util.Map;
  */
 public class NextExternalSplitsRequest extends AbstractTransportRequest {
 
+    public static final TransportVersion ESQL_EXTERNAL_TOPK_BOUND_RELAY = DynamicSplitSourceRef.ESQL_EXTERNAL_TOPK_BOUND_RELAY;
+
     private final String sessionId;
     private final String hopSessionId;
     private final int maxSplits;
+    @Nullable
+    private final TopKRelayBound topKBound;
 
     public NextExternalSplitsRequest(String sessionId, String hopSessionId, int maxSplits) {
+        this(sessionId, hopSessionId, maxSplits, null);
+    }
+
+    public NextExternalSplitsRequest(String sessionId, String hopSessionId, int maxSplits, @Nullable TopKRelayBound topKBound) {
         this.sessionId = requireNonEmpty(sessionId, "sessionId");
         this.hopSessionId = requireNonEmpty(hopSessionId, "hopSessionId");
         if (maxSplits < 1) {
             throw new IllegalArgumentException("maxSplits must be >= 1, got " + maxSplits);
         }
         this.maxSplits = maxSplits;
+        this.topKBound = topKBound;
     }
 
     public NextExternalSplitsRequest(StreamInput in) throws IOException {
@@ -45,6 +57,9 @@ public class NextExternalSplitsRequest extends AbstractTransportRequest {
             throw new IllegalArgumentException("maxSplits must be >= 1, got " + max);
         }
         this.maxSplits = max;
+        this.topKBound = in.getTransportVersion().supports(ESQL_EXTERNAL_TOPK_BOUND_RELAY)
+            ? in.readOptionalWriteable(TopKRelayBound::readFrom)
+            : null;
     }
 
     private static String requireNonEmpty(String value, String name) {
@@ -60,6 +75,9 @@ public class NextExternalSplitsRequest extends AbstractTransportRequest {
         out.writeString(sessionId);
         out.writeString(hopSessionId);
         out.writeVInt(maxSplits);
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_TOPK_BOUND_RELAY)) {
+            out.writeOptionalWriteable(topKBound);
+        }
     }
 
     @Override
@@ -77,5 +95,10 @@ public class NextExternalSplitsRequest extends AbstractTransportRequest {
 
     public int maxSplits() {
         return maxSplits;
+    }
+
+    @Nullable
+    public TopKRelayBound topKBound() {
+        return topKBound;
     }
 }

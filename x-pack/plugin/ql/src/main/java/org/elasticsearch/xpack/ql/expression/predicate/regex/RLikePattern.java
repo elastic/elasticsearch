@@ -21,7 +21,7 @@ public class RLikePattern extends AbstractStringPattern {
     }
 
     @Override
-    public Automaton createAutomaton() {
+    protected Automaton doCreateAutomaton() {
         return Operations.determinize(
             RegexpComplement.toAutomaton(regexpPattern, RegexpComplement.ALL, 0),
             Operations.DEFAULT_DETERMINIZE_WORK_LIMIT

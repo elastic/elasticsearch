@@ -3657,16 +3657,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             MessageType parquetSchema = fileMetaData.getSchema();
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
-            String sharedPath = useOptimized ? sharedReadPath(parquetSchema, projectedColumns) : null;
+            boolean unprojected = projectedColumns == null || projectedColumns.isEmpty();
+            String sharedPath = useOptimized || unprojected ? sharedReadPath(parquetSchema, projectedColumns) : null;
             if (sharedPath != null) {
                 // The baseline read tells the two leaves apart, but evaluates no pushed expressions (FilterExec only rechecks
-                // the non-YES ones), hands deferred extraction no ColumnExtractorProducer and, reading every column, would
-                // emit both same-named ones.
-                if (projectedColumns == null
-                    || projectedColumns.isEmpty()
-                    || expansion != null
-                    || projectedColumns.contains(ColumnExtractor.ROW_POSITION_COLUMN)
-                    || (pushedExpressions != null && pushedExpressions.evaluatedOnlyHere())) {
+                // the non-YES ones) and hands deferred extraction no ColumnExtractorProducer. Neither read emits both
+                // same-named columns of a read of every column: both would bind the same leaf.
+                if (unprojected
+                    || (useOptimized
+                        && (expansion != null
+                            || projectedColumns.contains(ColumnExtractor.ROW_POSITION_COLUMN)
+                            || (pushedExpressions != null && pushedExpressions.evaluatedOnlyHere())))) {
                     throw new IllegalArgumentException(
                         "Cannot read ["
                             + sharedPath
@@ -3724,7 +3725,52 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             int outputColumnCount = (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null))
                 ? attributes.size()
                 : projectedColumns.size();
-            boolean trimPredicateFallbackColumns = projectedAttributes.size() > outputColumnCount;
+            // Count-only fast path: when the planner asks for zero data columns (e.g. a query
+            // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
+            // atop the source) and no query filter pushdown is active on this file, walk the row
+            // group metadata (masked by any resolved footer pruning predicate) and emit
+            // row-count-only pages instead of building a column iterator over the entire file
+            // schema. Skipped when a row-level query predicate is active (record filter,
+            // FilterPredicate, or {@link ParquetPushedExpressions}), or a list is expanded: the metadata counts
+            // rows before expanding.
+            boolean countOnly = resolvedExpansion.plan() == null
+                && projectedColumns != null
+                && projectedColumns.isEmpty()
+                && filterPredicate == null
+                && pushedExpressions == null
+                && FilterCompat.isFilteringRequired(recordFilter) == false;
+            // The iterators read a leaf through one stateful page reader per row group, so a second slot of the same name
+            // would read nothing: each name is read once and its block goes to every slot naming it. Trailing predicate-only
+            // columns are dropped. A count-only read reads no column, so same-named ones cannot collide.
+            int[] outputBlocks = null;
+            if (countOnly == false) {
+                Map<String, Integer> readSlots = new HashMap<>();
+                List<DatasetField> readAttributes = new ArrayList<>();
+                int[] blocks = new int[outputColumnCount];
+                for (int i = 0; i < projectedAttributes.size(); i++) {
+                    DatasetField attr = projectedAttributes.get(i);
+                    Integer slot = readSlots.putIfAbsent(attr.name(), readAttributes.size());
+                    if (slot == null) {
+                        slot = readAttributes.size();
+                        readAttributes.add(attr);
+                    } else if (readAttributes.get(slot).equals(attr) == false) {
+                        throw new IllegalArgumentException(
+                            "Cannot read ["
+                                + attr.name()
+                                + "] from ["
+                                + safeObjectName(object.path())
+                                + "]: the file has two columns with that path"
+                        );
+                    }
+                    if (i < outputColumnCount) {
+                        blocks[i] = slot;
+                    }
+                }
+                if (projectedAttributes.size() != outputColumnCount || readAttributes.size() != outputColumnCount) {
+                    outputBlocks = blocks;
+                }
+                projectedAttributes = readAttributes;
+            }
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
@@ -3742,20 +3788,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 );
             }
 
-            // Count-only fast path: when the planner asks for zero data columns (e.g. a query
-            // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
-            // atop the source) and no query filter pushdown is active on this file, walk the row
-            // group metadata (masked by any resolved footer pruning predicate) and emit
-            // row-count-only pages instead of building a column iterator over the entire file
-            // schema. Skipped when a row-level query predicate is active (record filter,
-            // FilterPredicate, or {@link ParquetPushedExpressions}), or a list is expanded: the metadata counts
-            // rows before expanding.
-            if (resolvedExpansion.plan() == null
-                && projectedColumns != null
-                && projectedColumns.isEmpty()
-                && filterPredicate == null
-                && pushedExpressions == null
-                && FilterCompat.isFilteringRequired(recordFilter) == false) {
+            if (countOnly) {
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
                 // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.
@@ -3799,12 +3832,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     sharedErrorBudget,
                     counters
                 );
-                if (trimPredicateFallbackColumns) {
+                if (outputBlocks != null) {
                     OptimizedParquetColumnIterator opci = iter instanceof OptimizedParquetColumnIterator direct ? direct
                         : iter instanceof DeferredWarnProducer deferred ? deferred.delegate
                         : null;
+                    assert opci != null || iter instanceof ParquetCountOnlyIterator : "cannot map the blocks of " + iter;
                     if (opci != null) {
-                        opci.setOutputColumnCount(outputColumnCount);
+                        opci.setOutputBlocks(outputBlocks);
                     }
                 }
                 return iter;
@@ -3828,7 +3862,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 warningSink,
                 sharedErrorBudget
             );
-            return trimPredicateFallbackColumns ? new ProjectedColumnIterator(iter, outputColumnCount) : iter;
+            return outputBlocks != null ? new ProjectedColumnIterator(iter, outputBlocks) : iter;
         } catch (Throwable t) {
             reader.close();
             throw t;
@@ -5087,51 +5121,29 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
-    static Page trimPage(@Nullable Page page, int outputColumnCount) {
-        if (page == null || page.getBlockCount() <= outputColumnCount) {
-            return page;
+    /** The blocks of {@code page} in {@code outputBlocks} order; the others are released. */
+    static Page projectPage(@Nullable Page page, int[] outputBlocks) {
+        if (page == null) {
+            return null;
         }
-        int blockCount = page.getBlockCount();
-        Block[] trimmed = new Block[outputColumnCount];
-        for (int i = 0; i < outputColumnCount; i++) {
-            trimmed[i] = page.getBlock(i);
+        try {
+            return page.projectBlocks(outputBlocks);
+        } finally {
+            page.releaseBlocks();
         }
-        Throwable failure = null;
-        for (int i = outputColumnCount; i < blockCount; i++) {
-            try {
-                page.getBlock(i).close();
-            } catch (Throwable t) {
-                if (failure == null) {
-                    failure = t;
-                } else {
-                    failure.addSuppressed(t);
-                }
-            }
-        }
-        if (failure != null) {
-            Releasables.closeWhileHandlingException(trimmed);
-            if (failure instanceof RuntimeException re) {
-                throw re;
-            }
-            if (failure instanceof Error err) {
-                throw err;
-            }
-            throw new IllegalStateException(failure);
-        }
-        return new Page(page.getPositionCount(), trimmed);
     }
 
     /**
-     * Wraps a baseline {@link ParquetColumnIterator} to drop trailing predicate-only fallback
-     * blocks appended by {@link #buildProjectedAttributes}, closing dropped blocks cleanly.
+     * Wraps a baseline {@link ParquetColumnIterator} to give each output slot its block: a name read once goes to every slot
+     * naming it, and trailing predicate-only fallback blocks appended by {@link #buildProjectedAttributes} are released.
      */
     private static final class ProjectedColumnIterator implements CloseableIterator<Page> {
         private final CloseableIterator<Page> delegate;
-        private final int outputColumnCount;
+        private final int[] outputBlocks;
 
-        ProjectedColumnIterator(CloseableIterator<Page> delegate, int outputColumnCount) {
+        ProjectedColumnIterator(CloseableIterator<Page> delegate, int[] outputBlocks) {
             this.delegate = delegate;
-            this.outputColumnCount = outputColumnCount;
+            this.outputBlocks = outputBlocks;
         }
 
         @Override
@@ -5141,12 +5153,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
         @Override
         public Page tryAdvance() {
-            return trimPage(delegate.tryAdvance(), outputColumnCount);
+            return projectPage(delegate.tryAdvance(), outputBlocks);
         }
 
         @Override
         public Page next() {
-            return trimPage(delegate.next(), outputColumnCount);
+            return projectPage(delegate.next(), outputBlocks);
         }
 
         @Override

@@ -29,7 +29,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -223,8 +222,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
      * Remove this once https://github.com/elastic/elasticsearch/issues/170923 is fixed.
      */
     private static boolean isLeakedFlattenedSubField(String name, List<String> flattened, String query) {
-        return flattened.stream().anyMatch(field -> name.startsWith(field + "."))
-            && Pattern.compile("(?<![\\w.@])" + Pattern.quote(name) + "(?![\\w.])").matcher(query).find();
+        return flattened.stream().anyMatch(field -> name.startsWith(field + ".")) && CommandGenerator.mentionsColumn(query, name);
     }
 
     @Override

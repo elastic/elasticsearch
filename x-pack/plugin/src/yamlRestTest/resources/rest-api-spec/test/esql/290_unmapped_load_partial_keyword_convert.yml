@@ -1,7 +1,7 @@
 ---
 setup:
   - requires:
-      test_runner_features: [ capabilities, allowed_warnings_regex, contains ]
+      test_runner_features: [ capabilities, allowed_warnings_regex, warnings_regex, contains ]
       capabilities:
         - method: POST
           path: /_query
@@ -106,7 +106,7 @@ setup:
           capabilities: [ lenient_cast ]
       reason: 'requires casts that are null instead of failing for an input type they do not convert'
   - do:
-      allowed_warnings_regex:
+      warnings_regex:
         - "\\[x\\] of type \\[keyword\\] cannot be converted to \\[AGGREGATE_METRIC_DOUBLE\\] and will be null\\."
       esql.query:
         body:
@@ -130,6 +130,7 @@ setup:
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
+      warnings_regex:
         - "Field \\[foo\\] of type \\[keyword\\] cannot be converted to \\[AGGREGATE_METRIC_DOUBLE\\] and will be null where it has that type\\."
       esql.query:
         body:
@@ -154,6 +155,7 @@ setup:
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
+      warnings_regex:
         - "Field \\[foo\\] of type \\[double\\] in \\[index1\\] cannot be converted to \\[TDIGEST\\] and will be null in those indices\\."
         - "Field \\[foo\\] of type \\[long\\] in \\[index2\\] cannot be converted to \\[TDIGEST\\] and will be null in those indices\\."
         - "Field \\[foo\\] of type \\[keyword\\] cannot be converted to \\[TDIGEST\\] and will be null where it has that type\\."

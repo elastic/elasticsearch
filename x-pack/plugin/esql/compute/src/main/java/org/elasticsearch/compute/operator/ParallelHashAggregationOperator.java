@@ -915,11 +915,6 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             long startNanos = System.nanoTime();
             partitions.split(op.driverContext.breaker(), op);
-            if (bounds != null && partitions.spilling()) {
-                // generations grow with the budget once they go to disk, which bounds their count and metadata; a
-                // worker learns of it at its own split rather than by asking before every page
-                op.raiseSplitThresholds(bounds.spillSplitThreshold());
-            }
             splitNanos += (System.nanoTime() - startNanos);
             splitCount++;
             updateStatus();

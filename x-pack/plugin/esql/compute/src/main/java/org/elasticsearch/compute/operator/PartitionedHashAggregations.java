@@ -87,8 +87,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     static final int MAX_WRITES_IN_FLIGHT = 4;
     /**
-     * The most generations one aggregation may spill. Each keeps a few kilobytes of metadata; the split threshold
-     * under spill grows with the budget so that this is reached only by an input many thousand times the budget.
+     * The most generations one aggregation may spill; each keeps a few kilobytes of metadata. A generation under
+     * spill is a share of the budget, in bytes and in keys, see {@link #spillSplitThreshold}, so this many are
+     * {@code 1024 / (workers + 4)} budgets of input: 128 budgets with four workers, 51 with sixteen, 28 with
+     * thirty-two.
      */
     static final int MAX_SPILLED_GENERATIONS = 4096;
     /** The split threshold under spill never exceeds this, which keeps a partition far from its paged form. */
@@ -428,15 +430,19 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
         long estimate = spill == null ? 0 : op.estimatedBytesForPartitioning();
         if (spill != null && spill.shouldSpill(estimate)) {
+            int keys = op.blockHash.numKeys();
             // what the run will hold: the estimate counts the keys and the states that vary in size, and a state of a
             // fixed size is a word or two for each key
-            long written = estimate + (long) op.blockHash.numKeys() * Long.BYTES * op.aggregators.size();
+            long written = estimate + (long) keys * Long.BYTES * op.aggregators.size();
             // charged to the root view, so that the codec pool may release the arrays as it serializes them
             PartitionedKeyAndAggs partitioned = splitKeysAndAggs(spill.scope.rootView(), op);
             // handed over before the batch is cleared, as the resident path registers first: the replacement aggregators
             // the clear builds may trip the breaker, and a generation nobody owns by then would keep its charge for good
             spill.write(partitioned, spill.scope.rootView(), false, written);
             op.clearCurrentBatch();
+            // generations grow with the budget once they go to disk, which bounds their count and metadata: whoever
+            // split this one learns of it here, at its own split, rather than by asking before every page
+            op.raiseSplitThresholds(spill.armed.spillSplitThreshold(), Math.ceilDiv(written, keys));
             spill.relieve(estimate, written);
             return;
         }
@@ -1129,8 +1135,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                     driverContext.removeAsyncAction();
                     generation.releaseAll(breaker);
                     throw new ElasticsearchStatusException(
-                        "aggregation spilled [{}] generations, the most it may; raise esql.spill.query_budget or the"
-                            + " partitioning thresholds",
+                        "aggregation spilled [{}] generations, the most it may, each a share of the query's budget; raise"
+                            + " esql.spill.query_budget",
                         RestStatus.TOO_MANY_REQUESTS,
                         MAX_SPILLED_GENERATIONS
                     );

@@ -632,7 +632,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      */
     public void testSpillingSkewed() {
         StoreAndCodec sc = newStoreAndCodec();
-        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofKb(between(1, 64)), 0, sc.store(), sc.codec());
+        // a budget whose share holds no key, so that the configured count goes on closing the generations
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(between(1, 64)), 0, sc.store(), sc.codec());
         // the smallest key range makes four keys, which must reach the partitioning threshold
         var config = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), between(1, 8), between(1, 64), between(2, 4));
         var status = runTest(
@@ -1508,6 +1509,43 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 assertThat(partitioning.spill().spillRuns(), equalTo(0));
             }
         }
+    }
+
+    /**
+     * Once generations go to disk a generation is a share of the budget in keys as in bytes: the operator whose batch
+     * the registry wrote splits the next at the share and at as many keys as a share holds, where the configured count
+     * would close a batch of small groups long before it is a share. A batch that stays resident changes nothing.
+     */
+    public void testGenerationsOfSmallGroupsGrowToAShareOnceSpilling() throws Exception {
+        long budget = ByteSizeValue.ofMb(64).getBytes();
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 1);
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        long configured = op.partitioningMemoryThreshold();
+        long share = PartitionedHashAggregations.spillSplitThreshold(budget, 1);
+        assertThat("the share is under the configured threshold", share, lessThan(configured));
+        try {
+            splitBatch(driverContext, registry, op, 0);
+            assertThat("resident, the count is the configured one", op.partitioningRowThreshold(), equalTo(1024));
+            query.addWithoutBreaking(budget);
+            try {
+                splitBatch(driverContext, registry, op, 1);
+            } finally {
+                query.addWithoutBreaking(-budget);
+            }
+            assertThat(registry.spillStatus().spillRuns(), equalTo(2));
+            // a thousand longs with a sum are a few dozen bytes each on disk: a share holds tens of thousands of them
+            assertThat(op.partitioningRowThreshold(), both(greaterThan(20 * 1024)).and(lessThanOrEqualTo((int) (share / Long.BYTES))));
+            assertThat("the memory threshold is never lowered", op.partitioningMemoryThreshold(), equalTo(configured));
+        } finally {
+            registry.close();
+            op.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
     }
 
     /**

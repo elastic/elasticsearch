@@ -1045,16 +1045,25 @@ public class HashAggregationOperator implements Operator {
     }
 
     /**
-     * Raises the memory threshold a worker splits at, never lowering it, and the key count threshold in proportion:
-     * the parallel operator calls it once its registry spills, so that generations grow with the query's budget rather
-     * than with its input, which bounds how many there are.
+     * Raises the thresholds a batch is split at, never lowering them: the registry calls it with every batch it writes
+     * to disk, so that a generation is a share of the query's budget from then on, which bounds how many there are.
+     * The memory threshold becomes {@code memoryThreshold}, the share, and the key count as many keys of
+     * {@code keyBytes} as the share holds: the configured count would close a batch of small groups long before it
+     * is a share, whatever the budget.
      */
-    void raiseSplitThresholds(long memoryThreshold) {
-        if (memoryThreshold > partitioningMemoryThreshold) {
-            double factor = (double) memoryThreshold / partitioningMemoryThreshold;
-            partitioningRowThreshold = (int) Math.min(Integer.MAX_VALUE, partitioningRowThreshold * factor);
-            partitioningMemoryThreshold = memoryThreshold;
-        }
+    void raiseSplitThresholds(long memoryThreshold, long keyBytes) {
+        partitioningMemoryThreshold = Math.max(partitioningMemoryThreshold, memoryThreshold);
+        partitioningRowThreshold = Math.clamp(memoryThreshold / Math.max(1, keyBytes), partitioningRowThreshold, Integer.MAX_VALUE);
+    }
+
+    /** The memory a batch is split at, for tests. */
+    long partitioningMemoryThreshold() {
+        return partitioningMemoryThreshold;
+    }
+
+    /** The keys a batch is split at, for tests. */
+    int partitioningRowThreshold() {
+        return partitioningRowThreshold;
     }
 
     /**

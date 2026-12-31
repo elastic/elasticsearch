@@ -87,6 +87,7 @@ public final class ShardResponseReservation {
 
             @Override
             public BooleanSupplier chargeDecodedBytes(long bytes, String category) {
+                assert bytes >= 0 : bytes;
                 if (ChildMemoryCircuitBreaker.CATEGORY_FETCH.equals(category) == false) {
                     // Only hits are charged. A trip after they are read, such as for the query in a profile, would leak them.
                     return null;

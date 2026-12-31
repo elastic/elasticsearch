@@ -23,6 +23,7 @@ import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.index.fielddata.FieldDataContext;
@@ -195,7 +196,10 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
 
     public void testColumnarModeAllowedInStrictColumnarIndexMode() throws IOException {
         for (IndexMode indexMode : Arrays.stream(IndexMode.availableModes()).filter(IndexMode::isStrictColumnar).toList()) {
-            Settings settings = Settings.builder().put("index.mode", indexMode.getName()).build();
+            Settings settings = Settings.builder()
+                .put("index.mode", indexMode.getName())
+                .put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), true)
+                .build();
             MapperService mapperService = createMapperService(
                 settings,
                 topMapping(b -> b.startObject("_id").field("mode", "columnar").endObject())

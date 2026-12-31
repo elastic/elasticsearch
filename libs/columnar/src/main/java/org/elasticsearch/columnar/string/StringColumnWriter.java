@@ -387,6 +387,118 @@ public final class StringColumnWriter {
         );
     }
 
+    /** Terms to a front coded block of a lookup column's dictionary: the shorter it is, the fewer a lookup expands. */
+    private static final int LOOKUP_TERMS_PER_BLOCK = 64;
+
+    /**
+     * A stream for the terms of a lookup column: front coded in blocks of {@link #LOOKUP_TERMS_PER_BLOCK}, since
+     * its terms are in order and every one is kept, which is where a long shared prefix pays. The caller adds every
+     * term in term order and finishes it before {@link #writeLookup}.
+     */
+    public static ValueStream.Writer newDictionaryWriter(ColumnOutputs outputs) {
+        return new ValueStream.Writer(ChunkCodec.IDENTITY, DICTIONARY_CHUNKS, BlockWindows.NONE, LOOKUP_TERMS_PER_BLOCK, outputs, true);
+    }
+
+    /**
+     * Writes the presence, the slots and the ordinals of a lookup column, whose terms the caller has written to
+     * {@code dictionary}. The column is a dictionary column that holds every one of its values in the dictionary, so a
+     * reader serves it as it does one.
+     *
+     * <p>The cursor names every slot by {@link StringColumnValues#ordinal()}, an ordinal of the dictionary's, and the
+     * caller holds no table of the terms, so the lengths and the bytes the values would occupy are the caller's to give.
+     * A null slot is an error: an inverted index has no term for it.
+     *
+     * @param docsWithField the documents holding a value as the caller's counting pass saw them, or null to walk
+     *                      {@code cursors} for them
+     * @param valueBytes    what the values would occupy stored plainly
+     */
+    public static StringColumnMetadata writeLookup(
+        int maxDoc,
+        StringColumnValues.Totals totals,
+        long valueBytes,
+        DocsWithFieldSet docsWithField,
+        IOSupplier<StringColumnValues> cursors,
+        ValueStream.Metadata dictionary,
+        int dictionarySize,
+        StringColumnOptions options,
+        ColumnOutputs outputs,
+        IndexOutput skipIndex,
+        int blockWindowSize
+    ) throws IOException {
+        final int numDocsWithField = totals.numDocsWithField();
+        final long numValues = totals.numValues();
+        final StringColumnOptions.Sizes sizes = options.sizes();
+        final ColumnIteratorMetadata iterator = docsWithField != null
+            ? ColumnIteratorWriter.write(docsWithField::iterator, numDocsWithField, maxDoc, outputs.addressing())
+            : ColumnIteratorWriter.write(cursors, numDocsWithField, maxDoc, outputs.addressing());
+        if (numDocsWithField == 0) {
+            return StringColumnMetadata.empty(iterator);
+        }
+        final IndexOutput ordinalSkipIndex = options.enableSkipIndex() ? skipIndex : null;
+        final AddressingWriter slots = AddressingWriter.open(
+            numDocsWithField,
+            numValues,
+            totals.oneSlotADocument(),
+            sizes.slotCountsBlockSize(),
+            outputs
+        );
+        final OrdinalStream ordinalStream = new OrdinalStream(
+            numValues,
+            sizes,
+            ordinalSkipIndex == null ? null : SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+            BlockWindows.of(blockWindowSize),
+            outputs
+        );
+        final StringColumnValues values = cursors.get();
+        // Terms are in term order, so values arrive in it exactly when their ordinals do not fall.
+        boolean sorted = true;
+        int previousOrdinal = -1;
+        long index = 0;
+        for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+            slots.startDocument(index);
+            final int count = values.valueCount();
+            ordinalStream.startDoc(doc, count);
+            for (int i = 0; i < count; i++) {
+                values.nextValue();
+                final int ordinal = values.ordinal();
+                if (ordinal < StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL
+                    || ordinal >= dictionarySize + StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL) {
+                    throw new IllegalStateException(
+                        "slot [" + index + "] of a lookup column has ordinal [" + ordinal + "], naming no term"
+                    );
+                }
+                sorted &= ordinal >= previousOrdinal;
+                previousOrdinal = ordinal;
+                ordinalStream.add(ordinal);
+                index++;
+            }
+        }
+        final SlotAddressing addressing = slots.finish(index);
+        // Checked rather than asserted: the totals are on the wire, and a reader, or the next merge, would trust them.
+        if (index != numValues) {
+            throw new IllegalStateException("wrote [" + index + "] slots, counted [" + numValues + "]");
+        }
+        final boolean skipOrdinals = ordinalSkipIndex != null && (sorted && SlotAddressing.NONE.equals(addressing)) == false;
+        final NumericColumnMetadata ordinals = ordinalStream.finish(skipOrdinals, ordinalSkipIndex);
+        return StringColumnMetadata.dictionary(
+            iterator,
+            numDocsWithField,
+            numValues,
+            0,
+            valueBytes,
+            totals.minLength(),
+            totals.maxLength(),
+            addressing,
+            dictionary,
+            ordinals,
+            ValueStream.Metadata.empty(),
+            MonotonicWriter.Table.NONE,
+            0,
+            dictionarySize,
+            sorted
+        );
+    }
+
     /**
      * The kinds of skip region a plain column is written with. A column that asks for the separators of a column in term
      * order gets them, and nothing else. Any other gets the filters of its chunks if it asks for them, and the bounds of its

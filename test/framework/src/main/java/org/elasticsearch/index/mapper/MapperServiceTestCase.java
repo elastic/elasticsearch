@@ -502,7 +502,12 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
         Settings settings,
         Collection<Setting<?>> pluginIndexSettings
     ) {
-        settings = indexSettings(1, 0).put(settings).put(IndexMetadata.SETTING_VERSION_CREATED, version).build();
+        settings = indexSettings(1, 0)
+            // The columnar _id lives in a column that only the index codec writes, and these tests index with a plain Lucene codec.
+            .put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), false)
+            .put(settings)
+            .put(IndexMetadata.SETTING_VERSION_CREATED, version)
+            .build();
         IndexMetadata meta = IndexMetadata.builder("index").settings(settings).build();
         Set<Setting<?>> indexSettings = new HashSet<>(IndexScopedSettings.BUILT_IN_INDEX_SETTINGS);
         indexSettings.addAll(pluginIndexSettings);

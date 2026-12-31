@@ -31,6 +31,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.codec.bloomfilter.ES87BloomFilterPostingsFormat;
 import org.elasticsearch.index.codec.bloomfilter.ES94BloomFilterDocValuesFormat;
 import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
+import org.elasticsearch.index.codec.columnar.ColumnarIdPostingsFormat;
 import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
 import org.elasticsearch.index.codec.tsdb.TSDBDocValuesFormatSelector;
 import org.elasticsearch.index.codec.tsdb.TSDBSyntheticIdPostingsFormat;
@@ -107,6 +108,7 @@ public class PerFieldFormatSupplier {
 
     private final PostingsFormat defaultPostingsFormat;
     private final TSDBSyntheticIdPostingsFormat syntheticIdPostingsFormat;
+    private final ColumnarIdPostingsFormat columnarIdPostingsFormat = new ColumnarIdPostingsFormat();
     private final ES94BloomFilterDocValuesFormat idBloomFilterDocValuesFormat;
     private final DocValuesFormat tsdbDocValuesFormat;
     @Nullable
@@ -205,6 +207,10 @@ public class PerFieldFormatSupplier {
             // it delegates that decision to the codec.
             return syntheticIdPostingsFormat;
         }
+        if (useColumnarLookupId(field)) {
+            // The segment has no terms for _id: the lookup column of its doc values holds the ids.
+            return columnarIdPostingsFormat;
+        }
         if (useBloomFilter(field)) {
             return bloomFilterPostingsFormat;
         }
@@ -259,6 +265,10 @@ public class PerFieldFormatSupplier {
                 || IndexSettings.isBloomFilterIdFieldWithDataStreamTimestampEnabled(indexSettings.getNodeSettings());
         }
         return true;
+    }
+
+    private boolean useColumnarLookupId(String field) {
+        return mapperService != null && IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarLookupId();
     }
 
     private boolean useTSDBSyntheticId(String field) {
@@ -460,7 +470,9 @@ public class PerFieldFormatSupplier {
         ColumnarFieldType fieldType(final FieldInfo fieldInfo) {
             final String field = fieldInfo.getName();
             if (stringOptionsOf(field) != null) {
-                return ColumnarFieldType.STRING;
+                return IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarLookupId()
+                    ? ColumnarFieldType.LOOKUP
+                    : ColumnarFieldType.STRING;
             }
             final ColumnarFieldType numericType = numericTypeOf(field);
             if (numericType == null) {
@@ -486,6 +498,7 @@ public class PerFieldFormatSupplier {
                 // TODO: choose ALP pipelines for double gauges and counters once doubles are stored here.
                 case DOUBLE -> NumericPipeline::defaultPipeline;
                 case STRING -> throw new IllegalStateException("field [" + field + "] is a string column, not a numeric one");
+                case LOOKUP -> throw new IllegalStateException("field [" + field + "] is a lookup column, not a numeric one");
             };
         }
 

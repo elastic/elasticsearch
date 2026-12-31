@@ -48,6 +48,10 @@ import java.util.Arrays;
  * <p>Blocks and chunks are separate on purpose. A block of long values and a block of short ones are the same
  * count of values and nothing like the same number of bytes, so the unit that is addressed cannot also be the
  * unit that is compressed, and a chunk is cut wherever its own bound falls rather than where a block ends.
+ *
+ * <p>A stream of values in sorted order, such as a dictionary of terms, can be written <b>front coded</b>
+ * instead: every value after the first of a block is stored as the length it shares with the value before it and
+ * the bytes that differ. A reader materializes those values in order, only as far as the one asked for.
  */
 public final class ValueStream {
 
@@ -58,7 +62,7 @@ public final class ValueStream {
     private static final int EMPTY_VALUES_PER_BLOCK = 1;
 
     /**
-     * The three on-disk block layouts. The first byte of every block is the {@link BlockLayout#id} of the
+     * The four on-disk block layouts. The first byte of every block is the {@link BlockLayout#id} of the
      * layout that block was written with; any other value is a corrupt index.
      */
     enum BlockLayout {
@@ -67,7 +71,9 @@ public final class ValueStream {
         /** Bit-packed lengths at the block head, values contiguous after. */
         PACKED((byte) 1),
         /** Repeated values stored once each with a repeat count. */
-        RUNS((byte) 2);
+        RUNS((byte) 2),
+        /** Each value as the length it shares with the one before it and the bytes after that; for sorted values. */
+        FRONT_CODED((byte) 3);
 
         /** The byte written as the first byte of every block of this layout. */
         final byte id;
@@ -85,10 +91,20 @@ public final class ValueStream {
                 case 0 -> INLINE;
                 case 1 -> PACKED;
                 case 2 -> RUNS;
+                case 3 -> FRONT_CODED;
                 default -> null;
             };
         }
     }
+
+    /** The modes of a front coded block, the second byte of it. */
+    private static final byte FRONT_VARIABLE = 0;
+    private static final byte FRONT_FIXED_BYTE = 1;
+    private static final byte FRONT_FIXED_NIBBLE = 2;
+    private static final byte FRONT_FIXED_DELTA = 3;
+    /** The trailing bytes of a value that a step is added to; a step carrying out of them is not a step. */
+    private static final int MAX_STEP_BYTES = 7;
+    private static final int MAX_NIBBLE = 15;
 
     /** Mean value length below which a block keeps its lengths inline rather than packed. */
     private static final int INLINE_MEAN_LENGTH = 32;
@@ -185,8 +201,28 @@ public final class ValueStream {
         private int pendingCount = 0;
         private int pendingLength = 0;
         private int lastBlockChunk = -1;
+        private final boolean frontCoded;
+        private int[] sharedLengths = new int[0];
+        // The plan of a block as a first value and runs of a step, which writeSteps fills in.
+        private long[] planValue = new long[0];
+        private int[] planCount = new int[0];
+        private int[] planTerm = new int[0];
+        private int planRuns;
 
         public Writer(ChunkCodec codec, ChunkBounds chunkBounds, BlockWindows windows, int valuesPerBlock, ColumnOutputs outputs) {
+            this(codec, chunkBounds, windows, valuesPerBlock, outputs, false);
+        }
+
+        /** As above; with {@code frontCoded} every block is {@link BlockLayout#FRONT_CODED}: add the values in sorted order. */
+        public Writer(
+            ChunkCodec codec,
+            ChunkBounds chunkBounds,
+            BlockWindows windows,
+            int valuesPerBlock,
+            ColumnOutputs outputs,
+            boolean frontCoded
+        ) {
+            this.frontCoded = frontCoded;
             this.valuesPerBlock = valuesPerBlock;
             this.pending = new int[valuesPerBlock];
             this.chunks = new ChunkedBytesWriter(codec, chunkBounds, windows, outputs.data(), outputs.navigation());
@@ -238,6 +274,12 @@ public final class ValueStream {
             chunks.boundary(pendingCount);
             lastBlockChunk = chunks.chunkBeingFilled();
             offsets.add(chunks.uncompressedLength());
+            if (frontCoded) {
+                writeFrontCoded();
+                pendingCount = 0;
+                pendingLength = 0;
+                return;
+            }
             // A run of equal values is stored once with a repeat, which is what a column sorted on this
             // field is made of. Worth it only where the runs are long enough to pay for the repeats, so the
             // two forms are sized against each other rather than guessed at.
@@ -287,6 +329,174 @@ public final class ValueStream {
         /** The bytes this writer holds on to between blocks. */
         long retainedBytes() {
             return pendingBytes.length + scratch.length + 3L * Integer.BYTES * runStarts.length;
+        }
+
+        private void writeFrontCoded() throws IOException {
+            // [FRONT_CODED marker] [mode], then by mode:
+            // VARIABLE: per value [vInt shared with the one before] [vInt bytes after that] [those bytes]
+            // FIXED_BYTE / FIXED_NIBBLE: [vInt length of every value] [one shared length per value but the first, a byte or
+            // a nibble each] [the bytes after the shared ones, value after value]
+            // FIXED_DELTA: [vInt length of every value] [the first value] [vInt runs], then per run either [vLong step << 1]
+            // [vInt values] for values each the one before plus the step, or [vLong shared << 1 | 1] [bytes after the shared
+            // ones] for one value that is not
+            if (sharedLengths.length < pendingCount) {
+                sharedLengths = new int[pendingCount];
+            }
+            boolean fixed = true;
+            boolean nibbles = true;
+            int from = 0;
+            int previousFrom = 0;
+            for (int i = 0; i < pendingCount; i++) {
+                final int length = pending[i];
+                if (i == 0) {
+                    sharedLengths[0] = 0;
+                } else {
+                    final int mismatch = Arrays.mismatch(
+                        pendingBytes,
+                        previousFrom,
+                        previousFrom + pending[i - 1],
+                        pendingBytes,
+                        from,
+                        from + length
+                    );
+                    sharedLengths[i] = mismatch < 0 ? Math.min(pending[i - 1], length) : mismatch;
+                    fixed &= length == pending[0];
+                    nibbles &= sharedLengths[i] <= MAX_NIBBLE;
+                }
+                previousFrom = from;
+                from += length;
+            }
+            scratch = ArrayUtil.growNoCopy(
+                scratch,
+                2 + 2 * ByteArrayInts.MAX_VINT_BYTES + pendingCount * (ByteArrayInts.MAX_VLONG_BYTES + ByteArrayInts.MAX_VINT_BYTES)
+                    + pendingLength
+            );
+            scratch[0] = BlockLayout.FRONT_CODED.id;
+            int at = 2;
+            if (fixed && pendingCount > 1 && writeSteps(pending[0], nibbles)) {
+                return;
+            }
+            if (fixed) {
+                scratch[1] = nibbles ? FRONT_FIXED_NIBBLE : FRONT_FIXED_BYTE;
+                at += ByteArrayInts.writeVInt(pending[0], scratch, at);
+                final int shared = pendingCount - 1;
+                final int sharedBytes = nibbles ? (shared + 1) / 2 : shared;
+                Arrays.fill(scratch, at, at + sharedBytes, (byte) 0);
+                for (int i = 1; i < pendingCount; i++) {
+                    if (nibbles) {
+                        scratch[at + (i - 1) / 2] |= (byte) ((i - 1 & 1) == 0 ? sharedLengths[i] << 4 : sharedLengths[i]);
+                    } else {
+                        scratch[at + i - 1] = (byte) sharedLengths[i];
+                    }
+                }
+                at += sharedBytes;
+                from = 0;
+                for (int i = 0; i < pendingCount; i++) {
+                    final int rest = pending[i] - sharedLengths[i];
+                    System.arraycopy(pendingBytes, from + sharedLengths[i], scratch, at, rest);
+                    at += rest;
+                    from += pending[i];
+                }
+            } else {
+                scratch[1] = FRONT_VARIABLE;
+                from = 0;
+                for (int i = 0; i < pendingCount; i++) {
+                    final int rest = pending[i] - sharedLengths[i];
+                    at += ByteArrayInts.writeVInt(sharedLengths[i], scratch, at);
+                    at += ByteArrayInts.writeVInt(rest, scratch, at);
+                    System.arraycopy(pendingBytes, from + sharedLengths[i], scratch, at, rest);
+                    at += rest;
+                    from += pending[i];
+                }
+            }
+            chunks.append(scratch, 0, at);
+        }
+
+        /**
+         * Writes the block as a first value and runs of the step from one value to the next, when that is smaller than the
+         * other fixed length forms. A step is the difference of the last {@link #MAX_STEP_BYTES} bytes, read as a number,
+         * where the bytes before them are the same; a value that is not such a step from the one before it is kept apart.
+         *
+         * @return whether the block was written
+         */
+        private boolean writeSteps(int length, boolean nibbles) throws IOException {
+            if (length == 0) {
+                return false;
+            }
+            if (planValue.length < pendingCount) {
+                planValue = new long[pendingCount];
+                planCount = new int[pendingCount];
+                planTerm = new int[pendingCount];
+            }
+            final int width = Math.min(length, MAX_STEP_BYTES);
+            planRuns = 0;
+            long previous = tail(0, length, width);
+            for (int i = 1; i < pendingCount; i++) {
+                final long tail = tail(i * length, length, width);
+                final long step = tail - previous;
+                previous = tail;
+                if (sharedLengths[i] >= length - width && sharedLengths[i] < length && step > 0) {
+                    if (planRuns > 0 && planCount[planRuns - 1] > 0 && planValue[planRuns - 1] == step) {
+                        planCount[planRuns - 1]++;
+                    } else {
+                        planValue[planRuns] = step;
+                        planCount[planRuns] = 1;
+                        planRuns++;
+                    }
+                } else {
+                    planValue[planRuns] = sharedLengths[i];
+                    planCount[planRuns] = 0;
+                    planTerm[planRuns] = i;
+                    planRuns++;
+                }
+            }
+            long stepsSize = 2 + ByteArrayInts.vIntLength(length) + length + ByteArrayInts.vIntLength(planRuns);
+            long fixedSize = 2 + ByteArrayInts.vIntLength(length) + (nibbles ? pendingCount / 2 : pendingCount - 1) + length;
+            for (int r = 0; r < planRuns; r++) {
+                if (planCount[r] > 0) {
+                    stepsSize += vLongLength(planValue[r] << 1) + ByteArrayInts.vIntLength(planCount[r]);
+                } else {
+                    stepsSize += vLongLength(planValue[r] << 1 | 1) + length - planValue[r];
+                }
+            }
+            for (int i = 1; i < pendingCount; i++) {
+                fixedSize += length - sharedLengths[i];
+            }
+            if (stepsSize >= fixedSize) {
+                return false;
+            }
+            scratch[1] = FRONT_FIXED_DELTA;
+            int at = 2;
+            at += ByteArrayInts.writeVInt(length, scratch, at);
+            System.arraycopy(pendingBytes, 0, scratch, at, length);
+            at += length;
+            at += ByteArrayInts.writeVInt(planRuns, scratch, at);
+            for (int r = 0; r < planRuns; r++) {
+                if (planCount[r] > 0) {
+                    at += ByteArrayInts.writeVLong(planValue[r] << 1, scratch, at);
+                    at += ByteArrayInts.writeVInt(planCount[r], scratch, at);
+                } else {
+                    final int shared = (int) planValue[r];
+                    at += ByteArrayInts.writeVLong(planValue[r] << 1 | 1, scratch, at);
+                    System.arraycopy(pendingBytes, planTerm[r] * length + shared, scratch, at, length - shared);
+                    at += length - shared;
+                }
+            }
+            chunks.append(scratch, 0, at);
+            return true;
+        }
+
+        /** The last {@code width} bytes of the value of {@code length} bytes at {@code from}, as a number. */
+        private long tail(int from, int length, int width) {
+            long value = 0;
+            for (int b = length - width; b < length; b++) {
+                value = value << 8 | (pendingBytes[from + b] & 0xFF);
+            }
+            return value;
+        }
+
+        private static int vLongLength(long value) {
+            return (70 - Long.numberOfLeadingZeros(value | 1)) / 7;
         }
 
         private void writePacked(int bits) throws IOException {
@@ -416,6 +626,20 @@ public final class ValueStream {
         private int[] lengths;
         // Cursor for the readVInt(byte[], int[]) overload, reused across block decodes to avoid allocation.
         private final int[] cursor = new int[1];
+        // A front coded block is expanded here, a value at a time as far as one is asked for, since its values are not
+        // contiguous in the block.
+        private boolean frontCoded;
+        private byte[] frontBytes = new byte[0];
+        private int frontEnd;
+        private int frontCursor;
+        private byte frontMode;
+        private int frontFixedLength;
+        private int frontSharedAt;
+        private long frontStep;
+        private int frontStepsLeft;
+        private int frontRunsLeft;
+        private int frontDecoded;
+        private int frontCount;
 
         Reader(ChunkedBytesReader chunks, LongValues offsets, long numValues, int valuesPerBlock) {
             this.chunks = chunks;
@@ -434,6 +658,11 @@ public final class ValueStream {
 
         public long numValues() {
             return numValues;
+        }
+
+        /** The values to a block, so a reader of sorted values can bisect over the first of each. */
+        public int valuesPerBlock() {
+            return valuesPerBlock;
         }
 
         /** The most heap reading these values can hold; see {@link ChunkedBytesReader}. */
@@ -475,7 +704,12 @@ public final class ValueStream {
             final long blockIndex = valueAddress >>> blockShift;
             ensureBlock(blockIndex);
             final int within = (int) (valueAddress & blockMask);
-            dst.bytes = block.bytes;
+            if (frontCoded) {
+                decodeFrontCodedTo(within);
+                dst.bytes = frontBytes;
+            } else {
+                dst.bytes = block.bytes;
+            }
             dst.offset = starts[within];
             dst.length = lengths[within];
             return (blockIndex << 32) | Integer.toUnsignedLong(starts[within]);
@@ -487,6 +721,105 @@ public final class ValueStream {
             }
             decodeBlock(blockIndex);
             cachedBlock = blockIndex;
+        }
+
+        /** Expands the cached front coded block's values up to and including {@code within}; the earlier ones are kept. */
+        private void decodeFrontCodedTo(int within) throws IOException {
+            final byte[] bytes = block.bytes;
+            while (frontDecoded <= within) {
+                final int i = frontDecoded;
+                if (frontMode == FRONT_FIXED_DELTA) {
+                    decodeStepValue(i, bytes);
+                    frontDecoded++;
+                    continue;
+                }
+                final int shared;
+                final int suffix;
+                cursor[0] = frontCursor;
+                if (frontMode == FRONT_VARIABLE) {
+                    shared = ByteArrayInts.readVInt(bytes, cursor);
+                    suffix = ByteArrayInts.readVInt(bytes, cursor);
+                } else {
+                    if (i == 0) {
+                        shared = 0;
+                    } else if (frontMode == FRONT_FIXED_BYTE) {
+                        shared = bytes[frontSharedAt + i - 1] & 0xFF;
+                    } else {
+                        final int packed = bytes[frontSharedAt + (i - 1) / 2] & 0xFF;
+                        shared = (i - 1 & 1) == 0 ? packed >>> 4 : packed & MAX_NIBBLE;
+                    }
+                    suffix = frontFixedLength - shared;
+                }
+                if (shared < 0 || suffix < 0 || shared > (i == 0 ? 0 : lengths[i - 1]) || i >= frontCount) {
+                    throw new CorruptIndexException("corrupt front coded block", chunks.toString());
+                }
+                final int length = shared + suffix;
+                frontBytes = ArrayUtil.grow(frontBytes, frontEnd + length);
+                if (shared > 0) {
+                    System.arraycopy(frontBytes, starts[i - 1], frontBytes, frontEnd, shared);
+                }
+                System.arraycopy(bytes, cursor[0], frontBytes, frontEnd + shared, suffix);
+                starts[i] = frontEnd;
+                lengths[i] = length;
+                frontEnd += length;
+                frontCursor = cursor[0] + suffix;
+                frontDecoded++;
+            }
+        }
+
+        /** Expands value {@code i} of a block of steps: the one before it plus the step of its run, or one kept apart. */
+        private void decodeStepValue(int i, byte[] bytes) throws IOException {
+            final int length = frontFixedLength;
+            if (i >= frontCount) {
+                throw new CorruptIndexException("corrupt front coded block", chunks.toString());
+            }
+            frontBytes = ArrayUtil.grow(frontBytes, frontEnd + length);
+            if (i == 0) {
+                System.arraycopy(bytes, frontSharedAt, frontBytes, frontEnd, length);
+            } else {
+                boolean apart = false;
+                if (frontStepsLeft == 0) {
+                    if (frontRunsLeft <= 0) {
+                        throw new CorruptIndexException("front coded block runs out of runs", chunks.toString());
+                    }
+                    frontRunsLeft--;
+                    cursor[0] = frontCursor;
+                    final long header = ByteArrayInts.readVLong(bytes, cursor);
+                    if ((header & 1) == 1) {
+                        final int shared = (int) (header >>> 1);
+                        if (shared < 0 || shared > length) {
+                            throw new CorruptIndexException("corrupt front coded block", chunks.toString());
+                        }
+                        System.arraycopy(frontBytes, starts[i - 1], frontBytes, frontEnd, shared);
+                        System.arraycopy(bytes, cursor[0], frontBytes, frontEnd + shared, length - shared);
+                        frontCursor = cursor[0] + length - shared;
+                        apart = true;
+                    } else {
+                        frontStep = header >>> 1;
+                        frontStepsLeft = ByteArrayInts.readVInt(bytes, cursor);
+                        frontCursor = cursor[0];
+                        if (frontStep <= 0 || frontStepsLeft <= 0) {
+                            throw new CorruptIndexException("corrupt front coded block", chunks.toString());
+                        }
+                    }
+                }
+                if (apart == false) {
+                    System.arraycopy(frontBytes, starts[i - 1], frontBytes, frontEnd, length);
+                    long carry = frontStep;
+                    for (int b = length - 1; b >= length - MAX_STEP_BYTES && b >= 0 && carry != 0; b--) {
+                        carry += frontBytes[frontEnd + b] & 0xFF;
+                        frontBytes[frontEnd + b] = (byte) carry;
+                        carry >>>= 8;
+                    }
+                    if (carry != 0) {
+                        throw new CorruptIndexException("a step of a front coded block carries out of its bytes", chunks.toString());
+                    }
+                    frontStepsLeft--;
+                }
+            }
+            starts[i] = frontEnd;
+            lengths[i] = length;
+            frontEnd += length;
         }
 
         /** Reads a block's lengths, then walks them to place its values; no value's bytes are examined. */
@@ -501,7 +834,33 @@ public final class ValueStream {
             }
             final long first = blockIndex << blockShift;
             final int count = (int) Math.min(valuesPerBlock, numValues - first);
+            frontCoded = layout == BlockLayout.FRONT_CODED;
             return switch (layout) {
+                case FRONT_CODED -> {
+                    frontMode = bytes[block.offset + 1];
+                    cursor[0] = block.offset + 2;
+                    if (frontMode == FRONT_VARIABLE) {
+                        frontCursor = cursor[0];
+                    } else if (frontMode == FRONT_FIXED_DELTA) {
+                        frontFixedLength = ByteArrayInts.readVInt(bytes, cursor);
+                        frontSharedAt = cursor[0];
+                        cursor[0] += frontFixedLength;
+                        frontRunsLeft = ByteArrayInts.readVInt(bytes, cursor);
+                        frontStepsLeft = 0;
+                        frontCursor = cursor[0];
+                    } else if (frontMode == FRONT_FIXED_BYTE || frontMode == FRONT_FIXED_NIBBLE) {
+                        frontFixedLength = ByteArrayInts.readVInt(bytes, cursor);
+                        frontSharedAt = cursor[0];
+                        final int shared = count - 1;
+                        frontCursor = frontSharedAt + (frontMode == FRONT_FIXED_NIBBLE ? (shared + 1) / 2 : shared);
+                    } else {
+                        throw new CorruptIndexException("unknown front coded mode [" + frontMode + "]", chunks.toString());
+                    }
+                    frontEnd = 0;
+                    frontDecoded = 0;
+                    frontCount = count;
+                    yield count;
+                }
                 case RUNS -> {
                     cursor[0] = block.offset + 1;
                     final int runCount = ByteArrayInts.readVInt(bytes, cursor);

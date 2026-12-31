@@ -48,6 +48,7 @@ public enum LuceneFilesExtensions {
     CNL("cnl", "ColumNAR Lengths", false, true),
     CNN("cnn", "ColumNAR Navigation", true, true),
     CNS("cns", "ColumNAR Skip data", true, true),
+    CNT("cnt", "ColumNAR Terms", true, true),
     FDM("fdm", "Field Metadata", true, false),
     FDT("fdt", "Field Data", false, false),
     FDX("fdx", "Field Index", false, false),

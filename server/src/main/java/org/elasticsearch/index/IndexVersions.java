@@ -329,6 +329,7 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_PLAIN_CHUNK_RANGE_SKIP = def(9_154_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT = def(9_155_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_PLAIN_SKIP_LIST = def(9_156_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_LOOKUP_ID = def(9_157_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

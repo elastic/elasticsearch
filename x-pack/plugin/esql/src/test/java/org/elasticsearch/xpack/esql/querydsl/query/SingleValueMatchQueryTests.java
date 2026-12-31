@@ -361,6 +361,8 @@ public class SingleValueMatchQueryTests extends MapperServiceTestCase {
             return Settings.builder()
                 .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
                 .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), true)
+                // The columnar _id lives in a column that only the index codec writes.
+                .put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), indexCodec)
                 .build();
         }
 

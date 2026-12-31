@@ -16,7 +16,6 @@ import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
-import org.elasticsearch.index.mapper.TsidExtractingIdFieldMapper.SyntheticIdTokenStreamColumn;
 import org.elasticsearch.sourcebatch.LuceneColumn;
 import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.test.ESTestCase;
@@ -28,7 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-public class SyntheticIdTokenStreamColumnTests extends ESTestCase {
+public class IdTokenStreamColumnTests extends ESTestCase {
 
     /** One slicer cuts consecutive windows, each with its own ids and its part of the filter, numbered from 0. */
     public void testSlicerCutsConsecutiveWindows() {
@@ -45,7 +44,13 @@ public class SyntheticIdTokenStreamColumnTests extends ESTestCase {
                 }
             }
         }
-        final Slicer<? extends LuceneColumn> slicer = new SyntheticIdTokenStreamColumn(uids, 0, docCount).withFilter(filter).slicer();
+        final Slicer<? extends LuceneColumn> slicer = new IdTokenStreamColumn(
+            uids,
+            0,
+            docCount,
+            SyntheticIdField.COLUMNAR_INDEXED_TYPE,
+            SyntheticIdField::new
+        ).withFilter(filter).slicer();
 
         int from = 0;
         while (from < docCount) {
@@ -59,7 +64,7 @@ public class SyntheticIdTokenStreamColumnTests extends ESTestCase {
                         expected.put(doc, uids[from + doc]);
                     }
                 }
-                final SyntheticIdTokenStreamColumn window = asInstanceOf(SyntheticIdTokenStreamColumn.class, slicer.slice(count));
+                final IdTokenStreamColumn window = asInstanceOf(IdTokenStreamColumn.class, slicer.slice(count));
                 assertEquals(expected.keySet(), docs(window));
                 assertEquals(expected, rowFieldIdsByDoc(window));
                 assertEquals(expected.size() == count ? Column.Density.DENSE : Column.Density.SPARSE, window.density());
@@ -70,7 +75,7 @@ public class SyntheticIdTokenStreamColumnTests extends ESTestCase {
     }
 
     /** The documents the column has a token stream for; the streams themselves are always empty. */
-    private static Set<Integer> docs(SyntheticIdTokenStreamColumn column) {
+    private static Set<Integer> docs(IdTokenStreamColumn column) {
         final Set<Integer> docs = new HashSet<>();
         final ObjectTupleCursor<TokenStream> cursor = column.tuples();
         for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
@@ -79,7 +84,7 @@ public class SyntheticIdTokenStreamColumnTests extends ESTestCase {
         return docs;
     }
 
-    private static Map<Integer, BytesRef> rowFieldIdsByDoc(SyntheticIdTokenStreamColumn column) {
+    private static Map<Integer, BytesRef> rowFieldIdsByDoc(IdTokenStreamColumn column) {
         final Map<Integer, BytesRef> ids = new HashMap<>();
         final LuceneColumn.RowFieldCursor cursor = column.rowFieldCursor();
         for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {

@@ -57,6 +57,10 @@ injected `ColumnarFieldTypeSelector` (and which is re-read from the column metad
   `binaryValue()`, which hands back the bytes the mapper wrote, and through the column's own term,
   prefix, pattern and block-loader paths. A column is plain or a dictionary (see Storage); its ordinals
   stay internal, so the read API stays binary either way.
+- **`LOOKUP` (keyword with an inverted index)** — a string column that embeds an inverted index over its values.
+  Values are not analyzed: each value is one term, and the index options are `DOCS`. The values read back exactly as a
+  `STRING` column's do, and `ColumnarLookupTermQuery` answers a term from the doc list of the term, through
+  `LookupColumnSource.lookup()`, without reading a value.
 
 The typed shapes (`Numeric`, `SortedNumeric`, `Sorted`, `SortedSet`) are **not** this library's
 surface: they throw. There is no delegate format — a type it can't handle is an error. A typed view,
@@ -107,6 +111,17 @@ the ids it was written with, older data lists only old ids and a newer reader re
   repeats, which picks the layout, and one pass writes it. The counting pass also notes which documents
   hold a value, so a sparse column writes its presence from those notes and takes no pass for it — on ingest
   every value read is a copy out of Lucene's indexing buffer, so the passes are what the flush costs.
+- **Lookup column.** A `DICTIONARY` string column whose dictionary holds *every* term, in term order, so a value is an
+  ordinal into the index's terms and the dictionary is the terms dictionary. The dictionary is front coded in blocks of
+  64 terms, each expanded only as far as a lookup needs; a block of terms of one length is stored as the first term and
+  runs of the numeric step from one term to the next where that is smaller, as the ids of a time-ordered generator are.
+  Beside it are the **term states** (`.cnt`), in blocks of 64 that are decoded from their start. A block of terms that
+  each have one document is just those documents, bit-packed, either as they are or as steps from one to the next;
+  any other block holds the document frequency, then what the postings format encodes for the term. The **doc lists** are written through Lucene's postings API (`PushPostingsWriterBase`,
+  `Lucene104PostingsWriter` on frozen postings codec id `0`) into the files of a postings writer of the segment, under the
+  segment's own suffix, so a column's postings are a contiguous range of those files, which its metadata records. A flush
+  inverts the values it is handed; a merge of lookup columns reads each input's terms and doc lists instead, writes the
+  merged terms, and carries the values over as ordinals. An input that is anything but a lookup column is inverted.
 - **Skip index.** Range pushdown lives inside the column (a `BINARY` field can't carry a Lucene
   skipper): a multi-level per-interval min/max index the range query consults.
 
@@ -125,6 +140,9 @@ A segment writes one file of each kind, shared by every field, split by how they
   offsets, the chunk index, slot-count bases, escape ranks, length-block starts. Every read consults it,
   so it is opened as an index file and fetched whole by a cache that warms metadata files; it stays a
   small fraction of the columns.
+- **`.cnt` — terms.** The term states of lookup columns, after the postings format's own header. Written only for a
+  segment that holds a lookup column, which also has the postings files (`.doc`, `.psm`) of the format, under the
+  segment's suffix.
 - **`.cns` — skip index.** The per-column multi-level min/max structure, which a range query scans to
   choose which intervals to visit before touching any value bytes. A plain column with membership filters
   holds a Bloom filter per compressed chunk instead, which a term or any-of query probes to skip the chunks

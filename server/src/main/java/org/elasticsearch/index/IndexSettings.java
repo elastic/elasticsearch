@@ -1284,6 +1284,18 @@ public final class IndexSettings {
         return SETTING_INDEX_VERSION_CREATED.get(settings).onOrAfter(IndexVersions.TIME_SERIES_ES95_CODEC_DEFAULT);
     }
 
+    /** Gates keeping {@code _id} of strict columnar indices only in a lookup column, with no inverted index. */
+    public static final FeatureFlag COLUMNAR_LOOKUP_ID_FEATURE_FLAG = new FeatureFlag("columnar_lookup_id");
+
+    /** Whether the codec writes fields as their mappers ask. The others, such as lucene_default, know nothing of the mapping. */
+    private static boolean usesMapperAwareCodec(String codecName) {
+        return switch (codecName) {
+            case CodecService.DEFAULT_CODEC, CodecService.LEGACY_DEFAULT_CODEC, CodecService.BEST_COMPRESSION_CODEC,
+                CodecService.LEGACY_BEST_COMPRESSION_CODEC -> true;
+            default -> false;
+        };
+    }
+
     /** Gates {@link #BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING} while the numeric doc values layout it opts into is under development. */
     public static final FeatureFlag BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG = new FeatureFlag("binary_numeric_doc_values");
 
@@ -1734,6 +1746,7 @@ public final class IndexSettings {
     private final boolean disableSequenceNumbers;
     private final boolean indexDisabledByDefault;
     private final boolean useColumnarIdByDefault;
+    private final boolean useColumnarLookupId;
 
     /**
      * The maximum number of refresh listeners allows on this shard.
@@ -1961,6 +1974,13 @@ public final class IndexSettings {
             : version.onOrAfter(IndexVersions.SKIPPERS_ENABLED_BY_DEFAULT) && version.before(IndexVersions.SKIPPER_DEFAULTS_ONLY_ON_TSDB);
         indexDisabledByDefault = scopedSettings.get(INDEX_DISABLED_BY_DEFAULT);
         useColumnarIdByDefault = scopedSettings.get(USE_COLUMNAR_ID_BY_DEFAULT);
+        useColumnarLookupId = COLUMNAR_LOOKUP_ID_FEATURE_FLAG.isEnabled()
+            && mode.isStrictColumnar()
+            && mode != IndexMode.VECTORDB_COLUMNAR // it reads _id a few documents at a time from small chunks
+            && useColumnarIdByDefault
+            && usesMapperAwareCodec(scopedSettings.get(INDEX_CODEC_SETTING))
+            && sliceEnabled == false
+            && version.onOrAfter(IndexVersions.COLUMNAR_LOOKUP_ID);
         seqNoIndexOptions = scopedSettings.get(SEQ_NO_INDEX_OPTIONS_SETTING);
         useTimeSeriesDocValuesFormat = scopedSettings.get(USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING);
         useTimeSeriesDocValuesFormatLargeNumericBlockSize = scopedSettings.get(USE_TIME_SERIES_DOC_VALUES_FORMAT_LARGE_BLOCK_SIZE);
@@ -2902,6 +2922,11 @@ public final class IndexSettings {
 
     public boolean isUseColumnarIdByDefault() {
         return useColumnarIdByDefault;
+    }
+
+    /** Whether {@code _id} lives only in a lookup column, which a fake postings format reads, and has no inverted index. */
+    public boolean useColumnarLookupId() {
+        return useColumnarLookupId;
     }
 
     /**

@@ -55,7 +55,7 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
             );
         } else {
             boolean useColumnarIdByDefault = mappingParserContext.getIndexSettings().isUseColumnarIdByDefault();
-            return new ProvidedIdFieldMapper.Builder(useColumnarIdByDefault);
+            return new ProvidedIdFieldMapper.Builder(useColumnarIdByDefault, indexSettings.useColumnarLookupId());
         }
     }) {
 
@@ -114,6 +114,14 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
     }
 
     /**
+     * Returns {@code true} when {@code _id} has no inverted index: a lookup column of its doc values holds the ids, and a fake
+     * postings format serves the lookups.
+     */
+    public boolean usesColumnarLookupId() {
+        return false;
+    }
+
+    /**
      * The value of the {@code bloom_filter} mapping parameter, or {@code null} if the mapping does not set it.
      */
     @Nullable
@@ -166,6 +174,11 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
     BytesRef nestedIdentityTerm(DocumentParserContext context) {
         String id = context.id();
         return id == null ? null : Uid.encodeId(id);
+    }
+
+    /** The field that carries {@link #nestedIdentityTerm} on a nested document. */
+    Field nestedIdentityField(BytesRef identityTerm) {
+        return standardIdField(identityTerm, Field.Store.NO);
     }
 
     /**

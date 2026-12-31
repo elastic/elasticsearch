@@ -236,6 +236,11 @@ public class ValueStreamTests extends ESTestCase {
 
     /** Writes the values, reads every one back in order, backwards, and at random. */
     private void assertRoundTrip(List<BytesRef> values, int valuesPerBlock, ChunkCodec codec, int targetChunkBytes) throws IOException {
+        assertRoundTrip(values, valuesPerBlock, codec, targetChunkBytes, false);
+    }
+
+    private void assertRoundTrip(List<BytesRef> values, int valuesPerBlock, ChunkCodec codec, int targetChunkBytes, boolean frontCoded)
+        throws IOException {
         final String label = "codec=" + codec + " perBlock=" + valuesPerBlock + " chunk=" + targetChunkBytes + " n=" + values.size();
         try (Directory dir = newDirectory()) {
             final ValueStream.Metadata metadata;
@@ -245,7 +250,8 @@ public class ValueStreamTests extends ESTestCase {
                     ChunkBounds.ofBytes(targetChunkBytes),
                     BlockWindows.NONE,
                     valuesPerBlock,
-                    out.outputs()
+                    out.outputs(),
+                    frontCoded
                 );
                 for (BytesRef value : values) {
                     writer.add(value);
@@ -282,12 +288,96 @@ public class ValueStreamTests extends ESTestCase {
         }
     }
 
+    public void testFrontCodedSortedValues() throws IOException {
+        final int size = between(1, 3000);
+        final List<BytesRef> values = new ArrayList<>(size);
+        final String prefix = randomAlphaOfLengthBetween(0, 12);
+        for (int i = 0; i < size; i++) {
+            values.add(new BytesRef(prefix + randomAlphaOfLengthBetween(0, 20)));
+        }
+        values.sort(BytesRef::compareTo);
+        assertRoundTrip(values, randomFrom(1, 2, 16, 64), randomChunkCodec(), randomFrom(64, 512, 4096, 64 * 1024), true);
+    }
+
+    public void testFrontCodedValuesOfOneLength() throws IOException {
+        final int size = between(1, 3000);
+        final int length = between(0, 24);
+        final String prefix = randomAlphaOfLength(randomBoolean() ? 0 : length / 2);
+        final List<BytesRef> values = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            values.add(new BytesRef(prefix + randomAlphaOfLength(length - prefix.length())));
+        }
+        values.sort(BytesRef::compareTo);
+        assertRoundTrip(values, randomFrom(1, 2, 16, 64), randomChunkCodec(), randomFrom(64, 512, 4096, 64 * 1024), true);
+    }
+
+    public void testFrontCodedValuesOfOneLengthWithLongSharedPrefixes() throws IOException {
+        final int size = between(1, 3000);
+        final String prefix = randomAlphaOfLength(between(16, 30));
+        final List<BytesRef> values = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            values.add(new BytesRef(prefix + randomAlphaOfLength(2)));
+        }
+        values.sort(BytesRef::compareTo);
+        assertRoundTrip(values, randomFrom(2, 16, 64), randomChunkCodec(), randomFrom(64, 4096), true);
+    }
+
+    public void testFrontCodedValuesThatStepFromOneToTheNext() throws IOException {
+        final int length = between(1, 20);
+        final int size = between(1, 3000);
+        final byte[] prefix = randomByteArrayOfLength(length);
+        long counter = randomLongBetween(0, 1L << 20);
+        final List<BytesRef> values = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            values.add(counterValue(prefix, counter));
+            counter += randomFrom(1L, 1L, 1L, 1L, 2L, 257L, 65281L, randomLongBetween(1, 1L << 30));
+        }
+        values.sort(BytesRef::compareTo);
+        assertRoundTrip(values, randomFrom(1, 2, 16, 64), randomChunkCodec(), randomFrom(64, 4096), true);
+    }
+
+    public void testFrontCodedStepsThatCarryOutOfTheirBytes() throws IOException {
+        final int length = between(8, 20);
+        final int size = between(2, 3000);
+        final byte[] prefix = randomByteArrayOfLength(length);
+        // Counters that run across the boundary of the seven bytes a step is added to, and across smaller ones.
+        long counter = randomFrom(1L << 56, 1L << 48, 1L << 32, 1L << 8) - between(1, size);
+        final List<BytesRef> values = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            values.add(counterValue(prefix, counter++));
+        }
+        values.sort(BytesRef::compareTo);
+        assertRoundTrip(values, randomFrom(2, 16, 64), randomChunkCodec(), randomFrom(64, 4096), true);
+    }
+
+    private static BytesRef counterValue(byte[] prefix, long counter) {
+        final byte[] bytes = prefix.clone();
+        for (int b = 0; b < Math.min(8, bytes.length); b++) {
+            bytes[bytes.length - 1 - b] = (byte) (counter >>> (8 * b));
+        }
+        return new BytesRef(bytes);
+    }
+
+    public void testFrontCodedBinaryValuesWithRepeatsAndEmptyOnes() throws IOException {
+        final int size = between(1, 500);
+        final List<BytesRef> values = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            final byte[] bytes = new byte[between(0, 6)];
+            for (int b = 0; b < bytes.length; b++) {
+                bytes[b] = randomFrom((byte) 0, (byte) 1, (byte) 255);
+            }
+            values.add(new BytesRef(bytes));
+        }
+        values.sort(BytesRef::compareTo);
+        assertRoundTrip(values, randomFrom(1, 4, 16), randomChunkCodec(), randomFrom(64, 4096), true);
+    }
+
     /** Every value a block's first byte may take; anything else is a corrupt index. */
     public void testUnknownLayoutMarkersAreNotAccepted() {
         for (ValueStream.BlockLayout layout : ValueStream.BlockLayout.values()) {
             assertSame("id " + layout.id + " round-trips to " + layout, layout, ValueStream.BlockLayout.fromId(layout.id));
         }
-        for (byte marker : new byte[] { 3, 4, 5, 6, 42, -1, Byte.MIN_VALUE, Byte.MAX_VALUE }) {
+        for (byte marker : new byte[] { 4, 5, 6, 42, -1, Byte.MIN_VALUE, Byte.MAX_VALUE }) {
             assertNull("marker " + marker + " names no known layout", ValueStream.BlockLayout.fromId(marker));
         }
     }

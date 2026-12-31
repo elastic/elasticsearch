@@ -21,9 +21,9 @@ import org.elasticsearch.index.codec.tsdb.pipeline.numeric.NumericCodecFactory;
  *
  * <p>It needs its own name ({@value #CODEC_NAME}) because Lucene picks the reading format from the name
  * stored in the segment, and every sorted ordinal stream this format writes starts with the layout
- * discriminator that {@link ES95TSDBDocValuesFormat} segments lack. The format is registered for SPI
- * lookup unconditionally, so a segment written with it stays readable whatever the
- * {@code tsdb_run_table_ordinals} feature flag says; the flag only decides whether new segments use it.
+ * discriminator that {@link ES95TSDBDocValuesFormat} segments lack. Every time series
+ * index on the ES95 codec writes its new segments with this format; {@link ES95TSDBDocValuesFormat} stays
+ * registered to read the segments written before that.
  */
 public final class ES95RunTableTSDBDocValuesFormat extends ES95TSDBDocValuesFormat {
 

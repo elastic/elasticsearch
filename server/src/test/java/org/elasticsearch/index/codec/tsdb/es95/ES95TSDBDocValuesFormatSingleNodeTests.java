@@ -10,10 +10,23 @@
 package org.elasticsearch.index.codec.tsdb.es95;
 
 import org.apache.lucene.codecs.DocValuesFormat;
+import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.SortedDocValues;
+import org.elasticsearch.action.admin.indices.flush.FlushRequest;
+import org.elasticsearch.action.bulk.BulkRequestBuilder;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesFormatSingleNodeTests;
+import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
+import org.elasticsearch.xcontent.XContentFactory;
 
+import java.io.IOException;
+
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class ES95TSDBDocValuesFormatSingleNodeTests extends AbstractTSDBDocValuesFormatSingleNodeTests {
@@ -38,6 +51,75 @@ public class ES95TSDBDocValuesFormatSingleNodeTests extends AbstractTSDBDocValue
 
     @Override
     protected String expectedCodecName() {
-        return ES95TSDBDocValuesFormat.CODEC_NAME;
+        // every index on the ES95 codec writes the run-table variant of the format
+        return ES95RunTableTSDBDocValuesFormat.CODEC_NAME;
+    }
+
+    /**
+     * Through the real mapping and codec wiring, single-valued and multi-valued dimensions and
+     * {@code _ts_routing_hash} are written as run tables, while {@code _tsid}, the primary sort field, keeps its
+     * own layout.
+     */
+    public void testDimensionsAreWrittenAsRunTables() throws Exception {
+        final String indexName = "run-table";
+        createIndex(
+            indexName,
+            tsdbSettings(),
+            "@timestamp",
+            "type=date",
+            "hostname",
+            "type=keyword,time_series_dimension=true",
+            "region",
+            "type=keyword,time_series_dimension=true",
+            "tags",
+            "type=keyword,time_series_dimension=true",
+            "gauge",
+            "type=long,time_series_metric=gauge"
+        );
+        final long baseTimestamp = 1704067200000L;
+        final int numHosts = randomIntBetween(4, 10);
+        final int docsPerHost = randomIntBetween(20, 50);
+        final BulkRequestBuilder bulk = client().prepareBulk();
+        for (int host = 0; host < numHosts; host++) {
+            for (int i = 0; i < docsPerHost; i++) {
+                bulk.add(
+                    prepareIndex(indexName).setSource(
+                        XContentFactory.jsonBuilder()
+                            .startObject()
+                            .field("@timestamp", baseTimestamp + i * 1000L)
+                            .field("hostname", "host-" + host)
+                            .field("region", "region-" + (host % 2))
+                            .array("tags", "tag-" + (host % 3), "tag-z")
+                            .field("gauge", randomLong())
+                            .endObject()
+                    )
+                );
+            }
+        }
+        assertFalse(bulk.get().hasFailures());
+        indicesAdmin().flush(new FlushRequest(indexName).force(true)).actionGet();
+        indicesAdmin().prepareRefresh(indexName).get();
+
+        try (Engine.Searcher searcher = getShard(indexName).acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            assertThat(searcher.getLeafContexts().size(), equalTo(1));
+            final LeafReader leaf = searcher.getLeafContexts().get(0).reader();
+            assertTrue("hostname", ES95RunTableTSDBDocValuesFormatTests.isRunTable(sorted(leaf, "hostname")));
+            assertTrue("region", ES95RunTableTSDBDocValuesFormatTests.isRunTable(sorted(leaf, "region")));
+            assertTrue("tags", ES95RunTableTSDBDocValuesFormatTests.isRunTable(leaf.getSortedSetDocValues("tags")));
+            assertTrue(
+                TimeSeriesRoutingHashFieldMapper.NAME,
+                ES95RunTableTSDBDocValuesFormatTests.isRunTable(sorted(leaf, TimeSeriesRoutingHashFieldMapper.NAME))
+            );
+            assertFalse(
+                TimeSeriesIdFieldMapper.NAME,
+                ES95RunTableTSDBDocValuesFormatTests.isRunTable(sorted(leaf, TimeSeriesIdFieldMapper.NAME))
+            );
+        }
+    }
+
+    /** A field's sorted doc values, whether it is mapped as {@code Sorted} or as single-valued {@code SortedSet}. */
+    private static SortedDocValues sorted(final LeafReader leaf, final String field) throws IOException {
+        final SortedDocValues sorted = leaf.getSortedDocValues(field);
+        return sorted != null ? sorted : DocValues.unwrapSingleton(leaf.getSortedSetDocValues(field));
     }
 }

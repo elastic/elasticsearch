@@ -50,7 +50,8 @@ public final class TSDBDocValuesFormatSelector {
                 useLargeBinaryBlockSize,
                 writePartitions,
                 fieldContextResolver,
-                indexSettings.isTimeSeriesRunTableOrdinalsEnabled()
+                // every index on the ES95 codec writes its dimensions in the run-table ordinal layout
+                true
             );
         }
         return ES819TSDBDocValuesFormatFactory.createDocValuesFormat(

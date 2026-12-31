@@ -260,6 +260,21 @@ TS metrics-cpu | WHERE TO_LONG(memory_usage) IS NULL AND attributes.state == "id
 2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
 ;
 
+// A null check through a cast that can't convert the metric is null for every sample, whatever the metric has, so it isn't applied.
+metricNullCheckThroughCastThatDoesNotConvertTheMetricIsNotApplied
+required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
+required_capability: lenient_cast
+SET exemplars=true\;
+TS metrics-cpu | WHERE cpu_time::ip IS NULL AND attributes.state == "idle" | STATS AVG(cpu_time)
+;
+warning:[cpu_time] of type [double] cannot be converted to [IP] and will be null.
+
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
+2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
+2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
+;
+
 // Requiring one of the aggregated metrics excludes the exemplars of the other ones.
 metricNotNullCheckFilterIsApplied
 required_capability: exemplars_setting_release

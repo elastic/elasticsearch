@@ -87,6 +87,24 @@ public class LenientCastAnalyzerTests extends AnalyzerTestCase {
         assertLenientCast("FROM test | EVAL x = salary::ip | KEEP x | LIMIT 1", IP, "salary::ip", "salary", INTEGER);
     }
 
+    /** The column has a different type in each branch: the cast converts the branch it can, and is null in the other one. */
+    public void testCastOfColumnWithADifferentTypeInEachSubqueryBranch() {
+        TestAnalyzer analyzer = defaultAnalyzer().addIndex("sample_data", "mapping-sample_data.json");
+        String query = """
+            FROM (FROM sample_data | RENAME client_ip AS v | KEEP v), (FROM test | RENAME salary AS v | KEEP v)
+            | EVAL x = v::long
+            | KEEP x
+            | LIMIT 1""";
+        if (lenient() == false) {
+            analyzer.error(query, containsString("argument of [v::long] must be ["));
+            return;
+        }
+        LogicalPlan plan = analyzer.query(query);
+        assertTrue("expected a resolved plan for [" + query + "]", plan.resolved());
+        assertThat(plan.output().getLast().dataType(), equalTo(LONG));
+        assertWarnings("[v] of type [ip] cannot be converted to [LONG] and will be null.");
+    }
+
     public void testExpressionOfTypeTheCastDoesNotAccept() {
         assertLenientCast("FROM test | EVAL x = (salary + 1)::ip | KEEP x | LIMIT 1", IP, "(salary + 1)::ip", "salary + 1", INTEGER);
     }

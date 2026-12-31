@@ -73,7 +73,7 @@ public class Clamp extends EsqlScalarFunction implements OnlySurrogateExpression
      * without a value: the clamp gives no element, as Prometheus answers. A mapped field is left as it is.
      */
     public static Expression promqlField(Source source, Expression field) {
-        return field.resolved() == false || field.dataType() == NULL ? new ToDouble(source, field) : field;
+        return field.resolved() == false || field.dataType() == NULL ? ToDouble.implicit(source, field) : field;
     }
 
     @FunctionInfo(

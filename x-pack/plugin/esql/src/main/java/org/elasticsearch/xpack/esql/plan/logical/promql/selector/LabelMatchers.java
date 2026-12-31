@@ -96,7 +96,7 @@ public class LabelMatchers implements NodeStringRenderable {
             }
             Expression field = fields.get(i - fieldOffset);
             if (field.resolved() && DataType.isString(field.dataType()) == false) {
-                field = new ToString(field.source(), field, configuration);
+                field = ToString.implicit(field.source(), field, configuration);
             }
             conditions.add(condition(source, field, matcher));
         }

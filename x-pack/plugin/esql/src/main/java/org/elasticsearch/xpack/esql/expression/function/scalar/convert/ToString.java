@@ -131,6 +131,11 @@ public class ToString extends AbstractConvertFunction implements EvaluatorMapper
 
     private final Configuration configuration;
 
+    /**
+     * See {@link #implicit}. It isn't serialized: it only changes how the conversion resolves, which is done on the coordinator.
+     */
+    private final boolean lenient;
+
     @FunctionInfo(
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA) },
         returnType = "keyword",
@@ -175,13 +180,32 @@ public class ToString extends AbstractConvertFunction implements EvaluatorMapper
         ) Expression v,
         Configuration configuration
     ) {
+        this(source, v, configuration, true);
+    }
+
+    private ToString(Source source, Expression v, Configuration configuration, boolean lenient) {
         super(source, v);
         this.configuration = configuration;
+        this.lenient = lenient;
     }
 
     private ToString(StreamInput in) throws IOException {
         super(in);
         this.configuration = ((PlanStreamInput) in).configuration();
+        this.lenient = true;
+    }
+
+    /**
+     * A conversion that the language adds on its own, not one written in the query. It is strict: nobody asked for a cast, so an
+     * input it can't convert is a mistake in the query, and fails it.
+     */
+    public static ToString implicit(Source source, Expression v, Configuration configuration) {
+        return new ToString(source, v, configuration, false);
+    }
+
+    @Override
+    public boolean lenientOnInputType() {
+        return lenient;
     }
 
     @Override
@@ -238,12 +262,12 @@ public class ToString extends AbstractConvertFunction implements EvaluatorMapper
 
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
-        return new ToString(source(), newChildren.get(0), configuration);
+        return new ToString(source(), newChildren.get(0), configuration, lenient);
     }
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, ToString::new, field(), configuration);
+        return NodeInfo.create(this, (source, v, config) -> new ToString(source, v, config, lenient), field(), configuration);
     }
 
     @ConvertEvaluator(extraName = "FromBoolean")
@@ -353,7 +377,7 @@ public class ToString extends AbstractConvertFunction implements EvaluatorMapper
 
     @Override
     public ToString withConfiguration(Configuration configuration) {
-        return new ToString(source(), field(), configuration);
+        return new ToString(source(), field(), configuration, lenient);
     }
 
     @Override

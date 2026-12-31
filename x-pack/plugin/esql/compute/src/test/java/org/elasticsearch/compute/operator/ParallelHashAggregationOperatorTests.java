@@ -3237,8 +3237,63 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         );
     }
 
+    /**
+     * The fixture of the test above under a budget its one generation crosses: every partition goes to a slice run and
+     * the selection is made over what phase two reads back. The tied winners survive as they do resident, and the
+     * groups under them are still pruned.
+     */
+    public void testMultiKeyTopAggregationPreservesWinningTiesWhileSpilling() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int numTiedWinners = 50;
+        int numLow = 2000;
+        List<String> keys = new ArrayList<>();
+        for (int w = numTiedWinners - 1; w >= 0; w--) {
+            for (int i = 0; i < 10; i++) {
+                keys.add("win_" + w);
+            }
+        }
+        for (int i = 0; i < numLow; i++) {
+            keys.add("low_" + i);
+        }
+        StoreAndCodec sc = newStoreAndCodec();
+        DriverContext spilling = spillingDriverContext(ByteSizeValue.ofKb(1), 0, sc.store(), sc.codec());
+        Map<String, Long> out = runParallelCount(spilling, keys, new HashAggregationOperator.TopAggregation(0, false, 1, true), true);
+        for (int w = 0; w < numTiedWinners; w++) {
+            assertEquals("missing tied winner win_" + w, Long.valueOf(10L), out.get("win_" + w));
+        }
+        assertTrue("expected pruning across partitions, got " + out.size(), out.size() < numTiedWinners + numLow);
+
+        // without the tie breaker a partition that holds several winners keeps one: the restored partitions are the
+        // resident ones, so the fixture collides here as it does there
+        StoreAndCodec single = newStoreAndCodec();
+        Map<String, Long> singleKeyOut = runParallelCount(
+            spillingDriverContext(ByteSizeValue.ofKb(1), 0, single.store(), single.codec()),
+            keys,
+            new HashAggregationOperator.TopAggregation(0, false, 1, false),
+            true
+        );
+        int singleKeyWinners = 0;
+        for (int w = 0; w < numTiedWinners; w++) {
+            if (Long.valueOf(10L).equals(singleKeyOut.get("win_" + w))) {
+                singleKeyWinners++;
+            }
+        }
+        assertTrue(
+            "expected a collision of tied winners, but all survived a top-1 without the tie breaker",
+            singleKeyWinners < numTiedWinners
+        );
+    }
+
     private Map<String, Long> runParallelCount(List<String> keys, HashAggregationOperator.TopAggregation topAgg) {
-        DriverContext ctx = driverContext();
+        return runParallelCount(driverContext(), keys, topAgg, false);
+    }
+
+    private Map<String, Long> runParallelCount(
+        DriverContext ctx,
+        List<String> keys,
+        HashAggregationOperator.TopAggregation topAgg,
+        boolean expectSpill
+    ) {
         BlockFactory bf = ctx.blockFactory();
         var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF));
         Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
@@ -3295,6 +3350,10 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                         out.merge(scratch.utf8ToString(), cntBlock.getLong(i), Long::sum);
                     }
                 }
+            }
+            if (expectSpill) {
+                HashAggregationOperator.Status status = (HashAggregationOperator.Status) promoted.status();
+                assertSpilled((ParallelHashAggregationOperator.PartitioningStatus) status.extraFields.get(0));
             }
         } finally {
             Releasables.close(promoted);

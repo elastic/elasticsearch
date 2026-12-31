@@ -106,3 +106,13 @@ For services that call out over HTTP, a request flows:
 - Serialization round-trips use the wire/BWC bases; `semantic_text` mapper tests use `MapperTestCase`/`MapperServiceTestCase`.
 - To test service behavior end-to-end without real credentials, depend on `qa/test-service-plugin` (the mock `TestInferenceServicePlugin`) and extend `InferenceBaseRestTest` from `qa/inference-service-tests`.
 - Internal cluster tests are named `*IT` under `...inference.integration`; YAML specs live in `src/yamlRestTest/resources/rest-api-spec/test/inference/`.
+
+## Opening a pull request
+
+Label PRs like other recent Inference PRs:
+
+- `:SearchOrg/Inference`, plus a type label (`>enhancement`, `>bug`, `>non-issue`).
+- Version labels: `main`'s current version plus the next unreleased patch version of each release branch the change should reach (check recent Inference PRs for which ones).
+- `auto-backport` if it should be backported; the bot then opens the `[9.x]` PRs, so don't create them by hand.
+- Bug fixes are usually backported to all supported branches; enhancements only with a concrete need, stated in the PR description.
+- Changelog (`docs/changelog/<PR>.yaml`): use `area: Inference`.

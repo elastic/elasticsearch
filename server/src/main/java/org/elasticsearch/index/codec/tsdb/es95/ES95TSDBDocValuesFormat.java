@@ -53,7 +53,7 @@ public class ES95TSDBDocValuesFormat extends DocValuesFormat {
     static final String SKIP_CODEC = "ES95TSDBDocValuesSkip";
     static final String SKIP_EXTENSION = "dvs";
 
-    static final int TERMS_DICT_BLOCK_LZ4_SHIFT = 6;
+    static final int TERMS_DICT_BLOCK_LZ4_SHIFT = 8;
     static final int TERMS_DICT_BLOCK_LZ4_SIZE = 1 << TERMS_DICT_BLOCK_LZ4_SHIFT;
     static final int TERMS_DICT_BLOCK_LZ4_MASK = TERMS_DICT_BLOCK_LZ4_SIZE - 1;
 

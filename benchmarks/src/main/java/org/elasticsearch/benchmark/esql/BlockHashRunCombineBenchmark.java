@@ -72,7 +72,7 @@ public class BlockHashRunCombineBenchmark {
     private static final int TOTAL_ROWS = PAGE_ROWS * NUM_PAGES;
     private static final int EMIT_BATCH_SIZE = 10 * 1024;
 
-    @Param({ "usc", "watchid", "q36", "q19u_ord", "q19u_direct" })
+    @Param({ "usc", "watchid", "q36", "q19u_ord", "q19u_direct", "q19u_rep_direct" })
     public String shape;
 
     @AuxCounters(AuxCounters.Type.EVENTS)
@@ -144,32 +144,39 @@ public class BlockHashRunCombineBenchmark {
                 }
             }
             case "q36" -> {
+                // ClickBench q36 uses four INT grouping keys (FixedLongsBatchWork four-int fast path).
                 specs = List.of(
-                    new BlockHash.GroupSpec(0, ElementType.LONG),
+                    new BlockHash.GroupSpec(0, ElementType.INT),
                     new BlockHash.GroupSpec(1, ElementType.INT),
-                    new BlockHash.GroupSpec(2, ElementType.INT)
+                    new BlockHash.GroupSpec(2, ElementType.INT),
+                    new BlockHash.GroupSpec(3, ElementType.INT)
                 );
                 for (int p = 0; p < NUM_PAGES; p++) {
-                    long[] ls = new long[PAGE_ROWS];
+                    int[] i0 = new int[PAGE_ROWS];
                     int[] i1 = new int[PAGE_ROWS];
                     int[] i2 = new int[PAGE_ROWS];
-                    long curL = p * 5_000L;
+                    int[] i3 = new int[PAGE_ROWS];
+                    int cur0 = p * 5_000;
                     int cur1 = 1;
                     int cur2 = 2;
+                    int cur3 = 3;
                     for (int i = 0; i < PAGE_ROWS; i++) {
                         if (i > 0 && rng.nextInt(100) < 25) {
-                            curL += 1 + rng.nextInt(3);
+                            cur0 += 1 + rng.nextInt(3);
                             cur1 = rng.nextInt(200);
                             cur2 = rng.nextInt(200);
+                            cur3 = rng.nextInt(200);
                         }
-                        ls[i] = curL;
+                        i0[i] = cur0;
                         i1[i] = cur1;
                         i2[i] = cur2;
+                        i3[i] = cur3;
                     }
                     pages[p] = new Page(
-                        blockFactory.newLongArrayVector(ls, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i0, PAGE_ROWS).asBlock(),
                         blockFactory.newIntArrayVector(i1, PAGE_ROWS).asBlock(),
-                        blockFactory.newIntArrayVector(i2, PAGE_ROWS).asBlock()
+                        blockFactory.newIntArrayVector(i2, PAGE_ROWS).asBlock(),
+                        blockFactory.newIntArrayVector(i3, PAGE_ROWS).asBlock()
                     );
                 }
             }
@@ -205,7 +212,8 @@ public class BlockHashRunCombineBenchmark {
                     );
                 }
             }
-            case "q19u_direct" -> {
+            case "q19u_direct", "q19u_rep_direct" -> {
+                boolean repeatCol0 = shape.equals("q19u_rep_direct");
                 specs = List.of(
                     new BlockHash.GroupSpec(0, ElementType.LONG),
                     new BlockHash.GroupSpec(1, ElementType.BYTES_REF),
@@ -216,7 +224,7 @@ public class BlockHashRunCombineBenchmark {
                     int[] is = new int[PAGE_ROWS];
                     try (BytesRefBlock.Builder sb = blockFactory.newBytesRefBlockBuilder(PAGE_ROWS)) {
                         for (int i = 0; i < PAGE_ROWS; i++) {
-                            ls[i] = p * 10_000L + i;
+                            ls[i] = repeatCol0 ? p * 10_000L + (i / 16) : p * 10_000L + i;
                             is[i] = rng.nextInt(100);
                             sb.appendBytesRef(new BytesRef(("https://example.com/item/" + p + "/" + i).getBytes(StandardCharsets.UTF_8)));
                         }

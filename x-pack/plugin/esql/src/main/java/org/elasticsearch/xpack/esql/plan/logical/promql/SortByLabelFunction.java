@@ -236,7 +236,7 @@ public final class SortByLabelFunction extends PromqlFunctionCall implements Res
      */
     private Alias naturalSortKey(Attribute label, Configuration configuration) {
         String keyName = Attribute.rawTemporaryName("promql_sort", PromqlLabels.labelName(label));
-        Expression asString = new ToString(source(), label, configuration);
+        Expression asString = ToString.implicit(source(), label, configuration);
         Expression coalesced = new Coalesce(source(), asString, List.of(Literal.keyword(source(), "")));
         return new Alias(source(), keyName, new NaturalSortKey(source(), coalesced), null, true);
     }

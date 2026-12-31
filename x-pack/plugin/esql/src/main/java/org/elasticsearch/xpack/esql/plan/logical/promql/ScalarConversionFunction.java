@@ -70,7 +70,7 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
         if (readsOnlyTheStep(child, context)) {
             Literal nan = new Literal(source(), Double.NaN, DataType.DOUBLE);
-            Expression value = new Coalesce(source(), new ToDouble(source(), child.value()), List.of(nan));
+            Expression value = new Coalesce(source(), ToDouble.implicit(source(), child.value()), List.of(nan));
             return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());
         }
         var scalarExpr = new Scalar(source(), child.value());

@@ -3486,7 +3486,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, childrenOutput, readChildren)
                 );
                 if (resolved.resolved() && DataType.isString(resolved.dataType()) == false) {
-                    resolved = resolved.replaceChild(new ToString(resolved.child().source(), resolved.child(), context.configuration()));
+                    resolved = resolved.replaceChild(
+                        ToString.implicit(resolved.child().source(), resolved.child(), context.configuration())
+                    );
                 }
                 newFields.add(resolved);
             }
@@ -3512,7 +3514,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         && rerank.isValidRerankField(resolved)
                         && DataType.isString(resolved.dataType()) == false) {
                         resolved = resolved.replaceChild(
-                            new ToString(resolved.child().source(), resolved.child(), context.configuration())
+                            ToString.implicit(resolved.child().source(), resolved.child(), context.configuration())
                         );
                     }
                 }

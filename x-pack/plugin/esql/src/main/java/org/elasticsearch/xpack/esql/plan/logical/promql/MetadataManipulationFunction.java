@@ -281,7 +281,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         if (label == null) {
             return Literal.keyword(source, "");
         }
-        Expression stringValue = DataType.isString(label.dataType()) ? label : new ToString(source, label, context.configuration());
+        Expression stringValue = DataType.isString(label.dataType()) ? label : ToString.implicit(source, label, context.configuration());
         return new Coalesce(source, stringValue, List.of(Literal.keyword(source, "")));
     }
 

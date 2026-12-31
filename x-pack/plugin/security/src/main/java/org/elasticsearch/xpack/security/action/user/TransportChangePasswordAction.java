@@ -82,29 +82,18 @@ public class TransportChangePasswordAction extends HandledTransportAction<Change
             return;
         }
 
-        if (ClientReservedRealm.isReservedUsername(username) && XPackSettings.RESERVED_REALM_ENABLED_SETTING.get(settings) == false) {
-            // when on cloud and resetting the elastic operator user by mistake
-            ValidationException validationException = new ValidationException();
-            validationException.addValidationError(
-                "user ["
-                    + username
-                    + "] belongs to the "
-                    + ReservedRealm.NAME
-                    + " realm which is disabled."
-                    + (ELASTIC_NAME.equalsIgnoreCase(username)
-                        ? " In a cloud deployment, the password can be changed through the cloud console."
-                        : "")
-            );
-            listener.onFailure(validationException);
-            return;
-        }
-
         // check if user exists in the native realm
         nativeUsersStore.getUser(username, new ActionListener<>() {
             @Override
             public void onResponse(User user) {
                 // nativeUsersStore.changePassword can create a missing reserved user, so enter only if not reserved
                 if (ClientReservedRealm.isReserved(username, settings) == false && user == null) {
+                    // With the reserved realm disabled, a built-in name may belong to a native user.
+                    // Only report the disabled realm (including the Cloud elastic user hint) after a native lookup misses.
+                    if (ClientReservedRealm.isReservedUsername(username)) {
+                        listener.onFailure(createReservedRealmDisabledException(username));
+                        return;
+                    }
                     List<Realm> nonNativeRealms = realms.getActiveRealms()
                         .stream()
                         .filter(t -> Set.of(NativeRealmSettings.TYPE, ReservedRealm.TYPE).contains(t.type()) == false) // Reserved realm is
@@ -146,6 +135,21 @@ public class TransportChangePasswordAction extends HandledTransportAction<Change
             }
         });
 
+    }
+
+    private static ValidationException createReservedRealmDisabledException(String username) {
+        ValidationException validationException = new ValidationException();
+        validationException.addValidationError(
+            "user ["
+                + username
+                + "] belongs to the "
+                + ReservedRealm.NAME
+                + " realm which is disabled."
+                + (ELASTIC_NAME.equalsIgnoreCase(username)
+                    ? " In a cloud deployment, the password can be changed through the cloud console."
+                    : "")
+        );
+        return validationException;
     }
 
     private static ValidationException createUserNotFoundException() {

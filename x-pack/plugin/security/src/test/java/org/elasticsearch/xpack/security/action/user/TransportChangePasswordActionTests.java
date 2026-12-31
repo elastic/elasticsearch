@@ -233,14 +233,19 @@ public class TransportChangePasswordActionTests extends ESTestCase {
     }
 
     public void testValidUser() {
-        testValidUser(randomFrom(new ElasticUser(true), new KibanaUser(true), new User("joe")));
+        testValidUser(randomFrom(new ElasticUser(true), new KibanaUser(true), new User("joe")), true);
     }
 
     public void testValidUserWithInternalUsername() {
-        testValidUser(new User(AuthenticationTestHelper.randomInternalUsername()));
+        testValidUser(new User(AuthenticationTestHelper.randomInternalUsername()), true);
     }
 
-    private void testValidUser(User user) {
+    /** A native user can have a built-in username when the reserved realm is disabled. */
+    public void testNativeUserWithReservedUsername() {
+        testValidUser(new User("kibana"), false);
+    }
+
+    private void testValidUser(User user, boolean reservedRealmEnabled) {
         final Hasher hasher = getFastStoredHashAlgoForTests();
         NativeUsersStore usersStore = mock(NativeUsersStore.class);
         ChangePasswordRequest request = new ChangePasswordRequest();
@@ -271,7 +276,10 @@ public class TransportChangePasswordActionTests extends ESTestCase {
             listener.onResponse(user);
             return null;
         }).when(usersStore).getUser(eq(request.username()), anyActionListener());
-        Settings passwordHashingSettings = Settings.builder().put(XPackSettings.PASSWORD_HASHING_ALGORITHM.getKey(), hasher.name()).build();
+        Settings passwordHashingSettings = Settings.builder()
+            .put(XPackSettings.PASSWORD_HASHING_ALGORITHM.getKey(), hasher.name())
+            .put(XPackSettings.RESERVED_REALM_ENABLED_SETTING.getKey(), reservedRealmEnabled)
+            .build();
         TransportChangePasswordAction action = new TransportChangePasswordAction(
             passwordHashingSettings,
             transportService,

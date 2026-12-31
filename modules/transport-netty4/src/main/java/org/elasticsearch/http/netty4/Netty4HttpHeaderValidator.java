@@ -16,7 +16,6 @@ import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.ReferenceCounted;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
@@ -159,7 +158,12 @@ public class Netty4HttpHeaderValidator extends ChannelDuplexHandler {
             state = State.DROPPING;
             while (buffer.isEmpty() == false && buffer.peekFirst() instanceof HttpRequest == false) {
                 assert buffer.peekFirst() instanceof HttpContent;
-                ((ReferenceCounted) buffer.pollFirst()).release();
+                final var content = (HttpContent) buffer.pollFirst();
+                if (content.decoderResult().isFailure()) {
+                    // A malformed body invalidates the connection even if validation also failed.
+                    httpRequest.setDecoderResult(content.decoderResult());
+                }
+                content.release();
             }
             fireChannelRead();
         }

@@ -1,0 +1,114 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.common.collection;
+
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * The fields of the objects of a {@link CollectionContainer}, in the order of the container's blocks. A packed collection holds
+ * only values, so whoever reads one passes the schema it was written with, which the plan knows.
+ * <p>
+ * A child is named as in {@link ChildTypes}: by its dotted path below one object, {@code qty} or {@code dims.w}. A child of the
+ * {@link DataType#NESTED} type is itself a collection, with a schema of its own, so a schema is a tree.
+ * </p>
+ */
+public record CollectionSchema(List<Child> children) implements ChildTypes {
+    /**
+     * @throws IllegalArgumentException if two children share a name
+     */
+    public CollectionSchema {
+        children = List.copyOf(children);
+        Set<String> seen = new HashSet<>();
+        for (Child child : children) {
+            if (seen.add(child.name()) == false) {
+                throw new IllegalArgumentException("a collection schema has more than one child [" + child.name() + "]");
+            }
+        }
+    }
+
+    public static CollectionSchema of(Child... children) {
+        return new CollectionSchema(List.of(children));
+    }
+
+    /**
+     * The schema of the collections of {@code column}, built from its field alone, so an index and a dataset give it the same
+     * way, whatever the column is named. A child is in the order of {@link NestedAttribute#children}, with the type of its
+     * attribute; a path that more than one field has is {@link DataType#UNSUPPORTED}. These are the types that
+     * {@code MapLike#childTypesOf} gives for the column's children. An index's nested field is sent without
+     * its children, see {@link org.elasticsearch.xpack.esql.core.type.NestedEsField}, so the coordinator builds the schema.
+     */
+    public static CollectionSchema from(NestedAttribute<?> column) {
+        List<Child> children = new ArrayList<>();
+        column.children(Source.EMPTY).forEach((path, attribute) -> {
+            if (attribute.dataType() == DataType.NESTED) {
+                NestedAttribute<?> nested = NestedAttribute.of(attribute);
+                if (nested == null) {
+                    throw new IllegalStateException("the nested child [" + path + "] of [" + column.name() + "] has no field");
+                }
+                children.add(Child.nested(path, from(nested)));
+            } else {
+                children.add(Child.of(path, attribute.dataType()));
+            }
+        });
+        return new CollectionSchema(children);
+    }
+
+    @Override
+    @Nullable
+    public DataType childType(String path) {
+        for (Child child : children) {
+            if (child.name().equals(path)) {
+                return child.type();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * One field of the objects.
+     *
+     * @param schema the schema of the objects of a {@link DataType#NESTED} child, {@code null} for any other child
+     */
+    public record Child(String name, DataType type, @Nullable CollectionSchema schema) {
+        /**
+         * @throws IllegalArgumentException if a {@link DataType#NESTED} child has no schema, or another child has one
+         */
+        public Child {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(type, "type");
+            if (type == DataType.NESTED && schema == null) {
+                throw new IllegalArgumentException("the nested child [" + name + "] needs the schema of its elements");
+            }
+            if (type != DataType.NESTED && schema != null) {
+                throw new IllegalArgumentException(
+                    "the child [" + name + "] of type [" + type.typeName() + "] has no elements to describe"
+                );
+            }
+        }
+
+        /** A child that holds values of {@code type}. */
+        public static Child of(String name, DataType type) {
+            return new Child(name, type, null);
+        }
+
+        /** A child that holds a collection of objects of {@code schema}. */
+        public static Child nested(String name, CollectionSchema schema) {
+            return new Child(name, DataType.NESTED, schema);
+        }
+    }
+}

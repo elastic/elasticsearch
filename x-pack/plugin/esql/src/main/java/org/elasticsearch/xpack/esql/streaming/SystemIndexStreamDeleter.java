@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
@@ -15,6 +16,7 @@ import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.action.update.UpdateResponse;
@@ -23,12 +25,18 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.DocumentMissingException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.sort.SortOrder;
 
 import java.time.Instant;
 import java.util.Objects;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.METADATA_SEQ;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
@@ -38,13 +46,15 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *     <li>Delete the pages, in bulks, stopping at the first bulk that fails.</li>
  *     <li>Delete the metadata, once every page is gone.</li>
  * </ol>
- * A delete that fails after the tombstone leaves an expired stream, and another delete does not finish it. {@link ExpiredStreamReaper}
- * removes it.
+ * A delete that fails after the tombstone leaves an expired stream, and another delete does not finish it. So does a delete with force of
+ * a running stream. {@link ExpiredStreamReaper} removes what they leave behind.
  */
 public class SystemIndexStreamDeleter {
 
     /** The most pages one bulk deletes. TODO make this configurable through cluster settings */
     static final int DELETE_BATCH_SIZE = 1000;
+    /** The documents that the first search for the pages of a stream asks for. A search returns those of the next streams too. */
+    static final int FIRST_PAGE_SEARCH_SIZE = 10;
     /** How often the shard retries the tombstone on a version conflict, the number async search uses for its updates. */
     static final int TOMBSTONE_RETRIES_ON_CONFLICT = 5;
     private final Client storeClient;
@@ -196,6 +206,10 @@ public class SystemIndexStreamDeleter {
         for (long seq = from; seq < to; seq++) {
             bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
         }
+        deleteBatch(streamId, bulk, from, to, listener);
+    }
+
+    private void deleteBatch(String streamId, BulkRequest bulk, long from, long to, ActionListener<Void> listener) {
         storeClient.bulk(bulk, ActionListener.wrap(response -> {
             int failed = 0;
             BulkItemResponse.Failure first = null;
@@ -239,9 +253,8 @@ public class SystemIndexStreamDeleter {
      * Removes an expired stream for {@link ExpiredStreamReaper}: its pages, then its metadata. If a page cannot be deleted the metadata
      * stays, so that a later run finds the stream again. An index that is not found is such a failure too, as it can be temporary.
      * <p>
-     * A stream without a final status is left alone: it may still have a writer, and its number of pages is not known.
-     * <p>
-     * TODO: remove such a stream too, once nothing writes it any more.
+     * A {@link StreamMetadata.Status#RUNNING} stream has no number of pages, so they are found by a search. It may still have a writer.
+     * What that stores later, and a page that the search misses, is left to {@link #sweep}.
      * <p>
      * TODO: decide whether to wait for a while after the expiration, before the reaper runs periodically. A read that found the stream
      *  before it expired ends early, as not complete, once its pages are gone.
@@ -259,9 +272,14 @@ public class SystemIndexStreamDeleter {
                     removed.onResponse(false);
                     return;
                 }
-                SubscribableListener.<Void>newForked(l -> deletePages(streamId, 0, tombstoned.completionInfo().pages(), l))
-                    .<Boolean>andThen(metadataDeleted -> deleteMetadata(streamId, metadataDeleted))
-                    .addListener(removed);
+                StreamMetadata.StreamCompletionInfo completion = tombstoned.completionInfo();
+                SubscribableListener.<Void>newForked(pagesDeleted -> {
+                    if (completion == null) {
+                        searchAndDeletePages(streamId, METADATA_SEQ, Math.min(FIRST_PAGE_SEARCH_SIZE, deleteBatchSize), pagesDeleted);
+                    } else {
+                        deletePages(streamId, 0, completion.pages(), pagesDeleted);
+                    }
+                }).<Boolean>andThen(metadataDeleted -> deleteMetadata(streamId, metadataDeleted)).addListener(removed);
             })
             .addListener(listener);
     }
@@ -273,7 +291,7 @@ public class SystemIndexStreamDeleter {
     private void tombstoneIfExpired(String streamId, long expiredBy, ActionListener<StreamMetadata> listener) {
         reader.getStoredStream(streamId, ActionListener.wrap(stored -> {
             StreamMetadata metadata = stored.metadata();
-            if (metadata.expiration().toEpochMilli() >= expiredBy || metadata.completionInfo() == null) {
+            if (metadata.expiration().toEpochMilli() >= expiredBy) {
                 listener.onResponse(null);
             } else {
                 // a tombstone is written again: the replica may not have the one this read found, and must before a page is deleted
@@ -300,5 +318,70 @@ public class SystemIndexStreamDeleter {
                 listener.onFailure(e);
             }
         }));
+    }
+
+    /**
+     * Deletes the pages of a stream without a page count, from the one after {@code afterSeq} on: searches for {@code size} of them,
+     * deletes them and repeats, each time with ten times as many, up to a full batch. Fails if a search may have missed a page or a page
+     * was not deleted.
+     */
+    private void searchAndDeletePages(String streamId, long afterSeq, int size, ActionListener<Void> listener) {
+        // In the order of the index, from the metadata on, up to the next stream. This is not a term query on the stream id: the field has
+        // doc values only, and the query fails when search.allow_expensive_queries is false
+        SearchSourceBuilder source = new SearchSourceBuilder().fetchSource(false)
+            .size(size)
+            .sort(STREAM_ID_FIELD, SortOrder.ASC)
+            .sort(PAGE_SEQ_FIELD, SortOrder.ASC)
+            .searchAfter(new Object[] { streamId, afterSeq })
+            .trackTotalHits(false);
+        storeClient.search(new SearchRequest(INDEX).routing(streamId).source(source), listener.delegateFailureAndWrap((l, response) -> {
+            if (response.isTimedOut() || response.getFailedShards() > 0 || response.getSuccessfulShards() < response.getTotalShards()) {
+                throw new ElasticsearchException("the search for the pages of stream [{}] did not finish", streamId);
+            }
+            BulkRequest bulk = new BulkRequest();
+            long first = -1;
+            long last = -1;
+            for (SearchHit hit : response.getHits().getHits()) {
+                if (streamId.equals(hit.getSortValues()[0]) == false) {
+                    break;
+                }
+                last = ((Number) hit.getSortValues()[1]).longValue();
+                if (bulk.numberOfActions() == 0) {
+                    first = last;
+                }
+                bulk.add(new DeleteRequest(INDEX).id(hit.getId()).routing(streamId));
+            }
+            if (bulk.numberOfActions() == 0) {
+                l.onResponse(null);
+                return;
+            }
+            boolean more = bulk.numberOfActions() == size;
+            long lastSeq = last;
+            deleteBatch(streamId, bulk, first, last + 1, l.delegateFailureAndWrap((next, ignored) -> {
+                if (more) {
+                    searchAndDeletePages(streamId, lastSeq, Math.min(size * 10, deleteBatchSize), next);
+                } else {
+                    next.onResponse(null);
+                }
+            }));
+        }));
+    }
+
+    /**
+     * Removes the pages of a stream that has no metadata, for {@link ExpiredStreamReaper}. Nobody can read them. If the stream still has a
+     * writer, another sweep removes what it stores later: its final status does not bring the metadata back.
+     */
+    void sweep(String streamId, ActionListener<Boolean> listener) {
+        // not with the reader: it also says "not found" for an index that is not found, which can be temporary
+        storeClient.prepareGet(INDEX, streamId)
+            .setRouting(streamId)
+            .setFetchSource(false)
+            .execute(listener.delegateFailureAndWrap((l, metadata) -> {
+                if (metadata.isExists()) {
+                    l.onResponse(false);
+                } else {
+                    searchAndDeletePages(streamId, METADATA_SEQ, Math.min(FIRST_PAGE_SEARCH_SIZE, deleteBatchSize), l.map(ignored -> true));
+                }
+            }));
     }
 }

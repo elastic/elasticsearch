@@ -1617,6 +1617,389 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         awaitRequestBreakerZero(coordinator);
     }
 
+    public void testHiveParquetBestFirstDescLimitParityAndHoldOff() throws Exception {
+        Path root = createTempDir();
+        int[] years = { 9, 10, 11 };
+        String padSuffix = "x".repeat(2048);
+        List<Path> yearDirs = new ArrayList<>(years.length);
+        for (int year : years) {
+            Path yearDir = root.resolve("year=" + year);
+            yearDirs.add(yearDir);
+            for (int month = 1; month <= 2; month++) {
+                Path monthDir = yearDir.resolve(String.format(Locale.ROOT, "month=%02d", month));
+                Files.createDirectories(monthDir);
+                for (int f = 0; f < 2; f++) {
+                    int y = year;
+                    int m = month;
+                    int fileIdx = f;
+                    boolean largeFirstSplit = y == 11 && m == 1 && fileIdx == 0;
+                    // Retain > 8 MiB uncompressed (> 3x the 10 * 256 KiB AsyncExternalSourceBuffer cap) inside the
+                    // first year=11 file so the producer deterministically parks on backpressure until TopN consumes
+                    // the first batch and publishes bound=11 before year=11 can be exhausted.
+                    int rows = largeFirstSplit ? 4_096 : 16;
+                    writeParquet(
+                        monthDir.resolve("part-" + f + ".parquet"),
+                        "message test { required int64 id; required binary pad (UTF8); }",
+                        rows,
+                        largeFirstSplit ? 1024 * 1024 : 1024,
+                        (g, r) -> {
+                            g.add("id", (long) y * 1000L + m * 100L + fileIdx * 20L + r);
+                            g.add("pad", largeFirstSplit ? r + "-" + padSuffix : "");
+                        }
+                    );
+                }
+            }
+        }
+        String glob = CountingStorageProvider.location(root) + "/year=*/month=*/*.parquet";
+        String dataset = registerDataset(
+            "hive_bestfirst_desc_limit",
+            glob,
+            Map.of(
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "hive",
+                "partition_types",
+                "year:integer,month:integer"
+            )
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        // Keep pad through the source projection so retained page bytes fill AsyncExternalSourceBuffer.
+        String q = "FROM " + dataset + " | KEEP year, month, id, pad | SORT year DESC, id ASC | LIMIT 10";
+
+        // Run paged query FIRST (cold listing cache) so Phase 2 LIST calls are observed directly.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(4);
+        List<List<Object>> pagedRows;
+        try (EsqlQueryResponse response = query(coordinator, q, pagedReducers(1))) {
+            pagedRows = getValuesList(response);
+        }
+        // With the speculative page-1 hold disabled in production and listPageSize=4 (1 page per year),
+        // year=11 is listed plus optional single-page speculative sibling listings for year=10 and year=9 (each <= 1).
+        long y11Pages = CountingStorageProvider.listingPagesForPrefix(CountingStorageProvider.location(yearDirs.get(2)));
+        long y10Pages = CountingStorageProvider.listingPagesForPrefix(CountingStorageProvider.location(yearDirs.get(1)));
+        long y9Pages = CountingStorageProvider.listingPagesForPrefix(CountingStorageProvider.location(yearDirs.get(0)));
+        long totalPages = CountingStorageProvider.listingPages();
+        assertThat(
+            "expected year=11 >= 1 and optional single-page speculative sibling listings (y10 <= 1, y9 <= 1), got y11="
+                + y11Pages
+                + " y10="
+                + y10Pages
+                + " y9="
+                + y9Pages
+                + " total="
+                + totalPages,
+            y11Pages >= 1L && y10Pages <= 1L && y9Pages <= 1L && totalPages <= 3L,
+            equalTo(true)
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        List<List<Object>> eagerRows;
+        try (EsqlQueryResponse response = query(coordinator, q, eagerPragmas())) {
+            eagerRows = getValuesList(response);
+        }
+        assertThat("best-first DESC LIMIT must match eager rows exactly", pagedRows, equalTo(eagerRows));
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    public void testHiveParquetBestFirstZeroMatchFilterListsSameAsBase() throws Exception {
+        Path root = createTempDir();
+        int[] years = { 9, 10, 11 };
+        List<Path> yearDirs = new ArrayList<>(years.length);
+        for (int year : years) {
+            Path yearDir = root.resolve("year=" + year);
+            yearDirs.add(yearDir);
+            for (int month = 1; month <= 2; month++) {
+                Path monthDir = yearDir.resolve(String.format(Locale.ROOT, "month=%02d", month));
+                Files.createDirectories(monthDir);
+                for (int f = 0; f < 2; f++) {
+                    int y = year;
+                    int m = month;
+                    int fileIdx = f;
+                    writeParquet(
+                        monthDir.resolve("part-" + f + ".parquet"),
+                        "message test { required int64 id; }",
+                        16,
+                        1024,
+                        (g, r) -> g.add("id", (long) y * 1000L + m * 100L + fileIdx * 20L + r)
+                    );
+                }
+            }
+        }
+        String glob = CountingStorageProvider.location(root) + "/year=*/month=*/*.parquet";
+        String dataset = registerDataset(
+            "hive_bestfirst_zero_match",
+            glob,
+            Map.of(
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "hive",
+                "partition_types",
+                "year:integer,month:integer"
+            )
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        String q = "FROM " + dataset + " | WHERE id == -1 | KEEP year, month, id | SORT year DESC, id ASC | LIMIT 10";
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(4);
+        List<List<Object>> pagedRows;
+        try (EsqlQueryResponse response = query(coordinator, q, pagedReducers(1))) {
+            pagedRows = getValuesList(response);
+        }
+        assertThat("zero-match filter must return no rows", pagedRows.isEmpty(), equalTo(true));
+        long pagedTotalLists = CountingStorageProvider.listingPages();
+        for (Path yearDir : yearDirs) {
+            assertThat(
+                "expected every year listed on zero-match query, missing " + yearDir,
+                CountingStorageProvider.listingPagesForPrefix(CountingStorageProvider.location(yearDir)) >= 1L,
+                equalTo(true)
+            );
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // Fresh directory to compare against cold paged BASE listing (non-partition leading sort key).
+        Path baseRoot = createTempDir();
+        for (int year : years) {
+            Path yearDir = baseRoot.resolve("year=" + year);
+            for (int month = 1; month <= 2; month++) {
+                Path monthDir = yearDir.resolve(String.format(Locale.ROOT, "month=%02d", month));
+                Files.createDirectories(monthDir);
+                for (int f = 0; f < 2; f++) {
+                    int y = year;
+                    int m = month;
+                    int fileIdx = f;
+                    writeParquet(
+                        monthDir.resolve("part-" + f + ".parquet"),
+                        "message test { required int64 id; }",
+                        16,
+                        1024,
+                        (g, r) -> g.add("id", (long) y * 1000L + m * 100L + fileIdx * 20L + r)
+                    );
+                }
+            }
+        }
+        String baseDataset = registerDataset(
+            "hive_bestfirst_zero_match_base",
+            CountingStorageProvider.location(baseRoot) + "/year=*/month=*/*.parquet",
+            Map.of(
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "hive",
+                "partition_types",
+                "year:integer,month:integer"
+            )
+        );
+        String baseQ = "FROM " + baseDataset + " | WHERE id == -1 | KEEP year, month, id | SORT id ASC | LIMIT 10";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(4);
+        List<List<Object>> baseRows;
+        try (EsqlQueryResponse response = query(coordinator, baseQ, pagedReducers(1))) {
+            baseRows = getValuesList(response);
+        }
+        long baseTotalLists = CountingStorageProvider.listingPages();
+        assertThat("zero-match base must return no rows", baseRows.isEmpty(), equalTo(true));
+        assertThat("zero-match best-first LIST count must match base LIST count", pagedTotalLists, equalTo(baseTotalLists));
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    public void testHiveParquetWhereAfterEvalAndSparseTopFolderExactParity() throws Exception {
+        Path root = createTempDir();
+        int[] years = { 9, 10, 11 };
+        List<Path> yearDirs = new ArrayList<>(years.length);
+        for (int year : years) {
+            Path yearDir = root.resolve("year=" + year);
+            yearDirs.add(yearDir);
+            Files.createDirectories(yearDir);
+            int y = year;
+            // Sparse top folder: year=11 has only 3 rows (< LIMIT 10) so Gate B must release hold immediately.
+            int rows = y == 11 ? 3 : 12;
+            writeParquet(
+                yearDir.resolve("part-0.parquet"),
+                "message test { required int64 id; }",
+                rows,
+                1024,
+                (g, r) -> g.add("id", (long) y * 1000L + r)
+            );
+        }
+        String dataset = registerDataset(
+            "hive_where_after_eval_and_sparse",
+            CountingStorageProvider.location(root) + "/year=*/*.parquet",
+            Map.of(
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "hive",
+                "partition_types",
+                "year:integer"
+            )
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. WHERE after EVAL: Gate A must reject hold, every year listed, exact empty parity.
+        String whereAfterEvalQ = "FROM "
+            + dataset
+            + " | EVAL k = id + 1 | WHERE k == -1 | KEEP year, id | SORT year DESC, id ASC | LIMIT 10";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(4);
+        List<List<Object>> evalRows;
+        try (EsqlQueryResponse response = query(coordinator, whereAfterEvalQ, pagedReducers(1))) {
+            evalRows = getValuesList(response);
+        }
+        assertThat(evalRows.isEmpty(), equalTo(true));
+        for (Path yearDir : yearDirs) {
+            assertThat(
+                "expected every year listed for WHERE after EVAL, missing " + yearDir,
+                CountingStorageProvider.listingPagesForPrefix(CountingStorageProvider.location(yearDir)) >= 1L,
+                equalTo(true)
+            );
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        // 2. Sparse top folder (year=11 has 3 rows, LIMIT 10): Gate B releases hold and returns exact rows from year=11 + year=10.
+        String sparseQ = "FROM " + dataset + " | KEEP year, id | SORT year DESC, id ASC | LIMIT 10";
+        List<List<Object>> pagedSparse;
+        try (EsqlQueryResponse response = query(coordinator, sparseQ, pagedReducers(1))) {
+            pagedSparse = getValuesList(response);
+        }
+        List<List<Object>> eagerSparse;
+        try (EsqlQueryResponse response = query(coordinator, sparseQ, eagerPragmas())) {
+            eagerSparse = getValuesList(response);
+        }
+        assertThat(pagedSparse, equalTo(eagerSparse));
+        assertThat(pagedSparse.size(), equalTo(10));
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    public void testTemplateAndMultiLevelHiveBestFirstExactParity() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. TEMPLATE {year}/{month}/{day} Parquet layout (multi-level typed DESC + eager parity).
+        Path tplRoot = createTempDir();
+        int[] years = { 9, 10, 11 };
+        int[] months = { 2, 10 };
+        int[] days = { 2, 10 };
+        for (int year : years) {
+            for (int month : months) {
+                for (int day : days) {
+                    Path leaf = tplRoot.resolve(String.valueOf(year)).resolve(String.valueOf(month)).resolve(String.valueOf(day));
+                    Files.createDirectories(leaf);
+                    int y = year;
+                    int m = month;
+                    int d = day;
+                    writeParquet(
+                        leaf.resolve("part-0.parquet"),
+                        "message test { required int64 id; }",
+                        4,
+                        1024,
+                        (g, r) -> g.add("id", (long) y * 10_000L + m * 100L + d * 10L + r)
+                    );
+                }
+            }
+        }
+        String tplDataset = registerDataset(
+            "tpl_multilevel_bestfirst",
+            CountingStorageProvider.location(tplRoot) + "/*/*/*/*.parquet",
+            Map.of(
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "template",
+                "partition_path",
+                "{year}/{month}/{day}",
+                "partition_types",
+                "year:integer,month:integer,day:integer"
+            )
+        );
+        String tplQ = "FROM " + tplDataset + " | KEEP year, month, day, id | SORT year DESC, month DESC, day DESC, id ASC | LIMIT 6";
+        List<List<Object>> pagedTpl;
+        try (EsqlQueryResponse response = query(coordinator, tplQ, pagedReducers(1))) {
+            pagedTpl = getValuesList(response);
+        }
+        List<List<Object>> eagerTpl;
+        try (EsqlQueryResponse response = query(coordinator, tplQ, eagerPragmas())) {
+            eagerTpl = getValuesList(response);
+        }
+        assertThat(pagedTpl, equalTo(eagerTpl));
+        assertThat(pagedTpl.getFirst().get(0), equalTo(11));
+        assertThat(pagedTpl.getFirst().get(1), equalTo(10));
+        assertThat(pagedTpl.getFirst().get(2), equalTo(10));
+        awaitRequestBreakerZero(coordinator);
+
+        // 2. 3-level Hive year/month/day Parquet layout (multi-level typed DESC + eager parity).
+        Path hiveRoot = createTempDir();
+        for (int year : years) {
+            for (int month : months) {
+                for (int day : days) {
+                    Path leaf = hiveRoot.resolve("year=" + year).resolve("month=" + month).resolve("day=" + day);
+                    Files.createDirectories(leaf);
+                    int y = year;
+                    int m = month;
+                    int d = day;
+                    writeParquet(
+                        leaf.resolve("part-0.parquet"),
+                        "message test { required int64 id; }",
+                        4,
+                        1024,
+                        (g, r) -> g.add("id", (long) y * 10_000L + m * 100L + d * 10L + r)
+                    );
+                }
+            }
+        }
+        String hiveDataset = registerDataset(
+            "hive_multilevel_bestfirst",
+            CountingStorageProvider.location(hiveRoot) + "/year=*/month=*/day=*/*.parquet",
+            Map.of(
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "hive",
+                "partition_types",
+                "year:integer,month:integer,day:integer"
+            )
+        );
+        String hiveQ = "FROM " + hiveDataset + " | KEEP year, month, day, id | SORT year DESC, month DESC, day DESC, id ASC | LIMIT 6";
+        List<List<Object>> pagedHive;
+        try (EsqlQueryResponse response = query(coordinator, hiveQ, pagedReducers(1))) {
+            pagedHive = getValuesList(response);
+        }
+        List<List<Object>> eagerHive;
+        try (EsqlQueryResponse response = query(coordinator, hiveQ, eagerPragmas())) {
+            eagerHive = getValuesList(response);
+        }
+        assertThat(pagedHive, equalTo(eagerHive));
+        assertThat(pagedHive.getFirst().get(0), equalTo(11));
+        assertThat(pagedHive.getFirst().get(1), equalTo(10));
+        assertThat(pagedHive.getFirst().get(2), equalTo(10));
+        awaitRequestBreakerZero(coordinator);
+    }
+
     private String registerParquetReducerDataset(String name, int fileCount) throws IOException {
         Path dir = createTempDir();
         for (int f = 0; f < fileCount; f++) {

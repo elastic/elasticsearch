@@ -66,6 +66,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -77,6 +78,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FrameIndex;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.PartitionSortKey;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader.SplitRange;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
@@ -2497,6 +2499,7 @@ public class FileSplitProvider implements SplitProvider {
             @Nullable
             String nextToken;
             boolean exhausted;
+            boolean skippedByBound;
             @Nullable
             Exception failure;
             boolean breakerPaused;
@@ -2547,8 +2550,13 @@ public class FileSplitProvider implements SplitProvider {
         private final Map<String, DataType> filterColumnFullTypes;
         private final GlobExpander.WalkPageEvidence accumulatedWalkEvidence = GlobExpander.WalkPageEvidence.empty();
         private final int firstFolderSlot;
+        @Nullable
+        private final PartitionSortKey partitionSortKey;
+        @Nullable
+        private final TemplatePartitionDetector.WalkLayout templateLayout;
+        private volatile @Nullable Supplier<DynamicThreshold> thresholdSupplier;
+        private volatile boolean holdSpeculativeForPageOne;
         private final Object lock = new Object();
-
         private int nextEmitSlot;
         private int nextDispatchSlot;
         private int inFlightCount;
@@ -2608,7 +2616,142 @@ public class FileSplitProvider implements SplitProvider {
                 null,
                 Set.of(),
                 Map.of(),
+                false,
+                null,
+                null,
                 false
+            );
+        }
+
+        SlotListingCoordinator(
+            FileSplitProvider owner,
+            String pattern,
+            StoragePath rootPrefix,
+            String glob,
+            Map<String, Object> config,
+            @Nullable PartitionMetadata partitionInfo,
+            @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+            PartitionConfig partitionConfig,
+            ExclusionConfig.NameFilter nameFilter,
+            List<GlobExpander.Slot> slots,
+            Releasable slotTableReservation,
+            AtomicInteger sharedListedCount,
+            int concurrency,
+            boolean allowSpeculative,
+            @Nullable PartitionSortKey partitionSortKey
+        ) {
+            this(
+                owner,
+                pattern,
+                rootPrefix,
+                glob,
+                GlobExpander.needsRecursiveListing(glob),
+                config,
+                partitionInfo,
+                hints,
+                partitionConfig,
+                nameFilter,
+                slots,
+                slotTableReservation,
+                sharedListedCount,
+                concurrency,
+                allowSpeculative,
+                null,
+                Set.of(),
+                Map.of(),
+                false,
+                partitionSortKey,
+                null,
+                partitionSortKey != null && partitionSortKey.holdEligible()
+            );
+        }
+
+        SlotListingCoordinator(
+            FileSplitProvider owner,
+            String pattern,
+            StoragePath rootPrefix,
+            String glob,
+            Map<String, Object> config,
+            @Nullable PartitionMetadata partitionInfo,
+            @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+            PartitionConfig partitionConfig,
+            ExclusionConfig.NameFilter nameFilter,
+            List<GlobExpander.Slot> slots,
+            Releasable slotTableReservation,
+            AtomicInteger sharedListedCount,
+            int concurrency,
+            boolean allowSpeculative,
+            @Nullable PartitionSortKey partitionSortKey,
+            boolean holdSpeculativeForPageOne
+        ) {
+            this(
+                owner,
+                pattern,
+                rootPrefix,
+                glob,
+                GlobExpander.needsRecursiveListing(glob),
+                config,
+                partitionInfo,
+                hints,
+                partitionConfig,
+                nameFilter,
+                slots,
+                slotTableReservation,
+                sharedListedCount,
+                concurrency,
+                allowSpeculative,
+                null,
+                Set.of(),
+                Map.of(),
+                false,
+                partitionSortKey,
+                null,
+                holdSpeculativeForPageOne
+            );
+        }
+
+        SlotListingCoordinator(
+            FileSplitProvider owner,
+            String pattern,
+            StoragePath rootPrefix,
+            String glob,
+            Map<String, Object> config,
+            @Nullable PartitionMetadata partitionInfo,
+            @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+            PartitionConfig partitionConfig,
+            ExclusionConfig.NameFilter nameFilter,
+            List<GlobExpander.Slot> slots,
+            Releasable slotTableReservation,
+            AtomicInteger sharedListedCount,
+            int concurrency,
+            boolean allowSpeculative,
+            @Nullable PartitionSortKey partitionSortKey,
+            @Nullable TemplatePartitionDetector.WalkLayout templateLayout,
+            boolean holdSpeculativeForPageOne
+        ) {
+            this(
+                owner,
+                pattern,
+                rootPrefix,
+                glob,
+                GlobExpander.needsRecursiveListing(glob),
+                config,
+                partitionInfo,
+                hints,
+                partitionConfig,
+                nameFilter,
+                slots,
+                slotTableReservation,
+                sharedListedCount,
+                concurrency,
+                allowSpeculative,
+                null,
+                Set.of(),
+                Map.of(),
+                false,
+                partitionSortKey,
+                templateLayout,
+                holdSpeculativeForPageOne
             );
         }
 
@@ -2633,6 +2776,56 @@ public class FileSplitProvider implements SplitProvider {
             Map<String, DataType> walkColumnFullTypes,
             boolean trackCumulativeKept
         ) {
+            this(
+                owner,
+                pattern,
+                rootPrefix,
+                glob,
+                recursive,
+                config,
+                partitionInfo,
+                hints,
+                partitionConfig,
+                nameFilter,
+                slots,
+                slotTableReservation,
+                sharedListedCount,
+                concurrency,
+                allowSpeculative,
+                folderRange,
+                walkPrunedColumns,
+                walkColumnFullTypes,
+                trackCumulativeKept,
+                null,
+                null,
+                false
+            );
+        }
+
+        SlotListingCoordinator(
+            FileSplitProvider owner,
+            String pattern,
+            StoragePath rootPrefix,
+            String glob,
+            boolean recursive,
+            Map<String, Object> config,
+            @Nullable PartitionMetadata partitionInfo,
+            @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+            PartitionConfig partitionConfig,
+            ExclusionConfig.NameFilter nameFilter,
+            List<GlobExpander.Slot> slots,
+            Releasable slotTableReservation,
+            AtomicInteger sharedListedCount,
+            int concurrency,
+            boolean allowSpeculative,
+            @Nullable FolderRangePredicate folderRange,
+            Set<String> walkPrunedColumns,
+            Map<String, DataType> walkColumnFullTypes,
+            boolean trackCumulativeKept,
+            @Nullable PartitionSortKey partitionSortKey,
+            @Nullable TemplatePartitionDetector.WalkLayout templateLayout,
+            boolean holdSpeculativeForPageOne
+        ) {
             this.owner = owner;
             this.pattern = pattern;
             this.rootPrefix = rootPrefix;
@@ -2654,6 +2847,9 @@ public class FileSplitProvider implements SplitProvider {
                 }
             }
             this.firstFolderSlot = foundFirstFolder;
+            this.partitionSortKey = partitionSortKey;
+            this.templateLayout = templateLayout;
+            this.holdSpeculativeForPageOne = partitionSortKey != null && holdSpeculativeForPageOne;
             this.sharedListedCount = sharedListedCount;
             this.sharedKeptCount = trackCumulativeKept ? new AtomicInteger() : null;
             this.concurrency = Math.max(1, concurrency);
@@ -2712,6 +2908,129 @@ public class FileSplitProvider implements SplitProvider {
             return new IllegalStateException("partition pruning invariant failed during paged listing of [" + pattern + "]");
         }
 
+        void setThresholdSupplier(@Nullable Supplier<DynamicThreshold> supplier) {
+            this.thresholdSupplier = supplier;
+        }
+
+        boolean hasFolderThreshold() {
+            return partitionSortKey != null && thresholdSupplier != null;
+        }
+
+        boolean isHoldingSpeculativeForPageOne() {
+            return hasFolderThreshold() && holdSpeculativeForPageOne;
+        }
+
+        /**
+         * Immediately releases the page-1 speculative hold (e.g. when Gate B finds page-1 planned
+         * splits cannot prove {@code >= limit} rows) and dispatches any newly eligible look-ahead
+         * folder LISTs right away without waiting for page 1 to drain.
+         */
+        void releasePageOneHold() {
+            List<Releasable> toClose = new ArrayList<>();
+            List<ListedPage> droppedPages = new ArrayList<>();
+            List<DispatchTask> dispatches = new ArrayList<>();
+            synchronized (lock) {
+                if (holdSpeculativeForPageOne == false) {
+                    return;
+                }
+                holdSpeculativeForPageOne = false;
+                if (closed == false && fatalFailure == null) {
+                    collectDispatchesLocked(dispatches, toClose, droppedPages);
+                }
+            }
+            closeCollected(toClose, droppedPages);
+            submitDispatches(dispatches);
+        }
+
+        private boolean isFolderDominatedLocked(int idx, @Nullable DynamicThreshold threshold) {
+            if (partitionSortKey == null
+                || threshold == null
+                || threshold.hasBound() == false
+                || idx < 0
+                || idx >= slots.length
+                || (slots[idx] instanceof GlobExpander.Slot.Folder) == false) {
+                return false;
+            }
+            return HivePartitionFolderOrder.isDominated(
+                (GlobExpander.Slot.Folder) slots[idx],
+                partitionSortKey,
+                threshold,
+                partitionConfig.declaredTypes(),
+                templateLayout
+            );
+        }
+
+        @Nullable
+        private DynamicThreshold currentThreshold() {
+            Supplier<DynamicThreshold> supplier = this.thresholdSupplier;
+            if (partitionSortKey == null || supplier == null) {
+                return null;
+            }
+            return supplier.get();
+        }
+
+        private void markSlotExhaustedAndCollectLocked(int idx, List<Releasable> toClose, List<ListedPage> droppedPages) {
+            SlotState s = slotStates[idx];
+            s.exhausted = true;
+            s.skippedByBound = true;
+            if (s.readyPage != null) {
+                droppedPages.add(s.readyPage);
+                s.readyPage = null;
+                s.readyToken = null;
+            }
+            if (s.prePrimedPage != null) {
+                s.prePrimedPage = null;
+                if (s.prePrimedReservation != null) {
+                    toClose.add(s.prePrimedReservation);
+                    s.prePrimedReservation = null;
+                }
+            }
+        }
+
+        private void skipDominatedSlotsLocked(List<Releasable> toClose, List<ListedPage> droppedPages) {
+            DynamicThreshold threshold = currentThreshold();
+            if (threshold == null || threshold.hasBound() == false) {
+                return;
+            }
+            int i = nextEmitSlot;
+            while (i < slots.length) {
+                if (slotStates[i].exhausted) {
+                    i++;
+                    continue;
+                }
+                if (isFolderDominatedLocked(i, threshold)) {
+                    markSlotExhaustedAndCollectLocked(i, toClose, droppedPages);
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            nextEmitSlot = Math.max(nextEmitSlot, i);
+        }
+
+        private ListedPage emptyEofPage() {
+            FileList pageFiles = GlobExpander.pageFileListOf(List.of(), pattern, partitionInfo, partitionConfig, false);
+            return new ListedPage(pageFiles, null, List.of(), null);
+        }
+
+        private static void closeCollected(List<Releasable> toClose, List<ListedPage> droppedPages) {
+            if (toClose.isEmpty() && droppedPages.isEmpty()) {
+                return;
+            }
+            List<Releasable> allReservations = new ArrayList<>(toClose.size() + droppedPages.size());
+            allReservations.addAll(toClose);
+            for (ListedPage dropped : droppedPages) {
+                allReservations.add(dropped.listingReservation());
+            }
+            try {
+                closeAll(allReservations);
+            } finally {
+                for (ListedPage dropped : droppedPages) {
+                    dropped.releaseFiles();
+                }
+            }
+        }
+
         void nextPage(
             int slotIndex,
             @Nullable String expectedToken,
@@ -2725,6 +3044,8 @@ public class FileSplitProvider implements SplitProvider {
             ListedPage droppedImmediate = null;
             Exception failImmediate = null;
             List<DispatchTask> dispatches = new ArrayList<>();
+            List<Releasable> toClose = new ArrayList<>();
+            List<ListedPage> droppedPages = new ArrayList<>();
             int fileEnd = -1;
             List<StorageEntry> fileBatchEntries = null;
             PlanningMemory memory = FileSplitProvider.scanMemory(ctx);
@@ -2743,31 +3064,58 @@ public class FileSplitProvider implements SplitProvider {
                     failImmediate = new IllegalStateException("slotIndex out of range [" + slotIndex + "] for [" + pattern + "]");
                 } else if (slots[slotIndex] == null) {
                     failImmediate = new IllegalStateException("slot [" + slotIndex + "] already consumed for [" + pattern + "]");
-                } else if (slots[slotIndex] instanceof GlobExpander.Slot.File) {
-                    int end = slotIndex;
-                    while (end < slots.length && end - slotIndex < FILE_SLOT_BATCH_SIZE && slots[end] instanceof GlobExpander.Slot.File) {
-                        end++;
+                } else {
+                    if (holdSpeculativeForPageOne
+                        && firstFolderSlot >= 0
+                        && (slotIndex > firstFolderSlot || (slotIndex == firstFolderSlot && expectedToken != null))) {
+                        holdSpeculativeForPageOne = false;
                     }
-                    // Probe the first folder's listObjectsPage before emitting page 1's root file batch so
-                    // PagedListingUnsupported still falls back cleanly on page 1 (delays root-file TTFR by one LIST).
-                    if (pageOneEmitted == false && firstFolderSlot >= 0) {
-                        SlotState probe = slotStates[firstFolderSlot];
-                        if (probe.failure != null) {
-                            failImmediate = probe.failure;
-                        } else if (probe.readyPage == null && probe.exhausted == false) {
-                            if (activeWaiter != null) {
-                                failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
+                    skipDominatedSlotsLocked(toClose, droppedPages);
+                    if (slotStates[slotIndex].skippedByBound) {
+                        if (nextEmitSlot >= slots.length) {
+                            immediate = emptyEofPage();
+                        } else {
+                            slotIndex = nextEmitSlot;
+                            expectedToken = null;
+                        }
+                    }
+                }
+                if (failImmediate == null && immediate == null) {
+                    if (slots[slotIndex] instanceof GlobExpander.Slot.File) {
+                        int end = slotIndex;
+                        while (end < slots.length
+                            && end - slotIndex < FILE_SLOT_BATCH_SIZE
+                            && slots[end] instanceof GlobExpander.Slot.File) {
+                            end++;
+                        }
+                        // Probe the first folder's listObjectsPage before emitting page 1's root file batch so
+                        // PagedListingUnsupported still falls back cleanly on page 1 (delays root-file TTFR by one LIST).
+                        if (pageOneEmitted == false && firstFolderSlot >= 0) {
+                            SlotState probe = slotStates[firstFolderSlot];
+                            if (probe.failure != null) {
+                                failImmediate = probe.failure;
+                            } else if (probe.readyPage == null && probe.exhausted == false) {
+                                if (activeWaiter != null) {
+                                    failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
+                                } else {
+                                    activeWaiter = new Waiter(firstFolderSlot, null, listener, slotIndex, end, memory, cancelled);
+                                    nextEmitSlot = Math.max(nextEmitSlot, end);
+                                    nextDispatchSlot = Math.max(nextDispatchSlot, end);
+                                    if (probe.inFlight == false && inFlightCount < concurrency) {
+                                        probe.inFlight = true;
+                                        inFlightCount++;
+                                        dispatches.add(new DispatchTask(firstFolderSlot, null, false));
+                                        nextDispatchSlot = Math.max(nextDispatchSlot, firstFolderSlot + 1);
+                                    }
+                                    collectDispatchesLocked(dispatches, toClose, droppedPages);
+                                }
                             } else {
-                                activeWaiter = new Waiter(firstFolderSlot, null, listener, slotIndex, end, memory, cancelled);
+                                fileEnd = end;
+                                fileBatchEntries = extractFileSlotEntriesLocked(slotIndex, end);
+                                pageOneEmitted = true;
                                 nextEmitSlot = Math.max(nextEmitSlot, end);
                                 nextDispatchSlot = Math.max(nextDispatchSlot, end);
-                                if (probe.inFlight == false && inFlightCount < concurrency) {
-                                    probe.inFlight = true;
-                                    inFlightCount++;
-                                    dispatches.add(new DispatchTask(firstFolderSlot, null, false));
-                                    nextDispatchSlot = Math.max(nextDispatchSlot, firstFolderSlot + 1);
-                                }
-                                collectDispatchesLocked(dispatches);
+                                collectDispatchesLocked(dispatches, toClose, droppedPages);
                             }
                         } else {
                             fileEnd = end;
@@ -2775,65 +3123,59 @@ public class FileSplitProvider implements SplitProvider {
                             pageOneEmitted = true;
                             nextEmitSlot = Math.max(nextEmitSlot, end);
                             nextDispatchSlot = Math.max(nextDispatchSlot, end);
-                            collectDispatchesLocked(dispatches);
+                            collectDispatchesLocked(dispatches, toClose, droppedPages);
                         }
                     } else {
-                        fileEnd = end;
-                        fileBatchEntries = extractFileSlotEntriesLocked(slotIndex, end);
-                        pageOneEmitted = true;
-                        nextEmitSlot = Math.max(nextEmitSlot, end);
-                        nextDispatchSlot = Math.max(nextDispatchSlot, end);
-                        collectDispatchesLocked(dispatches);
-                    }
-                } else {
-                    SlotState state = slotStates[slotIndex];
-                    if (state.failure != null) {
-                        failImmediate = state.failure;
-                    } else if (state.readyPage != null) {
-                        if (Objects.equals(state.readyToken, expectedToken) == false) {
-                            failImmediate = new IllegalStateException(
-                                "unexpected token for buffered slot [" + slotIndex + "] in [" + pattern + "]"
-                            );
-                        } else {
-                            ListedPage candidate = state.readyPage;
-                            state.readyPage = null;
-                            state.readyToken = null;
-                            Exception walkErr = commitWalkEvidenceOnDeliveryLocked(candidate);
-                            if (walkErr != null) {
-                                failImmediate = walkErr;
-                                droppedImmediate = candidate;
-                                if (walkErr instanceof PagedListingUnsupported == false && fatalFailure == null) {
-                                    fatalFailure = walkErr;
-                                }
+                        SlotState state = slotStates[slotIndex];
+                        if (state.failure != null) {
+                            failImmediate = state.failure;
+                        } else if (state.readyPage != null) {
+                            if (Objects.equals(state.readyToken, expectedToken) == false) {
+                                failImmediate = new IllegalStateException(
+                                    "unexpected token for buffered slot [" + slotIndex + "] in [" + pattern + "]"
+                                );
                             } else {
-                                immediate = candidate;
-                                pageOneEmitted = true;
-                                if (state.nextToken == null) {
-                                    state.exhausted = true;
-                                    nextEmitSlot = Math.max(nextEmitSlot, slotIndex + 1);
+                                ListedPage candidate = state.readyPage;
+                                state.readyPage = null;
+                                state.readyToken = null;
+                                Exception walkErr = commitWalkEvidenceOnDeliveryLocked(candidate);
+                                if (walkErr != null) {
+                                    failImmediate = walkErr;
+                                    droppedImmediate = candidate;
+                                    if (walkErr instanceof PagedListingUnsupported == false && fatalFailure == null) {
+                                        fatalFailure = walkErr;
+                                    }
+                                } else {
+                                    immediate = candidate;
+                                    pageOneEmitted = true;
+                                    if (state.nextToken == null) {
+                                        state.exhausted = true;
+                                        nextEmitSlot = Math.max(nextEmitSlot, slotIndex + 1);
+                                    }
+                                    collectDispatchesLocked(dispatches, toClose, droppedPages);
                                 }
-                                collectDispatchesLocked(dispatches);
                             }
-                        }
-                    } else if (state.exhausted) {
-                        failImmediate = new IllegalStateException("slot [" + slotIndex + "] already exhausted for [" + pattern + "]");
-                    } else {
-                        if (activeWaiter != null) {
-                            failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
+                        } else if (state.exhausted) {
+                            failImmediate = new IllegalStateException("slot [" + slotIndex + "] already exhausted for [" + pattern + "]");
                         } else {
-                            state.breakerPaused = false;
-                            activeWaiter = new Waiter(slotIndex, expectedToken, listener, -1, -1, null, null);
-                            if (state.inFlight == false) {
-                                state.inFlight = true;
-                                inFlightCount++;
-                                dispatches.add(new DispatchTask(slotIndex, expectedToken, false));
-                                nextDispatchSlot = Math.max(nextDispatchSlot, slotIndex + 1);
+                            if (activeWaiter != null) {
+                                failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
+                            } else {
+                                state.breakerPaused = false;
+                                activeWaiter = new Waiter(slotIndex, expectedToken, listener, -1, -1, null, null);
+                                if (state.inFlight == false) {
+                                    state.inFlight = true;
+                                    inFlightCount++;
+                                    dispatches.add(new DispatchTask(slotIndex, expectedToken, false));
+                                    nextDispatchSlot = Math.max(nextDispatchSlot, slotIndex + 1);
+                                }
+                                collectDispatchesLocked(dispatches, toClose, droppedPages);
                             }
-                            collectDispatchesLocked(dispatches);
                         }
                     }
                 }
             }
+            closeCollected(toClose, droppedPages);
             if (failImmediate != null) {
                 if (droppedImmediate != null) {
                     try {
@@ -2918,10 +3260,11 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
-        private void collectDispatchesLocked(List<DispatchTask> dispatches) {
-            if (closed || fatalFailure != null || sheddingForDemand || allowSpeculative == false) {
+        private void collectDispatchesLocked(List<DispatchTask> dispatches, List<Releasable> toClose, List<ListedPage> droppedPages) {
+            if (closed || fatalFailure != null || sheddingForDemand || allowSpeculative == false || holdSpeculativeForPageOne) {
                 return;
             }
+            DynamicThreshold threshold = currentThreshold();
             if (nextEmitSlot < slots.length && slots[nextEmitSlot] instanceof GlobExpander.Slot.Folder) {
                 SlotState active = slotStates[nextEmitSlot];
                 if (active.inFlight == false
@@ -2929,7 +3272,12 @@ public class FileSplitProvider implements SplitProvider {
                     && active.exhausted == false
                     && active.failure == null
                     && active.breakerPaused == false) {
-                    if (inFlightCount < concurrency) {
+                    if (isFolderDominatedLocked(nextEmitSlot, threshold)) {
+                        markSlotExhaustedAndCollectLocked(nextEmitSlot, toClose, droppedPages);
+                        while (nextEmitSlot < slots.length && slotStates[nextEmitSlot].exhausted) {
+                            nextEmitSlot++;
+                        }
+                    } else if (inFlightCount < concurrency) {
                         active.inFlight = true;
                         active.inFlightSpeculative = true;
                         inFlightCount++;
@@ -2943,6 +3291,15 @@ public class FileSplitProvider implements SplitProvider {
             while (inFlightCount < concurrency && nextDispatchSlot < limit) {
                 int idx = nextDispatchSlot++;
                 if (slots[idx] instanceof GlobExpander.Slot.Folder == false) {
+                    continue;
+                }
+                if (isFolderDominatedLocked(idx, threshold)) {
+                    markSlotExhaustedAndCollectLocked(idx, toClose, droppedPages);
+                    if (idx == nextEmitSlot) {
+                        while (nextEmitSlot < slots.length && slotStates[nextEmitSlot].exhausted) {
+                            nextEmitSlot++;
+                        }
+                    }
                     continue;
                 }
                 SlotState s = slotStates[idx];
@@ -3109,6 +3466,7 @@ public class FileSplitProvider implements SplitProvider {
                         }
                         s.readyPage.releaseFiles();
                         s.readyPage = null;
+                        s.nextToken = s.readyToken;
                         s.readyToken = null;
                         s.breakerPaused = true;
                     }
@@ -3352,6 +3710,7 @@ public class FileSplitProvider implements SplitProvider {
             ListedPage dropped = null;
             Runnable drainToRun = null;
             List<Releasable> toClose = new ArrayList<>();
+            List<ListedPage> droppedPages = new ArrayList<>();
             List<DispatchTask> dispatches = new ArrayList<>();
             boolean hasSpeculativeRefund;
             synchronized (lock) {
@@ -3362,7 +3721,7 @@ public class FileSplitProvider implements SplitProvider {
                     s.inFlightSpeculative = false;
                     speculativeInFlightCount--;
                 }
-                if (closed || fatalFailure != null) {
+                if (closed || fatalFailure != null || s.exhausted) {
                     dropped = page;
                 } else {
                     String nextToken = page.nextResume() != null && page.nextResume().slotIndex() == slotIndex
@@ -3377,7 +3736,7 @@ public class FileSplitProvider implements SplitProvider {
                             waiterToComplete = activeWaiter;
                             activeWaiter = null;
                             pageOneEmitted = true;
-                            collectDispatchesLocked(dispatches);
+                            collectDispatchesLocked(dispatches, toClose, droppedPages);
                         } else if (Objects.equals(activeWaiter.expectedToken(), requestToken) == false) {
                             dropped = page;
                             waiterToFail = activeWaiter;
@@ -3405,8 +3764,11 @@ public class FileSplitProvider implements SplitProvider {
                                 if (nextToken == null) {
                                     s.exhausted = true;
                                     nextEmitSlot = Math.max(nextEmitSlot, slotIndex + 1);
+                                    while (nextEmitSlot < slots.length && slotStates[nextEmitSlot].exhausted) {
+                                        nextEmitSlot++;
+                                    }
                                 }
-                                collectDispatchesLocked(dispatches);
+                                collectDispatchesLocked(dispatches, toClose, droppedPages);
                             }
                         }
                     } else if (sheddingForDemand) {
@@ -3416,10 +3778,10 @@ public class FileSplitProvider implements SplitProvider {
                         s.nextToken = nextToken;
                         s.readyPage = page;
                         s.readyToken = requestToken;
-                        collectDispatchesLocked(dispatches);
+                        collectDispatchesLocked(dispatches, toClose, droppedPages);
                     }
                 }
-                hasSpeculativeRefund = dropped != null || toClose.isEmpty() == false;
+                hasSpeculativeRefund = dropped != null || toClose.isEmpty() == false || droppedPages.isEmpty() == false;
                 if (hasSpeculativeRefund) {
                     pendingSpeculativeRefunds++;
                 } else {
@@ -3429,7 +3791,7 @@ public class FileSplitProvider implements SplitProvider {
             try {
                 if (hasSpeculativeRefund) {
                     try {
-                        Releasables.close(toClose);
+                        closeCollected(toClose, droppedPages);
                     } finally {
                         try {
                             if (dropped != null) {
@@ -3496,6 +3858,8 @@ public class FileSplitProvider implements SplitProvider {
                 Waiter waiterToFail = null;
                 Runnable drainToRun;
                 List<DispatchTask> dispatches = List.of();
+                List<Releasable> failToClose = new ArrayList<>();
+                List<ListedPage> failDroppedPages = new ArrayList<>();
                 synchronized (lock) {
                     inFlightCount--;
                     SlotState s = slotStates[slotIndex];
@@ -3505,7 +3869,10 @@ public class FileSplitProvider implements SplitProvider {
                         speculativeInFlightCount--;
                     }
                     if (closed == false && fatalFailure == null) {
-                        if (activeWaiter != null && activeWaiter.slotIndex() == slotIndex) {
+                        if (s.skippedByBound) {
+                            dispatches = new ArrayList<>();
+                            collectDispatchesLocked(dispatches, failToClose, failDroppedPages);
+                        } else if (activeWaiter != null && activeWaiter.slotIndex() == slotIndex) {
                             if (speculative) {
                                 s.inFlight = true;
                                 inFlightCount++;
@@ -3518,12 +3885,13 @@ public class FileSplitProvider implements SplitProvider {
                         } else {
                             s.breakerPaused = true;
                             dispatches = new ArrayList<>();
-                            collectDispatchesLocked(dispatches);
+                            collectDispatchesLocked(dispatches, failToClose, failDroppedPages);
                         }
                     }
                     drainToRun = takeDrainWaiterIfReadyLocked();
                 }
                 try {
+                    closeCollected(failToClose, failDroppedPages);
                     if (retryTask != null) {
                         submitDispatches(List.of(retryTask));
                     } else {
@@ -3543,8 +3911,11 @@ public class FileSplitProvider implements SplitProvider {
             }
             Waiter waiterToFail = null;
             Runnable drainToRun = null;
+            List<DispatchTask> dispatches = List.of();
             List<Releasable> toClose = new ArrayList<>();
+            List<ListedPage> droppedPages = new ArrayList<>();
             boolean hasSpeculativeRefund;
+            boolean skippedByBound;
             synchronized (lock) {
                 inFlightCount--;
                 SlotState s = slotStates[slotIndex];
@@ -3553,26 +3924,40 @@ public class FileSplitProvider implements SplitProvider {
                     s.inFlightSpeculative = false;
                     speculativeInFlightCount--;
                 }
-                s.failure = e;
-                if (fatalFailure == null) {
-                    fatalFailure = e;
-                }
-                if (activeWaiter != null) {
-                    waiterToFail = activeWaiter;
-                    activeWaiter = null;
-                }
-                drainBufferedReservationsLocked(toClose);
-                hasSpeculativeRefund = toClose.isEmpty() == false;
-                if (hasSpeculativeRefund) {
-                    pendingSpeculativeRefunds++;
+                skippedByBound = s.skippedByBound;
+                if (skippedByBound) {
+                    if (closed == false && fatalFailure == null) {
+                        dispatches = new ArrayList<>();
+                        collectDispatchesLocked(dispatches, toClose, droppedPages);
+                    }
+                    hasSpeculativeRefund = toClose.isEmpty() == false || droppedPages.isEmpty() == false;
+                    if (hasSpeculativeRefund) {
+                        pendingSpeculativeRefunds++;
+                    } else {
+                        drainToRun = takeDrainWaiterIfReadyLocked();
+                    }
                 } else {
-                    drainToRun = takeDrainWaiterIfReadyLocked();
+                    s.failure = e;
+                    if (fatalFailure == null) {
+                        fatalFailure = e;
+                    }
+                    if (activeWaiter != null) {
+                        waiterToFail = activeWaiter;
+                        activeWaiter = null;
+                    }
+                    drainBufferedReservationsLocked(toClose);
+                    hasSpeculativeRefund = toClose.isEmpty() == false;
+                    if (hasSpeculativeRefund) {
+                        pendingSpeculativeRefunds++;
+                    } else {
+                        drainToRun = takeDrainWaiterIfReadyLocked();
+                    }
                 }
             }
             try {
                 if (hasSpeculativeRefund) {
                     try {
-                        Releasables.close(toClose);
+                        closeCollected(toClose, droppedPages);
                     } finally {
                         synchronized (lock) {
                             pendingSpeculativeRefunds--;
@@ -3580,7 +3965,11 @@ public class FileSplitProvider implements SplitProvider {
                         }
                     }
                 }
-                if (waiterToFail != null) {
+                if (skippedByBound) {
+                    if (dispatches.isEmpty() == false) {
+                        submitDispatches(dispatches);
+                    }
+                } else if (waiterToFail != null) {
                     waiterToFail.listener().onFailure(e);
                 }
             } finally {
@@ -4931,7 +5320,69 @@ public class FileSplitProvider implements SplitProvider {
             runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
             return;
         }
+        PartitionSortKey partitionSortKey = null;
+        TemplatePartitionDetector.WalkLayout templateLayout = null;
+        PartitionMetadata handedPartitionInfo = handedContext.partitionInfo();
+        if (handedContext.partitionSortKey() != null && partitionConfig.strategy() != PartitionConfig.Strategy.NONE) {
+            boolean expectTemplate = partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE
+                || (partitionConfig.strategy() == PartitionConfig.Strategy.AUTO
+                    && handedPartitionInfo != null
+                    && handedPartitionInfo.templateDepth() >= 0);
+            TemplatePartitionDetector.WalkLayout candidateLayout = HivePartitionFolderOrder.resolveTemplateLayout(
+                partitionConfig,
+                handedPartitionInfo,
+                storagePath.patternPrefix(),
+                glob
+            );
+            if (expectTemplate == false || candidateLayout != null) {
+                PartitionSortKey candidateKey = handedContext.partitionSortKey();
+                List<PartitionSortKey> hierarchy = candidateKey.hierarchy();
+                int startLevel = 0;
+                if (hierarchy.size() > 1) {
+                    for (GlobExpander.Slot slot : slots) {
+                        if (slot instanceof GlobExpander.Slot.Folder firstFolder) {
+                            startLevel = HivePartitionFolderOrder.levelIndex(
+                                firstFolder,
+                                hierarchy,
+                                partitionConfig.declaredTypes(),
+                                candidateLayout
+                            );
+                            break;
+                        }
+                    }
+                    if (startLevel > 0) {
+                        List<PartitionSortKey> sub = hierarchy.subList(startLevel, hierarchy.size());
+                        candidateKey = new PartitionSortKey(
+                            sub.getFirst().columnName(),
+                            sub.getFirst().dataType(),
+                            sub.getFirst().ascending(),
+                            sub.getFirst().nullsFirst(),
+                            sub.subList(1, sub.size()),
+                            candidateKey.holdEligible(),
+                            candidateKey.holdLimit()
+                        );
+                    }
+                }
+                if (startLevel >= 0) {
+                    List<GlobExpander.Slot> sorted = HivePartitionFolderOrder.trySortSlots(
+                        slots,
+                        candidateKey,
+                        partitionConfig.declaredTypes(),
+                        candidateLayout
+                    );
+                    if (sorted != null) {
+                        slots = sorted;
+                        partitionSortKey = candidateKey;
+                        templateLayout = candidateLayout;
+                    }
+                }
+            }
+        }
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+        // Speculative page-1 hold is disabled in production because delaying sibling LIST waves
+        // outweighs its savings today. Revisit once listing/metadata caching lands, since cached
+        // listings may make the hold unnecessary or cheap.
+        boolean holdSpeculativeForPageOne = false;
         Releasable slotTableReservation = scanMemory(handedContext).reservePage((long) slots.size() * FileList.LISTING_BYTES_PER_ENTRY);
         SlotListingCoordinator coordinator;
         try {
@@ -4949,7 +5400,10 @@ public class FileSplitProvider implements SplitProvider {
                 slotTableReservation,
                 sharedListedCount,
                 splitDiscoveryConcurrency(),
-                handedContext.allowSpeculativeLookAhead()
+                handedContext.allowSpeculativeLookAhead(),
+                partitionSortKey,
+                templateLayout,
+                holdSpeculativeForPageOne
             );
         } catch (Exception e) {
             Releasables.close(slotTableReservation);
@@ -4978,6 +5432,14 @@ public class FileSplitProvider implements SplitProvider {
                         @Override
                         public void onResponse(SplitDiscoveryResult result) {
                             if (eof == false) {
+                                // Gate B: release the page-1 speculative hold immediately before returning splits
+                                // whenever planned page-1 splits cannot prove >= limit surviving non-overlapping rows.
+                                PartitionSortKey activeKey = coordinator.partitionSortKey;
+                                if (activeKey != null
+                                    && coordinator.holdSpeculativeForPageOne
+                                    && hasSufficientPageOneRows(result.splits(), activeKey.holdLimit()) == false) {
+                                    coordinator.releasePageOneHold();
+                                }
                                 if (settled.compareAndSet(false, true)) {
                                     listener.onResponse(result);
                                 }
@@ -9018,6 +9480,178 @@ public class FileSplitProvider implements SplitProvider {
             }
             // All other recognized leaf predicates evaluate to UNKNOWN → FALSE in WHERE context → skip
             return true;
+        }
+        return false;
+    }
+
+    /**
+     * Gate A: determines whether {@code SlotListingCoordinator} may start with the page-1
+     * speculative hold engaged. Rejects before the initial LIST so rejected queries keep raw
+     * {@code holdSpeculativeForPageOne == false} from construction (full BASE overlap).
+     *
+     * <p>Dormant pending listing/metadata caching: {@code startPagedOrFanOut} currently
+     * disables the hold unconditionally in production and there are no production callers.
+     */
+    boolean evaluateGateA(
+        SplitDiscoveryContext context,
+        @Nullable PartitionSortKey partitionSortKey,
+        List<GlobExpander.Slot> slots,
+        PartitionConfig partitionConfig,
+        @Nullable TemplatePartitionDetector.WalkLayout templateLayout,
+        String glob
+    ) {
+        if (partitionSortKey == null
+            || partitionSortKey.holdEligible() == false
+            || partitionSortKey.holdLimit() <= 0
+            || partitionSortKey.dataType() == DataType.UNSIGNED_LONG) {
+            return false;
+        }
+        if (context.filterHints().isEmpty() == false || context.filePruningHints().isEmpty() == false || context.filteredLimit()) {
+            return false;
+        }
+        if (slots.isEmpty() || (slots.getFirst() instanceof GlobExpander.Slot.Folder) == false) {
+            return false;
+        }
+        GlobExpander.Slot.Folder firstFolder = (GlobExpander.Slot.Folder) slots.getFirst();
+        if (HivePartitionFolderOrder.isNonNullTypedFolder(
+            firstFolder,
+            partitionSortKey,
+            partitionConfig.declaredTypes(),
+            templateLayout
+        ) == false) {
+            return false;
+        }
+        if (partitionSortKey.nullsFirst()) {
+            for (GlobExpander.Slot slot : slots) {
+                if (slot instanceof GlobExpander.Slot.Folder folder
+                    && HivePartitionFolderOrder.isNonNullTypedFolder(
+                        folder,
+                        partitionSortKey,
+                        partitionConfig.declaredTypes(),
+                        templateLayout
+                    ) == false) {
+                    return false;
+                }
+            }
+        }
+        return isExactFooterNoDropReader(context, glob);
+    }
+
+    private boolean isExactFooterNoDropReader(SplitDiscoveryContext context, String glob) {
+        if (formatRegistry == null) {
+            return false;
+        }
+        Map<String, Object> config = context.config();
+        Object rawFormat = config.get("format");
+        FormatReader base = null;
+        if (rawFormat instanceof String s && s.isEmpty() == false) {
+            try {
+                base = formatRegistry.byName(s);
+            } catch (RuntimeException e) {
+                return false;
+            }
+            if (base == null) {
+                return false;
+            }
+        } else {
+            String sourceType = context.metadata().sourceType();
+            if (sourceType != null && sourceType.isEmpty() == false) {
+                try {
+                    base = formatRegistry.byName(sourceType);
+                } catch (RuntimeException ignored) {
+                    base = null;
+                }
+            }
+            if (base == null) {
+                int dot = glob.lastIndexOf('.');
+                if (dot >= 0 && dot + 1 < glob.length()) {
+                    try {
+                        base = formatRegistry.byName(glob.substring(dot + 1));
+                    } catch (RuntimeException ignored) {
+                        base = null;
+                    }
+                }
+            }
+        }
+        if (base == null) {
+            return false;
+        }
+        FormatReader reader;
+        try {
+            FormatReader configured = base.withConfig(config);
+            reader = configured != null ? configured : base;
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if ((reader instanceof RangeAwareFormatReader) == false) {
+            return false;
+        }
+        ErrorPolicy policy = ErrorPolicy.forReader(config, reader);
+        return policy.mode() == ErrorPolicy.Mode.FAIL_FAST
+            && (context.declaredReadSpec() == null || context.declaredReadSpec().dropsRowsOnCoercionFailure(policy) == false);
+    }
+
+    /**
+     * Gate B: returns {@code true} iff {@code splits} prove at least {@code limit} surviving
+     * non-overlapping rows using existing planned {@link SplitStats#rowCount()} values without
+     * reading extra footers. Rejects empty pages, non-{@link FileSplit} entries (including
+     * composite splits), missing or negative row counts, duplicate non-range file paths (to avoid
+     * double-counting whole-file totals), mixed range and whole-file splits for the same path, and
+     * overlapping or invalid byte ranges on {@link #RANGE_SPLIT_KEY} splits. Uses saturating math
+     * with early stop at {@code limit}.
+     */
+    static boolean hasSufficientPageOneRows(List<ExternalSplit> splits, int limit) {
+        if (limit <= 0 || splits.isEmpty()) {
+            return false;
+        }
+        long covered = 0L;
+        Map<StoragePath, List<long[]>> seenByPath = new HashMap<>();
+        for (ExternalSplit split : splits) {
+            if ((split instanceof FileSplit) == false) {
+                return false;
+            }
+            FileSplit fileSplit = (FileSplit) split;
+            StoragePath path = fileSplit.path();
+            boolean isRangeSplit = "true".equals(fileSplit.config().get(RANGE_SPLIT_KEY));
+            List<long[]> prior = seenByPath.get(path);
+            if (isRangeSplit == false) {
+                if (prior != null) {
+                    // Duplicate whole-file or mixed whole+range split for the same path; fail closed.
+                    return false;
+                }
+                seenByPath.put(path, List.of());
+            } else {
+                long start = fileSplit.offset();
+                long len = fileSplit.length();
+                if (start < 0L || len <= 0L || start > Long.MAX_VALUE - len) {
+                    return false;
+                }
+                long end = start + len;
+                if (prior == null) {
+                    List<long[]> ranges = new ArrayList<>(4);
+                    ranges.add(new long[] { start, end });
+                    seenByPath.put(path, ranges);
+                } else if (prior.isEmpty()) {
+                    // Prior whole-file split for the same path; fail closed.
+                    return false;
+                } else {
+                    for (long[] existing : prior) {
+                        if (start < existing[1] && existing[0] < end) {
+                            return false;
+                        }
+                    }
+                    prior.add(new long[] { start, end });
+                }
+            }
+            SplitStats stats = fileSplit.splitStats();
+            long rows = stats == null ? -1L : stats.rowCount();
+            if (rows < 0L) {
+                return false;
+            }
+            if (rows >= limit - covered) {
+                return true;
+            }
+            covered += rows;
         }
         return false;
     }

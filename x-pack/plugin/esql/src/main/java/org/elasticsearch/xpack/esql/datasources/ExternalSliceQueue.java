@@ -19,6 +19,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
+import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -39,6 +40,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Thread-safe queue of {@link ExternalSplit} instances for parallel external source execution.
@@ -494,6 +496,12 @@ public final class ExternalSliceQueue {
     // is claimed; when assertions are disabled, a late call is a safe no-op so a split-ordering
     // heuristic can never fail a query. On paged listings, later pages are ranked and sorted
     // outside the lock, then merged into the already-sorted pending queue.
+    void setFolderThresholdSupplier(@Nullable Supplier<DynamicThreshold> supplier) {
+        if (fanOut instanceof FileSplitProvider.SlotListingCoordinator coordinator) {
+            coordinator.setThresholdSupplier(supplier);
+        }
+    }
+
     void reorder(SplitThresholdSkip.SplitOrder order) {
         if (order == null) {
             assert false : "split order must not be null";
@@ -573,6 +581,10 @@ public final class ExternalSliceQueue {
      */
     public void kickPrefetch() {
         if (lock == null || lowWater == 0) {
+            return;
+        }
+        // Hold page-2 prefetch only while best-first page-1 speculative hold is actively engaged.
+        if (fanOut instanceof FileSplitProvider.SlotListingCoordinator coordinator && coordinator.isHoldingSpeculativeForPageOne()) {
             return;
         }
         final ListingContinuation cont;
@@ -2289,7 +2301,7 @@ public final class ExternalSliceQueue {
                 }
                 claimed++;
                 claimedSplit = split;
-                kick = shouldKickLowWaterLocked();
+                kick = shouldKickLowWaterLocked(false);
                 break;
             }
             toWake = takeDeferredWaiterToWakeLocked();
@@ -2543,7 +2555,7 @@ public final class ExternalSliceQueue {
 
                 taken = List.copyOf(list);
                 if (closeOnSkip == false) {
-                    kick = shouldKickLowWaterLocked();
+                    kick = shouldKickLowWaterLocked(list.isEmpty());
                 }
             }
             toWake = delegateToFifo ? null : takeDeferredWaiterToWakeLocked();
@@ -2615,7 +2627,7 @@ public final class ExternalSliceQueue {
                 }
                 taken = List.copyOf(list);
                 if (closeOnSkip == false) {
-                    kick = shouldKickLowWaterLocked();
+                    kick = shouldKickLowWaterLocked(list.isEmpty());
                 }
             }
             toWake = takeDeferredWaiterToWakeLocked();
@@ -2632,6 +2644,15 @@ public final class ExternalSliceQueue {
             refill(this::taskCancelled);
         }
         return taken;
+    }
+
+    private boolean shouldKickLowWaterLocked(boolean queueWasEmpty) {
+        if (queueWasEmpty == false
+            && fanOut instanceof FileSplitProvider.SlotListingCoordinator coordinator
+            && coordinator.isHoldingSpeculativeForPageOne()) {
+            return false;
+        }
+        return shouldKickLowWaterLocked();
     }
 
     private boolean shouldKickLowWaterLocked() {

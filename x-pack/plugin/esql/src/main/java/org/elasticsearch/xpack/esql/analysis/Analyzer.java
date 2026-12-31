@@ -1957,7 +1957,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .add(
                         hiddenByDedup.contains(unsupported.id())
                             ? Strings.format(
-                                "DEDUP returns null for [%s], which has type [%s] in some indices; cast it before DEDUP to keep its values.",
+                                "DEDUP returns null for [%s], which has type [%s] in some indices; "
+                                    + "cast it before DEDUP to keep its values.",
                                 name,
                                 types
                             )

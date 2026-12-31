@@ -13,11 +13,11 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.spill.DriverSpillOperation;
 import org.elasticsearch.compute.spill.FramedRun;
 import org.elasticsearch.compute.spill.FramedRunLayout;
@@ -442,18 +442,17 @@ final class TopNValueStore implements Releasable {
         }
 
         /**
-         * Notes the lane's failure, the first of them: the codec's thread and the appender's may both bring one. A
-         * breaker's refusal is kept as itself, out of what wraps it, such as the failure a writer hands to the records
-         * that were queued behind the one that failed: the query then fails as one that found no memory, not as one
-         * that hit a fault.
+         * Notes the lane's failure, the first of them: the codec's thread and the appender's may both bring one. What
+         * under it says by itself how the query failed, a breaker's refusal, the store's limit or a pool with no room
+         * for the codec, is kept as itself, out of what wraps it, such as the failure a writer hands to the records
+         * that were queued behind the one that failed: the query then fails with that status, not as one that hit a
+         * fault. The mapping is the one of every spilling operator, {@link KeyedSpill#asDriverFailure}.
          */
         private void fail(Exception e) {
-            if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException trip) {
-                e = trip;
-            }
+            RuntimeException own = KeyedSpill.asDriverFailure(ExceptionsHelper.convertToRuntime(e));
             synchronized (lock) {
                 if (failure == null) {
-                    failure = e;
+                    failure = own;
                 }
             }
         }

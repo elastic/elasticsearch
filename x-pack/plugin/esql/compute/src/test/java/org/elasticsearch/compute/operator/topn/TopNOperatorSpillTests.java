@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -18,6 +19,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
@@ -28,6 +30,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.spill.FramedRunLayout;
 import org.elasticsearch.compute.spill.QueryScope;
+import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.MockBlockFactory;
@@ -39,6 +42,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -1445,28 +1449,59 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
      * record that was queued behind that one or of a chunk the writer could not append.
      */
     public void testABreakerRefusalInTheStoreFailsTheQueryAsOne() throws Exception {
+        MemorySpillStore store = valueStore(Long.MAX_VALUE);
+        store.setFailureInjection(
+            op -> op.equals("append") ? new CircuitBreakingException("no room for a chunk", CircuitBreaker.Durability.TRANSIENT) : null
+        );
+        Exception e = failedValueRun(store, randomBoolean() ? EsExecutors.DIRECT_EXECUTOR_SERVICE : threadPool.generic());
+        assertThat(e, instanceOf(CircuitBreakingException.class));
+        assertThat(e.getMessage(), equalTo("no room for a chunk"));
+    }
+
+    /**
+     * So does the store's limit, met by a chunk of a value run: the query fails with the store's exception and its
+     * status, not with what the stream or the writer wrapped it in, with the codec on the driver's thread and on a pool.
+     */
+    public void testTheStoresLimitFailsTheQueryAsItself() throws Exception {
+        for (Executor codec : List.of(EsExecutors.DIRECT_EXECUTOR_SERVICE, threadPool.generic())) {
+            // the values are megabytes: the limit is passed while the pages come in
+            Exception e = failedValueRun(valueStore(ByteSizeValue.ofKb(between(1, 512)).getBytes()), codec);
+            assertThat(e.toString(), e, instanceOf(SpillLimitExceededException.class));
+            assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.INSUFFICIENT_STORAGE));
+        }
+    }
+
+    /**
+     * And a pool with no room for the codec: the query fails with the rejection, which the client may retry, not with
+     * the writer's note of an earlier failure around it.
+     */
+    public void testARejectedCodecTaskFailsTheQueryAsARejection() throws Exception {
+        AtomicInteger room = new AtomicInteger(between(0, 3));
+        Exception e = failedValueRun(valueStore(Long.MAX_VALUE), task -> {
+            if (room.getAndDecrement() == 0) {
+                throw new EsRejectedExecutionException("no room for the codec");
+            }
+            task.run();
+        });
+        assertThat(e.toString(), e, instanceOf(EsRejectedExecutionException.class));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.TOO_MANY_REQUESTS));
+    }
+
+    private static MemorySpillStore valueStore(long limitBytes) {
+        return new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, limitBytes, "test.spill", new Random(randomLong()));
+    }
+
+    /** What fails a Top-N that keeps every row and sends the values to a run over {@code store} from its first page on. */
+    private Exception failedValueRun(MemorySpillStore store, Executor codec) throws Exception {
         int rows = between(2_000, 4_000);
         long[] keys = uniqueKeys(rows);
         // wide enough for the chunks of the lane's segment to reach the store while the pages come in
         BytesRef[] values = randomValues(rows, 1024, 2048);
-        MemorySpillStore store = new MemorySpillStore(
-            MemorySpillStore.Completion.INLINE,
-            null,
-            Long.MAX_VALUE,
-            "test.spill",
-            new Random(randomLong())
-        );
-        store.setFailureInjection(
-            op -> op.equals("append") ? new CircuitBreakingException("no room for a chunk", CircuitBreaker.Durability.TRANSIENT) : null
-        );
         try {
-            Executor codec = randomBoolean() ? EsExecutors.DIRECT_EXECUTOR_SERVICE : threadPool.generic();
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec);
             TopNOperator op = factory(rows, true, 50, null).get(ctx);
             List<Page> input = input(ctx.blockFactory(), keys, values, inputPageRows(rows));
-            Exception e = expectThrows(Exception.class, () -> Releasables.close(new TestDriverRunner().builder(ctx).input(input).run(op)));
-            assertThat(e, instanceOf(CircuitBreakingException.class));
-            assertThat(e.getMessage(), equalTo("no room for a chunk"));
+            return expectThrows(Exception.class, () -> Releasables.close(new TestDriverRunner().builder(ctx).input(input).run(op)));
         } finally {
             closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();

@@ -367,7 +367,9 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * holding what this one's admitted generations hold. That is its own state, a count the admissions add to, read
      * without a lock; what the workers hash and what waits for them is not the registry's until it is split. Under
      * the scope's own-state minimum the question is that read and a comparison. Null when the answer is no, and when
-     * the breaker refuses the decoder: asked again with the next page either way.
+     * the breaker refuses the decoder. A no is asked again with the next page. A refusal is asked again only once the
+     * registry holds twice what it held: a query refused that little is at the breaker's limit, and a decoder asked
+     * for with every page would trip the breaker with every page.
      *
      * @param unsplitBytes what the operator holds that no generation does yet: the promoted operator's batch before
      *                     its split, or a received block before it is admitted
@@ -375,7 +377,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     @Nullable
     Armed armIfDue(long unsplitBytes, long unsplitKeys) {
-        return spill.scope.mayArm(spill.residentBytes.get() + unsplitBytes) ? spill.arm(unsplitBytes, unsplitKeys) : null;
+        long own = spill.residentBytes.get() + unsplitBytes;
+        return own >= spill.askAgainAtBytes && spill.scope.mayArm(own) ? spill.arm(unsplitBytes, unsplitKeys) : null;
     }
 
     /**
@@ -906,6 +909,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         /** Set before {@link #stage} says armed, and read after it. */
         private Armed armed;
         private boolean closed;
+        /**
+         * What the registry's own state must reach before the decoder is asked for again: zero until the breaker
+         * refuses it, then twice what the state was. The driver's, as the question is.
+         */
+        private long askAgainAtBytes;
         /** False once {@link #relieve} found no resident generation left to send out. */
         private volatile boolean residentLeft = true;
         /** How many workers combine at once in phase two, see {@link #boundCombiners}; read after {@link #combined}. */
@@ -1010,9 +1018,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         /**
          * Arms the registry, once: builds the codec, whose decoder is an operator with a hash and aggregators of its
          * own, which a query that never arms does without, and cuts the bounds from the configured shape. Null when
-         * the breaker refuses the decoder, which leaves the registry as it was and the next page to ask again:
-         * nothing has been written that needs it. Null also once the registry has closed: the decoder is an
-         * asynchronous action of a driver that may have finished by then.
+         * the breaker refuses the decoder, which leaves the registry as it was: nothing has been written that needs
+         * it. The driver asks again once the registry holds twice as much, see {@link #armIfDue}, so that the query
+         * may still spill if room is made, at a trip for every doubling at most. Null also once the registry has
+         * closed: the decoder is an asynchronous action of a driver that may have finished by then.
          * <p>
          * The bounds are sized from what a group takes and from the rows of a page. An operator promoted on groups of
          * its own knows both. One promoted by a received partitioned block has no group and may have seen no page: a
@@ -1030,6 +1039,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 op = decoder.get();
             } catch (CircuitBreakingException e) {
                 logger.debug("no room for the decoder of a spilling aggregation; it is not armed", e);
+                askAgainAtBytes = Math.max(1, 2 * (residentBytes.get() + unsplitBytes));
                 return null;
             }
             codec = new Codec(

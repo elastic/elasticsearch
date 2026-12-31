@@ -1608,30 +1608,44 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
 
     /**
      * A decoder the breaker refuses leaves the registry as it was, not armed, the generation resident and the query
-     * alive: nothing was written that needs it. The next page asks again, and its generation is written and the
-     * resident one sent after it. The supplier that
-     * throws stands for a breaker with no room for the decoder's hash, which a limit cannot place on that allocation.
+     * alive: nothing was written that needs it. It is not asked for again with the pages that follow, each of which
+     * would trip the breaker, but once the registry holds twice what it held: that generation is then written and a
+     * resident one sent after it. The supplier that throws stands for a breaker with no room for the decoder's hash,
+     * which a limit cannot place on that allocation.
      */
     public void testARefusedDecoderLeavesTheGenerationResident() throws Exception {
         long budget = ByteSizeValue.ofMb(64).getBytes();
         MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
         DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         HashAggregationOperator op = sumByLongOperator(driverContext);
-        AtomicBoolean refuse = new AtomicBoolean(true);
+        AtomicInteger asked = new AtomicInteger();
         PartitionedHashAggregations registry = spillingRegistry(driverContext, () -> {
-            if (refuse.getAndSet(false)) {
+            if (asked.incrementAndGet() == 1) {
                 throw new CircuitBreakingException("no room for the decoder", CircuitBreaker.Durability.TRANSIENT);
             }
             return op.spawnWorker();
         }, 1);
         CircuitBreaker query = driverContext.queryScope().rootView();
         try {
+            // far from the budget: the first generation is admitted without a question to the breaker
+            splitBatch(driverContext, registry, op, 0);
+            assertThat(asked.get(), equalTo(0));
             query.addWithoutBreaking(budget);
             try {
-                splitBatch(driverContext, registry, op, 0);
-                assertThat("refused its decoder, the generation stays", registry.spillStatus().spillRuns(), equalTo(0));
-                splitBatch(driverContext, registry, op, 1);
-                assertThat("asked again, the next one is written and the first follows", registry.spillStatus().spillRuns(), equalTo(2));
+                assertNull("refused its decoder, the registry is not armed", registry.armIfDue(0, 0));
+                assertThat(asked.get(), equalTo(1));
+                for (int page = 0; page < 100; page++) {
+                    assertNull("a page that adds nothing to the registry does not arm it", registry.armIfDue(0, 0));
+                }
+                assertThat("nor does it ask for the decoder", asked.get(), equalTo(1));
+                assertThat("the generation stays", registry.spillStatus().spillRuns(), equalTo(0));
+                int batch = 1;
+                while (asked.get() == 1) {
+                    assertThat("the registry doubles within a few batches", batch, lessThan(4));
+                    splitBatch(driverContext, registry, op, batch++);
+                }
+                assertThat("asked once more", asked.get(), equalTo(2));
+                assertThat("the batch at hand is written and a resident one follows", registry.spillStatus().spillRuns(), equalTo(2));
             } finally {
                 query.addWithoutBreaking(-budget);
             }
@@ -1640,6 +1654,64 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             op.close();
             driverContext.finish();
         }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * The same through the operator, against a breaker with a limit and nothing left under it while a page is
+     * offered: the first page's question trips the breaker on the decoder's hash, and the ninety-nine that follow
+     * do not, since the registry holds what it held. The pool holds its tasks and the input takes every page, so
+     * nothing is hashed meanwhile.
+     */
+    public void testARefusedDecoderIsNotAskedForWithEveryPage() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long limit = ByteSizeValue.ofMb(64).getBytes();
+        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(limit));
+        CircuitBreaker breaker = node.breaker();
+        List<Runnable> workerTasks = new ArrayList<>();
+        List<Runnable> none = new ArrayList<>();
+        // a budget the operator is far from when it is built and past half of when the breaker is full
+        DriverContext driverContext = spillingDriverContext(
+            node,
+            ByteSizeValue.ofMb(32),
+            0,
+            newStore(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        var config = new HashAggregationOperator.ParallelConfig(
+            workerTasks::add,
+            1,
+            1000,
+            1 << 20,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, 4);
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, 64);
+        try {
+            long tripsBefore = breaker.getTrippedCount();
+            for (int page = 0; page < 100; page++) {
+                Page input = source.getOutput();
+                assertTrue("not armed, the operator takes every page", op.needsInput());
+                long squeeze = limit - breaker.getUsed();
+                breaker.addWithoutBreaking(squeeze);
+                try {
+                    op.addInput(input);
+                } finally {
+                    breaker.addWithoutBreaking(-squeeze);
+                }
+                assertThat("tripped by the first page's question and by no other", breaker.getTrippedCount(), equalTo(tripsBefore + 1));
+            }
+        } finally {
+            op.close();
+            runAll(workerTasks, none);
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
         closeSpillingScopes();
         assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
     }

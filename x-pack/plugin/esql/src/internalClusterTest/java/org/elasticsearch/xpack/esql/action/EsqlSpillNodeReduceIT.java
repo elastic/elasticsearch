@@ -321,6 +321,29 @@ public class EsqlSpillNodeReduceIT extends AbstractEsqlIntegTestCase {
         assertClean();
     }
 
+    /**
+     * An aggregation followed by a sort on a count and a limit has the limit pushed into its final stage, which then
+     * sends only the top of the groups it holds. That stage spills all the same, on both routes: frozen, or
+     * partitioned, it sends the top of every set of groups it replays, and the Top-N above it answers as it does
+     * for the resident run. Every group counts sixteen or seventeen rows here, so the tie-breaker decides the answer.
+     */
+    public void testAggregationWithAPushedTopNSpills() throws Exception {
+        // MAX over longs partitions, so the slice route; SUM over longs does not, so the freeze route
+        for (String function : List.of("MAX(sorted)", "SUM(sorted)")) {
+            String query = "FROM " + INDEX + " | STATS c = COUNT(*), m = " + function + " BY group | SORT c DESC, group | LIMIT 10";
+            for (boolean nodeReduce : new boolean[] { true, false }) {
+                QueryPragmas spilling = with(spilling(), QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), nodeReduce);
+                try (EsqlQueryResponse spilled = run(query, spilling); EsqlQueryResponse expected = run(query, reference())) {
+                    assertSameRows(spilled, expected, false);
+                    String stages = "with " + function + ", node reduce " + nodeReduce + ": " + spilledByStage(spilled);
+                    assertThat("the final stage spilled " + stages, spilledBytes(spilled, "final"), greaterThan(0L));
+                    assertThat("the data drivers' aggregations never spill " + stages, spilledBytes(spilled, "data"), equalTo(0L));
+                }
+                assertClean();
+            }
+        }
+    }
+
     public void testNodeReduceOffMovesTheSpillToTheCoordinator() throws Exception {
         try (EsqlQueryResponse spilled = run(STATS_QUERY, with(spilling(), QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), false))) {
             assertThat(spilledBytes(spilled, "node_reduce"), equalTo(0L));

@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -18,10 +19,12 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.CountAggregatorFunction;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.MaxIpAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumIntGroupingAggregatorFunction;
+import org.elasticsearch.compute.aggregation.SumLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.ValuesIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
@@ -39,6 +42,7 @@ import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.TestResultPageSinkOperator;
+import org.elasticsearch.compute.test.TestWarningsSource;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -67,6 +71,7 @@ import java.util.stream.IntStream;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -144,6 +149,148 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         }
         for (List<ElementType> keys : COMPOSITE_KEYS) {
             run(keys, randomBoolean(), false);
+        }
+    }
+
+    /**
+     * A top-N pushed into the final stage, as {@code STATS c = COUNT(*), s = SUM(v) BY k | SORT c, k | LIMIT n} is
+     * planned, does not keep the stage resident: it freezes, and the frozen groups and each replay send the top of
+     * their own groups. What the query's Top-N then needs is among what they send: every group that counts more than
+     * the last of the top does and, where the sort has a tie-breaker, every group that ties with it; without one, as
+     * many of those as the limit asks for. Every group that is sent carries its whole count and sum.
+     */
+    public void testATopAggregationFreezesAndSendsTheQuerysTop() throws Exception {
+        List<ElementType> keys = randomFrom(
+            List.of(ElementType.LONG),
+            List.of(ElementType.BYTES_REF),
+            List.of(ElementType.LONG, ElementType.BYTES_REF)
+        );
+        int k = keys.size();
+        int groupCount = between(500, 3_000);
+        int limit = between(1, 20);
+        boolean asc = randomBoolean();
+        boolean tieBreaker = randomBoolean();
+        // the partial rows of COUNT and of SUM over a long, two or three for a group, as its data drivers would send
+        // them; few distinct counts, so that groups tie at the boundary
+        List<List<Object>> rows = new ArrayList<>();
+        Map<List<Object>, long[]> expected = new HashMap<>();
+        for (int g = 0; g < groupCount; g++) {
+            List<Object> key = new ArrayList<>(k);
+            for (ElementType type : keys) {
+                key.add(key(type, g));
+            }
+            long[] total = new long[2];
+            for (int r = between(2, 3); r > 0; r--) {
+                long count = between(1, 50);
+                long sum = randomLongBetween(-1_000_000, 1_000_000);
+                List<Object> row = new ArrayList<>(key);
+                row.addAll(List.of(count, true, sum, true, false));
+                rows.add(row);
+                total[0] += count;
+                total[1] += sum;
+            }
+            expected.put(key, total);
+        }
+        Randomness.shuffle(rows);
+        List<BlockHash.GroupSpec> groups = IntStream.range(0, k).mapToObj(i -> new BlockHash.GroupSpec(i, keys.get(i))).toList();
+        HashAggregationOperator.Factory last = new HashAggregationOperator.Builder().groups(groups)
+            .mode(AggregatorMode.FINAL)
+            .aggregators(
+                List.of(
+                    CountAggregatorFunction.supplier().groupingAggregatorFactory(AggregatorMode.FINAL, List.of(k, k + 1)),
+                    new SumLongAggregatorFunctionSupplier(TestWarningsSource.INSTANCE).groupingAggregatorFactory(
+                        AggregatorMode.FINAL,
+                        List.of(k + 2, k + 3, k + 4)
+                    )
+                )
+            )
+            .topAggregation(new HashAggregationOperator.TopAggregation(0, asc, limit, tieBreaker))
+            .build();
+        assertTrue("the driver of a stage that may freeze gets a credit to reserve on", last.reservesMemory());
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            // no minimum freezes the stage before its first page, on no group; a few bytes on the groups of that page
+            long minSpillBytes = randomBoolean() ? 0 : between(1, 48);
+            DriverContext spilling = spillingDriverContext(
+                ByteSizeValue.ofKb(1),
+                minSpillBytes,
+                store,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            );
+            BlockFactory inputFactory = spillingDriverContext(spilling).blockFactory();
+            int rowsPerPage = between(20, 200);
+            List<Page> input = new ArrayList<>();
+            for (int start = 0; start < rows.size(); start += rowsPerPage) {
+                input.add(new Page(BlockUtils.fromList(inputFactory, rows.subList(start, Math.min(rows.size(), start + rowsPerPage)))));
+            }
+            List<Page> results = new ArrayList<>();
+            DriverProfile profile;
+            try (
+                Driver d = TestDriverFactory.create(
+                    spilling,
+                    new CannedSourceOperator(input.iterator()),
+                    List.of(last.get(spilling)),
+                    new TestResultPageSinkOperator(results::add)
+                )
+            ) {
+                new TestDriverRunner().run(d);
+                profile = d.profile();
+            }
+            HashAggregationOperator.FreezeStatus freeze = null;
+            for (OperatorStatus status : profile.operators()) {
+                HashAggregationOperator.FreezeStatus found = freezeOf(status.status());
+                if (found != null) {
+                    freeze = found;
+                }
+            }
+            assertNotNull("the final stage froze: " + profile.operators(), freeze);
+            assertThat(freeze.rowsSpilled(), greaterThan(0L));
+
+            Map<List<Object>, long[]> sent = new HashMap<>();
+            try {
+                for (Page page : results) {
+                    LongBlock counts = page.getBlock(k);
+                    LongBlock sums = page.getBlock(k + 1);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        List<Object> key = new ArrayList<>(k);
+                        for (int i = 0; i < k; i++) {
+                            key.add(BlockUtils.toJavaObject(page.getBlock(i), p));
+                        }
+                        assertNull("group " + key + " sent twice", sent.put(key, new long[] { counts.getLong(p), sums.getLong(p) }));
+                    }
+                }
+            } finally {
+                Releasables.close(results);
+            }
+            String shape = "keys " + keys + " limit " + limit + (asc ? " asc" : " desc") + (tieBreaker ? " with a tie-breaker" : "");
+            for (Map.Entry<List<Object>, long[]> group : sent.entrySet()) {
+                assertThat(shape + " group " + group.getKey(), group.getValue(), equalTo(expected.get(group.getKey())));
+            }
+            // the count of the last group of the query's top, and how many groups count better than that
+            long[] ordered = expected.values().stream().mapToLong(v -> asc ? v[0] : -v[0]).sorted().toArray();
+            long boundary = ordered[Math.min(limit, ordered.length) - 1];
+            int atLeastAsGood = 0;
+            for (Map.Entry<List<Object>, long[]> group : expected.entrySet()) {
+                long rank = asc ? group.getValue()[0] : -group.getValue()[0];
+                if (rank < boundary || (tieBreaker && rank == boundary)) {
+                    assertTrue(shape + " group " + group.getKey() + " of the query's top was sent", sent.containsKey(group.getKey()));
+                }
+                if (rank <= boundary && sent.containsKey(group.getKey())) {
+                    atLeastAsGood++;
+                }
+            }
+            assertThat(shape, atLeastAsGood, greaterThanOrEqualTo(Math.min(limit, expected.size())));
+        } finally {
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
         }
     }
 
@@ -1247,8 +1394,9 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         try {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofMb(64), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
             var parallel = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 2, 2, 1024);
-            // bounded and partitioning, bounded only, partitioning only
+            // bounded and partitioning, twice, the first one also selecting a top-N; bounded only; partitioning only
             List<AggregatorFunctionSupplier> suppliers = List.of(
+                CountAggregatorFunction.supplier(),
                 new SumIntAggregatorFunctionSupplier(),
                 new MaxIpAggregatorFunctionSupplier(),
                 new ValuesIntAggregatorFunctionSupplier()
@@ -1256,6 +1404,7 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             List<List<ElementType>> shapes = new ArrayList<>(SINGLE_KEYS);
             shapes.addAll(COMPOSITE_KEYS);
             int freezing = 0;
+            int topFreezing = 0;
             for (List<ElementType> keys : shapes) {
                 int k = keys.size();
                 List<BlockHash.GroupSpec> groups = IntStream.range(0, k).mapToObj(i -> new BlockHash.GroupSpec(i, keys.get(i))).toList();
@@ -1267,22 +1416,41 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                         List<Integer> channels = mode.isInputPartial()
                             ? IntStream.range(k, k + supplier.groupingIntermediateStateDesc().size()).boxed().toList()
                             : List.of(k);
+                        // a top-N is pushed into a stage whose output is final, and only on a function that selects one
+                        boolean mayTop = mode.isOutputPartial() == false && supplier.supportsTopAggregation();
                         for (HashAggregationOperator.ParallelConfig config : Arrays.asList(null, parallel)) {
-                            HashAggregationOperator.Factory factory = new HashAggregationOperator.Builder().groups(groups)
-                                .mode(mode)
-                                .aggregators(List.of(supplier.groupingAggregatorFactory(mode, channels)))
-                                .parallelConfig(config)
-                                .build();
-                            try (HashAggregationOperator op = factory.get(ctx)) {
-                                String shape = "keys " + keys + " " + mode + " " + supplier.describe() + " parallel " + (config != null);
-                                assertThat(shape, factory.reservesMemory(), equalTo(op.freezeEligible()));
-                                freezing += factory.reservesMemory() ? 1 : 0;
+                            for (boolean top : mayTop ? List.of(false, true) : List.of(false)) {
+                                HashAggregationOperator.Builder builder = new HashAggregationOperator.Builder().groups(groups)
+                                    .mode(mode)
+                                    .aggregators(List.of(supplier.groupingAggregatorFactory(mode, channels)))
+                                    .parallelConfig(config);
+                                if (top) {
+                                    builder.topAggregation(
+                                        new HashAggregationOperator.TopAggregation(0, randomBoolean(), 10, randomBoolean())
+                                    );
+                                }
+                                HashAggregationOperator.Factory factory = builder.build();
+                                try (HashAggregationOperator op = factory.get(ctx)) {
+                                    String shape = "keys "
+                                        + keys
+                                        + " "
+                                        + mode
+                                        + " "
+                                        + supplier.describe()
+                                        + " parallel "
+                                        + (config != null);
+                                    shape += top ? " with a top-N" : "";
+                                    assertThat(shape, factory.reservesMemory(), equalTo(op.freezeEligible()));
+                                    freezing += factory.reservesMemory() ? 1 : 0;
+                                    topFreezing += top && factory.reservesMemory() ? 1 : 0;
+                                }
                             }
                         }
                     }
                 }
             }
             assertThat("some shapes freeze", freezing, greaterThan(0));
+            assertThat("some shapes with a top-N pushed into them freeze", topFreezing, greaterThan(0));
         } finally {
             closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();

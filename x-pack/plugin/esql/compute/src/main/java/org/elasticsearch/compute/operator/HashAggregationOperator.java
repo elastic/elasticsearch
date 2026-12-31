@@ -320,13 +320,11 @@ public class HashAggregationOperator implements Operator {
         /**
          * The conditions of {@link HashAggregationOperator#freezeEligible}, asked of the plan rather than of an
          * operator: the hash through its group specs and the functions through their factories, none of them built.
-         * An aggregation over partial input, without a top-N, whose functions all keep a bounded state, and which does
-         * not partition: one that does leaves spilling to the parallel operator.
+         * An aggregation over partial input whose functions all keep a bounded state, and which does not partition:
+         * one that does leaves spilling to the parallel operator. A top-N pushed into it changes nothing of that.
          */
         private boolean planMayFreeze() {
-            if (aggregatorMode.isInputPartial() == false
-                || topAggregation != null
-                || groups.stream().anyMatch(BlockHash.GroupSpec::isCategorize)) {
+            if (aggregatorMode.isInputPartial() == false || groups.stream().anyMatch(BlockHash.GroupSpec::isCategorize)) {
                 return false;
             }
             boolean partitions = parallelConfig != null
@@ -1216,15 +1214,21 @@ public class HashAggregationOperator implements Operator {
 
     /**
      * Whether this operator may freeze its groups: it consumes intermediate pages, whose keys are scalar, its hash
-     * looks keys up without inserting them and every function keeps a bounded state per group; a top-N pushdown
-     * selects among the groups it holds, which a replay by partition would not see as one set. An operator that
+     * looks keys up without inserting them and every function keeps a bounded state per group. An operator that
      * partitions, every function with a splitter under a parallel configuration, leaves spilling to the parallel
      * operator's slice route: a promotion could not take over rows on disk, and the partitioned blocks its input may
      * carry hold no row to route.
+     * <p>
+     * A top-N pushed into the aggregation does not stand in the way. Frozen, the operator selects among the groups it
+     * holds and each replay among those of its partition, as the workers of the parallel operator select each among
+     * their own. A group is in one of these sets alone, with all of its rows, so a group of the query's top is in the
+     * top of its set, with every group it ties with where the sort has more keys; the Top-N operator that follows the
+     * aggregation takes the query's top from what the sets send. Without this an aggregation followed by a sort and
+     * a limit would be the one shape that cannot spill.
+     * </p>
      */
     boolean freezeEligible() {
         return aggregatorMode.isInputPartial()
-            && topAggregation == null
             && supportPartitioning == false
             && blockHash.supportsLookup()
             && aggregators.stream().allMatch(a -> a.aggregatorFunction().freezeEligible());

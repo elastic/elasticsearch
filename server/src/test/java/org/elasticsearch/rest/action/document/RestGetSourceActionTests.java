@@ -14,6 +14,7 @@ import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestResponse;
@@ -24,6 +25,8 @@ import org.elasticsearch.test.rest.RestActionTestCase;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.mockito.Mockito;
+
+import java.util.List;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.common.bytes.BytesReferenceTestUtils.equalBytes;
@@ -60,11 +63,43 @@ public final class RestGetSourceActionTests extends RestActionTestCase {
             new GetResult("index1", "1", UNASSIGNED_SEQ_NO, 0, -1, true, source, emptyMap(), null)
         );
 
-        final RestResponse restResponse = listener.buildResponse(response);
+        final RestResponse restResponse = newListener().buildResponse(response);
 
         assertThat(restResponse.status(), equalTo(OK));
         assertThat(restResponse.contentType(), equalTo("application/json"));// dropping charset as it was not on a request
         assertThat(restResponse.content(), equalBytes(new BytesArray("{\"foo\": \"bar\"}")));
+    }
+
+    /**
+     * The first bytes of these sources don't show their content type, so it is found by parsing them. The comment must not be copied
+     * into the response, since that would make it invalid JSON.
+     */
+    public void testRestGetSourceActionWithUndetectedType() throws Exception {
+        for (String source : List.of("foo: bar\n", "/* note */ {\"foo\":\"bar\"}")) {
+            final GetResponse response = new GetResponse(
+                new GetResult("index1", "1", UNASSIGNED_SEQ_NO, 0, -1, true, new BytesArray(source), emptyMap(), null)
+            );
+
+            final RestResponse restResponse = newListener().buildResponse(response);
+
+            assertThat(restResponse.status(), equalTo(OK));
+            assertThat(restResponse.content(), equalBytes(new BytesArray("{\"foo\":\"bar\"}")));
+        }
+    }
+
+    public void testRestGetSourceActionWithUndetectableSource() {
+        final BytesReference source = new BytesArray(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f });
+        final GetResponse response = new GetResponse(
+            new GetResult("index1", "1", UNASSIGNED_SEQ_NO, 0, -1, true, source, emptyMap(), null)
+        );
+
+        expectThrows(NotXContentException.class, () -> newListener().buildResponse(response));
+    }
+
+    /** A channel can only build one response, so tests that build one can't use the shared {@link #listener}. */
+    private static RestGetSourceResponseListener newListener() {
+        final RestRequest request = new FakeRestRequest();
+        return new RestGetSourceResponseListener(new FakeRestChannel(request, true), request);
     }
 
     public void testRestGetSourceActionWithMissingDocument() {

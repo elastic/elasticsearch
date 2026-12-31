@@ -74,6 +74,8 @@ public class BulkRequest extends UntypedActionRequest
         "streams_endpoint_param_restrictions"
     );
 
+    private static final TransportVersion BULK_AUTO_CREATE_INDEX = TransportVersion.fromName("bulk_auto_create_index");
+
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(BulkRequest.class);
 
     private static final int REQUEST_OVERHEAD = 50;
@@ -96,6 +98,7 @@ public class BulkRequest extends UntypedActionRequest
     private Boolean globalRequireAlias;
     private Boolean globalRequireDatsStream;
     private boolean includeSourceOnError = true;
+    private boolean autoCreateIndex = true;
     private Set<String> paramsUsed = emptySet();
     private Map<String, SourceBatch> preBuiltBatches = Map.of();
 
@@ -116,6 +119,9 @@ public class BulkRequest extends UntypedActionRequest
         includeSourceOnError = in.readBoolean();
         if (in.getTransportVersion().supports(STREAMS_ENDPOINT_PARAM_RESTRICTIONS)) {
             paramsUsed = in.readCollectionAsImmutableSet(StreamInput::readString);
+        }
+        if (in.getTransportVersion().supports(BULK_AUTO_CREATE_INDEX)) {
+            autoCreateIndex = in.readBoolean();
         }
     }
 
@@ -451,6 +457,20 @@ public class BulkRequest extends UntypedActionRequest
     }
 
     /**
+     * The per-request counterpart of {@code action.auto_create_index}: {@code false} stops this request from creating a missing index,
+     * while {@code true} leaves that to the setting. Internal callers that already resolved the target turn this off, so that one deleted
+     * in the meantime fails the write instead of being created again.
+     */
+    public boolean autoCreateIndex() {
+        return autoCreateIndex;
+    }
+
+    public BulkRequest autoCreateIndex(boolean autoCreateIndex) {
+        this.autoCreateIndex = autoCreateIndex;
+        return this;
+    }
+
+    /**
      * Note for internal callers (NOT high level rest client),
      * the global parameter setting is ignored when used with:
      *
@@ -552,6 +572,9 @@ public class BulkRequest extends UntypedActionRequest
         if (out.getTransportVersion().supports(STREAMS_ENDPOINT_PARAM_RESTRICTIONS)) {
             out.writeCollection(paramsUsed, StreamOutput::writeString);
         }
+        if (out.getTransportVersion().supports(BULK_AUTO_CREATE_INDEX)) {
+            out.writeBoolean(autoCreateIndex);
+        }
     }
 
     @Override
@@ -645,6 +668,7 @@ public class BulkRequest extends UntypedActionRequest
         bulkRequest.requireAlias(requireAlias());
         bulkRequest.requireDataStream(requireDataStream());
         bulkRequest.requestParamsUsed(requestParamsUsed());
+        bulkRequest.autoCreateIndex(autoCreateIndex());
         bulkRequest.preBuiltBatches = preBuiltBatches;
         return bulkRequest;
     }

@@ -340,6 +340,42 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         }
     }
 
+    /** The first pages are deleted before the failure. The next run finds the others. */
+    public void testRunningStreamWhosePagesAreDeletedInPartKeepsItsMetadata() {
+        for (boolean search : new boolean[] { true, false }) {
+            int pages = SystemIndexStreamDeleter.FIRST_PAGE_SEARCH_SIZE + between(1, 5);
+            Writer writer = createStream(streamId(randomNonNegativeLong()));
+            for (int p = 0; p < pages; p++) {
+                writer.append(1);
+            }
+            setExpiration(writer.id, 0);
+            AtomicInteger requests = new AtomicInteger();
+            ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    // the second search for pages, or the second bulk of them
+                    if ((search ? isPageSearch(request) : request instanceof BulkRequest) && requests.incrementAndGet() == 2) {
+                        listener.onFailure(new ElasticsearchException("simulated failure"));
+                    } else {
+                        super.doExecute(action, request, listener);
+                    }
+                }
+            }, System.currentTimeMillis());
+
+            assertThat("search: " + search, run(reaper), equalTo(new Result(1, 0, 0, 1)));
+            assertThat(pageExists(writer.id, 0), is(false));
+            long left = pages - SystemIndexStreamDeleter.FIRST_PAGE_SEARCH_SIZE;
+            assertThat("the metadata and the pages after the first search", storedDocuments(writer.id), equalTo(1 + left));
+
+            assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+            assertThat(storedDocuments(writer.id), equalTo(0L));
+        }
+    }
+
     public void testPageSearchThatMayMissPagesKeepsTheMetadata() {
         Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
         setExpiration(writer.id, 0);

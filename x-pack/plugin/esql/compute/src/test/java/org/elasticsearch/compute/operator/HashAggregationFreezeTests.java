@@ -18,6 +18,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.MaxIpAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumIntGroupingAggregatorFunction;
@@ -58,6 +59,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -130,7 +132,27 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * Keys alone, no function: what an ungrouped exact count distinct is planned as. The stages freeze and replay as
+     * with a function, over every hash.
+     */
+    public void testKeysAlone() throws Exception {
+        for (List<ElementType> keys : SINGLE_KEYS) {
+            run(keys, randomBoolean(), false);
+        }
+        for (List<ElementType> keys : COMPOSITE_KEYS) {
+            run(keys, randomBoolean(), false);
+        }
+    }
+
     private void run(List<ElementType> keys, boolean nullsLate) throws Exception {
+        run(keys, nullsLate, true);
+    }
+
+    /**
+     * @param sum whether the stages sum the value; without it they hold keys alone
+     */
+    private void run(List<ElementType> keys, boolean nullsLate, boolean sum) throws Exception {
         int pages = between(8, 40);
         int rowsPerPage = between(10, 200);
         int domain = between(5, 200);
@@ -153,7 +175,8 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             keys,
             rows,
             rowsPerPage,
-            Freeze.NONE
+            Freeze.NONE,
+            sum
         );
         MemorySpillStore store = new MemorySpillStore(
             MemorySpillStore.Completion.INLINE,
@@ -164,10 +187,15 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         );
         try {
             // zero freezes before the first page, on no group; the boolean keys make the smallest hash, two keys and
-            // the null, which holds more than the other minimum before its second page
-            long minSpillBytes = randomBoolean() ? 0 : between(1, 48);
+            // the null, which holds more than the other minimum before its second page. Stages of the keys alone make
+            // partial pages of a few dozen bytes, which a kilobyte holds: a byte and no minimum freeze them at once too
+            long minSpillBytes = sum == false || randomBoolean() ? 0 : between(1, 48);
+            // the one stage that holds no byte before its first page: a boolean key keeps no table and there is no
+            // state. A query that holds nothing is not half way to any budget, so that stage prepares to spill only
+            // once its first page has charged the driver, and freezes on the groups of that page
+            boolean holdsNothingEmpty = sum == false && keys.equals(List.of(ElementType.BOOLEAN));
             DriverContext spilling = spillingDriverContext(
-                ByteSizeValue.ofKb(1),
+                sum ? ByteSizeValue.ofKb(1) : ByteSizeValue.ofBytes(1),
                 minSpillBytes,
                 store,
                 EsExecutors.DIRECT_EXECUTOR_SERVICE
@@ -178,7 +206,8 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                 keys,
                 rows,
                 rowsPerPage,
-                minSpillBytes == 0 ? Freeze.ON_NO_GROUP : Freeze.ON_FIRST_GROUPS
+                minSpillBytes == 0 && holdsNothingEmpty == false ? Freeze.ON_NO_GROUP : Freeze.ON_FIRST_GROUPS,
+                sum
             );
             assertThat("keys " + keys, actual, equalTo(expected));
         } finally {
@@ -546,7 +575,19 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         int rowsPerPage,
         Freeze expectFreeze
     ) {
-        Stages stages = stages(keys);
+        return runChain(initialContexts, finalContext, keys, rows, rowsPerPage, expectFreeze, true);
+    }
+
+    private Map<List<Object>, Long> runChain(
+        Supplier<DriverContext> initialContexts,
+        DriverContext finalContext,
+        List<ElementType> keys,
+        List<List<Object>> rows,
+        int rowsPerPage,
+        Freeze expectFreeze,
+        boolean sum
+    ) {
+        Stages stages = stages(keys, sum);
         List<Page> partials = partials(initialContexts, stages, rows, rowsPerPage);
         List<Page> results = new ArrayList<>();
         DriverProfile profile;
@@ -1016,6 +1057,13 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
     ) {}
 
     private static Stages stages(List<ElementType> keys) {
+        return stages(keys, true);
+    }
+
+    /**
+     * @param sum false for stages of the keys alone, with no function
+     */
+    private static Stages stages(List<ElementType> keys, boolean sum) {
         int k = keys.size();
         List<BlockHash.GroupSpec> groups = new ArrayList<>();
         for (int i = 0; i < k; i++) {
@@ -1023,19 +1071,22 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         }
         var supplier = new SumIntAggregatorFunctionSupplier();
         int intermediate = SumIntGroupingAggregatorFunction.intermediateStateDesc().size();
+        List<Integer> partialChannels = IntStream.range(k, k + intermediate).boxed().toList();
+        Function<AggregatorMode, List<GroupingAggregator.Factory>> aggregators = mode -> sum
+            ? List.of(supplier.groupingAggregatorFactory(mode, mode.isInputPartial() ? partialChannels : List.of(k)))
+            : List.of();
         var initial = new HashAggregationOperator.Builder().groups(groups)
             .mode(AggregatorMode.INITIAL)
-            .aggregators(List.of(supplier.groupingAggregatorFactory(AggregatorMode.INITIAL, List.of(k))))
+            .aggregators(aggregators.apply(AggregatorMode.INITIAL))
             .build();
-        List<Integer> partialChannels = IntStream.range(k, k + intermediate).boxed().toList();
         var middle = new HashAggregationOperator.Builder().groups(groups)
             .mode(AggregatorMode.INTERMEDIATE)
-            .aggregators(List.of(supplier.groupingAggregatorFactory(AggregatorMode.INTERMEDIATE, partialChannels)))
+            .aggregators(aggregators.apply(AggregatorMode.INTERMEDIATE))
             .partialEmit(10, 1.0)
             .build();
         var last = new HashAggregationOperator.Builder().groups(groups)
             .mode(AggregatorMode.FINAL)
-            .aggregators(List.of(supplier.groupingAggregatorFactory(AggregatorMode.FINAL, partialChannels)))
+            .aggregators(aggregators.apply(AggregatorMode.FINAL))
             .build();
         return new Stages(initial, middle, last, k);
     }
@@ -1063,18 +1114,21 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
         return partials;
     }
 
-    /** The groups and their sums out of the final stage's pages, failing on a group emitted twice; the pages are released. */
+    /**
+     * The groups and their sums out of the final stage's pages, zero for stages of the keys alone, failing on a group
+     * emitted twice; the pages are released.
+     */
     private static Map<List<Object>, Long> sums(List<Page> results, int k) {
         Map<List<Object>, Long> out = new HashMap<>();
         try {
             for (Page page : results) {
-                LongBlock sums = page.getBlock(k);
+                LongBlock sums = page.getBlockCount() > k ? page.getBlock(k) : null;
                 for (int p = 0; p < page.getPositionCount(); p++) {
                     List<Object> key = new ArrayList<>(k);
                     for (int i = 0; i < k; i++) {
                         key.add(BlockUtils.toJavaObject(page.getBlock(i), p));
                     }
-                    Long previous = out.put(key, sums.getLong(p));
+                    Long previous = out.put(key, sums == null ? 0L : sums.getLong(p));
                     assertNull("group " + key + " emitted twice", previous);
                 }
             }

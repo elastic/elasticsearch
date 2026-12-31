@@ -87,13 +87,15 @@ public abstract class PartitionedBlockHashTestCase extends ComputeTestCase {
 
     /**
      * Checks that spilling does not change results: under a budget of a few kilobytes every generation goes to a slice
-     * run and its keys come back through the hash's codec.
+     * run and its keys come back through the hash's codec. A hash without a codec keeps every generation resident, as
+     * without a scope: the same results, and nothing reaches the store.
      */
     public final void testPartitioningWithSpilling() throws Exception {
         List<BlockHash.GroupSpec> groups = groups();
         BlockFactory blockFactory = blockFactory();
+        boolean codec;
         try (PartitionedBlockHash hash = newBlockHash(groups, blockFactory, 1024)) {
-            assumeTrue("[" + hash + "] has no partition codec", hash.supportsPartitionCodec());
+            codec = hash.supportsPartitionCodec();
         }
         MemorySpillStore store = new MemorySpillStore(
             MemorySpillStore.Completion.INLINE,
@@ -113,6 +115,9 @@ public abstract class PartitionedBlockHashTestCase extends ComputeTestCase {
             );
             Map<List<Object>, Object> spilled = runAggregation(spilling, groups, pages, between(128, 1024));
             assertThat(spilled, equalTo(singlePass));
+            if (codec == false) {
+                assertThat("a hash without a codec writes nothing", store.operationsAccepted(), equalTo(0));
+            }
         } finally {
             Releasables.close(pages);
             closeSpillingScopes();

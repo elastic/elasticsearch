@@ -127,14 +127,17 @@ public abstract class PartitionedGroupingAggregatorFunctionTestCase extends Grou
 
     /**
      * Checks that spilling does not change aggregation results: the parallel operator runs under a budget of a few
-     * kilobytes, so every generation goes to a slice run and comes back through the codecs.
+     * kilobytes, so every generation goes to a slice run and comes back through the codecs. A function that partitions
+     * without a codec keeps every generation resident, as without a scope: the same results, and nothing reaches the
+     * store.
      */
     public final void testPartitioningWithSpilling() throws Exception {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
         DriverContext driverContext = driverContext();
+        boolean codec;
         try (var agg = aggregatorFunction().groupingAggregator(driverContext, channels(AggregatorMode.SINGLE))) {
             assumeTrue("aggregator [" + agg + "] doesn't support partitioning", agg.supportPartitioning(AggregatorMode.SINGLE));
-            assumeTrue("aggregator [" + agg + "] has no partition codec", agg.supportsPartitionCodec());
+            codec = agg.supportsPartitionCodec();
         }
         MemorySpillStore store = new MemorySpillStore(
             MemorySpillStore.Completion.INLINE,
@@ -155,6 +158,9 @@ public abstract class PartitionedGroupingAggregatorFunctionTestCase extends Grou
             );
             List<AggResult> spilledResult = runAggregation(spilling, pages, between(128, 1024));
             assertAggregatedResults(singlePassResult, spilledResult);
+            if (codec == false) {
+                assertThat("a function without a codec writes nothing", store.operationsAccepted(), equalTo(0));
+            }
         } finally {
             Releasables.close(pages);
             closeSpillingScopes();

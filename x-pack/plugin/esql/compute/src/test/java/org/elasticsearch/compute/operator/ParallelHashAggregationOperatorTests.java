@@ -627,6 +627,31 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * Keys alone, no function: what an ungrouped exact count distinct is planned as. A generation with no state goes
+     * to its slice run and comes back, split by the operator itself and received as partitioned blocks.
+     */
+    public void testSpillingKeysAlone() {
+        for (boolean singlePass : new boolean[] { true, false }) {
+            StoreAndCodec sc = newStoreAndCodec();
+            DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofKb(between(1, 64)), 0, sc.store(), sc.codec());
+            int rows = between(10_000, 50_000);
+            var status = runTest(
+                rows,
+                singlePass,
+                true,
+                driverContext.blockFactory(),
+                driverContext,
+                singlePass ? null : spillingDriverContext(driverContext),
+                spillingConfig(),
+                rows * 2L,
+                1024,
+                0
+            );
+            assertSpilled(partitioningStatus(status));
+        }
+    }
+
+    /**
      * A handful of keys over a large input: every generation lands in the same few partitions, so a partition
      * restores many slices, more than the read-ahead, in order.
      */
@@ -2462,7 +2487,35 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         long keyRange,
         int maxPageSize
     ) {
-        int aggregations = between(0, 4);
+        return runTest(
+            numValues,
+            singlePass,
+            allowPartitionedOutput,
+            sourceBlockFactory,
+            driverContext,
+            finalDriverContext,
+            parallelConfig,
+            keyRange,
+            maxPageSize,
+            between(0, 4)
+        );
+    }
+
+    /**
+     * @param aggregations how many sums ride on the keys: none makes generations of keys alone
+     */
+    DriverStatus runTest(
+        int numValues,
+        boolean singlePass,
+        boolean allowPartitionedOutput,
+        BlockFactory sourceBlockFactory,
+        DriverContext driverContext,
+        @Nullable DriverContext finalDriverContext,
+        HashAggregationOperator.ParallelConfig parallelConfig,
+        long keyRange,
+        int maxPageSize,
+        int aggregations
+    ) {
         boolean nullKeys = randomBoolean();
         List<Row> inputRows = new ArrayList<>(numValues);
         for (int i = 0; i < numValues; i++) {

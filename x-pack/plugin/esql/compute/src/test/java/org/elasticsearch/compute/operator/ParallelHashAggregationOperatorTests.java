@@ -84,13 +84,16 @@ import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     private static final String ESQL_TEST_EXECUTOR = "esql_test_executor";
@@ -2108,6 +2111,68 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             Thread.onSpinWait();
         }
         asyncActionsDone.get();
+    }
+
+    /**
+     * Closing the operator while the store has not yet created the writers of its generations: the close finds no
+     * writer to abort, so a writer whose creation lands after it is aborted where it lands. Nothing of its generation
+     * is written, where a run was written, opened and deleted for an operator that had gone.
+     */
+    public void testAWriterCreatedAfterTheCloseIsAborted() throws Exception {
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.DEFERRED);
+        // what the store delivers, in the order it delivers it: held until this thread releases it
+        List<String> delivered = Collections.synchronizedList(new ArrayList<>());
+        store.setFailureInjection(operation -> {
+            delivered.add(operation);
+            return null;
+        });
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, threadPool.generic());
+        var config = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 1, 1, between(1, 64));
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.INT));
+        HashAggregationOperator hash = new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            aggregatorFactories(AggregatorMode.SINGLE, 1),
+            dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false, true),
+            1024,
+            0.5,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        List<Row> rows = new ArrayList<>();
+        for (int i = 0; i < 1024; i++) {
+            rows.add(new Row(new Key((long) i, i), new int[] { i }));
+        }
+        try {
+            for (Page page : inputPages(driverContext.blockFactory(), rows, 1)) {
+                op.addInput(page);
+            }
+            op.finish();
+            assertThat("the creation of a writer is held by the store", store.heldOperations(), greaterThan(0));
+        } finally {
+            op.close();
+        }
+        assertThat("no writer exists for the close to abort", delivered, empty());
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (asyncActionsDone.isDone() == false) {
+            store.releaseAll();
+            assertTrue("the write did not complete", System.nanoTime() < deadline);
+            Thread.onSpinWait();
+        }
+        asyncActionsDone.get();
+        long created = delivered.stream().filter("createWriter"::equals).count();
+        assertThat("writers were created after the close", created, greaterThan(0L));
+        // a writer's abort reaches the store when it fails and again when it lets go
+        assertThat("each of them is aborted", delivered.stream().filter("abort"::equals).count(), greaterThanOrEqualTo(created));
+        assertThat("and writes nothing", delivered, not(hasItem("append")));
+        assertThat(delivered, not(hasItem("finish")));
     }
 
     /**

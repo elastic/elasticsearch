@@ -39,6 +39,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -1296,6 +1297,22 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          */
         private void appendAll(FramedRunWriter writer, PendingWrite pending, ActionListener<SliceRunWriter.SliceRun> listener) {
             writersInFlight.add(writer);
+            boolean closedMeanwhile;
+            synchronized (this) {
+                closedMeanwhile = closed;
+            }
+            if (closedMeanwhile) {
+                // created after the close aborted the writers it found, or while it looked: the close sets the flag
+                // before it looks and this adds before it reads, so one of the two aborts it, and an abort may come
+                // twice. The generation goes back whole with the failure, which a closed operator does not report
+                writersInFlight.remove(writer);
+                writer.abort(
+                    ActionListener.running(
+                        () -> listener.onFailure(new TaskCancelledException("the aggregation closed before its generation was written"))
+                    )
+                );
+                return;
+            }
             PartitionedKeyAndAggs generation = pending.generation();
             CircuitBreaker breaker = pending.breaker();
             GroupingAggregatorFunction.PartitionedState[] states = generation.aggs.states;

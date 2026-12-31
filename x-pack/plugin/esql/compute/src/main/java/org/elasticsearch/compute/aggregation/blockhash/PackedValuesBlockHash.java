@@ -97,8 +97,13 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
     private final List<GroupSpec> specs;
     private final BatchWork batchWork;
     private final boolean wholeMultivalues;
+    private final boolean runCombineEnabled;
     private boolean seenNull;
     private boolean seenMultivalue;
+
+    boolean isRunCombineEnabled() {
+        return runCombineEnabled;
+    }
 
     PackedValuesBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize) {
         this(specs, blockFactory, blockFactory.breaker(), emitBatchSize, false, true);
@@ -139,6 +144,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         this.specs = specs;
         this.emitBatchSize = emitBatchSize;
         this.wholeMultivalues = wholeMultivalues;
+        this.runCombineEnabled = runCombineEnabled;
         // With whole multivalues, one more bit marks the positions that hold a multivalue.
         this.nullTrackingBytes = (specs.size() + (wholeMultivalues ? 1 : 0) + 7) / 8;
         final int[] columnOffsets = new int[specs.size()];

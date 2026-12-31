@@ -225,7 +225,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
         // Multi-key with a pushed TopN hint: route to the composite TopN hash for primary-key pruning.
         TopNDef multiTopN = groups.stream().map(GroupSpec::topNDef).filter(Objects::nonNull).findFirst().orElse(null);
         if (multiTopN != null) {
-            return new CompositeTopNBlockHash(groups, multiTopN, blockFactory, emitBatchSize);
+            return new CompositeTopNBlockHash(groups, multiTopN, blockFactory, emitBatchSize, runCombineEnabled);
         }
         if (groups.stream().allMatch(g -> g.elementType == ElementType.BYTES_REF)) {
             switch (groups.size()) {
@@ -281,6 +281,21 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
         AnalysisRegistry analysisRegistry,
         int emitBatchSize
     ) {
+        return buildCategorizeBlockHash(groups, aggregatorMode, blockFactory, analysisRegistry, emitBatchSize, true);
+    }
+
+    /**
+     * Same as {@link #buildCategorizeBlockHash(List, AggregatorMode, BlockFactory, AnalysisRegistry, int)} with explicit
+     * control over in-loop consecutive-run combining on the backing {@link PackedValuesBlockHash}.
+     */
+    public static BlockHash buildCategorizeBlockHash(
+        List<GroupSpec> groups,
+        AggregatorMode aggregatorMode,
+        BlockFactory blockFactory,
+        AnalysisRegistry analysisRegistry,
+        int emitBatchSize,
+        boolean runCombineEnabled
+    ) {
         if (groups.size() == 1) {
             return new CategorizeBlockHash(
                 blockFactory,
@@ -292,7 +307,14 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
         } else {
             assert groups.get(0).isCategorize();
             assert groups.subList(1, groups.size()).stream().noneMatch(GroupSpec::isCategorize);
-            return new CategorizePackedValuesBlockHash(groups, blockFactory, aggregatorMode, analysisRegistry, emitBatchSize);
+            return new CategorizePackedValuesBlockHash(
+                groups,
+                blockFactory,
+                aggregatorMode,
+                analysisRegistry,
+                emitBatchSize,
+                runCombineEnabled
+            );
         }
     }
 

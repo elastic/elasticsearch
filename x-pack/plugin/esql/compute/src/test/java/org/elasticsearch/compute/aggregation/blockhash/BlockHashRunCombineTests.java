@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.aggregation.blockhash;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.Rounding;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -38,12 +39,14 @@ import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.PageConsumerOperator;
+import org.elasticsearch.compute.operator.TimeSeriesAggregationOperator;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.TestWarningsSource;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.swisshash.LongLongSwissHash;
 
@@ -408,6 +411,75 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
             @Override
             public void close() {}
         };
+    }
+
+    public void testKillSwitchReachesTopNCategorizeAndTimeSeriesFallback() {
+        // Multi-key TopN delegate (CompositeTopNBlockHash).
+        BlockHash.TopNDef topNDef = new BlockHash.TopNDef(List.of(new BlockHash.SortKey(0, true, false)), 10);
+        List<BlockHash.GroupSpec> topNSpecs = List.of(
+            new BlockHash.GroupSpec(0, ElementType.LONG, null, topNDef),
+            new BlockHash.GroupSpec(1, ElementType.INT, null, null)
+        );
+        for (boolean enabled : new boolean[] { false, true }) {
+            try (BlockHash hash = BlockHash.build(topNSpecs, blockFactory(), EMIT_BATCH_SIZE, false, enabled)) {
+                CompositeTopNBlockHash topNHash = (CompositeTopNBlockHash) hash;
+                PackedValuesBlockHash inner = (PackedValuesBlockHash) topNHash.inner;
+                assertThat("CompositeTopNBlockHash enabled=" + enabled, inner.isRunCombineEnabled(), equalTo(enabled));
+            }
+        }
+
+        // CATEGORIZE delegate (CategorizePackedValuesBlockHash).
+        BlockHash.CategorizeDef categorizeDef = new BlockHash.CategorizeDef(null, BlockHash.CategorizeDef.OutputFormat.REGEX, 70);
+        List<BlockHash.GroupSpec> catSpecs = List.of(
+            new BlockHash.GroupSpec(0, ElementType.BYTES_REF, categorizeDef, null),
+            new BlockHash.GroupSpec(1, ElementType.INT, null, null)
+        );
+        for (boolean enabled : new boolean[] { false, true }) {
+            try (
+                BlockHash hash = BlockHash.buildCategorizeBlockHash(
+                    catSpecs,
+                    AggregatorMode.FINAL,
+                    blockFactory(),
+                    null,
+                    EMIT_BATCH_SIZE,
+                    enabled
+                )
+            ) {
+                CategorizePackedValuesBlockHash catHash = (CategorizePackedValuesBlockHash) hash;
+                assertThat(
+                    "CategorizePackedValuesBlockHash enabled=" + enabled,
+                    catHash.packedValuesBlockHash.isRunCombineEnabled(),
+                    equalTo(enabled)
+                );
+            }
+        }
+
+        // Time-series fallback (TimeSeriesAggregationOperator.Factory + 3-key BlockHash.build with allowBrokenOptimizations=true).
+        List<BlockHash.GroupSpec> tsFallbackSpecs = List.of(
+            new BlockHash.GroupSpec(0, ElementType.BYTES_REF),
+            new BlockHash.GroupSpec(1, ElementType.LONG),
+            new BlockHash.GroupSpec(2, ElementType.INT)
+        );
+        Rounding.Prepared oneMinBucket = Rounding.builder(TimeValue.timeValueMinutes(1)).build().prepareForUnknown();
+        for (boolean enabled : new boolean[] { false, true }) {
+            var factory = new TimeSeriesAggregationOperator.Factory(
+                oneMinBucket,
+                false,
+                tsFallbackSpecs,
+                AggregatorMode.INITIAL,
+                List.of(),
+                EMIT_BATCH_SIZE,
+                Integer.MAX_VALUE,
+                TimeSeriesAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+                null,
+                enabled
+            );
+            assertThat("TimeSeriesAggregationOperator.Factory enabled=" + enabled, factory.runCombineEnabled(), equalTo(enabled));
+            try (BlockHash hash = BlockHash.build(tsFallbackSpecs, blockFactory(), EMIT_BATCH_SIZE, true, enabled)) {
+                PackedValuesBlockHash packed = (PackedValuesBlockHash) hash;
+                assertThat("TimeSeries fallback PackedValuesBlockHash enabled=" + enabled, packed.isRunCombineEnabled(), equalTo(enabled));
+            }
+        }
     }
 
     public void testLongIntAndLongBytesRefParityAndRepeatedOrdinals() {

@@ -312,7 +312,14 @@ public class HashAggregationOperator implements Operator {
                     aggregators,
                     dc -> wrapBlockHash(
                         dc,
-                        BlockHash.buildCategorizeBlockHash(groups, aggregatorMode, dc.blockFactory(), analysisRegistry, maxPageSize)
+                        BlockHash.buildCategorizeBlockHash(
+                            groups,
+                            aggregatorMode,
+                            dc.blockFactory(),
+                            analysisRegistry,
+                            maxPageSize,
+                            runCombineEnabled
+                        )
                     ),
                     Integer.MAX_VALUE, // disable partial emit for CATEGORIZE. it doesn't support it.
                     1.0,

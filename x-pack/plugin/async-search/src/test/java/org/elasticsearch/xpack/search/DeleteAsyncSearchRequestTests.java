@@ -25,6 +25,13 @@ public class DeleteAsyncSearchRequestTests extends AbstractWireSerializingTestCa
 
     @Override
     protected DeleteAsyncResultRequest mutateInstance(DeleteAsyncResultRequest instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String originalId = instance.getId();
+        String newId = randomSearchId();
+
+        while (originalId.equals(newId)) {
+            newId = randomSearchId();
+        }
+
+        return new DeleteAsyncResultRequest(newId);
     }
 }

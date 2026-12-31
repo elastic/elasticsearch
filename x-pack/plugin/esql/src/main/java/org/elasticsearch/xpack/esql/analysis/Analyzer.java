@@ -5384,7 +5384,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         }
                     }
                     boolean loadUnmappedFields = context.unmappedResolution().loadsUnmappedFields();
-                    if (skipMultiTypeForPotentiallyUnmappedKeyword(loadUnmappedFields, tcf, supportedTypes)) {
+                    // A lenient conversion that can't convert a keyword is null where the field is unmapped, like for any other type
+                    if (lenient == false && skipMultiTypeForPotentiallyUnmappedKeyword(loadUnmappedFields, tcf, supportedTypes)) {
                         return convertExpression;
                     }
                     if (lenient) {
@@ -5456,15 +5457,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                                 // The cast already warns that a mapped type is null, as it does not accept it. Like it, the keyword
                                 // where the field is unmapped is null: say so too. (When the mapped types are accepted, the unmapped
                                 // ones are null without a warning, as they always were.)
-                                context.deferredHeaderWarnings()
-                                    .add(
-                                        Strings.format(
-                                            "Field [%s] of type [keyword] cannot be converted to [%s] "
-                                                + "and will be null where it has that type.",
-                                            fa.fieldName().string(),
-                                            convert.dataType().nameUpper()
-                                        )
-                                    );
+                                warnUnconvertedUnmappedValues(convert, fa, context);
                             }
                         }
                     } else if (unmappedExpr != null) {
@@ -5565,6 +5558,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         )
                     );
             });
+            if (tcf.isPotentiallyUnmapped() && supportedTypes.contains(KEYWORD) == false) {
+                warnUnconvertedUnmappedValues(convert, fa, context);
+            }
+        }
+
+        /** Warns that the field is {@code null} where it is unmapped, as its values are read there as a keyword, which isn't converted. */
+        private static void warnUnconvertedUnmappedValues(ConvertFunction convert, FieldAttribute fa, AnalyzerContext context) {
+            context.deferredHeaderWarnings()
+                .add(
+                    Strings.format(
+                        "Field [%s] of type [keyword] cannot be converted to [%s] and will be null where it has that type.",
+                        fa.fieldName().string(),
+                        convert.dataType().nameUpper()
+                    )
+                );
         }
 
         /**

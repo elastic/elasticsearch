@@ -14,6 +14,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -1420,7 +1421,10 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             );
     }
 
-    /** [foo] is double in idx1, long in idx2 and unmapped in idx3; [k] is keyword everywhere. */
+    /**
+     * [foo] is double in idx1, long in idx2 and unmapped in idx3; [k] is keyword everywhere. Casts are not lenient, so a cast of
+     * [foo] that doesn't accept keyword fails under load, which shows that the load mode was applied to it.
+     */
     private TestAnalyzer partiallyUnmappedFoo() {
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
@@ -1430,7 +1434,8 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             ),
             List.of()
         );
-        return analyzer().addIndex("idx*", mergedResolution("idx*", caps, true));
+        return analyzer().minimumTransportVersion(TransportVersionUtils.getPreviousVersion(ConvertFunction.LENIENT_CAST))
+            .addIndex("idx*", mergedResolution("idx*", caps, true));
     }
 
     /**

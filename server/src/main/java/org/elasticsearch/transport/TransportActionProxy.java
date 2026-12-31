@@ -136,7 +136,8 @@ public final class TransportActionProxy {
          * the transport will charge for writing it, the header included, is reserved and given back at once, so that a trip is seen here.
          * The response is then sent typed, with the breaker, so that it is still compressed when the caller asked for that, which a
          * {@link BytesTransportResponse} is not. The measure is a check and not a hold, so a trip that comes only from another request
-         * taking the room in between is still reported to the caller alone.
+         * taking the room in between is still reported to the caller alone. The child request is not cancelled then, so the target node
+         * keeps what it holds for the response, such as a search reader context, until its keep-alive expires.
          *
          * <p>A response that is already raw bytes was charged, header included, when it was read, so it is sent without a breaker.
          */

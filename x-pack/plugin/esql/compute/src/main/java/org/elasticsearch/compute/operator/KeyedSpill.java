@@ -41,16 +41,17 @@ import java.util.List;
  * driver thread only.
  * <p>
  * The headroom is {@link #ROUTING_RESERVE_BYTES} held on the driver's breaker and the run writer, both taken once the
- * scope arms the operator, see {@link QueryScope#mayArm}, the reserve first. Once the writer has landed, with the key
- * encoder routing takes, the operator may freeze, on the budget or on a trip, and the freeze gives the reserve back to
- * the breaker: what routing allocates after a trip, the lookup of a page's keys, its parts, the rows gathered for
- * records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Between the pages that follow, the
- * operator holds again what the rows gathered have left of {@link #GATHERED_BYTES}, so that no other driver of the
- * node takes the room they grow into, see {@link #route}. Until it is armed the operator stays
- * in memory, and a trip fails the query as it does without spilling. From the arming to the writer's landing it takes
- * no page, see {@link #needsInput}: the page after the arming can freeze, however short the input, where a page taken
- * in between could only grow the operator or trip. A reserve the breaker refuses, or a writer the store does, leaves
- * the operator in memory for good, holding nothing it would not hold without spilling.
+ * scope arms the operator, see {@link QueryScope#mayArm}, the reserve first, and with it the key encoder routing
+ * takes. Once the writer has landed the operator may freeze, on the budget or on a trip, and the freeze gives the
+ * reserve back to the breaker: what routing allocates after a trip, the lookup of a page's keys, its parts, the rows
+ * gathered for records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Between the pages that
+ * follow, the operator holds again what the rows gathered have left of {@link #GATHERED_BYTES}, so that no other
+ * driver of the node takes the room they grow into, see {@link #route}. Until it is armed the operator stays in
+ * memory, and a trip fails the query as it does without spilling. From the arming to the writer's landing it takes no
+ * page, see {@link #needsInput}: the page after the arming can freeze, however short the input, where a page taken in
+ * between could only grow the operator or trip. A reserve or an encoder the breaker refuses, or a writer the store
+ * does, leaves the operator in memory for good, holding nothing it would not hold without spilling: the reserve goes
+ * back when the refusal is seen, and no writer is asked for before the breaker has given both.
  * <p>
  * The rows a page routes to a partition gather with those of the pages before until they make a record of
  * {@link #RECORD_BYTES}, or until the partitions hold {@link #GATHERED_BYTES} together and the largest goes, so a
@@ -109,7 +110,7 @@ public abstract class KeyedSpill implements Releasable {
     private int routing;
     /** Whether the input has ended: nothing is gathered from then on. */
     private boolean inputEnded;
-    /** Whether the writer landed and the encoder exists, with the reserve held: the operator may freeze. */
+    /** Whether the writer landed, with the reserve held and the encoder made: the operator may freeze. */
     private boolean ready;
     /**
      * Whether the operator stays in memory for good: the breaker refused the reserve or the store the writer, or it
@@ -233,14 +234,21 @@ public abstract class KeyedSpill implements Releasable {
         return awaitsWriter() == false;
     }
 
-    /** Whether the operator is armed and its writer in flight: neither landed nor refused. */
+    /**
+     * Whether the operator is armed and its writer in flight: neither landed nor refused. A refusal is acted on here,
+     * where the driver looks first once the creation has answered: the reserve goes back at once, not at a next page
+     * that may be long in coming.
+     */
     private boolean awaitsWriter() {
-        return reserved && ready == false && replay.writerReady() == false && replay.mayFreeze();
-    }
-
-    /** Whether appends may be queued now; what an operator checks before it routes rows of its own. */
-    public final boolean appendsReady() {
-        return replay.appendsBlocked().listener().isDone();
+        if (reserved == false || ready || replay.writerReady()) {
+            return false;
+        }
+        if (replay.mayFreeze()) {
+            return true;
+        }
+        disarm();
+        unarmable = true;
+        return false;
     }
 
     /** Throws the failure of an append, if one failed. */
@@ -263,11 +271,12 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
-     * Takes the reserve and asks for the writer once the scope says the operator may arm, see {@link QueryScope#mayArm},
-     * creates the encoder once the writer landed, and returns whether the operator may freeze. Called once per page;
-     * until armed it costs one {@code mayArm} with what the query holds on this node in place of the operator's size,
-     * which is asked for only once the query is under pressure and holds the minimum, and the operator holds nothing
-     * it would not hold without spilling, so a trip fails the query as it does then.
+     * Takes the reserve, makes the key encoder and asks for the writer once the scope says the operator may arm, see
+     * {@link QueryScope#mayArm}, and returns whether the operator may freeze: once the writer landed. Called once per
+     * page; until armed it costs one {@code mayArm} with what the query holds on this node in place of the operator's
+     * size, which is asked for only once the query is under pressure and holds the minimum, and the operator holds
+     * nothing it would not hold without spilling, so a trip fails the query as it does then. An operator the breaker
+     * or the store refused gives back all it took to arm and holds that little again.
      */
     public final boolean acquireHeadroom() {
         if (ready) {
@@ -293,33 +302,41 @@ public abstract class KeyedSpill implements Releasable {
             }
             reserved = true;
             heldReserve = ROUTING_RESERVE_BYTES;
+            try {
+                // before the writer is asked for: a trip here leaves nothing to give back but the reserve
+                CircuitBreaker breaker = driverContext.breaker();
+                BlockFactory blockFactory = driverContext.blockFactory();
+                PagedBytesBuilder row = new PagedBytesBuilder(blockFactory.bigArrays().recycler(), breaker, "group-key-encoder", 64);
+                encoder = new GroupKeyEncoder(groupChannels, elementTypes, row);
+            } catch (CircuitBreakingException e) {
+                disarm();
+                unarmable = true;
+                return false;
+            }
             replay.maybeAcquireHeadroom();
             if (replay.mayFreeze() == false) {
                 // the scope answered no on its second look; ask again at the next page
-                releaseReserve();
+                disarm();
                 return false;
             }
         }
         if (replay.writerReady() == false) {
             if (replay.mayFreeze() == false) {
                 // the store refused the writer
-                releaseReserve();
+                disarm();
                 unarmable = true;
             }
             return false;
         }
-        try {
-            CircuitBreaker breaker = driverContext.breaker();
-            BlockFactory blockFactory = driverContext.blockFactory();
-            PagedBytesBuilder row = new PagedBytesBuilder(blockFactory.bigArrays().recycler(), breaker, "group-key-encoder", 64);
-            encoder = new GroupKeyEncoder(groupChannels, elementTypes, row);
-        } catch (CircuitBreakingException e) {
-            releaseReserve();
-            unarmable = true;
-            return false;
-        }
         ready = true;
         return true;
+    }
+
+    /** Gives back what an armed operator holds for a freeze that will not come now: the reserve and the encoder. */
+    private void disarm() {
+        releaseReserve();
+        Releasables.close(encoder);
+        encoder = null;
     }
 
     private void releaseReserve() {

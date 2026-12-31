@@ -53,6 +53,7 @@ import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -702,14 +703,51 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         try (GroupedTopNOperator op = factory(1).get(ctx)) {
             op.addInput(page(blockFactory, new long[] { 3, 2, 1 }, new long[] { 1, 2, 1 }));
             assertFalse("armed, no page before the store answers", op.needsInput());
+            assertThat("the reserve is held", ctx.breaker().getUsed(), greaterThanOrEqualTo(KeyedSpill.ROUTING_RESERVE_BYTES));
             assertThat(store.releaseAll(), greaterThan(0));
             assertTrue("refused: nothing to wait for", op.isBlocked().listener().isDone());
+            assertThat("and the reserve went back with it", ctx.breaker().getUsed(), lessThan(KeyedSpill.ROUTING_RESERVE_BYTES));
             assertTrue(op.needsInput());
             op.addInput(page(blockFactory, new long[] { 0, 5 }, new long[] { 1, 3 }));
             assertThat("the writer was asked for once", store.operationsAccepted(), equalTo(1));
             output.addAll(drain(op));
             assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
             assertThat(byGroup(output), equalTo(Map.of(1L, List.of(0L), 2L, List.of(2L), 3L, List.of(5L))));
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * The breaker refuses the key encoder, which is made with the reserve and before a writer is asked for: the
+     * operator gives the reserve back and stays in memory, and the store never hears of it.
+     */
+    public void testATripAtTheKeyEncoderAsksForNoWriter() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        DriverContext scoped = spillingDriverContext(BUDGET, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // half way to the budget: the pressure that arms the operator at its first page
+        pastBudget(scoped, false);
+        TrippingBreaker breaker = new TrippingBreaker(scoped.breaker());
+        breaker.tripOn = "group-key-encoder";
+        // a driver of the same query whose breaker refuses the encoder
+        BlockFactory blockFactory = new BlockFactory(breaker, scoped.bigArrays());
+        DriverContext ctx = new DriverContext(scoped.bigArrays(), blockFactory, null, "test", scoped.queryScope());
+        long restOfTheQuery = scoped.breaker().getUsed();
+        List<Page> output = new ArrayList<>();
+        try (GroupedTopNOperator op = factory(1).get(ctx)) {
+            op.addInput(page(blockFactory, new long[] { 5, 3, 4 }, new long[] { 1, 2, 1 }));
+            op.addInput(page(blockFactory, new long[] { 0, 7, 6 }, new long[] { 3, 1, 4 }));
+            assertThat("the encoder was refused", breaker.tripped, equalTo(true));
+            assertThat("no writer was asked for", store.operationsAccepted(), equalTo(0));
+            assertThat("the reserve went back", scoped.breaker().getUsed() - restOfTheQuery, lessThan(KeyedSpill.ROUTING_RESERVE_BYTES));
+            op.addInput(page(blockFactory, new long[] { 2, 8, 1 }, new long[] { 4, 5, 2 }));
+            assertThat("and is not asked for again", store.operationsAccepted(), equalTo(0));
+            output.addAll(drain(op));
+            assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+            assertThat(
+                byGroup(output),
+                equalTo(Map.of(1L, List.of(4L), 2L, List.of(1L), 3L, List.of(0L), 4L, List.of(2L), 5L, List.of(8L)))
+            );
         } finally {
             output.forEach(Page::releaseBlocks);
         }
@@ -969,6 +1007,8 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     private static final class TrippingBreaker implements CircuitBreaker {
         private final CircuitBreaker delegate;
         private int tripAt = -1;
+        /** The label of the charges to refuse, if any. */
+        private String tripOn;
         private boolean tripped;
 
         TrippingBreaker(CircuitBreaker delegate) {
@@ -982,7 +1022,7 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
 
         @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-            if (tripAt >= 0 && tripAt-- == 0) {
+            if (label.equals(tripOn) || (tripAt >= 0 && tripAt-- == 0)) {
                 tripped = true;
                 throw new CircuitBreakingException("tripped", bytes, Long.MAX_VALUE, Durability.TRANSIENT);
             }

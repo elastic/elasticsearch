@@ -827,8 +827,10 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
                 out.releaseBlocks();
                 if (store.heldOperations() > 0) {
                     assertFalse("armed, no page before the store answers", op.needsInput());
+                    assertThat("the reserve is held", ctx.breaker().getUsed(), greaterThanOrEqualTo(ROUTING_RESERVE_BYTES));
                     assertThat(store.releaseAll(), greaterThan(0));
                     assertTrue("refused: nothing to wait for", op.isBlocked().listener().isDone());
+                    assertThat("and the reserve went back with it", ctx.breaker().getUsed(), lessThan(ROUTING_RESERVE_BYTES));
                 }
             }
             assertThat("the writer was asked for once", store.operationsAccepted(), equalTo(1));

@@ -556,18 +556,19 @@ public final class ParallelHashAggregationOperator implements Operator {
             return null;
         }
         Page page = out.pollPage();
-        if (page != null) {
-            if (armed != null && outputWanted && out.size() < armed.outputPages()) {
-                // room under the armed bound, which the output's own listener is deaf to, for the workers that found none
-                outputWanted = false;
-                for (Worker worker : workers) {
-                    scheduleWorker(worker);
-                }
-            }
-            return page;
+        if (page == null) {
+            tryEmitOnePartitionInline();
+            page = out.pollPage();
         }
-        tryEmitOnePartitionInline();
-        return out.pollPage();
+        // after either poll: under a bound of a page, the page this thread emitted is the one that leaves room
+        if (page != null && armed != null && outputWanted && out.size() < armed.outputPages()) {
+            // room under the armed bound, which the output's own listener is deaf to, for the workers that found none
+            outputWanted = false;
+            for (Worker worker : workers) {
+                scheduleWorker(worker);
+            }
+        }
+        return page;
     }
 
     /**

@@ -1589,6 +1589,93 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * Under an output bound of one page the workers go on emitting when the driver emits too. A worker that finds
+     * the bound asks for room, and the driver's poll that makes room schedules the workers: also the poll that
+     * takes the page this thread has just emitted itself, which is the only page there is when a worker's task
+     * found the bound on it. The pool rejects until the driver has emitted its first partition, so that the output
+     * is empty with no task on its way, and from then on runs a task where it is scheduled: the driver's next
+     * emit schedules its worker, whose task finds the driver's page and asks. The driver, which looked for the
+     * request only after a poll that found a page before it emitted, went on to emit every partition itself.
+     */
+    public void testWorkersEmitUnderAnOutputBoundOfOnePageWhenTheDriverEmitsToo() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofKb(3584).getBytes();
+        AtomicBoolean runsTasks = new AtomicBoolean();
+        Executor pool = command -> {
+            if (runsTasks.get()) {
+                command.run();
+            } else {
+                reject(command);
+            }
+        };
+        var config = new HashAggregationOperator.ParallelConfig(
+            pool,
+            2,
+            4,
+            128,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        int rowsPerPage = 64;
+        // half a megabyte of keys: with half the budget charged for the rest of the query the operator is armed, and
+        // the query stays under its budget, so that nothing is written and no partition waits for a restore
+        int rows = 16 * rowsPerPage;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, rows, rowsPerPage);
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        Operator promoted = origin;
+        try {
+            while (promoted == origin) {
+                origin.addInput(source.getOutput());
+                promoted = origin.tryPromote(driverContext);
+            }
+        } finally {
+            if (promoted == origin) {
+                origin.close();
+            }
+        }
+        ParallelHashAggregationOperator parallel = (ParallelHashAggregationOperator) promoted;
+        long pressure = budget / 2;
+        query.addWithoutBreaking(pressure);
+        long groups = 0;
+        try {
+            Page page;
+            while ((page = source.getOutput()) != null) {
+                assertTrue("the driver drains the input the pool leaves to it", parallel.needsInput());
+                parallel.addInput(page);
+            }
+            assertNotNull("armed with the query half way to its budget", parallel.armed());
+            assertThat("one page waits for the driver", parallel.armed().outputPages(), equalTo(1));
+            parallel.finish();
+            for (int turns = 0; parallel.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                Page output = parallel.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                    // the driver has emitted a partition and taken it: from here on the pool runs its tasks
+                    runsTasks.set(true);
+                }
+            }
+            Map<String, Object> status = XContentHelper.convertToMap(JsonXContent.jsonXContent, Strings.toString(parallel.status()), false);
+            var hashStatus = (HashAggregationOperator.Status) parallel.status();
+            var spill = ((ParallelHashAggregationOperator.PartitioningStatus) hashStatus.extraFields().getLast()).spill();
+            assertThat("nothing was written", spill.spillRuns(), equalTo(0));
+            long inlineRows = ((Number) ((Map<?, ?>) status.get("partitioning")).get("inline_emit_rows")).longValue();
+            assertThat("the driver emits its two partitions, the workers the rest", inlineRows, lessThan((long) rows / 8));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            parallel.close();
+        }
+        assertThat(groups, equalTo((long) rows));
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        safeGet(asyncActionsDone);
+    }
+
+    /**
      * An operator promoted by a received partitioned block has no group of its own to size its bounds from, and has
      * seen no page. Armed, it sizes them from what the block holds for each of its keys: the output waiting for the
      * driver stays within a quarter of the budget and fewer pages wait for the workers, as for an operator promoted on

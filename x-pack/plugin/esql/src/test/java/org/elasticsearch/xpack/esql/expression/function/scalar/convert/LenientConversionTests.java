@@ -73,7 +73,7 @@ public class LenientConversionTests extends ESTestCase {
     }
 
     /**
-     * The conversions that can't tell what to return for an input they don't convert.
+     * The conversions that can't tell what to return for an input they don't convert, or that aren't casts.
      */
     public void testStrictConversions() {
         List<ConvertFunction> strict = List.of(
@@ -81,6 +81,8 @@ public class LenientConversionTests extends ESTestCase {
             new ToCounter(SOURCE, keyword()),
             new ToDatePeriod(SOURCE, integer()),
             new ToTimeDuration(SOURCE, integer()),
+            new ToDegrees(SOURCE, keyword()),
+            new ToRadians(SOURCE, keyword()),
             new ToLongSurrogate(SOURCE, integer(), integer()),
             new ToIntegerSurrogate(SOURCE, integer(), integer())
         );

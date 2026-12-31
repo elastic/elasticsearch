@@ -44,7 +44,9 @@ import java.util.List;
  * scope arms the operator, see {@link QueryScope#mayArm}, the reserve first. Once the writer has landed, with the key
  * encoder routing takes, the operator may freeze, on the budget or on a trip, and the freeze gives the reserve back to
  * the breaker: what routing allocates after a trip, the lookup of a page's keys, its parts, the rows gathered for
- * records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Until it is armed the operator stays
+ * records, comes out of that, for pages up to {@link Operator#TARGET_PAGE_SIZE}. Between the pages that follow, the
+ * operator holds again what the rows gathered have left of {@link #GATHERED_BYTES}, so that no other driver of the
+ * node takes the room they grow into, see {@link #route}. Until it is armed the operator stays
  * in memory, and a trip fails the query as it does without spilling. From the arming to the writer's landing it takes
  * no page, see {@link #needsInput}: the page after the arming can freeze, however short the input, where a page taken
  * in between could only grow the operator or trip. A reserve the breaker refuses, or a writer the store does, leaves
@@ -60,8 +62,15 @@ import java.util.List;
  * much again for the copy at the seal; past the allowance the index is a checked charge, and a refusal fails the
  * query with the breaker's exception. With records of 16 KB or more, a run reaches the allowance only past 16 GB.
  * <p>
- * The freeze covers the input: once frozen, routing allocates from the reserve, and a trip while pages come is not
- * expected. The replay is not covered: it reads the run back and fills operators of its own, and a trip there fails
+ * The freeze covers the input on a node where the reserve's page part is still free when a page comes: the page
+ * that froze finds all of the reserve, and a later one the room kept for its gathered rows. What routing a page takes
+ * for the moment on top of that, the lookup of its keys, the copy of its rows past that room and the copy a record
+ * is made of, about the page and {@link #RECORD_BYTES} together, comes from the breaker at every page and goes back
+ * to it: on a node whose other drivers leave less than that free between two pages, the frozen path trips and the
+ * query fails with the breaker's exception, as it does without spilling. To hold that part between pages too would
+ * keep the source from its next page on a node that has just said no.
+ * <p>
+ * The replay is not covered: it reads the run back and fills operators of its own, and a trip there fails
  * the query with the breaker's exception, with everything released. A replay operator that holds the own-state
  * minimum arms and takes headroom of its own, so where that minimum is set below what arming costs, a replay of a
  * partition of a few MB may take its headroom from a node that the replay's next read then finds full; at the
@@ -69,12 +78,13 @@ import java.util.List;
  */
 public abstract class KeyedSpill implements Releasable {
     /** A partition's rows make a record once they hold this much. */
-    static final long RECORD_BYTES = 64 * 1024;
+    public static final long RECORD_BYTES = 64 * 1024;
     /** The most the partitions hold together between records: past it the largest makes a record. */
     static final long GATHERED_BYTES = 1024 * 1024;
     /**
-     * Held from the writer's landing to the freeze, for what routing allocates: the rows gathered, and, per page, its
-     * keys' lookup, its parts, a record made of them and the pages an operator makes of rows it gives up.
+     * Held from the arming to the freeze, for what routing allocates: the rows gathered, and, per page, its keys'
+     * lookup, its parts, a record made of them and the pages an operator makes of rows it gives up. After the freeze
+     * the first part stays held between pages, less the rows gathered, and the second is the breaker's again.
      */
     public static final long ROUTING_RESERVE_BYTES = GATHERED_BYTES + 4L * Operator.TARGET_PAGE_SIZE;
 
@@ -86,8 +96,17 @@ public abstract class KeyedSpill implements Releasable {
     /** Encodes the key of a row routed to a partition; created with the reserve, so that the freeze allocates nothing. */
     @Nullable
     private GroupKeyEncoder encoder;
-    /** Whether {@link #ROUTING_RESERVE_BYTES} are held on the driver's breaker: from the arming to the freeze. */
+    /** Whether the operator is armed and not frozen yet: from the arming to the freeze it holds the whole reserve. */
     private boolean reserved;
+    /**
+     * The bytes of the reserve held on the driver's breaker now: all of it while {@link #reserved}; after the freeze,
+     * between two pages, the room the rows gathered have left; nothing once the input has ended. See {@link #route}.
+     */
+    private long heldReserve;
+    /** How deep {@link #route} is nested: an operator sends rows of its own to the runs while a page is routed. */
+    private int routing;
+    /** Whether the input has ended: nothing is gathered from then on. */
+    private boolean inputEnded;
     /** Whether the writer landed and the encoder exists, with the reserve held: the operator may freeze. */
     private boolean ready;
     /** Whether the breaker refused the reserve or the store the writer: the operator stays in memory for good. */
@@ -267,6 +286,7 @@ public abstract class KeyedSpill implements Releasable {
                 return false;
             }
             reserved = true;
+            heldReserve = ROUTING_RESERVE_BYTES;
             replay.maybeAcquireHeadroom();
             if (replay.mayFreeze() == false) {
                 // the scope answered no on its second look; ask again at the next page
@@ -297,9 +317,15 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     private void releaseReserve() {
-        if (reserved) {
-            reserved = false;
-            driverContext.breaker().addWithoutBreaking(-ROUTING_RESERVE_BYTES);
+        reserved = false;
+        holdReserve(0);
+    }
+
+    /** Holds {@code bytes} of the reserve: gives the difference back or takes it, without a check either way. */
+    private void holdReserve(long bytes) {
+        if (bytes != heldReserve) {
+            driverContext.breaker().addWithoutBreaking(bytes - heldReserve);
+            heldReserve = bytes;
         }
     }
 
@@ -332,8 +358,8 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
-     * Freezes the key set, which only {@link #mayFreeze} allows, and gives the reserve back to the breaker for routing.
-     * From here on every page goes through {@link #route}.
+     * Freezes the key set, which only {@link #mayFreeze} allows, and gives the reserve back to the breaker for the
+     * page that froze. From here on every page goes through {@link #route}, which keeps a part of it between pages.
      * @param heldGroups the number of groups the operator holds, for the log
      */
     public final void freeze(String reason, long heldGroups) {
@@ -357,8 +383,18 @@ public abstract class KeyedSpill implements Releasable {
 
     /**
      * The frozen loop: the operator keeps the rows it holds, any other row goes to its partition's run.
+     * <p>
+     * Between two pages the operator holds, of the reserve, the room the rows gathered have left of
+     * {@link #GATHERED_BYTES}: another driver of the node cannot take what the next page's rows will gather into. It
+     * goes back to the breaker for the page, and what the page's rows left of it is taken back after, without a
+     * check: it was the operator's a moment ago. The rest of the reserve, what routing a page takes for the moment,
+     * stays with the breaker from the freeze on: held between pages, it would keep the source from its next page on a
+     * node that has just said no.
      */
     private void route(Page page, boolean offer) {
+        if (routing++ == 0) {
+            holdReserve(0);
+        }
         try {
             int positionCount = page.getPositionCount();
             int[] groupIds = offer ? lookup(page) : null;
@@ -399,6 +435,9 @@ public abstract class KeyedSpill implements Releasable {
             writeFullPartitions();
         } finally {
             page.releaseBlocks();
+            if (--routing == 0 && inputEnded == false) {
+                holdReserve(Math.max(0, GATHERED_BYTES - gatheredBytes));
+            }
         }
     }
 
@@ -584,6 +623,9 @@ public abstract class KeyedSpill implements Releasable {
     public final void maybeStartFinishing(boolean inputFinished) {
         try {
             if (inputFinished && replay.frozen()) {
+                // no page comes any more: the room kept for gathered rows goes back, for their records and the replay
+                inputEnded = true;
+                holdReserve(0);
                 writeAllRecords();
             }
             replay.maybeStartFinishing(inputFinished, false);

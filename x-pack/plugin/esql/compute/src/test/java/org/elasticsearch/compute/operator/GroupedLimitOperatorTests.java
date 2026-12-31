@@ -897,10 +897,26 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         tripsOnAFullNode(2);
     }
 
+    /**
+     * After the freeze the node's other drivers take what is free between two pages, but for what routing one page
+     * takes for the moment. The frozen path goes on: the room its gathered rows grow into stays the operator's.
+     */
+    public void testNeighboursTakeWhatIsFreeAfterTheFreeze() {
+        int keyColumns = between(1, 2);
+        // pages of 2,000 longs a column, see tripOnAFullNode
+        long slack = KeyedSpill.RECORD_BYTES + 2 * keyColumns * 2000 * Long.BYTES;
+        for (long roomKb : new long[] { 4000, 5000, 6000 }) {
+            assertTrue(
+                "room [" + roomKb + "] kb froze and finished",
+                tripOnAFullNode(keyColumns, ByteSizeValue.ofKb(roomKb).getBytes(), slack)
+            );
+        }
+    }
+
     private void tripsOnAFullNode(int keyColumns) {
         int froze = 0;
         for (long roomKb : new long[] { 1100, 1500, 2000, 2600, 3000, 3500, 4000, 5000, 6000, 8000 }) {
-            if (tripOnAFullNode(keyColumns, ByteSizeValue.ofKb(roomKb).getBytes())) {
+            if (tripOnAFullNode(keyColumns, ByteSizeValue.ofKb(roomKb).getBytes(), -1)) {
                 froze++;
             }
         }
@@ -916,8 +932,10 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     /**
      * Whether the operator froze and finished, with the right rows. A trip while the input comes fails only before the
      * freeze; one at the finish may come either way.
+     * @param slack what the node's other drivers leave free between two pages once the operator has frozen: they take
+     *              the rest, each time, and give it back when the input has ended; negative if they never move
      */
-    private boolean tripOnAFullNode(int keyColumns, long room) {
+    private boolean tripOnAFullNode(int keyColumns, long room, long slack) {
         MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
         long otherDrivers = ByteSizeValue.ofMb(64).getBytes();
         BlockFactory node = blockFactory(ByteSizeValue.ofBytes(room + otherDrivers));
@@ -937,6 +955,7 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         Map<Long, Integer> received = new HashMap<>();
         long emitted = 0;
         boolean froze = false;
+        long neighbours = 0;
         GroupedLimitOperator op = new GroupedLimitOperator.Factory(limit, channels, types).get(ctx);
         try {
             for (int p = 0; p < 400; p++) {
@@ -962,6 +981,14 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
                     logger.info("room [{}]: a trip before the freeze, at page [{}]", room, p);
                     return false;
                 }
+                if (froze && slack >= 0) {
+                    // the node's limit, which the test's breaker does not report
+                    long free = room + otherDrivers - node.breaker().getUsed() - slack;
+                    if (free > 0) {
+                        node.breaker().addWithoutBreaking(free);
+                        neighbours += free;
+                    }
+                }
                 try {
                     // the operator owns the page from here on, thrown or not
                     op.addInput(new Page(blocks));
@@ -980,6 +1007,9 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
                     page.releaseBlocks();
                 }
             }
+            // the input is over: the neighbours leave, so that the replay has the room it has without them
+            node.breaker().addWithoutBreaking(-neighbours);
+            neighbours = 0;
             op.finish();
             try {
                 for (int rounds = 0; rounds < 1_000_000 && op.isFinished() == false; rounds++) {
@@ -1003,6 +1033,7 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         } finally {
             op.close();
             ctx.queryScope().breaker().addWithoutBreaking(-otherDrivers);
+            node.breaker().addWithoutBreaking(-neighbours);
         }
     }
 

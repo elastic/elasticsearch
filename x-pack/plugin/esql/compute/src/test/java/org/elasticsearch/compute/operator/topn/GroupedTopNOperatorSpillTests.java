@@ -773,11 +773,28 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         GroupedTopNOperator.OutputOrdering ordering = randomFrom(GroupedTopNOperator.OutputOrdering.values());
         int froze = 0;
         for (long roomKb : new long[] { 1100, 1500, 2000, 2600, 3000, 4000, 5000, 6000, 8000, 12000, 16000 }) {
-            if (tripOnAFullNode(limit, ordering, ByteSizeValue.ofKb(roomKb).getBytes())) {
+            if (tripOnAFullNode(limit, ordering, ByteSizeValue.ofKb(roomKb).getBytes(), -1)) {
                 froze++;
             }
         }
         assertThat("some rooms past the headroom and the reserve freeze and finish", froze, greaterThan(0));
+    }
+
+    /**
+     * After the freeze the node's other drivers take what is free between two pages, but for what routing one page
+     * takes for the moment. The frozen path goes on: the room its gathered rows grow into stays the operator's.
+     */
+    public void testNeighboursTakeWhatIsFreeAfterTheFreeze() {
+        int limit = between(1, 3);
+        GroupedTopNOperator.OutputOrdering ordering = randomFrom(GroupedTopNOperator.OutputOrdering.values());
+        // pages of 2,000 rows of two longs, see tripOnAFullNode
+        long slack = KeyedSpill.RECORD_BYTES + 2 * 2 * 2000 * Long.BYTES;
+        for (long roomKb : new long[] { 4000, 6000, 8000, 12000, 16000 }) {
+            assertTrue(
+                "room [" + roomKb + "] kb froze and finished",
+                tripOnAFullNode(limit, ordering, ByteSizeValue.ofKb(roomKb).getBytes(), slack)
+            );
+        }
     }
 
     /**
@@ -789,8 +806,10 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     /**
      * Whether the operator froze and finished, with the right rows. A trip while the input comes fails only before the
      * freeze; one at the finish may come either way.
+     * @param slack what the node's other drivers leave free between two pages once the operator has frozen: they take
+     *              the rest, each time, and give it back when the input has ended; negative if they never move
      */
-    private boolean tripOnAFullNode(int limit, GroupedTopNOperator.OutputOrdering ordering, long room) {
+    private boolean tripOnAFullNode(int limit, GroupedTopNOperator.OutputOrdering ordering, long room, long slack) {
         MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
         long otherDrivers = ByteSizeValue.ofMb(64).getBytes();
         BlockFactory node = blockFactory(ByteSizeValue.ofBytes(room + otherDrivers));
@@ -807,6 +826,7 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         Map<Long, List<Long>> expected = new HashMap<>();
         Map<Long, List<Long>> emitted = new HashMap<>();
         boolean froze = false;
+        long neighbours = 0;
         long row = 0;
         GroupedTopNOperator op = factory(limit, ordering).get(ctx);
         try {
@@ -827,6 +847,14 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
                     logger.info("room [{}]: a trip before the freeze, at page [{}]", room, p);
                     return false;
                 }
+                if (froze && slack >= 0) {
+                    // the node's limit, which the test's breaker does not report
+                    long free = room + otherDrivers - node.breaker().getUsed() - slack;
+                    if (free > 0) {
+                        node.breaker().addWithoutBreaking(free);
+                        neighbours += free;
+                    }
+                }
                 try {
                     // the operator owns the page from here on, thrown or not
                     op.addInput(page);
@@ -845,6 +873,9 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
                 }
                 froze |= ((GroupedTopNOperatorStatus) op.status()).rowsSpilled() > 0;
             }
+            // the input is over: the neighbours leave, so that the finish has the room it has without them
+            node.breaker().addWithoutBreaking(-neighbours);
+            neighbours = 0;
             try {
                 // each page is read and released as it comes, as a consumer would, so that the node holds no output
                 op.finish();
@@ -874,6 +905,7 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         } finally {
             op.close();
             ctx.queryScope().breaker().addWithoutBreaking(-otherDrivers);
+            node.breaker().addWithoutBreaking(-neighbours);
         }
     }
 

@@ -10,6 +10,7 @@
 package org.elasticsearch.painless;
 
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.painless.api.NotInlinedMethods;
 import org.elasticsearch.painless.api.ValueIterator;
 import org.elasticsearch.painless.lookup.PainlessLookup;
 import org.elasticsearch.painless.lookup.PainlessLookupUtility;
@@ -59,7 +60,7 @@ public final class Def {
     private static final MethodHandle MAP_PUT;
     /** pointer to List.get(int) */
     private static final MethodHandle LIST_GET;
-    /** pointer to List.set(int,Object) */
+    /** pointer to {@link NotInlinedMethods#set(List, int, Object)}, which replaces List.set(int,Object) */
     private static final MethodHandle LIST_SET;
     /** pointer to new ObjectIterator(Iterable.iterator()) */
     private static final MethodHandle OBJECT_ITERATOR;
@@ -83,7 +84,11 @@ public final class Def {
             MAP_GET = methodHandlesLookup.findVirtual(Map.class, "get", MethodType.methodType(Object.class, Object.class));
             MAP_PUT = methodHandlesLookup.findVirtual(Map.class, "put", MethodType.methodType(Object.class, Object.class, Object.class));
             LIST_GET = methodHandlesLookup.findVirtual(List.class, "get", MethodType.methodType(Object.class, int.class));
-            LIST_SET = methodHandlesLookup.findVirtual(List.class, "set", MethodType.methodType(Object.class, int.class, Object.class));
+            LIST_SET = methodHandlesLookup.findStatic(
+                NotInlinedMethods.class,
+                "set",
+                MethodType.methodType(Object.class, List.class, int.class, Object.class)
+            );
             OBJECT_ITERATOR = MethodHandles.filterReturnValue(
                 methodHandlesLookup.findVirtual(Iterable.class, "iterator", MethodType.methodType(Iterator.class)),
                 methodHandlesLookup.findConstructor(ObjectIterator.class, MethodType.methodType(void.class, Iterator.class))
@@ -851,7 +856,7 @@ public final class Def {
      */
     static MethodHandle lookupArrayStore(Class<?> receiverClass) {
         if (receiverClass.isArray()) {
-            return MethodHandles.arrayElementSetter(receiverClass);
+            return NotInlinedArrayAccess.storeHandle(receiverClass);
         } else if (Map.class.isAssignableFrom(receiverClass)) {
             // maps allow access like mymap[key]
             return MAP_PUT;

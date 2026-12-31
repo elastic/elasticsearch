@@ -27,6 +27,15 @@ import java.util.BitSet;
 import java.util.Deque;
 import java.util.List;
 
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_BOOLEAN;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_BYTE;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_CHAR;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_DOUBLE;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_FLOAT;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_INT;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_LONG;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_OBJECT;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_SHORT;
 import static org.elasticsearch.painless.WriterConstants.CANCELLATION_POLL_INTERVAL;
 import static org.elasticsearch.painless.WriterConstants.CANCEL_POLL_FIELD;
 import static org.elasticsearch.painless.WriterConstants.CHAR_TO_STRING;
@@ -68,12 +77,18 @@ import static org.elasticsearch.painless.WriterConstants.DEF_UTIL_TYPE;
 import static org.elasticsearch.painless.WriterConstants.LAMBDA_ALLOC_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.LAMBDA_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.MAX_STRING_CONCAT_ARGS;
+import static org.elasticsearch.painless.WriterConstants.NOT_INLINED_ARRAY_ACCESS_TYPE;
+import static org.elasticsearch.painless.WriterConstants.NOT_INLINED_METHODS_TYPE;
 import static org.elasticsearch.painless.WriterConstants.PAINLESS_ERROR_TYPE;
 import static org.elasticsearch.painless.WriterConstants.RUNNABLE_RUN;
 import static org.elasticsearch.painless.WriterConstants.RUNNABLE_TYPE;
 import static org.elasticsearch.painless.WriterConstants.STRING_CONCAT_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.STRING_TO_CHAR;
 import static org.elasticsearch.painless.WriterConstants.STRING_TYPE;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_BYTE;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_INT;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_LONG;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_SHORT;
 import static org.elasticsearch.painless.WriterConstants.UTILITY_TYPE;
 
 /**
@@ -291,6 +306,27 @@ public final class MethodWriter extends GeneratorAdapter {
         return Type.getType(clazz);
     }
 
+    /**
+     * Writes a store into an array at an index that the script computes. The stack holds the array, the index and the value.
+     *
+     * @param elementType the type of the elements of the array
+     */
+    public void storeArrayElement(Type elementType) {
+        Method store = switch (elementType.getSort()) {
+            case Type.BOOLEAN -> ARRAY_STORE_BOOLEAN;
+            case Type.BYTE -> ARRAY_STORE_BYTE;
+            case Type.SHORT -> ARRAY_STORE_SHORT;
+            case Type.CHAR -> ARRAY_STORE_CHAR;
+            case Type.INT -> ARRAY_STORE_INT;
+            case Type.LONG -> ARRAY_STORE_LONG;
+            case Type.FLOAT -> ARRAY_STORE_FLOAT;
+            case Type.DOUBLE -> ARRAY_STORE_DOUBLE;
+            case Type.OBJECT, Type.ARRAY -> ARRAY_STORE_OBJECT;
+            default -> throw new IllegalStateException("cannot store into an array with elements of type [" + elementType + "]");
+        };
+        invokeStatic(NOT_INLINED_ARRAY_ACCESS_TYPE, store);
+    }
+
     /** Starts a new string concat.
      * @return the size of arguments pushed to stack (the object that does string concats, e.g. a StringBuilder)
      */
@@ -300,9 +336,23 @@ public final class MethodWriter extends GeneratorAdapter {
         return list;
     }
 
+    /**
+     * Adds the value on top of the stack as an operand of the current string concat. A {@code byte}, {@code short}, {@code int} or
+     * {@code long} operand is converted to a string first, by a method that the JVM does not inline.
+     */
     public void writeAppendStrings(Class<?> clazz) {
         List<Type> currentConcat = stringConcatArgs.peek();
-        currentConcat.add(getType(clazz));
+        Method toString = clazz == byte.class ? TO_STRING_BYTE
+            : clazz == short.class ? TO_STRING_SHORT
+            : clazz == int.class ? TO_STRING_INT
+            : clazz == long.class ? TO_STRING_LONG
+            : null;
+        if (toString == null) {
+            currentConcat.add(getType(clazz));
+        } else {
+            invokeStatic(NOT_INLINED_METHODS_TYPE, toString);
+            currentConcat.add(STRING_TYPE);
+        }
         // prevent too many concat args.
         // If there are too many, do the actual concat:
         if (currentConcat.size() >= MAX_STRING_CONCAT_ARGS) {

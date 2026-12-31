@@ -89,6 +89,20 @@ public final class WhitelistLoader {
      *     comma-delimited list of Painless type names corresponding to the type/class names
      *     for the equivalent Java parameter types (these must be whitelisted as well), a closing
      *     parenthesis, and a newline. </li>
+     *     <li> A static method of the whitelisted class may be replaced by a static method of another class.
+     *     It is specified like an augmented method, but the Java method must be static and must not take a
+     *     receiver parameter. It must have the same name, parameter types and return type as the static method it
+     *     replaces, and the whitelisted class must declare that method. Scripts still call the method on the
+     *     whitelisted class. A replacement cannot have the annotations {@code inject_constant} or {@code script_aware}.
+     *     For example, in {@code class java.lang.System}, the line
+     *     {@code void org.example.Replacements arraycopy(Object,int,Object,int,int)} makes scripts that call
+     *     {@code System.arraycopy} run {@code org.example.Replacements.arraycopy} instead. </li>
+     *     <li> A constructor may be replaced by a static method of another class. The line gives the
+     *     fully qualified Java name of that class and the name of the method after the closing parenthesis. The method
+     *     must be static, take the parameter types of the constructor and return the constructed class. Scripts still
+     *     call {@code new} on the whitelisted class. For example, in {@code class java.math.BigInteger}, the line
+     *     {@code (String,int) org.example.Replacements newBigInteger} makes scripts that call
+     *     {@code new BigInteger(String, int)} run {@code org.example.Replacements.newBigInteger} instead. </li>
      *     <li>A field may be specified starting with a Painless type name for the equivalent Java type
      *     of the field, followed by the Java name of the field (which all be the Painless name
      *     for the field), and a newline. </li>
@@ -389,7 +403,33 @@ public final class WhitelistLoader {
                                 ? Collections.emptyList()
                                 : parseWhitelistAnnotations(parsers, line.substring(annotationIndex));
 
-                            whitelistConstructors.add(new WhitelistConstructor(origin, List.of(canonicalTypeNameParameters), annotations));
+                            // Parse the replacement if it exists. Expects: CLASS_NAME METHOD_NAME
+                            String replacement = line.substring(
+                                parameterEndIndex + 1,
+                                annotationIndex == -1 ? line.length() : annotationIndex
+                            ).trim();
+                            String replacementClassName = null;
+                            String replacementMethodName = null;
+                            if (replacement.isEmpty() == false) {
+                                String[] replacementParts = replacement.split("\\s+");
+                                if (replacementParts.length != 2) {
+                                    throw new IllegalArgumentException(
+                                        "illegal constructor definition: expected a replacement class name and method name [" + line + "]"
+                                    );
+                                }
+                                replacementClassName = replacementParts[0];
+                                replacementMethodName = replacementParts[1];
+                            }
+
+                            whitelistConstructors.add(
+                                new WhitelistConstructor(
+                                    origin,
+                                    List.of(canonicalTypeNameParameters),
+                                    annotations,
+                                    replacementClassName,
+                                    replacementMethodName
+                                )
+                            );
 
                             // Handle the case for a method or augmented method definition.
                             // Expects the following format: ID ID? ID '(' ( ID ( ',' ID )* )? ')' annotations? '\n'

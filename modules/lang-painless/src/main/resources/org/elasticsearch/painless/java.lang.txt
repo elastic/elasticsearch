@@ -16,7 +16,7 @@
 
 class java.lang.Appendable {
   # append(char/CharSequence): skipped. left to subclasses (e.g. StringBuilder).
-  Appendable append(CharSequence,int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendableAppendBytes"]
+  Appendable org.elasticsearch.painless.api.NotInlinedMethods append(CharSequence,int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendableAppendBytes"]
 }
 
 # AutoCloseable: i/o
@@ -89,7 +89,7 @@ class java.lang.Byte {
   int hashCode(byte)
   byte parseByte(String)
   byte parseByte(String,int)
-  String toString(byte)
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(byte)
   int toUnsignedInt(byte)
   long toUnsignedLong(byte)
   Byte valueOf(byte)
@@ -174,7 +174,7 @@ class java.lang.Character {
   int digit(int,int)
   char forDigit(int,int)
   byte getDirectionality(int)
-  String getName(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="characterNameBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods getName(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="characterNameBytes"]
   int getNumericValue(int)
   int getType(int)
   int hashCode(char)
@@ -208,7 +208,7 @@ class java.lang.Character {
   int offsetByCodePoints(CharSequence,int,int)
   char reverseBytes(char)
   char[] toChars(int)
-  int toChars(int,char[],int)
+  int org.elasticsearch.painless.api.NotInlinedMethods toChars(int,char[],int)
   int toCodePoint(char,char)
   char toLowerCase(char)
   String toString(char)
@@ -548,14 +548,14 @@ class java.lang.Integer {
   int rotateLeft(int,int)
   int rotateRight(int,int)
   int signum(int)
-  String toBinaryString(int)
-  String toHexString(int)
-  String toOctalString(int)
-  String toString(int)
-  String toString(int,int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toBinaryString(int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toHexString(int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toOctalString(int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(int,int)
   long toUnsignedLong(int)
-  String toUnsignedString(int)
-  String toUnsignedString(int,int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toUnsignedString(int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toUnsignedString(int,int)
   Integer valueOf(int)
   Integer valueOf(String,int)
 }
@@ -589,13 +589,13 @@ class java.lang.Long {
   long rotateRight(long,int)
   int signum(long)
   long sum(long,long)
-  String toBinaryString(long)
-  String toHexString(long)
-  String toOctalString(long)
-  String toString(long)
-  String toString(long,int)
-  String toUnsignedString(long)
-  String toUnsignedString(long,int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toBinaryString(long)
+  String org.elasticsearch.painless.api.NotInlinedMethods toHexString(long)
+  String org.elasticsearch.painless.api.NotInlinedMethods toOctalString(long)
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(long)
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(long,int)
+  String org.elasticsearch.painless.api.NotInlinedMethods toUnsignedString(long)
+  String org.elasticsearch.painless.api.NotInlinedMethods toUnsignedString(long,int)
   Long valueOf(long)
   Long valueOf(String,int)
 }
@@ -677,7 +677,7 @@ class java.lang.Short {
   short parseShort(String)
   short parseShort(String,int)
   short reverseBytes(short)
-  String toString(short)
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(short)
   int toUnsignedInt(short)
   long toUnsignedLong(short)
   Short valueOf(short)
@@ -746,7 +746,7 @@ class java.lang.String {
   boolean org.elasticsearch.painless.api.Augmentation contains(CharSequence) @script_aware
   boolean contentEquals(CharSequence)
   String copyValueOf(char[]) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="copyValueOfBytes"]
-  String copyValueOf(char[],int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="copyValueOfBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods copyValueOf(char[],int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="copyValueOfBytes"]
   String org.elasticsearch.painless.api.Augmentation decodeBase64() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="decodeBase64Bytes"]
   String org.elasticsearch.painless.api.Augmentation encodeBase64() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="encodeBase64Bytes"]
   String[] org.elasticsearch.painless.api.Augmentation splitOnToken(String) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="splitOnTokenBytes"]
@@ -755,7 +755,7 @@ class java.lang.String {
   boolean equalsIgnoreCase(String)
   String format(Locale,String,def[]) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="formatBytes"]
   String format(String,def[]) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="formatBytes"]
-  void getChars(int,int,char[],int)
+  void org.elasticsearch.painless.api.NotInlinedMethods getChars(int,int,char[],int)
   int org.elasticsearch.painless.api.Augmentation indexOf(String) @script_aware
   int org.elasticsearch.painless.api.Augmentation indexOf(String,int) @script_aware
   boolean isEmpty()
@@ -768,8 +768,8 @@ class java.lang.String {
   String org.elasticsearch.painless.api.Augmentation replace(CharSequence,CharSequence) @script_aware @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="replaceBytes"]
   boolean startsWith(String)
   boolean startsWith(String,int)
-  String substring(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
-  String substring(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods substring(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods substring(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
   char[] toCharArray() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="toCharArrayBytes"]
   String toLowerCase() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="recaseBytes"]
   String toLowerCase(Locale) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="recaseBytes"]
@@ -782,59 +782,59 @@ class java.lang.String {
 class java.lang.StringBuffer {
   () @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="stringBufferShellBytes"]
   (CharSequence) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="stringBufferBytes"]
-  StringBuffer append(def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
-  StringBuffer append(CharSequence,int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
+  StringBuffer org.elasticsearch.painless.api.NotInlinedMethods append(def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
+  StringBuffer org.elasticsearch.painless.api.NotInlinedMethods append(CharSequence,int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
   StringBuffer appendCodePoint(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendCodePointBytes"]
   int capacity()
   int codePointAt(int)
   int codePointBefore(int)
   int codePointCount(int,int)
-  StringBuffer delete(int,int)
-  StringBuffer deleteCharAt(int)
-  void getChars(int,int,char[],int)
+  StringBuffer org.elasticsearch.painless.api.NotInlinedMethods delete(int,int)
+  StringBuffer org.elasticsearch.painless.api.NotInlinedMethods deleteCharAt(int)
+  void org.elasticsearch.painless.api.NotInlinedMethods getChars(int,int,char[],int)
   int indexOf(String)
   int indexOf(String,int)
-  StringBuffer insert(int,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="insertBytes"]
+  StringBuffer org.elasticsearch.painless.api.NotInlinedMethods insert(int,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="insertBytes"]
   int lastIndexOf(String)
   int lastIndexOf(String,int)
   int offsetByCodePoints(int,int)
-  StringBuffer replace(int,int,String) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="replaceBytes"]
+  StringBuffer org.elasticsearch.painless.api.NotInlinedMethods replace(int,int,String) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="replaceBytes"]
   StringBuffer reverse()
-  void setCharAt(int,char)
-  void setLength(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="setLengthBytes"]
-  String substring(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
-  String substring(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods setCharAt(int,char)
+  void org.elasticsearch.painless.api.NotInlinedMethods setLength(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="setLengthBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods substring(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods substring(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
 }
 
 class java.lang.StringBuilder {
   () @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="stringBuilderShellBytes"]
   (CharSequence) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="stringBuilderBytes"]
-  StringBuilder append(def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
-  StringBuilder append(CharSequence,int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
+  StringBuilder org.elasticsearch.painless.api.NotInlinedMethods append(def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
+  StringBuilder org.elasticsearch.painless.api.NotInlinedMethods append(CharSequence,int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendBytes"]
   StringBuilder appendCodePoint(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="appendCodePointBytes"]
   int capacity()
   int codePointAt(int)
   int codePointBefore(int)
   int codePointCount(int,int)
-  StringBuilder delete(int,int)
-  StringBuilder deleteCharAt(int)
-  void getChars(int,int,char[],int)
+  StringBuilder org.elasticsearch.painless.api.NotInlinedMethods delete(int,int)
+  StringBuilder org.elasticsearch.painless.api.NotInlinedMethods deleteCharAt(int)
+  void org.elasticsearch.painless.api.NotInlinedMethods getChars(int,int,char[],int)
   int indexOf(String)
   int indexOf(String,int)
-  StringBuilder insert(int,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="insertBytes"]
+  StringBuilder org.elasticsearch.painless.api.NotInlinedMethods insert(int,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="insertBytes"]
   int lastIndexOf(String)
   int lastIndexOf(String,int)
   int offsetByCodePoints(int,int)
-  StringBuilder replace(int,int,String) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="replaceBytes"]
+  StringBuilder org.elasticsearch.painless.api.NotInlinedMethods replace(int,int,String) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="replaceBytes"]
   StringBuilder reverse()
-  void setCharAt(int,char)
-  void setLength(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="setLengthBytes"]
-  String substring(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
-  String substring(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods setCharAt(int,char)
+  void org.elasticsearch.painless.api.NotInlinedMethods setLength(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="setLengthBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods substring(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods substring(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="substringBytes"]
 }
 
 class java.lang.System {
-  void arraycopy(Object,int,Object,int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods arraycopy(Object,int,Object,int,int)
   long currentTimeMillis() @nondeterministic
   long nanoTime() @nondeterministic
 }

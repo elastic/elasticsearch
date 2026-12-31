@@ -35,12 +35,42 @@ public final class WhitelistConstructor {
     /** The {@link Map} of annotations for this constructor. */
     public final Map<Class<?>, Object> painlessAnnotations;
 
-    /** Standard constructor. All values must be not {@code null}. */
+    /**
+     * The fully qualified Java name of the class that declares the static method that replaces this constructor, or
+     * {@code null} if the constructor is not replaced.
+     */
+    public final String replacementCanonicalClassName;
+
+    /** The name of the static method that replaces this constructor, or {@code null} if the constructor is not replaced. */
+    public final String replacementMethodName;
+
+    /** Constructor of an allowlisted constructor that is not replaced. All values must be not {@code null}. */
     public WhitelistConstructor(String origin, List<String> canonicalTypeNameParameters, List<Object> painlessAnnotations) {
+        this(origin, canonicalTypeNameParameters, painlessAnnotations, null, null);
+    }
+
+    /**
+     * Constructor of an allowlisted constructor that is replaced by a static method. The method takes the parameters of the
+     * constructor and returns the constructed class. The replacement values must both be {@code null} or both not {@code null}.
+     * All other values must be not {@code null}.
+     */
+    public WhitelistConstructor(
+        String origin,
+        List<String> canonicalTypeNameParameters,
+        List<Object> painlessAnnotations,
+        String replacementCanonicalClassName,
+        String replacementMethodName
+    ) {
         this.origin = Objects.requireNonNull(origin);
         this.canonicalTypeNameParameters = List.copyOf(canonicalTypeNameParameters);
 
         this.painlessAnnotations = painlessAnnotations.stream()
             .collect(Collectors.toUnmodifiableMap(Object::getClass, Function.identity()));
+
+        if ((replacementCanonicalClassName == null) != (replacementMethodName == null)) {
+            throw new IllegalArgumentException("a constructor replacement needs both a class name and a method name [" + origin + "]");
+        }
+        this.replacementCanonicalClassName = replacementCanonicalClassName;
+        this.replacementMethodName = replacementMethodName;
     }
 }

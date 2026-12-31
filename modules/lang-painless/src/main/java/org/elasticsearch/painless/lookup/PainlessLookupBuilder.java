@@ -93,6 +93,8 @@ public final class PainlessLookupBuilder {
                             whitelist.classLoader,
                             targetCanonicalClassName,
                             whitelistConstructor.canonicalTypeNameParameters,
+                            whitelistConstructor.replacementCanonicalClassName,
+                            whitelistConstructor.replacementMethodName,
                             whitelistConstructor.painlessAnnotations,
                             dedup
                         );
@@ -351,6 +353,88 @@ public final class PainlessLookupBuilder {
         addPainlessClass(clazz, annotations);
     }
 
+    /**
+     * Finds the method that replaces a static method of {@code targetClass}.
+     *
+     * <p>A static method of {@code augmentedClass} replaces a static method of {@code targetClass} when both have the same name
+     * and parameter types. Scripts then call the replacement instead. Both methods must return the same type.
+     * A replacement cannot have {@code @inject_constant} or {@code @script_aware}.
+     *
+     * @return the replacement, or null if {@code targetClass} has no such static method or {@code augmentedClass} has no such method
+     * @throws IllegalArgumentException if the replacement is not static or returns a different type
+     */
+    private static Method resolveStaticReplacement(
+        Class<?> targetClass,
+        Class<?> augmentedClass,
+        String methodName,
+        List<Class<?>> typeParameters,
+        Map<Class<?>, Object> annotations
+    ) {
+        if (annotations.containsKey(InjectConstantAnnotation.class) || annotations.containsKey(ScriptAwareAnnotation.class)) {
+            return null;
+        }
+        Class<?>[] javaParameterTypes = typeParameters.stream().map(PainlessLookupUtility::typeToJavaType).toArray(Class<?>[]::new);
+        Method original;
+        Method replacement;
+        try {
+            original = targetClass.getMethod(methodName, javaParameterTypes);
+            replacement = augmentedClass.getMethod(methodName, javaParameterTypes);
+        } catch (NoSuchMethodException e) {
+            return null;
+        }
+        if (Modifier.isStatic(original.getModifiers()) == false) {
+            return null;
+        }
+        if (Modifier.isStatic(replacement.getModifiers()) == false || replacement.getReturnType() != original.getReturnType()) {
+            throw lookupException(
+                "method [[%s], [%s], %s] in augmented class [%s] replaces a static method, so it must be static and return [%s]",
+                typeToCanonicalTypeName(targetClass),
+                methodName,
+                typesToCanonicalTypeNames(typeParameters),
+                typeToCanonicalTypeName(augmentedClass),
+                typeToCanonicalTypeName(original.getReturnType())
+            );
+        }
+        return replacement;
+    }
+
+    /**
+     * Finds the method that replaces a constructor of {@code targetClass}. It is the static method of {@code replacementClass}
+     * with the given name that takes the parameters of the constructor and returns {@code targetClass}.
+     *
+     * @throws IllegalArgumentException if there is no such method, or it is not static
+     */
+    private static Method resolveConstructorReplacement(
+        Class<?> targetClass,
+        Class<?> replacementClass,
+        String replacementMethodName,
+        List<Class<?>> javaTypeParameters
+    ) {
+        Method replacement;
+        try {
+            replacement = replacementClass.getMethod(replacementMethodName, javaTypeParameters.toArray(Class<?>[]::new));
+        } catch (NoSuchMethodException nsme) {
+            throw lookupException(
+                nsme,
+                "method [%s] not found in class [%s] to replace constructor [[%s], %s]",
+                replacementMethodName,
+                typeToCanonicalTypeName(replacementClass),
+                typeToCanonicalTypeName(targetClass),
+                typesToCanonicalTypeNames(javaTypeParameters)
+            );
+        }
+        if (Modifier.isStatic(replacement.getModifiers()) == false || replacement.getReturnType() != targetClass) {
+            throw lookupException(
+                "method [%s] in class [%s] replaces a constructor of [%s], so it must be static and return [%s]",
+                replacementMethodName,
+                typeToCanonicalTypeName(replacementClass),
+                typeToCanonicalTypeName(targetClass),
+                typeToCanonicalTypeName(targetClass)
+            );
+        }
+        return replacement;
+    }
+
     private static IllegalArgumentException lookupException(String formatText, Object... args) {
         return new IllegalArgumentException(Strings.format(formatText, args));
     }
@@ -449,6 +533,8 @@ public final class PainlessLookupBuilder {
         ClassLoader classLoader,
         String targetCanonicalClassName,
         List<String> canonicalTypeNameParameters,
+        String replacementClassName,
+        String replacementMethodName,
         Map<Class<?>, Object> annotations,
         Map<Object, Object> dedup
     ) {
@@ -484,13 +570,28 @@ public final class PainlessLookupBuilder {
             typeParameters.add(typeParameter);
         }
 
-        addPainlessConstructor(classLoader, targetClass, typeParameters, annotations, dedup);
+        Class<?> replacementClass = replacementClassName == null
+            ? null
+            : loadClass(
+                classLoader,
+                replacementClassName,
+                () -> Strings.format(
+                    "class [%s] not found for the replacement of constructor [[%s], %s]",
+                    replacementClassName,
+                    targetCanonicalClassName,
+                    canonicalTypeNameParameters
+                )
+            );
+
+        addPainlessConstructor(classLoader, targetClass, typeParameters, replacementClass, replacementMethodName, annotations, dedup);
     }
 
     private void addPainlessConstructor(
         ClassLoader classLoader,
         Class<?> targetClass,
         List<Class<?>> typeParameters,
+        Class<?> replacementClass,
+        String replacementMethodName,
         Map<Class<?>, Object> annotations,
         Map<Object, Object> dedup
     ) {
@@ -542,6 +643,10 @@ public final class PainlessLookupBuilder {
             );
         }
 
+        Method replacement = replacementClass == null
+            ? null
+            : resolveConstructorReplacement(targetClass, replacementClass, replacementMethodName, javaTypeParameters);
+
         MethodHandle methodHandle;
 
         try {
@@ -575,7 +680,8 @@ public final class PainlessLookupBuilder {
             methodHandle,
             methodType,
             annotations,
-            allocationEstimator
+            allocationEstimator,
+            replacement
         );
 
         if (existingPainlessConstructor == null) {
@@ -761,8 +867,13 @@ public final class PainlessLookupBuilder {
         }
 
         Method javaMethod;
+        Method staticReplacement = augmentedClass == null
+            ? null
+            : resolveStaticReplacement(targetClass, augmentedClass, methodName, typeParameters, annotations);
 
-        if (augmentedClass == null) {
+        if (staticReplacement != null) {
+            javaMethod = staticReplacement;
+        } else if (augmentedClass == null) {
             try {
                 javaMethod = targetClass.getMethod(methodName, javaTypeParameters.toArray(Class<?>[]::new));
             } catch (NoSuchMethodException nsme) {
@@ -868,7 +979,7 @@ public final class PainlessLookupBuilder {
             methodType,
             () -> "method [[" + targetCanonicalClassName + "], [" + methodName + "], " + typesToCanonicalTypeNames(typeParameters) + "]"
         );
-        boolean isStatic = augmentedClass == null && Modifier.isStatic(javaMethod.getModifiers());
+        boolean isStatic = staticReplacement != null || (augmentedClass == null && Modifier.isStatic(javaMethod.getModifiers()));
         String painlessMethodKey = buildPainlessMethodKey(methodName, typeParametersSize);
         for (Class<?> annotationType : annotations.keySet()) {
             annotationsToMethodKeys.computeIfAbsent(annotationType, unused -> new HashSet<>()).add(painlessMethodKey);

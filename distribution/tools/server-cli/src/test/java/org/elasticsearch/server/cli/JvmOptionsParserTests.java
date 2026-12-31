@@ -403,6 +403,23 @@ public class JvmOptionsParserTests extends ESTestCase {
         assertThat(SystemJvmOptions.maybeAddJitCompilerOptions(false).toList(), empty());
     }
 
+    public void testNotInlinedOptions() {
+        var expected = List.of(
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*",
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.NotInlinedArrayAccess::*"
+        );
+        assertThat(SystemJvmOptions.maybeAddNotInlinedOptions(true, true).toList(), equalTo(expected));
+        assertThat(SystemJvmOptions.maybeAddNotInlinedOptions(true, false).toList(), empty());
+        assertThat(SystemJvmOptions.maybeAddNotInlinedOptions(false, true).toList(), empty());
+        assertThat(SystemJvmOptions.maybeAddNotInlinedOptions(false, false).toList(), empty());
+    }
+
+    public void testIsX64() {
+        assertTrue(ServerProcessUtils.isX64(Map.of("os.arch", randomFrom("amd64", "x86_64"))));
+        assertFalse(ServerProcessUtils.isX64(Map.of("os.arch", randomFrom("aarch64", "arm64", "ppc64le", "x86"))));
+        assertFalse(ServerProcessUtils.isX64(Map.of()));
+    }
+
     public void testTrimNativeHeap() {
         Runtime.Version experimental = Runtime.Version.parse(randomFrom("21.0.1", "21.0.2", "22"));
         assertThat(

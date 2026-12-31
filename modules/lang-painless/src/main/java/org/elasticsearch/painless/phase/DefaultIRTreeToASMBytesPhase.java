@@ -1639,6 +1639,7 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         methodWriter.writeDebugInfo(irListInitializationNode.getLocation());
 
         PainlessConstructor painlessConstructor = irListInitializationNode.getDecorationValue(IRDConstructor.class);
+        assert painlessConstructor.replacement() == null : "a list initialization calls the constructor";
 
         // A list literal emits the constructor and the adds directly, so it never reaches the estimator path. The type is
         // always ArrayList and the element count is known here, so charge the shell plus the array the adds grow to.
@@ -1665,6 +1666,7 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         methodWriter.writeDebugInfo(irMapInitializationNode.getLocation());
 
         PainlessConstructor painlessConstructor = irMapInitializationNode.getDecorationValue(IRDConstructor.class);
+        assert painlessConstructor.replacement() == null : "a map initialization calls the constructor";
 
         // Same gap as a list literal. The type is always HashMap and the entry count is known here, so charge the shell,
         // the table the puts grow to, and one node per entry.
@@ -1769,6 +1771,7 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         methodWriter.writeDebugInfo(irNewObjectNode.getLocation());
 
         PainlessConstructor painlessConstructor = irNewObjectNode.getDecorationValue(IRDConstructor.class);
+        java.lang.reflect.Method replacement = painlessConstructor.replacement();
 
         // Sizing new T() needs the class's field layout, which is the allowlist's domain, so the construction cost is carried as
         // an @allocates estimator on the constructor and the charge lands before the object is allocated.
@@ -1789,24 +1792,33 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
                 constructorEstimator
             );
 
-            methodWriter.newInstance(MethodWriter.getType(irNewObjectNode.getDecorationValue(IRDExpressionType.class)));
-            methodWriter.dup();
+            if (replacement == null) {
+                methodWriter.newInstance(MethodWriter.getType(irNewObjectNode.getDecorationValue(IRDExpressionType.class)));
+                methodWriter.dup();
+            }
             loadCallOperands(methodWriter, operands);
         } else {
-            methodWriter.newInstance(MethodWriter.getType(irNewObjectNode.getDecorationValue(IRDExpressionType.class)));
+            // A replacement is a static call that returns the new object, so it needs no allocation or dup.
+            if (replacement == null) {
+                methodWriter.newInstance(MethodWriter.getType(irNewObjectNode.getDecorationValue(IRDExpressionType.class)));
 
-            // Always dup so that visitStatementExpression's always has something to pop
-            methodWriter.dup();
+                // Always dup so that visitStatementExpression's always has something to pop
+                methodWriter.dup();
+            }
 
             for (ExpressionNode irArgumentNode : irNewObjectNode.getArgumentNodes()) {
                 visit(irArgumentNode, writeScope);
             }
         }
 
-        methodWriter.invokeConstructor(
-            Type.getType(painlessConstructor.javaConstructor().getDeclaringClass()),
-            Method.getMethod(painlessConstructor.javaConstructor())
-        );
+        if (replacement == null) {
+            methodWriter.invokeConstructor(
+                Type.getType(painlessConstructor.javaConstructor().getDeclaringClass()),
+                Method.getMethod(painlessConstructor.javaConstructor())
+            );
+        } else {
+            methodWriter.invokeStatic(Type.getType(replacement.getDeclaringClass()), Method.getMethod(replacement));
+        }
     }
 
     @Override
@@ -2262,7 +2274,7 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         visit(irStoreBraceNode.getChildNode(), writeScope);
 
         methodWriter.writeDebugInfo(irStoreBraceNode.getLocation());
-        methodWriter.arrayStore(MethodWriter.getType(irStoreBraceNode.getDecorationValue(IRDStoreType.class)));
+        methodWriter.storeArrayElement(MethodWriter.getType(irStoreBraceNode.getDecorationValue(IRDStoreType.class)));
     }
 
     @Override

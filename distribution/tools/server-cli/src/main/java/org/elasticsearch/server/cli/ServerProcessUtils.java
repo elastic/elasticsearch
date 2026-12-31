@@ -32,6 +32,14 @@ public class ServerProcessUtils {
     }
 
     /**
+     * @return whether the given system properties are from a JVM running on an x86-64 processor
+     */
+    static boolean isX64(Map<String, String> sysprops) {
+        String arch = sysprops.getOrDefault("os.arch", "");
+        return arch.equals("amd64") || arch.equals("x86_64");
+    }
+
+    /**
      * Returns the java.io.tmpdir Elasticsearch should use, creating it if necessary.
      *
      * <p> On non-Windows OS, this will be created as a subdirectory of the default temporary directory.

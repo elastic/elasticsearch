@@ -143,7 +143,7 @@ class java.time.temporal.WeekFields {
   TemporalField dayOfWeek()
   DayOfWeek getFirstDayOfWeek()
   int getMinimalDaysInFirstWeek()
-  WeekFields of(DayOfWeek,int)
+  WeekFields org.elasticsearch.painless.api.NotInlinedMethods of(DayOfWeek,int)
   WeekFields of(Locale)
   TemporalField weekBasedYear()
   TemporalField weekOfMonth()

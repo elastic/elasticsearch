@@ -102,6 +102,12 @@ The `emit` method cannot accept `null` values. Do not call this method if the re
   `date`
   :   `emit(long)`
 
+      The `long` is the number of milliseconds since the epoch (`1970-01-01T00:00:00Z`), not a formatted date string. For example, to emit a date from a `ZonedDateTime`, use `toInstant().toEpochMilli()`:
+
+      ```painless
+      emit(doc['order_date'].value.toInstant().toEpochMilli());
+      ```
+
   `double`
   :   `emit(double)`
 

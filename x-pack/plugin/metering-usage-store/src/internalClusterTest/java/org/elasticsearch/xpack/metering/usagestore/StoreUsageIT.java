@@ -33,8 +33,9 @@ import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * {@link StoreUsageAction} with security: Kibana writes, as {@code kibana_system} or as its service account; no cluster privilege,
- * not even {@code all}, grants the write, as it is an index action on {@link StoreUsageAction#USAGE_INDEX}
- * (pending on elastic/elasticsearch-team#6009).
+ * not even {@code all}, grants the write, as it is an index action on {@link StoreUsageAction#USAGE_INDEX}. With the system index
+ * descriptor registered, the index is restricted, so even {@code superuser} is denied: its {@code all} does not cover restricted
+ * indices.
  */
 public class StoreUsageIT extends SecurityIntegTestCase {
 
@@ -48,7 +49,16 @@ public class StoreUsageIT extends SecurityIntegTestCase {
     @Override
     protected String configUsers() {
         String password = SecuritySettingsSource.TEST_PASSWORD_HASHED;
-        return super.configUsers() + "kibana_user:" + password + "\nmonitor_user:" + password + "\ncluster_admin:" + password + "\n";
+        return super.configUsers()
+            + "kibana_user:"
+            + password
+            + "\nmonitor_user:"
+            + password
+            + "\ncluster_admin:"
+            + password
+            + "\nroot_admin:"
+            + password
+            + "\n";
     }
 
     @Override
@@ -57,6 +67,7 @@ public class StoreUsageIT extends SecurityIntegTestCase {
             kibana_system:kibana_user
             monitor_only:monitor_user
             cluster_all:cluster_admin
+            superuser:root_admin
             """;
     }
 
@@ -90,6 +101,11 @@ public class StoreUsageIT extends SecurityIntegTestCase {
 
     public void testClusterAllIsForbidden() {
         assertForbidden("cluster_admin");
+    }
+
+    /** {@code superuser} has {@code all} on every index, but {@link StoreUsageAction#USAGE_INDEX} is restricted: a system index. */
+    public void testSuperuserIsForbidden() {
+        assertForbidden("root_admin");
     }
 
     private void assertForbidden(String user) {

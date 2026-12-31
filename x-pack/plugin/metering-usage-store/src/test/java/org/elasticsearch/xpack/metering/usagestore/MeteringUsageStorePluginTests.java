@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.node.PluginComponentBinding;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -46,7 +47,7 @@ public class MeteringUsageStorePluginTests extends ESTestCase {
         assertThat(new MeteringUsageStorePlugin().enabled(), is(METERING_USAGE_STORE_FEATURE_FLAG.isEnabled()));
     }
 
-    /** With the feature flag off, nothing of the plugin is reachable: no actions, REST handlers, components or settings. */
+    /** With the feature flag off, nothing of the plugin is reachable: no actions, REST handlers, system index, components or settings. */
     public void testRegistersNothingWithTheFeatureFlagOff() {
         MeteringUsageStorePlugin plugin = new MeteringUsageStorePlugin(false);
         assertThat(plugin.getActions(), empty());
@@ -54,6 +55,7 @@ public class MeteringUsageStorePluginTests extends ESTestCase {
         assertThat(plugin.getRestHandlers(services, () -> DiscoveryNodes.EMPTY_NODES, feature -> true), empty());
         assertThat(plugin.createComponents(mock(Plugin.PluginServices.class)), empty());
         assertThat(plugin.getSettings(), empty());
+        assertThat(plugin.getSystemIndexDescriptors(Settings.EMPTY), empty());
     }
 
     public void testRegistersTheUsageApisWithTheFeatureFlagOn() {
@@ -66,6 +68,22 @@ public class MeteringUsageStorePluginTests extends ESTestCase {
         assertThat(
             plugin.getRestHandlers(services, () -> DiscoveryNodes.EMPTY_NODES, feature -> true),
             contains(instanceOf(RestStoreUsageAction.class), instanceOf(RestGetUsageTotalsAction.class))
+        );
+        assertThat(
+            plugin.getSystemIndexDescriptors(Settings.EMPTY).stream().map(SystemIndexDescriptor::getPrimaryIndex).toList(),
+            contains(StoreUsageAction.USAGE_INDEX)
+        );
+    }
+
+    /** The system index stays registered while the store is disabled, so the index remains protected either way. */
+    public void testTheSystemIndexDoesNotDependOnTheStoreSwitch() {
+        Settings settings = Settings.builder().put(USAGE_API_URL_SETTING, "https://usage-api.example.com").build();
+        assertThat(
+            new MeteringUsageStorePlugin(true).getSystemIndexDescriptors(settings)
+                .stream()
+                .map(SystemIndexDescriptor::getPrimaryIndex)
+                .toList(),
+            contains(StoreUsageAction.USAGE_INDEX)
         );
     }
 

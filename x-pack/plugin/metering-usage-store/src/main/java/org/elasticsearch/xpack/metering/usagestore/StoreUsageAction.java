@@ -40,10 +40,7 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
     /** The origin of internal callers, run as the internal {@code _xpack} user. Repeated in the security plugin's AuthorizationUtils. */
     public static final String METERING_ORIGIN = "metering";
 
-    /**
-     * The backing system index of the store, permitted to Kibana but inaccessible to users
-     * (pending on elastic/elasticsearch-team#6009).
-     */
+    /** The backing system index of the store, permitted to Kibana but inaccessible to users, {@code superuser} included. */
     public static final String USAGE_INDEX = ".metering-usage";
 
     private StoreUsageAction() {

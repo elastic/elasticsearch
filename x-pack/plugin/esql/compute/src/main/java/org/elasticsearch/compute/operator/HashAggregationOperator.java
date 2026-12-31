@@ -204,6 +204,7 @@ public class HashAggregationOperator implements Operator {
         private TopAggregation topAggregation;
         private boolean allowPartitionedOutput;
         private ParallelConfig parallelConfig;
+        private boolean runCombineEnabled = true;
 
         public Builder groups(List<BlockHash.GroupSpec> groups) {
             this.groups = groups;
@@ -256,6 +257,11 @@ public class HashAggregationOperator implements Operator {
             return this;
         }
 
+        public Builder runCombineEnabled(boolean runCombineEnabled) {
+            this.runCombineEnabled = runCombineEnabled;
+            return this;
+        }
+
         public Factory build() {
             return new Factory(this);
         }
@@ -273,6 +279,7 @@ public class HashAggregationOperator implements Operator {
         private final TopAggregation topAggregation;
         private final ParallelConfig parallelConfig;
         private final boolean allowPartitionedOutput;
+        private final boolean runCombineEnabled;
 
         protected Factory(Builder builder) {
             this.groups = requireNonNull(builder.groups, "groups");
@@ -286,6 +293,7 @@ public class HashAggregationOperator implements Operator {
             this.topAggregation = builder.topAggregation;
             this.parallelConfig = builder.parallelConfig;
             this.allowPartitionedOutput = builder.allowPartitionedOutput;
+            this.runCombineEnabled = builder.runCombineEnabled;
         }
 
         public TopAggregation topAggregation() {
@@ -314,7 +322,7 @@ public class HashAggregationOperator implements Operator {
             return new HashAggregationOperator(
                 aggregatorMode,
                 aggregators,
-                dc -> wrapBlockHash(dc, BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, false)),
+                dc -> wrapBlockHash(dc, BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, false, runCombineEnabled)),
                 partialEmitKeysThreshold,
                 partialEmitUniquenessThreshold,
                 maxPageSize,

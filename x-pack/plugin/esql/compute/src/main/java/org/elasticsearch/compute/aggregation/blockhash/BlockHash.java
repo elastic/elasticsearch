@@ -187,6 +187,21 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
      *                                 test them.
      */
     public static BlockHash build(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize, boolean allowBrokenOptimizations) {
+        return build(groups, blockFactory, emitBatchSize, allowBrokenOptimizations, true);
+    }
+
+    /**
+     * Same as {@link #build(List, BlockFactory, int, boolean)} with explicit control over in-loop
+     * consecutive-run combining on {@link PackedValuesBlockHash}, {@link LongIntBlockHash}, and
+     * {@link LongBytesRefBlockHash}.
+     */
+    public static BlockHash build(
+        List<GroupSpec> groups,
+        BlockFactory blockFactory,
+        int emitBatchSize,
+        boolean allowBrokenOptimizations,
+        boolean runCombineEnabled
+    ) {
         if (groups.size() == 1) {
             GroupSpec group = groups.get(0);
             if (group.topNDef() != null) {
@@ -230,14 +245,14 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
             var g1 = groups.get(0);
             var g2 = groups.get(1);
             if (g1.elementType == ElementType.LONG && g2.elementType == ElementType.INT) {
-                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, false);
+                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, false, runCombineEnabled);
             } else if (g1.elementType == ElementType.INT && g2.elementType == ElementType.LONG) {
-                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, true);
+                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, true, runCombineEnabled);
             }
             if (g1.elementType() == ElementType.LONG && g2.elementType() == ElementType.BYTES_REF) {
-                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, false);
+                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, false, runCombineEnabled);
             } else if (g1.elementType() == ElementType.BYTES_REF && g2.elementType() == ElementType.LONG) {
-                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, true);
+                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, true, runCombineEnabled);
             }
             // TODO: wire (LONG, LONG) with adaptive
             if (allowBrokenOptimizations) {
@@ -246,7 +261,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
                 }
             }
         }
-        return new PackedValuesBlockHash(groups, blockFactory, emitBatchSize);
+        return new PackedValuesBlockHash(groups, blockFactory, emitBatchSize, false, runCombineEnabled);
     }
 
     /**

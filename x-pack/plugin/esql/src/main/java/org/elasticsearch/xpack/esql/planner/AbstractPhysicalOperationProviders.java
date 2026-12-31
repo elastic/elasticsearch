@@ -240,7 +240,10 @@ public abstract class AbstractPhysicalOperationProviders {
                     .aggregationBatchSize(aggregationBatchSize)
                     .parallelConfig(parallelConfig)
                     .analysisRegistry(analysisRegistry)
-                    .allowPartitionedOutput(allowPartitionedOutput);
+                    .allowPartitionedOutput(allowPartitionedOutput)
+                    .runCombineEnabled(
+                        pragmas.aggregationBlockHashRunCombineEnabled(context.plannerSettings().aggregationBlockHashRunCombineEnabled())
+                    );
                 HashAggregationOperator.TopAggregation topAggregation = extractTopAggregation(aggregateExec, aggregatorFactories, context);
                 if (topAggregation != null) {
                     builder.topAggregation(topAggregation);

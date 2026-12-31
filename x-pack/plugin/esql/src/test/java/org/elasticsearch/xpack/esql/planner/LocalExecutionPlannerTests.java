@@ -2169,7 +2169,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlannerSettings.DEFAULTS.tsInfoSampleMinRows(),
             PlannerSettings.DEFAULTS.tsInfoSampleLimitMultiplier(),
             PlannerSettings.DEFAULTS.tsInfoPartialEmitThreshold(),
-            PlannerSettings.DEFAULTS.wideRowPageSize()
+            PlannerSettings.DEFAULTS.wideRowPageSize(),
+            PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled()
         );
         LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
             "test",

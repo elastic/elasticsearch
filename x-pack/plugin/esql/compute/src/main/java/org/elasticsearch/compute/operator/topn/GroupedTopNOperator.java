@@ -1051,7 +1051,8 @@ public class GroupedTopNOperator implements Operator, Accountable {
                 try {
                     return nextPage();
                 } catch (RuntimeException e) {
-                    // a run writer's or the merge's refusal by the breaker fails the driver as the breaker's own
+                    // what a run writer or the merge was refused by, the breaker, the store's limit or the codec's
+                    // pool, fails the driver as its own
                     throw asDriverFailure(e);
                 }
             }

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.operator;
 
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.PagedBytesBuilder;
@@ -251,23 +250,21 @@ public abstract class KeyedSpill implements Releasable {
         return false;
     }
 
-    /** Throws the failure of an append, if one failed. */
+    /** Throws the failure of an append, if one failed, as the driver's own, see {@link #asDriverFailure}. */
     public final void checkSpillFailure() {
-        try {
-            replay.checkSpillFailure();
-        } catch (RuntimeException e) {
-            throw asDriverFailure(e);
-        }
+        replay.checkSpillFailure();
     }
 
     /**
-     * A spill failure as the driver's own: a breaker's refusal is thrown as itself, so that the query fails with the
-     * breaker's status, however the run writer wrapped it for the records queued after the one it refused. Any other
-     * failure is thrown as it came.
+     * A spill failure as the driver's own: what under it says by itself how the query failed, the breaker's refusal,
+     * the store's limit or a pool with no room for the codec, is thrown as itself, so that the query fails with its
+     * status, however the run writer wrapped it for the records queued after the one it refused. Any other failure is
+     * thrown as it came. This is the replay's mapping, which it applies to every failure of the partition runs; it is
+     * here for the writers and reads an operator drives itself, as the sorted stage of grouped Top-N does.
      */
     public static RuntimeException asDriverFailure(RuntimeException e) {
-        Throwable trip = ExceptionsHelper.unwrap(e, CircuitBreakingException.class);
-        return trip == null ? e : (CircuitBreakingException) trip;
+        RuntimeException own = SpillReplay.ownFailure(e);
+        return own == null ? e : own;
     }
 
     /**
@@ -559,8 +556,6 @@ public abstract class KeyedSpill implements Releasable {
     private void append(int partition, Page record) {
         try {
             replay.append(partition, record);
-        } catch (RuntimeException e) {
-            throw asDriverFailure(e);
         } finally {
             record.releaseBlocks();
         }
@@ -644,26 +639,18 @@ public abstract class KeyedSpill implements Releasable {
 
     /** Starts finishing the run once the input has ended, after the last records. */
     public final void maybeStartFinishing(boolean inputFinished) {
-        try {
-            if (inputFinished && replay.frozen()) {
-                // no page comes any more: the room kept for gathered rows goes back, for their records and the replay
-                inputEnded = true;
-                holdReserve(0);
-                writeAllRecords();
-            }
-            replay.maybeStartFinishing(inputFinished, false);
-        } catch (RuntimeException e) {
-            throw asDriverFailure(e);
+        if (inputFinished && replay.frozen()) {
+            // no page comes any more: the room kept for gathered rows goes back, for their records and the replay
+            inputEnded = true;
+            holdReserve(0);
+            writeAllRecords();
         }
+        replay.maybeStartFinishing(inputFinished, false);
     }
 
     /** The next page of the replay, or {@code null} when waiting or done. Publishes the run first, if not yet done. */
     public final Page replayOutput() {
-        try {
-            return replay.advanceReplay();
-        } catch (RuntimeException e) {
-            throw asDriverFailure(e);
-        }
+        return replay.advanceReplay();
     }
 
     public final boolean replayDone() {

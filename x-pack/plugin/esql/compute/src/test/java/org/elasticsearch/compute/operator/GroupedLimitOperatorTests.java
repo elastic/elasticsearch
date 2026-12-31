@@ -23,6 +23,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.OperatorTestCase;
@@ -758,6 +759,36 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             assertThat(op.status().rowsSpilled(), equalTo(0L));
         }
         assertThat(node.breaker().getTrippedCount(), equalTo(0L));
+    }
+
+    /**
+     * The store's cap refuses a write of the run after the freeze, the codec on a pool of its own: the query fails
+     * with the store's exception as the driver's own, which has the status of a full store and names the setting to
+     * raise, not with a server error two causes above it, and releases everything.
+     */
+    public void testAWritePastTheStoresCapFailsWithTheStoresException() throws Exception {
+        MemorySpillStore store = new MemorySpillStore(
+            randomFrom(MemorySpillStore.Completion.INLINE, MemorySpillStore.Completion.EXECUTOR),
+            threadPool.generic(),
+            ByteSizeValue.ofKb(600).getBytes(),
+            "test.spill",
+            new Random(randomLong())
+        );
+        DriverContext inputContext = driverContext();
+        List<Page> input = new ArrayList<>();
+        for (int p = 0; p < 200; p++) {
+            input.add(longPage(inputContext.blockFactory(), LongStream.range(p * 2000L, (p + 1) * 2000L).toArray()));
+        }
+        // a budget of a byte: the operator freezes at its first page and every key goes to the run, past the cap
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec());
+        GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx);
+        Exception e = expectThrows(Exception.class, () -> new TestDriverRunner().builder(ctx).input(input).run(op));
+        assertThat(e.toString(), e, instanceOf(SpillLimitExceededException.class));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.INSUFFICIENT_STORAGE));
+        assertThat(e.getMessage(), containsString("test.spill"));
+        assertThat(op.status().rowsSpilled(), greaterThan(0L));
+        assertBusy(() -> assertThat(store.pendingOperations(), equalTo(0)));
+        assertThat(store.liveReaders(), equalTo(0));
     }
 
     /**

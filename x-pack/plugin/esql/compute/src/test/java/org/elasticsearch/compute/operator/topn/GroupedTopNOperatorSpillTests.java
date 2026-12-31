@@ -28,6 +28,7 @@ import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.spill.SpillStatus;
+import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
@@ -61,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -655,6 +657,76 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             }
             fail("never armed, holding [" + op.ramBytesUsed() + "] bytes with a minimum of [" + min + "]");
         }
+    }
+
+    /**
+     * The store's cap refuses a write of the partition runs after the freeze, the codec on a pool of its own: the
+     * query fails with the store's exception as the driver's own, which has the status of a full store and names the
+     * setting to raise, not with a server error two causes above it, and releases everything.
+     */
+    public void testAWritePastTheStoresCapFailsWithTheStoresException() throws Exception {
+        // frozen from the start: every group goes to the partition runs, which pass the cap
+        storesCapAfterTheFreeze(randomFrom(GroupedTopNOperator.OutputOrdering.values()), 0, 200);
+    }
+
+    /**
+     * As {@link #testAWritePastTheStoresCapFailsWithTheStoresException} for the sorted stage, whose writers and merge
+     * the operator drives itself, not the replay: the partition runs stay below the cap, and the run of the groups
+     * held at the freeze, written at the finish, passes it.
+     */
+    public void testASortedWritePastTheStoresCapFailsWithTheStoresException() throws Exception {
+        storesCapAfterTheFreeze(GroupedTopNOperator.OutputOrdering.SORTED, 40, 43);
+    }
+
+    /**
+     * @param pagesHeld the pages taken before the query passes its budget: their groups stay in memory, the page after
+     *                  them arms the operator and the one after that freezes it
+     */
+    private void storesCapAfterTheFreeze(GroupedTopNOperator.OutputOrdering ordering, int pagesHeld, int pages) throws Exception {
+        MemorySpillStore store = new MemorySpillStore(
+            randomFrom(MemorySpillStore.Completion.INLINE, MemorySpillStore.Completion.EXECUTOR),
+            threadPool.generic(),
+            ByteSizeValue.ofKb(600).getBytes(),
+            "test.spill",
+            new Random(randomLong())
+        );
+        List<Page> input = new ArrayList<>();
+        BlockFactory inputFactory = blockFactory();
+        for (int p = 0; p < pages; p++) {
+            long[] sorts = new long[2000];
+            long[] groups = new long[2000];
+            for (int i = 0; i < 2000; i++) {
+                sorts[i] = randomLong();
+                groups[i] = p * 2000L + i;
+            }
+            input.add(page(inputFactory, sorts, groups));
+        }
+        DriverContext ctx = spillingDriverContext(BUDGET, 0, store, codec());
+        Iterator<Page> pagesToGive = input.iterator();
+        AtomicInteger given = new AtomicInteger();
+        Iterator<Page> source = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return pagesToGive.hasNext();
+            }
+
+            @Override
+            public Page next() {
+                if (given.getAndIncrement() == pagesHeld) {
+                    // the rest of the query takes it past its budget
+                    pastBudget(ctx, true);
+                }
+                return pagesToGive.next();
+            }
+        };
+        GroupedTopNOperator op = factory(1, ordering).get(ctx);
+        Exception e = expectThrows(Exception.class, () -> new TestDriverRunner().builder(ctx).input(source).run(op));
+        assertThat(e.toString(), e, instanceOf(SpillLimitExceededException.class));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.INSUFFICIENT_STORAGE));
+        assertThat(e.getMessage(), containsString("test.spill"));
+        assertThat(((GroupedTopNOperatorStatus) op.status()).rowsSpilled(), greaterThan(0L));
+        assertBusy(() -> assertThat(store.pendingOperations(), equalTo(0)));
+        assertThat(store.liveReaders(), equalTo(0));
     }
 
     /**

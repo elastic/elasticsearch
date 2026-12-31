@@ -29,6 +29,18 @@ public final class WarmingTargets {
             return new WarmingTarget(endOffset, blobSize, SharedBlobCacheService.UNKNOWN_TIMESTAMP);
         }
 
+        /// A target with an unknown blob size, for callers that know how far to warm before they know the size of the blob. The size is
+        /// filled in later with [WarmingTargets#setBlobSize].
+        public static WarmingTarget withUnknownBlobSize(long endOffset, long timestampMillis) {
+            return new WarmingTarget(endOffset, 0L, timestampMillis);
+        }
+
+        /// A target that only says how far to warm. Its blob size (0) and its timestamp (unknown) never win a merge, so adding it to a
+        /// blob that already has them keeps them.
+        public static WarmingTarget withOnlyEndOffset(long endOffset) {
+            return new WarmingTarget(endOffset, 0L, SharedBlobCacheService.UNKNOWN_TIMESTAMP);
+        }
+
         /// Merges two warming targets for the same blob: takes the furthest end offset, the larger blob size
         /// (0 is a sentinel for "not yet known"), and the most recent known timestamp.
         private WarmingTarget merge(WarmingTarget other) {
@@ -56,10 +68,12 @@ public final class WarmingTargets {
     }
 
     /// Sets how far to warm a blob. If the blob already has an end offset, the larger one is kept, because several commits can share a
-    /// blob. The blob size stays 0 until [#setBlobSize] is called for it. The timestamp is unknown, so the warmed regions are not stamped
-    /// with a data timestamp.
+    /// blob. The size and the timestamp of an existing target do not change.
+    ///
+    /// A blob without a target gets one with a size of 0, until [#setBlobSize] is called for it, and an unknown timestamp, so the warmed
+    /// regions are not stamped with a data timestamp.
     public void setEndOffset(BccBlob blob, long endOffset) {
-        add(blob, WarmingTarget.withUnknownTimestamp(endOffset, 0L));
+        add(blob, WarmingTarget.withOnlyEndOffset(endOffset));
     }
 
     /// Records the size of a blob, once it is known. The blob must already have a target.

@@ -39,7 +39,7 @@ public class WarmingTargetsTests extends ESTestCase {
         final var endOffset = randomLongBetween(1, 1_000);
         final var timestampMillis = randomKnownTimestamp();
         final var blobSize = randomLongBetween(1_000, 2_000);
-        final var warmingTargets = WarmingTargets.of(blob, new WarmingTarget(endOffset, 0L, timestampMillis));
+        final var warmingTargets = WarmingTargets.of(blob, WarmingTarget.withUnknownBlobSize(endOffset, timestampMillis));
 
         warmingTargets.setBlobSize(blob, blobSize);
 

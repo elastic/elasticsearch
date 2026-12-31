@@ -1166,7 +1166,7 @@ public class SharedBlobCacheWarmingService {
             referencedCC.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
         );
         long endOffset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, ccTimestamp).end();
-        return new WarmingTarget(endOffset, 0L, ccTimestamp);
+        return WarmingTarget.withUnknownBlobSize(endOffset, ccTimestamp);
     }
 
     // protected for tests

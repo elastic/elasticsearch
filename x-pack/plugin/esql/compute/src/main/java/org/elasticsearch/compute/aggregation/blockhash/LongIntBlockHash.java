@@ -124,10 +124,11 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     private void addBatch(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
         final int position = longVector.getPositionCount();
+        final boolean combinePage = runCombineEnabled && position >= 2 && hasEarlyRepeat(longVector, intVector, position);
         int offset = 0;
         while (offset < position) {
             final int batchSize = Math.min(batchIds.length, position - offset);
-            if (runCombineEnabled == false || batchSize < 2 || hasEarlyRepeat(longVector, intVector, offset, batchSize) == false) {
+            if (combinePage == false || batchSize < 2) {
                 longVector.copyTo(offset, batchKeys1, 0, batchSize);
                 for (int i = 0; i < batchSize; i++) {
                     batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
@@ -179,13 +180,13 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
         }
     }
 
-    private static boolean hasEarlyRepeat(LongVector longVector, IntVector intVector, int offset, int batchSize) {
-        final int probeEnd = Math.min(batchSize, 64);
-        long prev1 = longVector.getLong(offset);
-        int prev2 = intVector.getInt(offset);
+    private static boolean hasEarlyRepeat(LongVector longVector, IntVector intVector, int position) {
+        final int probeEnd = Math.min(position, 64);
+        long prev1 = longVector.getLong(0);
+        int prev2 = intVector.getInt(0);
         for (int i = 1; i < probeEnd; i++) {
-            final long k1 = longVector.getLong(offset + i);
-            final int k2 = intVector.getInt(offset + i);
+            final long k1 = longVector.getLong(i);
+            final int k2 = intVector.getInt(i);
             if (k1 == prev1 && k2 == prev2) {
                 return true;
             }

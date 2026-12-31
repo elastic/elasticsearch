@@ -317,47 +317,48 @@ public final class QueryPragmas implements Writeable {
 
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
-    public static final List<String> VALID_PRAGMA_NAMES = Stream.concat(
-        Stream.of(
-            EXCHANGE_BUFFER_SIZE,
-            ENRICH_MAX_WORKERS,
-            TASK_CONCURRENCY,
-            DATA_PARTITIONING,
-            PAGE_SIZE,
-            STATUS_INTERVAL,
-            MAX_CONCURRENT_NODES_PER_CLUSTER,
-            MAX_CONCURRENT_SHARDS_PER_NODE,
-            UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
-            NODE_LEVEL_REDUCTION,
-            OPTIMIZE_LAST_AGGREGATIONS,
-            FOLD_LIMIT,
-            FIELD_EXTRACT_PREFERENCE,
-            ROUNDTO_PUSHDOWN_THRESHOLD,
-            MAX_KEYWORD_SORT_FIELDS,
-            EXTERNAL_DISTRIBUTION,
-            EXTERNAL_PAGED_REDUCERS,
-            IN_SUBQUERY_HASH_JOIN_THRESHOLD,
-            BRANCH_PARALLEL_DEGREE,
-            MAX_BRANCH_COUNT,
-            MAX_COMMAND_COUNT,
-            MAX_BRANCH_COUNT_PER_MERGE,
-            MAX_BRANCH_LEVEL,
-            PARSING_PARALLELISM,
-            MAX_CONCURRENT_OPEN_SEGMENTS,
-            MAX_RECORD_SIZE,
-            FORCE_DOC_SEQUENCE,
-            PlannerSettings.TIME_SERIES_TARGET_CHUNK_ROWS,
-            PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD,
-            SINGLE_NODE_OPTIMIZATIONS,
-            TIME_SERIES_SINGLE_PASS,
-            TIME_SERIES_REDUCE_PER_INDEX,
-            FETCH_PHASE,
-            EVALUATE_ON_DATA_NODES,
-            TIME_SERIES_SPLIT_TARGET_MEMORY,
-            TIME_SERIES_MAX_SPLITS
-        ),
-        Build.current().isSnapshot() ? Stream.of(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED) : Stream.empty()
+    private static final List<String> BASE_PRAGMA_NAMES = Stream.of(
+        EXCHANGE_BUFFER_SIZE,
+        ENRICH_MAX_WORKERS,
+        TASK_CONCURRENCY,
+        DATA_PARTITIONING,
+        PAGE_SIZE,
+        STATUS_INTERVAL,
+        MAX_CONCURRENT_NODES_PER_CLUSTER,
+        MAX_CONCURRENT_SHARDS_PER_NODE,
+        UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
+        NODE_LEVEL_REDUCTION,
+        OPTIMIZE_LAST_AGGREGATIONS,
+        FOLD_LIMIT,
+        FIELD_EXTRACT_PREFERENCE,
+        ROUNDTO_PUSHDOWN_THRESHOLD,
+        MAX_KEYWORD_SORT_FIELDS,
+        EXTERNAL_DISTRIBUTION,
+        EXTERNAL_PAGED_REDUCERS,
+        IN_SUBQUERY_HASH_JOIN_THRESHOLD,
+        BRANCH_PARALLEL_DEGREE,
+        MAX_BRANCH_COUNT,
+        MAX_COMMAND_COUNT,
+        MAX_BRANCH_COUNT_PER_MERGE,
+        MAX_BRANCH_LEVEL,
+        PARSING_PARALLELISM,
+        MAX_CONCURRENT_OPEN_SEGMENTS,
+        MAX_RECORD_SIZE,
+        FORCE_DOC_SEQUENCE,
+        PlannerSettings.TIME_SERIES_TARGET_CHUNK_ROWS,
+        PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD,
+        SINGLE_NODE_OPTIMIZATIONS,
+        TIME_SERIES_SINGLE_PASS,
+        TIME_SERIES_REDUCE_PER_INDEX,
+        FETCH_PHASE,
+        EVALUATE_ON_DATA_NODES,
+        TIME_SERIES_SPLIT_TARGET_MEMORY,
+        TIME_SERIES_MAX_SPLITS
     ).map(Setting::getKey).toList();
+
+    public static final List<String> VALID_PRAGMA_NAMES = Build.current().isSnapshot()
+        ? Stream.concat(BASE_PRAGMA_NAMES.stream(), Stream.of(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey())).toList()
+        : BASE_PRAGMA_NAMES;
 
     private final Settings settings;
 

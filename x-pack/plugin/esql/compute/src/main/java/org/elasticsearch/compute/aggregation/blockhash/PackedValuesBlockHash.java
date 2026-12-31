@@ -1418,6 +1418,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 this.vectors = new Vector[specs.size()];
                 this.brVectors = new BytesRefVector[brCount];
                 if (runCombineEnabled) {
+                    assert BATCH_SIZE <= 128;
                     this.runHeadIdx = new byte[BATCH_SIZE];
                     this.runHeadPos = new int[BATCH_SIZE];
                     this.runHeadGroupIds = new int[BATCH_SIZE];
@@ -1471,6 +1472,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                     brOrdVectors[b] = brv instanceof OrdinalBytesRefVector ov ? ov.getOrdinalsVector() : null;
                 }
             }
+            boolean combinePage = runCombineEnabled && positionCount > 1;
             try {
                 while (positionOffset < positionCount) {
                     final int emitSize = Math.min(emitBatchSize, positionCount - positionOffset);
@@ -1480,9 +1482,12 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         final int absPos = positionOffset + batchOffset;
                         final int chunkSize;
                         final int unique;
-                        if (runCombineEnabled && requested > 1 && cheapColumnHasRepeats(absPos, requested)) {
+                        if (combinePage && requested > 1) {
                             chunkSize = collectRunHeads(absPos, requested);
                             unique = lastUniqueCount;
+                            if (chunkSize >= 64 && (chunkSize - unique) < 4) {
+                                combinePage = false;
+                            }
                         } else {
                             chunkSize = collectRowSizes(absPos, requested);
                             unique = chunkSize;
@@ -1531,57 +1536,6 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 }
             }
             return dummy;
-        }
-
-        private static int countEarlyIntRepeats(IntVector vector, int absPos, int probeEnd) {
-            int prev = vector.getInt(absPos);
-            int r = 0;
-            for (int i = 1; i < probeEnd; i++) {
-                final int cur = vector.getInt(absPos + i);
-                if (cur == prev && ++r >= 4) {
-                    return r;
-                }
-                prev = cur;
-            }
-            return r;
-        }
-
-        private boolean cheapColumnHasRepeats(int absPos, int requested) {
-            final int probeEnd = Math.min(requested, 64);
-            for (int g = 0; g < specs.size(); g++) {
-                final Vector vector = vectors[g];
-                if (vector == null) {
-                    continue;
-                }
-                final int repeats = switch (specs.get(g).elementType()) {
-                    case LONG -> {
-                        final LongVector lv = (LongVector) vector;
-                        long prev = lv.getLong(absPos);
-                        int r = 0;
-                        for (int i = 1; i < probeEnd; i++) {
-                            final long cur = lv.getLong(absPos + i);
-                            if (cur == prev && ++r >= 4) {
-                                yield r;
-                            }
-                            prev = cur;
-                        }
-                        yield r;
-                    }
-                    case INT -> countEarlyIntRepeats((IntVector) vector, absPos, probeEnd);
-                    case BYTES_REF -> {
-                        final IntVector ordVec = brOrdVectors[gToBytesRefIdx[g]];
-                        yield ordVec == null ? -1 : countEarlyIntRepeats(ordVec, absPos, probeEnd);
-                    }
-                    case DOUBLE, BOOLEAN -> -1;
-                    case null -> throw new NullPointerException("element type must not be null");
-                    case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
-                        DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
-                };
-                if (repeats >= 0) {
-                    return repeats >= (probeEnd < 64 ? 1 : 4);
-                }
-            }
-            return true;
         }
 
         private long computeRowNulls(int position) {
@@ -1634,34 +1588,26 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
         private boolean columnEquals(int g, int pos, int prevPos, int u) {
             final Vector vector = vectors[g];
-            if (vector == null) {
-                final Block block = nullableBlocks[g];
-                final int idx = block.getFirstValueIndex(pos);
-                final int prevIdx = block.getFirstValueIndex(prevPos);
-                return switch (specs.get(g).elementType()) {
-                    case LONG -> ((LongBlock) block).getLong(idx) == ((LongBlock) block).getLong(prevIdx);
-                    case INT -> ((IntBlock) block).getInt(idx) == ((IntBlock) block).getInt(prevIdx);
-                    case DOUBLE -> Double.doubleToRawLongBits(((DoubleBlock) block).getDouble(idx)) == Double.doubleToRawLongBits(
-                        ((DoubleBlock) block).getDouble(prevIdx)
-                    );
-                    case BOOLEAN -> ((BooleanBlock) block).getBoolean(idx) == ((BooleanBlock) block).getBoolean(prevIdx);
-                    case BYTES_REF -> bytesRefEquals(gToBytesRefIdx[g], pos, u);
-                    case null -> throw new NullPointerException("element type must not be null");
-                    case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
-                        DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
-                };
-            }
+            final Block block = vector == null ? nullableBlocks[g] : null;
+            final int i = vector == null ? block.getFirstValueIndex(pos) : pos;
+            final int p = vector == null ? block.getFirstValueIndex(prevPos) : prevPos;
             return switch (specs.get(g).elementType()) {
-                case LONG -> ((LongVector) vector).getLong(pos) == ((LongVector) vector).getLong(prevPos);
-                case INT -> ((IntVector) vector).getInt(pos) == ((IntVector) vector).getInt(prevPos);
-                case DOUBLE -> Double.doubleToRawLongBits(((DoubleVector) vector).getDouble(pos)) == Double.doubleToRawLongBits(
-                    ((DoubleVector) vector).getDouble(prevPos)
-                );
-                case BOOLEAN -> ((BooleanVector) vector).getBoolean(pos) == ((BooleanVector) vector).getBoolean(prevPos);
+                case LONG -> vector != null
+                    ? ((LongVector) vector).getLong(i) == ((LongVector) vector).getLong(p)
+                    : ((LongBlock) block).getLong(i) == ((LongBlock) block).getLong(p);
+                case INT -> vector != null
+                    ? ((IntVector) vector).getInt(i) == ((IntVector) vector).getInt(p)
+                    : ((IntBlock) block).getInt(i) == ((IntBlock) block).getInt(p);
+                case DOUBLE -> Double.doubleToRawLongBits(
+                    vector != null ? ((DoubleVector) vector).getDouble(i) : ((DoubleBlock) block).getDouble(i)
+                ) == Double.doubleToRawLongBits(vector != null ? ((DoubleVector) vector).getDouble(p) : ((DoubleBlock) block).getDouble(p));
+                case BOOLEAN -> vector != null
+                    ? ((BooleanVector) vector).getBoolean(i) == ((BooleanVector) vector).getBoolean(p)
+                    : ((BooleanBlock) block).getBoolean(i) == ((BooleanBlock) block).getBoolean(p);
                 case BYTES_REF -> {
                     final int b = gToBytesRefIdx[g];
-                    final IntVector ordVec = brOrdVectors[b];
-                    yield ordVec != null ? ordVec.getInt(pos) == prevOrds[b] : bytesRefEquals(b, pos, u);
+                    final IntVector ordVec = vector != null ? brOrdVectors[b] : null;
+                    yield ordVec != null ? ordVec.getInt(i) == prevOrds[b] : bytesRefEquals(b, pos, u);
                 }
                 case null -> throw new NullPointerException("element type must not be null");
                 case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,

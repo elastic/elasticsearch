@@ -185,15 +185,8 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
      *                                 null handling and remove this flag, but we need to disable these in
      *                                 production until we can. And this lets us continue to compile and
      *                                 test them.
-     */
-    public static BlockHash build(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize, boolean allowBrokenOptimizations) {
-        return build(groups, blockFactory, emitBatchSize, allowBrokenOptimizations, true);
-    }
-
-    /**
-     * Same as {@link #build(List, BlockFactory, int, boolean)} with explicit control over in-loop
-     * consecutive-run combining on {@link PackedValuesBlockHash}, {@link LongIntBlockHash}, and
-     * {@link LongBytesRefBlockHash}.
+     * @param runCombineEnabled true to enable in-loop consecutive-run combining on {@link PackedValuesBlockHash},
+     *                          {@link LongIntBlockHash}, and {@link LongBytesRefBlockHash}.
      */
     public static BlockHash build(
         List<GroupSpec> groups,

@@ -101,7 +101,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
     private boolean seenNull;
     private boolean seenMultivalue;
 
-    boolean isRunCombineEnabled() {
+    public boolean isRunCombineEnabled() {
         return runCombineEnabled;
     }
 

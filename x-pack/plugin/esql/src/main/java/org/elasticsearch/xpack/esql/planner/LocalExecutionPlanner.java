@@ -3920,7 +3920,11 @@ public class LocalExecutionPlanner {
                 stepChannel,
                 collapse.start(),
                 collapse.end(),
-                collapse.stepMillis()
+                collapse.stepMillis(),
+                Operator.TARGET_PAGE_SIZE / Long.SIZE,
+                Operator.TARGET_PAGE_SIZE / Long.SIZE,
+                context.queryPragmas()
+                    .aggregationBlockHashRunCombineEnabled(context.plannerSettings.aggregationBlockHashRunCombineEnabled())
             ),
             layout
         );

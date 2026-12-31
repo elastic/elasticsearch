@@ -66,6 +66,7 @@ import org.elasticsearch.compute.operator.ProjectOperator;
 import org.elasticsearch.compute.operator.RowInTableLookupOperator;
 import org.elasticsearch.compute.operator.ScoreOperator;
 import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.compute.operator.TimeSeriesCollapseOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.operator.lookup.LookupQueryOperator;
 import org.elasticsearch.compute.operator.topn.DocVectorEncoder;
@@ -236,6 +237,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesCollapseExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNPreFilterExec;
@@ -4778,9 +4780,52 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             runCombineFlagFor(agg, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), pragmaTrue),
             equalTo(Build.current().isSnapshot())
         );
+
+        Attribute val = new FieldAttribute(
+            Source.EMPTY,
+            "val",
+            new EsField("val", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute step = longField("step");
+        ExternalSourceExec tsSource = externalParquetSource(
+            List.of(g1, g2, val, step),
+            List.of(fileSplit("s3://bucket/b.parquet", List.of(g1, g2, val, step)))
+        );
+        TimeSeriesCollapseExec collapse = new TimeSeriesCollapseExec(Source.EMPTY, tsSource, val, step, List.of(g1, g2), 10L, 20L, 10L);
+        assertThat(
+            collapseRunCombineFlagFor(collapse, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), unset),
+            equalTo(true)
+        );
+        assertThat(
+            collapseRunCombineFlagFor(collapse, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), unset),
+            equalTo(false)
+        );
+        assertThat(
+            collapseRunCombineFlagFor(collapse, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(true), pragmaFalse),
+            equalTo(Build.current().isSnapshot() == false)
+        );
+        assertThat(
+            collapseRunCombineFlagFor(collapse, PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(false), pragmaTrue),
+            equalTo(Build.current().isSnapshot())
+        );
     }
 
     private boolean runCombineFlagFor(AggregateExec agg, PlannerSettings plannerSettings, QueryPragmas queryPragmas) throws IOException {
+        return findPlannedOperatorFactory(agg, plannerSettings, queryPragmas, HashAggregationOperator.Factory.class).runCombineEnabled();
+    }
+
+    private boolean collapseRunCombineFlagFor(TimeSeriesCollapseExec collapse, PlannerSettings plannerSettings, QueryPragmas queryPragmas)
+        throws IOException {
+        return findPlannedOperatorFactory(collapse, plannerSettings, queryPragmas, TimeSeriesCollapseOperator.Factory.class)
+            .runCombineEnabled();
+    }
+
+    private <T extends Operator.OperatorFactory> T findPlannedOperatorFactory(
+        PhysicalPlan planNode,
+        PlannerSettings plannerSettings,
+        QueryPragmas queryPragmas,
+        Class<T> factoryClass
+    ) throws IOException {
         SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
             new NoopStorageProvider(),
             new NoopFormatReader(),
@@ -4796,15 +4841,14 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             "test",
             FoldContext.small(),
             plannerSettings,
-            agg,
+            planNode,
             EmptyIndexedByShardId.instance(),
             false
         );
-        HashAggregationOperator.Factory factory = findOperatorFactory(
+        return findOperatorFactory(
             plan.driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories,
-            HashAggregationOperator.Factory.class
+            factoryClass
         );
-        return factory.runCombineEnabled();
     }
 
     public void testTopAggregationMultiKeyExecutionPrunesAndPreservesWinningTies() throws IOException {

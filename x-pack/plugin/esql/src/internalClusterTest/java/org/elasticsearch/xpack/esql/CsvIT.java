@@ -176,8 +176,9 @@ public class CsvIT extends ESTestCase {
     /**
      * The suite's spill mode, from the system property {@code tests.esql.spill}: {@code always} sends every case with a
      * budget its operators cross at their first page and no own-state minimum, so every operator that can spill does;
-     * {@code never} sends none; {@code random}, the default, a quarter of them. A case's own pragmas win over the
-     * mode's. The results must be those of a run that fits, which is the contract every spilling operator keeps.
+     * {@code never} sends none; {@code random}, the default, a quarter of them. Half of the cases sent so also take a
+     * partitioning threshold of a few keys, the size of a generation on the slice route. A case's own pragmas win over
+     * the mode's. The results must be those of a run that fits, which is the contract every spilling operator keeps.
      */
     private static final String SPILL_MODE = System.getProperty("tests.esql.spill", "random");
 
@@ -534,6 +535,11 @@ public class CsvIT extends ESTestCase {
         if (spilling) {
             pragmaSettings.put(QueryPragmas.SPILL_BUDGET.getKey(), "1kb");
             pragmaSettings.put(QueryPragmas.SPILL_MIN_BYTES.getKey(), "0b");
+            if (randomBoolean()) {
+                // the budget alone puts an aggregation that partitions on the slice route; a generation of a few keys
+                // makes it write more of them, so that a partition comes back from many slice runs
+                pragmaSettings.put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), between(2, 32));
+            }
         }
         // by default the fetch phase runs only where it pays off, the pragma runs it for every plan that can use it
         if (randomBoolean()) {

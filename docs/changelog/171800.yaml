@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171800
+summary: Fix collapsing of literal quantifiers in regexp queries
+type: bug

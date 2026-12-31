@@ -83,6 +83,43 @@ setup:
   - contains: { error.reason: 'Cannot use field [value] with unsupported type [rank_feature]' }
 
 ---
+# Under load, the indices that don't map the field have values in _source, which a cast of the field reads.
+"cast of a field unsupported in an index and unmapped in another under load":
+  - do:
+      indices.create:
+        index: lenient_unsupported_unmapped
+        body:
+          mappings:
+            dynamic: false
+            properties:
+              name:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "lenient_unsupported_unmapped" } }
+          - { "value": "7", "name": "b" }
+
+  - do:
+      warnings_regex:
+        - "Field \\[value\\] of type \\[rank_feature\\] in \\[lenient_unsupported\\] cannot be converted to \\[KEYWORD\\] and will be null in those indices\\."
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM lenient_unsupported, lenient_unsupported_unmapped | EVAL x = value::keyword | SORT name | KEEP name, x | LIMIT 10'
+  - match: { columns: [ { name: name, type: keyword }, { name: x, type: keyword } ] }
+  - match: { values: [ [ "a", null ], [ "b", "7" ] ] }
+
+  - do:
+      warnings_regex:
+        - "Field \\[value\\] of type \\[rank_feature\\] in \\[lenient_unsupported\\] cannot be converted to \\[LONG\\] and will be null in those indices\\."
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM lenient_unsupported, lenient_unsupported_unmapped | WHERE value::long > 0 | KEEP name, value | LIMIT 10'
+  - match: { columns: [ { name: name, type: keyword }, { name: value, type: unsupported, original_types: [ rank_feature ] } ] }
+  - match: { values: [ [ "b", null ] ] }
+
+---
 "a cast of an unsupported field must be grouped, like any other field":
   - do:
       catch: bad_request

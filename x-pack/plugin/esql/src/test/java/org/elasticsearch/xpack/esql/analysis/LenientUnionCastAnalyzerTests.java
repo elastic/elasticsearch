@@ -450,6 +450,48 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
+     * Under {@code unmapped_fields="load"}, a cast of a field that is unsupported in some indices and unmapped in others loads the
+     * values of the unmapped ones. Without a cast, the field and its sub-fields are unsupported, as ever.
+     */
+    public void testUnsupportedTypeAndUnmappedUnderLoad() {
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("value", "rank_feature")),
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword"))
+            ),
+            List.of()
+        );
+        IndexResolution resolution = IndexResolver.mergedMappings(
+            "foo,bar",
+            false,
+            new IndexResolver.FieldsInfo(caps, minimumVersion, false, false, false, false, true, true, true, null, true),
+            true,
+            IndexResolver.DO_NOT_GROUP
+        );
+        TestAnalyzer analyzer = analyzer().addIndex(resolution).stripErrorPrefix(true);
+        String load = "SET unmapped_fields=\"load\"; FROM foo, bar";
+
+        LogicalPlan kept = analyzer.statement(load + " | KEEP value | LIMIT 1");
+        assertThat(kept.output().getFirst().dataType(), equalTo(DataType.UNSUPPORTED));
+        analyzer.statementError(load + " | EVAL x = value + 1 | LIMIT 1", containsString("with unsupported type [rank_feature]"));
+
+        if (lenient() == false) {
+            analyzer.statementError(load + " | EVAL x = value::keyword | LIMIT 1", containsString("with unsupported type [rank_feature]"));
+            return;
+        }
+        LogicalPlan plan = analyzer.statement(load + " | EVAL x = value::keyword | KEEP x | LIMIT 1");
+        assertThat(plan.output().getLast().dataType(), equalTo(DataType.KEYWORD));
+        List<FieldAttribute> loaded = new ArrayList<>();
+        plan.forEachDown(p -> p.forEachExpression(FieldAttribute.class, fa -> {
+            if (fa.field() instanceof UnionTypeEsField union && union.getUnmappedConversionExpression() != null) {
+                loaded.add(fa);
+            }
+        }));
+        assertThat(loaded, not(empty()));
+        assertWarnings("Field [value] of type [rank_feature] in [foo] cannot be converted to [KEYWORD] and will be null in those indices.");
+    }
+
+    /**
      * {@code TO_TEXT} with an analyzer isn't allowed on an index-mapped field, also when the field's union was resolved before the
      * cast comes, as a union of dates or a type that is unmapped in some index is.
      */

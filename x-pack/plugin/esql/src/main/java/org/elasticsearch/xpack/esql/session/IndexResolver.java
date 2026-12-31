@@ -718,7 +718,11 @@ public class IndexResolver {
                 );
             if (trackUnmappedFieldIndices) {
                 Set<String> mappedIndices = collectedFieldCaps.fieldToMappedIndices.getOrDefault(fullName, Set.of());
-                field = wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
+                field = mappedIndices.size() < numberOfIndices
+                    && isUnsupportedOfItsOwnType(field)
+                    && keepsUnsupportedTypes(fieldsInfo, indexDedupCache)
+                        ? potentiallyUnmappedUnsupported(name, fullName, fieldsInfo, indexDedupCache)
+                        : wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
             }
             fields.put(name, field);
         }
@@ -1139,6 +1143,54 @@ public class IndexResolver {
         return fc.metricType() == TimeSeriesParams.MetricType.COUNTER ? "counter" : fc.type();
     }
 
+    /**
+     * Every node supports lenient casts, which are null for the types a field has that they don't convert, including the ones that
+     * ES|QL doesn't support: a field of several types keeps them, as the type UNSUPPORTED. Only compact fields can: the others are
+     * for the nodes that don't.
+     */
+    private static boolean keepsUnsupportedTypes(FieldsInfo fieldsInfo, @Nullable Map<Set<String>, Set<String>> indexDedupCache) {
+        return indexDedupCache != null
+            && fieldsInfo.minTransportVersion() != null
+            && fieldsInfo.minTransportVersion().supports(ConvertFunction.LENIENT_CAST);
+    }
+
+    /** Whether the field is unsupported because of its own type, and not the one of a parent or of a collection of objects. */
+    private static boolean isUnsupportedOfItsOwnType(EsField field) {
+        return field instanceof UnsupportedEsField unsupported && unsupported.getInherited() == null && unsupported.isCollection() == false;
+    }
+
+    /**
+     * A field that is unsupported where it is mapped, and unmapped in other indices, is kept as a field of several types, like one
+     * that also has a supported type somewhere, so that a conversion of it can load the values of the indices that don't map it.
+     */
+    private static EsField potentiallyUnmappedUnsupported(
+        String name,
+        String fullName,
+        FieldsInfo fieldsInfo,
+        Map<Set<String>, Set<String>> indexDedupCache
+    ) {
+        Set<String> mappedIndices = new TreeSet<>();
+        Map<String, Set<String>> originalTypes = new TreeMap<>();
+        String firstOriginalType = null;
+        for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
+            IndexFieldCapabilities fc = ir.get().get(fullName);
+            if (fc != null) {
+                String type = originalType(fc);
+                firstOriginalType = firstOriginalType == null ? type : firstOriginalType;
+                originalTypes.computeIfAbsent(type, _key -> new TreeSet<>()).add(ir.getIndexName());
+                mappedIndices.add(ir.getIndexName());
+            }
+        }
+        return CompactInvalidMappedField.mappedEverywhere(
+            name,
+            new TreeMap<>(Map.of(UNSUPPORTED, mappedIndices)),
+            originalTypes,
+            firstOriginalType,
+            indexDedupCache,
+            EsField.TimeSeriesFieldType.UNKNOWN
+        ).asPotentiallyUnmapped();
+    }
+
     private static EsField conflictingTypes(
         String name,
         String fullName,
@@ -1149,12 +1201,7 @@ public class IndexResolver {
         EsField.TimeSeriesFieldType timeSeriesFieldType,
         @Nullable String collection
     ) {
-        // Every node supports lenient casts, which are null for the types a field has that they don't convert, including the ones
-        // that ES|QL doesn't support: the field keeps them, as the type UNSUPPORTED. Only compact fields can: the others are for the
-        // nodes that don't.
-        boolean keepsUnsupportedTypes = indexDedupCache != null
-            && fieldsInfo.minTransportVersion() != null
-            && fieldsInfo.minTransportVersion().supports(ConvertFunction.LENIENT_CAST);
+        boolean keepsUnsupportedTypes = keepsUnsupportedTypes(fieldsInfo, indexDedupCache);
         Map<DataType, Set<String>> typesToIndices = new TreeMap<>();
         Map<String, Set<String>> unsupportedOriginalTypes = new TreeMap<>();
         IndexFieldCapabilities firstUnsupported = null;

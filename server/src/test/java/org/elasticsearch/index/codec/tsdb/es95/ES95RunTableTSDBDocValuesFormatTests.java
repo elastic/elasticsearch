@@ -510,7 +510,7 @@ public class ES95RunTableTSDBDocValuesFormatTests extends AbstractTSDBDocValuesF
                             }
                         }
                     });
-                    assertThat(stages, lessThanOrEqualTo(2));
+                    assertThat(stages, lessThanOrEqualTo(3));
                 }
                 recording.assertPrefetched();
             }

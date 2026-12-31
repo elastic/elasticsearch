@@ -2844,13 +2844,13 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     }
 
     /**
-     * A single-valued sorted column whose ordinals are in a layout other than the blocked one: the ordinals, whole, and
-     * the terms-dictionary addresses, then the blocks of the terms of the batch's ordinals.
+     * A single-valued sorted column whose ordinals are in a layout other than the blocked one: what locates the batch's
+     * ordinals and the terms-dictionary addresses, then the batch's ordinals, then the blocks of their terms.
      */
     private PrefetchableDocValues sortedPrefetcher(TermsDictEntry terms, OrdinalPrefetcher ordinals) {
         final IndexInput in = data.clone();
         final int blockShift = formatConfig.termsBlockLz4Shift();
-        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ordinals.prefetchOrdinals() | prefetchTable(
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ordinals.prefetchLocators(docs, from, to) | prefetchTable(
             in,
             terms.termsAddressesOffset,
             terms.termsAddressesLength
@@ -2863,7 +2863,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             }
             return prefetchTermsBlocks(in, terms, blocks, count);
         };
-        return new PrefetchSteps(prefetchTables, prefetchTerms);
+        return new PrefetchSteps(prefetchTables, ordinals::prefetchOrdinals, prefetchTerms);
     }
 
     /**

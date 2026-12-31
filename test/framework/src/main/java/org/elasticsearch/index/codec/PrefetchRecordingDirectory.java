@@ -102,6 +102,15 @@ public final class PrefetchRecordingDirectory extends FilterDirectory {
         }
     }
 
+    /** The bytes asked for since the last {@link #reset}, counting a byte once for every prefetch that covers it. */
+    public synchronized long prefetchedBytes() {
+        long bytes = 0;
+        for (Range range : prefetched) {
+            bytes += range.to() - range.from();
+        }
+        return bytes;
+    }
+
     private synchronized void onPrefetch(String file, long from, long length) {
         prefetched.add(new Range(file, from, from + length));
     }

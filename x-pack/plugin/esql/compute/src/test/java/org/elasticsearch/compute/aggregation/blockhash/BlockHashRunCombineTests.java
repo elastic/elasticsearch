@@ -56,6 +56,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Verifies parity and circuit-breaker accounting for {@code BlockHash} adjacent-row run combining across
@@ -112,9 +113,11 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
     }
 
     public void testVariableWidthAdaptiveBailoutAfter64Rows() {
+        // Add a constant third column so BlockHash.build dispatches to PackedValuesBlockHash rather than LongBytesRefBlockHash.
         List<BlockHash.GroupSpec> specs = List.of(
             new BlockHash.GroupSpec(0, ElementType.LONG),
-            new BlockHash.GroupSpec(1, ElementType.BYTES_REF)
+            new BlockHash.GroupSpec(1, ElementType.BYTES_REF),
+            new BlockHash.GroupSpec(2, ElementType.INT)
         );
         // First 64 rows have only 2 repeats (< 4), followed by long runs starting at row 64.
         int n = 256;
@@ -149,28 +152,35 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
         boolean[] null2 = { false, false, false, false, false, true };
         try (Block b0 = buildLongBlock(col0, null0); Block b1 = buildLongBlock(col1, null1); Block b2 = buildIntBlock(col2, null2)) {
             Page page = new Page(b0, b1, b2);
-            int[] disabled = collectIds(fixedSpecs, List.of(page), false);
-            int[] enabled = collectIds(fixedSpecs, List.of(page), true);
+            int[] disabled = collectIds(fixedSpecs, List.of(page), false, PackedValuesBlockHash.class);
+            int[] enabled = collectIds(fixedSpecs, List.of(page), true, PackedValuesBlockHash.class);
             assertThat(enabled, equalTo(disabled));
             // Rows 0 and 4 share (null, 0, 0); all other rows have distinct null masks.
             assertThat(enabled[0], equalTo(enabled[4]));
             assertThat(Arrays.stream(enabled).distinct().count(), equalTo(5L));
         }
 
+        // Add a constant third column so BlockHash.build dispatches to PackedValuesBlockHash rather than LongBytesRefBlockHash.
         List<BlockHash.GroupSpec> varSpecs = List.of(
             new BlockHash.GroupSpec(0, ElementType.LONG),
-            new BlockHash.GroupSpec(1, ElementType.BYTES_REF)
+            new BlockHash.GroupSpec(1, ElementType.BYTES_REF),
+            new BlockHash.GroupSpec(2, ElementType.INT)
         );
         String[] sCol = { "", "", "", "", "a", "a" };
         boolean[] sNull = { true, true, false, false, true, false };
         long[] lCol = { 0L, 0L, 0L, 0L, 0L, 0L };
         boolean[] lNull = { false, false, false, true, false, false };
-        try (Block b0 = buildLongBlock(lCol, lNull); Block b1 = buildBytesRefBlock(sCol, sNull, false)) {
-            Page page = new Page(b0, b1);
-            int[] disabled = collectIds(varSpecs, List.of(page), false);
-            int[] enabled = collectIds(varSpecs, List.of(page), true);
+        int[] iCol = { 0, 0, 0, 0, 0, 0 };
+        try (
+            Block b0 = buildLongBlock(lCol, lNull);
+            Block b1 = buildBytesRefBlock(sCol, sNull, false);
+            Block b2 = buildIntBlock(iCol, null)
+        ) {
+            Page page = new Page(b0, b1, b2);
+            int[] disabled = collectIds(varSpecs, List.of(page), false, PackedValuesBlockHash.class);
+            int[] enabled = collectIds(varSpecs, List.of(page), true, PackedValuesBlockHash.class);
             assertThat(enabled, equalTo(disabled));
-            // Rows 0, 1, and 4 share (0, null); rows 2, 3, and 5 are distinct.
+            // Rows 0, 1, and 4 share (0, null, 0); rows 2, 3, and 5 are distinct.
             assertThat(enabled[0], equalTo(enabled[1]));
             assertThat(enabled[0], equalTo(enabled[4]));
             assertThat(Arrays.stream(enabled).distinct().count(), equalTo(4L));
@@ -725,10 +735,14 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
                 nulls[i] = (i % 19 == 0);
             }
         }
-        try (Block b0 = buildLongBlock(lKeys, nulls); Block b1 = buildBytesRefBlock(sKeys, nulls, useOrdinals)) {
-            Page page = new Page(b0, b1);
-            int[] disabled = collectIds(specs, List.of(page), false);
-            int[] enabled = collectIds(specs, List.of(page), true);
+        try (
+            Block b0 = buildLongBlock(lKeys, nulls);
+            Block b1 = buildBytesRefBlock(sKeys, nulls, useOrdinals);
+            Block b2 = buildIntBlock(new int[lKeys.length], null)
+        ) {
+            Page page = new Page(b0, b1, b2);
+            int[] disabled = collectIds(specs, List.of(page), false, PackedValuesBlockHash.class);
+            int[] enabled = collectIds(specs, List.of(page), true, PackedValuesBlockHash.class);
             assertThat(enabled, equalTo(disabled));
         }
     }
@@ -777,11 +791,23 @@ public class BlockHashRunCombineTests extends ComputeTestCase {
     }
 
     private int[] collectIds(List<BlockHash.GroupSpec> specs, List<Page> pages, boolean runCombineEnabled) {
+        return collectIds(specs, pages, runCombineEnabled, null);
+    }
+
+    private int[] collectIds(
+        List<BlockHash.GroupSpec> specs,
+        List<Page> pages,
+        boolean runCombineEnabled,
+        Class<? extends BlockHash> expectedHashClass
+    ) {
         int total = pages.stream().mapToInt(Page::getPositionCount).sum();
         int[] out = new int[total];
         Arrays.fill(out, -1);
         int base = 0;
         try (BlockHash hash = BlockHash.build(specs, blockFactory(), EMIT_BATCH_SIZE, false, runCombineEnabled)) {
+            if (expectedHashClass != null) {
+                assertThat(hash, instanceOf(expectedHashClass));
+            }
             for (Page page : pages) {
                 final int pageBase = base;
                 hash.add(page, new GroupingAggregatorFunction.AddInput() {

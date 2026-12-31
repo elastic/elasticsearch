@@ -1,0 +1,5 @@
+area: Stats
+issues: []
+pr: 171774
+summary: "Mutate a single field in BulkStatsTests#mutateInstance"
+type: enhancement

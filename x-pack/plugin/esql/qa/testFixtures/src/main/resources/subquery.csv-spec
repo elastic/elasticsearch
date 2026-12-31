@@ -2534,3 +2534,19 @@ emp_no:integer | first_name:keyword | len:integer | c:long
 10002          | null               | 7           | 1
 10002          | Bezalel            | null        | null
 ;
+
+// The column has a different type in each branch: the cast converts the branch it can, and is null in the other one.
+castOfColumnWithADifferentTypeInEachBranch
+required_capability: subquery_in_from_command
+required_capability: lenient_cast
+
+FROM (FROM sample_data | RENAME client_ip AS v | KEEP v),
+     (FROM employees | WHERE emp_no < 10003 | RENAME salary AS v | KEEP v)
+| EVAL x = v::long
+| STATS total = COUNT(*), converted = COUNT(x), smallest = MIN(x)
+;
+warning:[v] of type [ip] cannot be converted to [LONG] and will be null.
+
+total:long | converted:long | smallest:long
+9          | 2              | 56371
+;

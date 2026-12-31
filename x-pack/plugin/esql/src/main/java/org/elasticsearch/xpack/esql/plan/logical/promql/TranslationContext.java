@@ -518,7 +518,7 @@ public record TranslationContext(
                 if ((match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) == false) {
                     // Filter-mode comparison (metric > x): keep the left operand's value, filter rows by the comparison.
                     // A vector-matched comparison already applied its filter inside the join translation.
-                    ToDouble right = new ToDouble(comparison.right().source(), ((LiteralSelector) comparison.right()).literal());
+                    ToDouble right = ToDouble.implicit(comparison.right().source(), ((LiteralSelector) comparison.right()).literal());
                     var condition = comparison.op().asFunction().create(comparison.source(), value, right, configuration());
                     plan = new Filter(comparison.source(), plan, condition);
                 }
@@ -905,7 +905,7 @@ public record TranslationContext(
     /** The value column definition: the translateIntermediate's value expression, cast to double unless it provably is one. */
     private Alias emitValueDoubleCastExpression(Expression valueExpr, NameId valueId) {
         if ((valueExpr instanceof Attribute == false && valueExpr.resolved() && valueExpr.dataType() == DataType.DOUBLE) == false) {
-            valueExpr = new ToDouble(cmd.source(), valueExpr);
+            valueExpr = ToDouble.implicit(cmd.source(), valueExpr);
         }
         return new Alias(cmd.source(), cmd.valueColumnName(), valueExpr, valueId);
     }

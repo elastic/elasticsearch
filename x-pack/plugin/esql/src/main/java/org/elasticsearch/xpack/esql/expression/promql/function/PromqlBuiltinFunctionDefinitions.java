@@ -409,7 +409,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .dateTime(
             (source, date, configuration) -> new Mod(
                 source,
-                new ToDouble(
+                ToDouble.implicit(
                     source,
                     new DateExtract(
                         source,
@@ -439,7 +439,7 @@ public class PromqlBuiltinFunctionDefinitions {
 
     static final PromqlFunctionDefinition DAYS_IN_MONTH = PromqlFunctionDefinition.def()
         .dateTime(
-            (source, date, configuration) -> new ToDouble(
+            (source, date, configuration) -> ToDouble.implicit(
                 source,
                 new DateUnitCount(
                     source,
@@ -459,7 +459,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .name("days_in_month");
 
     static final PromqlFunctionDefinition TIME = PromqlFunctionDefinition.def()
-        .scalarWithStep((source, step) -> new Div(source, new ToDouble(source, step), Literal.fromDouble(source, 1000.0)))
+        .scalarWithStep((source, step) -> new Div(source, ToDouble.implicit(source, step), Literal.fromDouble(source, 1000.0)))
         .counterSupport(PromqlFunctionDefinition.CounterSupport.SUPPORTED)
         .description("""
             Returns the number of seconds since January 1, 1970 UTC. \
@@ -479,7 +479,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .unaryTimeExtraction(
             (source, target, ctx, extraParams) -> new Div(
                 source,
-                new ToDouble(source, sampleTimestamp(source, target, ctx)),
+                ToDouble.implicit(source, sampleTimestamp(source, target, ctx)),
                 Literal.fromDouble(source, 1000.0)
             )
         )
@@ -525,7 +525,7 @@ public class PromqlBuiltinFunctionDefinitions {
     private static PromqlFunctionDefinition.Builder dateExtraction(ChronoField field) {
         return PromqlFunctionDefinition.def()
             .dateTime(
-                (source, date, configuration) -> new ToDouble(
+                (source, date, configuration) -> ToDouble.implicit(
                     source,
                     new DateExtract(
                         source,

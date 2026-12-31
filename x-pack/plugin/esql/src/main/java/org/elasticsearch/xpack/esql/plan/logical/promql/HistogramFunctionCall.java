@@ -123,7 +123,7 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
 
         // Bucket counts are consumed as doubles; counter buckets are frequently integer/long typed, so cast explicitly.
         TranslationSchema schema = context.regroupWithout(result.schema(), le);
-        Expression count = new ToDouble(source(), result.value());
+        Expression count = ToDouble.implicit(source(), result.value());
         return context.regroup(result, schema, true, buildAggregateFunction(count, leColumn));
     }
 }

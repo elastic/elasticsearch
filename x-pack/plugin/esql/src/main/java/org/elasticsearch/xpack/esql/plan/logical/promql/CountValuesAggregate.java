@@ -237,7 +237,7 @@ public final class CountValuesAggregate extends AcrossSeriesAggregate {
     }
 
     private Expression asDouble(Expression value) {
-        return value.resolved() && value.dataType() == DataType.DOUBLE ? value : new ToDouble(source(), value);
+        return value.resolved() && value.dataType() == DataType.DOUBLE ? value : ToDouble.implicit(source(), value);
     }
 
     /**

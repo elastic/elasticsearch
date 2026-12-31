@@ -77,8 +77,8 @@ public class HistogramFraction extends EsqlScalarFunction implements OptionalArg
             PromqlFunctionDefinition.LOWER_SCALAR,
             PromqlFunctionDefinition.UPPER_SCALAR,
             (source, target, ctx, extraParams) -> {
-                Expression lower = new ToDouble(source, extraParams.get(0));
-                Expression upper = new ToDouble(source, extraParams.get(1));
+                Expression lower = ToDouble.implicit(source, extraParams.get(0));
+                Expression upper = ToDouble.implicit(source, extraParams.get(1));
                 Expression fraction = new HistogramFraction(source, target, new ToRange(source, lower, upper), null);
                 Expression count = ExtractHistogramComponent.create(source, target, ExponentialHistogramBlock.Component.COUNT);
                 // The ES|QL function returns the absolute number of observations in the bucket, while PromQL returns

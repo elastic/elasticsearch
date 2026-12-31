@@ -592,7 +592,7 @@ public final class PromqlFunctionDefinition {
          * {@code long}/{@code integer} metric), and the function is constructed with its non-finite-preserving flag set.
          */
         public PromqlFunctionDefinition.Builder unaryNonFiniteValueTransformation(NonFiniteUnaryBuilder ctorRef) {
-            return unaryValueTransformation((source, field) -> ctorRef.build(source, new ToDouble(source, field), true));
+            return unaryValueTransformation((source, field) -> ctorRef.build(source, ToDouble.implicit(source, field), true));
         }
 
         public PromqlFunctionDefinition.Builder binaryValueTransformation(
@@ -850,7 +850,7 @@ public final class PromqlFunctionDefinition {
                         source,
                         new ToDatetime(
                             source,
-                            new Mul(source, new ToDouble(source, date), Literal.fromDouble(source, 1000.0)),
+                            new Mul(source, ToDouble.implicit(source, date), Literal.fromDouble(source, 1000.0)),
                             ctx.configuration().withSetting(QuerySettings.TIME_ZONE, ZoneOffset.UTC)
                         ),
                         ctx.configuration()

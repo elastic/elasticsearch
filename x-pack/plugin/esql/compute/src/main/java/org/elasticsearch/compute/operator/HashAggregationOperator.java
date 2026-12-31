@@ -7,11 +7,13 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.PagedBytesBuilder;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
+import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -36,6 +38,7 @@ import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.spill.CreditBreaker;
+import org.elasticsearch.compute.spill.FramedRunWriter;
 import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
@@ -500,7 +503,22 @@ public class HashAggregationOperator implements Operator {
     /** A page admitted after the freeze while the writer was still being created; routed when it exists. */
     @Nullable
     private Page held;
+    /**
+     * The pages routed since the last flush that have rows for the run, each with those rows' positions by partition;
+     * null until the first of them. See {@link #flushRouted}.
+     */
+    @Nullable
+    private List<RoutedPage> routed;
+    /** The bytes of the blocks of {@link #routed} and of the positions kept with them. */
+    private long routedBytes;
+    /** What {@link #routedBytes} reaches before the pages are flushed; set at the freeze. */
+    private long routedCapBytes;
     private long groupsFrozen;
+    /**
+     * The most a frozen operator keeps of routed pages before it gathers their rows for the run, unless a sixteenth of
+     * the query's budget is less.
+     */
+    private static final long ROUTED_CAP_BYTES = ByteSizeValue.ofMb(1).getBytes();
     /** Where the lookup of a page after the freeze chunks its ids. */
     private static final ByteSizeValue LOOKUP_TARGET_BYTES = ByteSizeValue.ofBytes(Operator.TARGET_PAGE_SIZE);
 
@@ -882,6 +900,10 @@ public class HashAggregationOperator implements Operator {
             emit();
         }
         if (spill != null) {
+            if (held == null) {
+                // the input has ended: what waits to be gathered is the last of the run
+                flushRouted();
+            }
             spill.maybeStartFinishing(true, held != null);
         }
     }
@@ -1160,6 +1182,7 @@ public class HashAggregationOperator implements Operator {
             output,
             pendingInputPage,
             heldRelease,
+            this::releaseRouted,
             spill,
             frozenGroups,
             keyEncoder,
@@ -1284,6 +1307,7 @@ public class HashAggregationOperator implements Operator {
         maybeReinitializeAfterPeriodicallyEmitted();
         frozenGroups = blockHash.seenGroupIds(driverContext.bigArrays());
         groupsFrozen = blockHash.numKeys();
+        routedCapBytes = Math.min(ROUTED_CAP_BYTES, scope.budgetBytes() / 16);
         int[] channels = new int[groups.size()];
         int widest = 0;
         for (int i = 0; i < channels.length; i++) {
@@ -1319,18 +1343,21 @@ public class HashAggregationOperator implements Operator {
 
     /**
      * The frozen loop: a row of a group the hash holds merges into it through the aggregators' intermediate input, a
-     * row of any other group goes to its partition's run. Membership is the frozen set's, not the lookup's: a hash
-     * that reserves an id for null answers it for a null key it has never seen.
+     * row of any other group goes to its partition's run, with the next flush. Membership is the frozen set's, not the
+     * lookup's: a hash that reserves an id for null answers it for a null key it has never seen.
      */
     private void route(Page page) {
         long start = System.nanoTime();
+        boolean kept = false;
         try {
             int positionCount = page.getPositionCount();
             int[] present = new int[positionCount];
             int[] presentIds = new int[positionCount];
             int presentCount = 0;
-            int[][] byPartition = new int[SpillReplay.PARTITIONS][];
-            int[] partitionCounts = new int[SpillReplay.PARTITIONS];
+            // of each row its partition, or NO_PARTITION for a row of a group the hash holds
+            byte[] partitions = new byte[positionCount];
+            // how many rows each partition has, one slot up, for the starts below
+            int[] starts = new int[SpillReplay.PARTITIONS + 1];
             int positionOffset = 0;
             try (ReleasableIterator<IntBlock> lookups = blockHash.lookup(page, LOOKUP_TARGET_BYTES)) {
                 while (lookups.hasNext()) {
@@ -1345,20 +1372,14 @@ public class HashAggregationOperator implements Operator {
                                 if (frozenGroups.get(id)) {
                                     present[presentCount] = pos;
                                     presentIds[presentCount++] = id;
+                                    partitions[pos] = NO_PARTITION;
                                     continue;
                                 }
                             }
                             PagedBytesCursor key = keyEncoder.encode(page, pos);
                             int partition = spill.partitionOf(key);
-                            int[] positions = byPartition[partition];
-                            if (positions == null) {
-                                positions = new int[8];
-                                byPartition[partition] = positions;
-                            } else if (partitionCounts[partition] == positions.length) {
-                                positions = Arrays.copyOf(positions, positions.length * 2);
-                                byPartition[partition] = positions;
-                            }
-                            positions[partitionCounts[partition]++] = pos;
+                            partitions[pos] = (byte) partition;
+                            starts[partition + 1]++;
                         }
                         positionOffset += ids.getPositionCount();
                     }
@@ -1384,21 +1405,211 @@ public class HashAggregationOperator implements Operator {
                 rowsAddedInCurrentBatch += presentCount;
                 aggregationNanos += System.nanoTime() - aggStart;
             }
-            for (int partition = 0; partition < SpillReplay.PARTITIONS; partition++) {
-                if (partitionCounts[partition] == 0) {
-                    continue;
+            if (presentCount < positionCount) {
+                // the rows for the run, by partition and in their order within one: a page of a few rows keeps a few bytes
+                for (int partition = 0; partition < SpillReplay.PARTITIONS; partition++) {
+                    starts[partition + 1] += starts[partition];
                 }
-                Page part = page.filter(false, byPartition[partition], 0, partitionCounts[partition]);
-                try {
-                    spill.append(partition, part);
-                } finally {
-                    part.releaseBlocks();
+                int[] positions = new int[positionCount - presentCount];
+                for (int pos = 0; pos < positionCount; pos++) {
+                    if (partitions[pos] != NO_PARTITION) {
+                        positions[starts[partitions[pos]]++] = pos;
+                    }
                 }
+                if (routed == null) {
+                    routed = new ArrayList<>();
+                }
+                routed.add(new RoutedPage(page, partitions, positions));
+                kept = true;
+                routedBytes += page.ramBytesUsedByBlocks() + RamUsageEstimator.sizeOf(partitions) + RamUsageEstimator.sizeOf(positions);
             }
         } finally {
             pagesProcessed++;
             rowsReceived += page.getPositionCount();
-            page.releaseBlocks();
+            if (kept == false) {
+                page.releaseBlocks();
+            }
+        }
+        if (routedBytes >= routedCapBytes) {
+            flushRouted();
+        }
+    }
+
+    /** What {@link RoutedPage#partitions} says of a row that merged into a group the hash holds. */
+    private static final byte NO_PARTITION = -1;
+
+    /**
+     * A routed page that has rows for the run.
+     *
+     * @param partitions of each row its partition, or {@link #NO_PARTITION}
+     * @param positions the rows for the run, by partition and in their order within one
+     */
+    private record RoutedPage(Page page, byte[] partitions, int[] positions) {
+        /** Where in {@link #positions} the rows of {@code partition} start, or those of the next that has any. */
+        int start(int partition) {
+            int low = 0;
+            int high = positions.length;
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (partitions[positions[mid]] < partition) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return low;
+        }
+    }
+
+    /**
+     * Sends the rows the pending pages hold for the run to it: for each partition one page gathered from all of them,
+     * which is one record. Called when the pending pages reach the cap, the lesser of a megabyte and a sixteenth of
+     * the query's budget, and when the input ends; a page larger than the cap goes out by itself.
+     * <p>
+     * So a flush writes at most {@link SpillReplay#PARTITIONS} records whatever the size of the pages, where a part
+     * for every page and partition made a run of small pages mostly index: a record takes 16 to 32 bytes of the
+     * writer's index while the run is open and 16 more at its seal, counted without a check up to the writer's
+     * allowance, {@link FramedRunWriter.Options#UNCHECKED_INDEX_ENTRIES}. With pages under the cap that is at most
+     * 3 kb of index for every cap of pages routed, and the allowance is 16,384 flushes away: 16 GB of pages routed
+     * under a budget of 16 MB or more, a thousand budgets under a smaller one. A page larger than the cap is 3 kb of
+     * index by itself, as every page was.
+     * <p>
+     * What it holds: the pending pages, whole, the rows merged into the frozen groups included, and five bytes a row
+     * to tell their rows for the run apart, up to the cap and the page that reached it; and, while it gathers, the parts it has
+     * handed to the writer and the writer has not yet serialized, which together are the rows the pending pages hold
+     * for the run, copied once, as the filter copied them when each page was sent by itself. That is the cap twice, an
+     * eighth of the budget at most, on top of the four chunks the route takes whatever the input, see
+     * {@link SpillReplay#CHUNK_BYTES}. So the route stays within twice the budget from four chunks and an eighth of
+     * the budget up, for as long as the index above, which grows with the pages routed, fits beside them. None of it
+     * exists before the freeze.
+     */
+    private void flushRouted() {
+        if (routed == null || routed.isEmpty()) {
+            return;
+        }
+        ElementType[] types = gatheredTypes();
+        if (types == null) {
+            // a block no builder gathers: each page's rows go out by themselves, a record for every page and partition
+            for (RoutedPage pending : routed) {
+                int from = 0;
+                for (int partition = 0; partition < SpillReplay.PARTITIONS && from < pending.positions.length; partition++) {
+                    int to = pending.start(partition + 1);
+                    if (to > from) {
+                        append(partition, pending.page.filter(false, pending.positions, from, to - from));
+                    }
+                    from = to;
+                }
+            }
+        } else {
+            int[] rows = new int[SpillReplay.PARTITIONS];
+            for (RoutedPage pending : routed) {
+                for (int position : pending.positions) {
+                    rows[pending.partitions[position]]++;
+                }
+            }
+            for (int partition = 0; partition < SpillReplay.PARTITIONS; partition++) {
+                if (rows[partition] > 0) {
+                    append(partition, gather(partition, rows[partition], types));
+                }
+            }
+        }
+        releaseRouted();
+    }
+
+    private void append(int partition, Page part) {
+        try {
+            spill.append(partition, part);
+        } finally {
+            part.releaseBlocks();
+        }
+    }
+
+    /**
+     * The element type of each channel of the pending pages, or null when a builder cannot gather one of them. A
+     * channel whose blocks are all nulls in one page and of a type in another is of that type.
+     */
+    @Nullable
+    private ElementType[] gatheredTypes() {
+        int channels = routed.get(0).page.getBlockCount();
+        ElementType[] types = new ElementType[channels];
+        for (RoutedPage pending : routed) {
+            if (pending.page.getBlockCount() != channels) {
+                return null;
+            }
+            for (int channel = 0; channel < channels; channel++) {
+                ElementType type = pending.page.getBlock(channel).elementType();
+                if (gathers(type) == false) {
+                    return null;
+                }
+                if (types[channel] == null || types[channel] == ElementType.NULL) {
+                    types[channel] = type;
+                } else if (type != ElementType.NULL && type != types[channel]) {
+                    return null;
+                }
+            }
+        }
+        return types;
+    }
+
+    /**
+     * Whether a builder of the type copies rows from blocks of it and of nulls: the types the keys and the states of a
+     * function that may freeze are made of. Exhaustive, so that a new element type does not compile until it is
+     * decided here; one that is not gathered is still routed, a page at a time.
+     */
+    private static boolean gathers(ElementType type) {
+        return switch (type) {
+            case BOOLEAN, INT, LONG, FLOAT, DOUBLE, BYTES_REF, NULL -> true;
+            case DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE, DOUBLE_RANGE -> false;
+        };
+    }
+
+    /**
+     * One page of the rows the pending pages hold for a partition, in the order they came.
+     */
+    private Page gather(int partition, int rows, ElementType[] types) {
+        Block[] blocks = new Block[types.length];
+        boolean success = false;
+        try {
+            for (int channel = 0; channel < types.length; channel++) {
+                try (Block.Builder builder = types[channel].newBlockBuilder(rows, driverContext.blockFactory())) {
+                    for (RoutedPage pending : routed) {
+                        int[] positions = pending.positions;
+                        Block block = pending.page.getBlock(channel);
+                        int from = pending.start(partition);
+                        int end = pending.start(partition + 1);
+                        // the positions of a partition ascend: neighbours are copied as one range
+                        while (from < end) {
+                            int to = from + 1;
+                            while (to < end && positions[to] == positions[to - 1] + 1) {
+                                to++;
+                            }
+                            builder.copyFrom(block, positions[from], positions[to - 1] + 1);
+                            from = to;
+                        }
+                    }
+                    blocks[channel] = builder.build();
+                }
+            }
+            Page page = new Page(blocks);
+            success = true;
+            return page;
+        } finally {
+            if (success == false) {
+                Releasables.close(blocks);
+            }
+        }
+    }
+
+    /** Releases the pending pages: flushed, or left behind by an operator that is closed before its input ended. */
+    private void releaseRouted() {
+        if (routed == null) {
+            return;
+        }
+        try {
+            Releasables.close(Releasables.wrap(() -> Iterators.map(routed.iterator(), pending -> pending.page::releaseBlocks)));
+        } finally {
+            routed.clear();
+            routedBytes = 0;
         }
     }
 
@@ -1419,6 +1630,9 @@ public class HashAggregationOperator implements Operator {
             Page page = held;
             held = null;
             route(page);
+            if (finished) {
+                flushRouted();
+            }
             spill.maybeStartFinishing(finished, false);
             if (finished) {
                 // the frozen groups, with the held page's rows of them merged, go out before the replay
@@ -1429,6 +1643,8 @@ public class HashAggregationOperator implements Operator {
         if (finished == false || output != null) {
             return null;
         }
+        // a page a periodic emit deferred is routed after the input ended: its rows go to the run before it is finished
+        flushRouted();
         Page out = spill.advanceReplay();
         if (out != null) {
             rowsEmitted += out.getPositionCount();

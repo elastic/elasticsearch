@@ -68,6 +68,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -219,53 +220,202 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
     }
 
     /**
-     * The route against a breaker that refuses at twice the budget, from the smallest budget it is promised under: four
-     * chunks of a run, the headroom's two and the window a replay's read holds twice. The final stage of wide keys in
-     * small pages, and of long keys, over several budgets of groups freezes, routes and replays to the end. Under that
-     * budget the headroom is refused and the stage stays resident, or the replay's read is.
+     * The smallest budget the route is promised under: four chunks of a run, the headroom's two and the window a
+     * replay's read holds twice, and an eighth of the budget, the pages a frozen stage keeps to gather by partition and
+     * the parts it gathers them into.
      */
-    public void testFreezesWithinTwiceTheBudgetFromFourChunksUp() throws Exception {
+    private static final long FLOOR_BYTES = Math.ceilDiv(4L * SpillReplay.CHUNK_BYTES * 8, 7);
+
+    /**
+     * The route against a breaker that refuses at twice the budget, from the smallest budget it is promised under, see
+     * {@link #FLOOR_BYTES}. The final stage of wide keys in small pages, and of long keys, over several budgets of
+     * groups freezes, routes and replays to the end. Under that budget the headroom is refused and the stage stays
+     * resident, or the replay's read is.
+     */
+    public void testFreezesWithinTwiceTheBudgetFromTheFloorUp() throws Exception {
         List<ElementType> wide = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
         for (List<ElementType> keys : List.of(wide, List.of(ElementType.LONG))) {
             // what a group takes: four 120-byte keys with their offsets, or a long in its hash
             long groupBytes = keys == wide ? 4 * 124 : 48;
             int rowsPerPage = keys == wide ? 64 : 8000;
             for (int i = 0; i < 6; i++) {
-                long budget = (long) (4 * SpillReplay.CHUNK_BYTES * Math.pow(4, i / 5.0));
-                int rows = (int) (3 * budget / groupBytes);
-                MemorySpillStore store = inlineStore();
-                try {
-                    DriverContext ctx = spillingDriverContext(
-                        blockFactory(ByteSizeValue.ofBytes(2 * budget)),
-                        ByteSizeValue.ofBytes(budget),
-                        0,
-                        store,
-                        EsExecutors.DIRECT_EXECUTOR_SERVICE
-                    );
-                    AtomicLong groups = new AtomicLong();
-                    DriverProfile profile;
-                    try (Driver d = finalStageDriver(ctx, keys, rows, rowsPerPage, groups)) {
-                        new TestDriverRunner().run(d);
-                        profile = d.profile();
-                    }
-                    String shape = "keys " + keys + " budget " + budget;
-                    assertThat(shape, groups.get(), equalTo((long) rows));
-                    HashAggregationOperator.FreezeStatus freeze = null;
-                    for (OperatorStatus status : profile.operators()) {
-                        HashAggregationOperator.FreezeStatus found = freezeOf(status.status());
-                        if (found != null) {
-                            freeze = found;
-                        }
-                    }
-                    assertNotNull(shape, freeze);
-                    assertThat(shape, freeze.rowsSpilled(), greaterThan(0L));
-                } finally {
-                    closeSpillingScopes();
-                    PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
-                    store.shutdown(shutdown);
-                    shutdown.get(30, TimeUnit.SECONDS);
+                long budget = (long) (FLOOR_BYTES * Math.pow(4, i / 5.0));
+                assertFreezesWithinTwiceTheBudget(keys, (int) (3 * budget / groupBytes), rowsPerPage, budget);
+            }
+        }
+    }
+
+    /**
+     * The same in pages of a few rows, as a final stage gets them from many small shards: long keys, sixteen and
+     * sixty-four to a page, over three and six budgets of groups at the floor. A page of sixteen rows has a row for
+     * fourteen partitions on average, and a record per page and partition is a run of more records than the query has
+     * room to index: the stage gathers the rows of a partition from the pages it holds, so that what it writes is a
+     * record per partition for every sixteenth of the budget routed, whatever the pages are.
+     */
+    public void testSmallPagesFreezeWithinTwiceTheBudget() throws Exception {
+        List<ElementType> keys = List.of(ElementType.LONG);
+        for (int rowsPerPage : new int[] { 16, 64 }) {
+            for (int budgets : new int[] { 3, 6 }) {
+                assertFreezesWithinTwiceTheBudget(keys, (int) (budgets * FLOOR_BYTES / 48), rowsPerPage, FLOOR_BYTES);
+            }
+        }
+    }
+
+    private void assertFreezesWithinTwiceTheBudget(List<ElementType> keys, int rows, int rowsPerPage, long budget) throws Exception {
+        MemorySpillStore store = inlineStore();
+        try {
+            DriverContext ctx = spillingDriverContext(
+                blockFactory(ByteSizeValue.ofBytes(2 * budget)),
+                ByteSizeValue.ofBytes(budget),
+                0,
+                store,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            );
+            AtomicLong groups = new AtomicLong();
+            DriverProfile profile;
+            try (Driver d = finalStageDriver(ctx, keys, rows, rowsPerPage, groups)) {
+                new TestDriverRunner().run(d);
+                profile = d.profile();
+            }
+            String shape = "keys " + keys + " in pages of " + rowsPerPage + " budget " + budget + " rows " + rows;
+            assertThat(shape, groups.get(), equalTo((long) rows));
+            HashAggregationOperator.FreezeStatus freeze = null;
+            for (OperatorStatus status : profile.operators()) {
+                HashAggregationOperator.FreezeStatus found = freezeOf(status.status());
+                if (found != null) {
+                    freeze = found;
                 }
             }
+            assertNotNull(shape, freeze);
+            assertThat(shape, freeze.rowsSpilled(), greaterThan(0L));
+        } finally {
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Once frozen the stage keeps the pages it routed and sends their rows to the run a partition at a time: when the
+     * pages reach the cap, a sixteenth of the budget here, and when the input ends. Until one of the two no row is
+     * counted as spilled, and a flush sends every row that waited. A page whose keys are all null carries a block of
+     * nulls, which is gathered with the pages whose keys are longs. A stage closed while pages wait releases them.
+     */
+    public void testRoutedRowsWaitForTheCapOrTheEndOfTheInput() throws Exception {
+        List<ElementType> keys = List.of(ElementType.LONG);
+        int rowsPerPage = 100;
+        int pages = between(30, 60);
+        int nullPage = between(1, pages - 2);
+        List<List<Object>> rows = new ArrayList<>();
+        for (int page = 0; page < pages; page++) {
+            for (int r = 0; r < rowsPerPage; r++) {
+                List<Object> row = new ArrayList<>(2);
+                row.add(page == nullPage ? null : (long) page * rowsPerPage + r);
+                row.add(randomIntBetween(-1_000_000, 1_000_000));
+                rows.add(row);
+            }
+        }
+        Map<List<Object>, Long> expected = runChain(
+            this::residentDriverContext,
+            residentDriverContext(),
+            keys,
+            rows,
+            rowsPerPage,
+            Freeze.NONE
+        );
+        MemorySpillStore store = inlineStore();
+        // a cap of four or five of the pages; the query is held past its budget, so that the stage freezes before its
+        // first page
+        long budget = ByteSizeValue.ofKb(160).getBytes();
+        long cap = budget / 16;
+        List<Page> results = new ArrayList<>();
+        List<Page> partials = new ArrayList<>();
+        try {
+            DriverContext ctx = spillingDriverContext(
+                blockFactory(ByteSizeValue.ofMb(64)),
+                ByteSizeValue.ofBytes(budget),
+                0,
+                store,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            );
+            Stages stages = stages(keys);
+            partials.addAll(partials(() -> spillingDriverContext(ctx), stages, rows, rowsPerPage));
+            assertThat(partials, hasSize(pages));
+            // the one group of the null page with its keys as a block of nulls, as a page of nulls alone may come
+            Page nulls = partials.get(nullPage);
+            Block sum = nulls.getBlock(1);
+            Block seen = nulls.getBlock(2);
+            sum.incRef();
+            seen.incRef();
+            partials.set(nullPage, new Page(ctx.blockFactory().newConstantNullBlock(nulls.getPositionCount()), sum, seen));
+            nulls.releaseBlocks();
+            CircuitBreaker query = ctx.queryScope().breaker();
+            query.addWithoutBreaking(budget);
+            try {
+                // a stage that is closed with a page waiting
+                try (Operator op = stages.last().get(spillingDriverContext(ctx))) {
+                    Page page = partials.removeLast();
+                    assertThat("under the cap", page.ramBytesUsedByBlocks(), lessThan(cap));
+                    op.addInput(page);
+                    HashAggregationOperator.FreezeStatus freeze = freezeOf(op.status());
+                    assertNotNull("frozen before its first page", freeze);
+                    assertThat(freeze.groupsFrozen(), equalTo(0L));
+                    assertThat("the page waits", freeze.rowsSpilled(), equalTo(0L));
+                }
+                // the groups of that page are not in what follows
+                expected.keySet().removeIf(key -> key.get(0) != null && (long) key.get(0) >= (long) (pages - 1) * rowsPerPage);
+                // the bytes of the pages that wait, the rows that wait and the rows sent
+                long waiting = 0;
+                long rowsWaiting = 0;
+                long rowsSent = 0;
+                int flushes = 0;
+                int waits = 0;
+                try (Operator op = stages.last().get(ctx)) {
+                    while (partials.isEmpty() == false) {
+                        Page page = partials.removeFirst();
+                        waiting += page.ramBytesUsedByBlocks();
+                        rowsWaiting += page.getPositionCount();
+                        assertTrue("an inline store never blocks", op.needsInput());
+                        op.addInput(page);
+                        long spilled = freezeOf(op.status()).rowsSpilled();
+                        if (spilled == rowsSent) {
+                            // the cap counts the pages and the positions of their rows: under it the pages alone are too
+                            assertThat("the pages that wait are under the cap", waiting, lessThan(cap));
+                            waits++;
+                        } else {
+                            assertThat("a flush sends every row that waited", spilled, equalTo(rowsSent + rowsWaiting));
+                            rowsSent = spilled;
+                            waiting = 0;
+                            rowsWaiting = 0;
+                            flushes++;
+                        }
+                    }
+                    assertThat("the cap was reached", flushes, greaterThan(1));
+                    assertThat("pages waited for it", waits, greaterThan(flushes));
+                    op.finish();
+                    assertThat("the end of the input sends the rest", freezeOf(op.status()).rowsSpilled(), equalTo(rowsSent + rowsWaiting));
+                    int rounds = 0;
+                    while (op.isFinished() == false) {
+                        assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(10_000));
+                        assertTrue("an inline store never blocks", op.isBlocked().listener().isDone());
+                        Page page = op.getOutput();
+                        if (page != null) {
+                            results.add(page);
+                        }
+                    }
+                }
+            } finally {
+                query.addWithoutBreaking(-budget);
+            }
+            assertThat(sums(results, stages.k()), equalTo(expected));
+        } finally {
+            Releasables.close(results);
+            Releasables.close(partials);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
         }
     }
 
@@ -274,8 +424,8 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
      * go on the query fails as any query the breaker refuses does: with the breaker's exception, not with a writer's
      * or a reader's word about an earlier failure, and with nothing left in the breaker or in the store. Budgets from
      * under two chunks to under four, with the store and the codec on the calling thread and on threads of their own:
-     * which of them fail, and whether while routing a page or at a replay's read, moves with what a hash allocates,
-     * so each run may complete, and some must fail after they spilled.
+     * which of them fail, and whether while gathering the rows of the pages it routed or at a replay's read, moves
+     * with what a hash allocates, so each run may complete, and some must fail after they spilled.
      */
     public void testUnderFourChunksTheBreakerFailsTheQueryAndNothingStays() throws Exception {
         List<ElementType> keys = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);

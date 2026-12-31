@@ -721,7 +721,7 @@ public class IndexResolver {
                 field = mappedIndices.size() < numberOfIndices
                     && isUnsupportedOfItsOwnType(field)
                     && keepsUnsupportedTypes(fieldsInfo, indexDedupCache)
-                        ? potentiallyUnmappedUnsupported(name, fullName, fieldsInfo, indexDedupCache)
+                        ? potentiallyUnmappedUnsupported(name, fullName, fcs, fieldsInfo, indexDedupCache)
                         : wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
             }
             fields.put(name, field);
@@ -1166,6 +1166,7 @@ public class IndexResolver {
     private static EsField potentiallyUnmappedUnsupported(
         String name,
         String fullName,
+        List<IndexFieldCapabilities> fcs,
         FieldsInfo fieldsInfo,
         Map<Set<String>, Set<String>> indexDedupCache
     ) {
@@ -1174,7 +1175,8 @@ public class IndexResolver {
         String firstOriginalType = null;
         for (FieldCapabilitiesIndexResponse ir : fieldsInfo.caps().getIndexResponses()) {
             IndexFieldCapabilities fc = ir.get().get(fullName);
-            if (fc != null) {
+            // An index that maps the name as an object doesn't map the field
+            if (fc != null && givesItsType(fc, ir.get(), fcs, fieldsInfo, null)) {
                 String type = originalType(fc);
                 firstOriginalType = firstOriginalType == null ? type : firstOriginalType;
                 originalTypes.computeIfAbsent(type, _key -> new TreeSet<>()).add(ir.getIndexName());

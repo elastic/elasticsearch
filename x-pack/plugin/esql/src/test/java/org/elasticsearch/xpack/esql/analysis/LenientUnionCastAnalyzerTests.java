@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -451,6 +452,38 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
+     * A {@code KEEP *} below a {@code DEDUP} is only expanded once what is below it resolves, so the columns of the {@code DEDUP} are
+     * not known until then.
+     */
+    public void testKeepStarBeforeDedupOfFieldUnsupportedInSomeIndices() {
+        TestAnalyzer analyzer = analyzerWithUnion("keyword", "ip_range");
+        analyzer.statement("SET unmapped_fields=\"nullify\"; FROM foo, bar | EVAL x = nope | KEEP * | DEDUP | LIMIT 1");
+        analyzer.statementError("FROM foo, bar | EVAL x = nope | KEEP * | DEDUP | LIMIT 1", containsString("Unknown column [nope]"));
+    }
+
+    /** A cast of a column of a union of subqueries is copied into the branches, and warns once, about the column. */
+    public void testCastOfUnsupportedColumnOfSubqueriesWarnsOnce() {
+        FieldCapabilitiesResponse baz = new FieldCapabilitiesResponse(
+            List.of(fieldCapabilitiesIndexResponse("baz", fieldResponseMap("value", "rank_feature"))),
+            List.of()
+        );
+        FieldCapabilitiesResponse other = new FieldCapabilitiesResponse(
+            List.of(fieldCapabilitiesIndexResponse("other", fieldResponseMap("k", "keyword"))),
+            List.of()
+        );
+        TestAnalyzer analyzer = analyzer().addIndex("baz", mergedResolution("baz", baz))
+            .addIndex("other", mergedResolution("other", other))
+            .stripErrorPrefix(true);
+        String query = "FROM (FROM other), (FROM baz) | EVAL y = value::keyword | LIMIT 1";
+        if (lenient() == false) {
+            analyzer.error(query, containsString("Cannot use field [value] with unsupported type [rank_feature]"));
+            return;
+        }
+        analyzer.query(query);
+        assertWarnings("[value] of type [rank_feature] cannot be converted to [KEYWORD] and will be null.");
+    }
+
+    /**
      * Under {@code unmapped_fields="load"}, a cast of a field that is unsupported in some indices and unmapped in others loads the
      * values of the unmapped ones. Without a cast, the field and its sub-fields are unsupported, as ever.
      */
@@ -458,7 +491,9 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
                 fieldCapabilitiesIndexResponse("foo", fieldResponseMap(Map.of("value", "rank_feature", "value.raw", "keyword"))),
-                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword"))
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword")),
+                // An object is not the field: this index doesn't map it
+                fieldCapabilitiesIndexResponse("baz", fieldResponseMap("value", "object"))
             ),
             List.of()
         );
@@ -474,6 +509,7 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
 
         LogicalPlan kept = analyzer.statement(load + " | KEEP value | LIMIT 1");
         assertThat(kept.output().getFirst().dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(as(kept.output().getFirst(), UnsupportedAttribute.class).originalTypes(), equalTo(List.of("rank_feature")));
         analyzer.statementError(load + " | EVAL x = value + 1 | LIMIT 1", containsString("with unsupported type [rank_feature]"));
 
         analyzer.statementError(load + " | EVAL x = value.raw + 1 | LIMIT 1", containsString("Cannot use field [value.raw]"));

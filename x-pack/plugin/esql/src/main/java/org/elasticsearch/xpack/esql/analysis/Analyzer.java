@@ -1921,6 +1921,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         private static Set<NameId> hiddenColumns(LogicalPlan plan, Class<? extends LogicalPlan> type) {
             Set<NameId> hidden = new HashSet<>();
             plan.forEachDown(type, node -> {
+                // The columns of an unresolved node aren't known yet: nothing above it reads them, and a later pass finds it resolved
+                if (node.childrenResolved() == false) {
+                    return;
+                }
                 Set<String> partlyUnsupported = new HashSet<>();
                 node.forEachDown(EsRelation.class, relation -> {
                     for (Attribute a : relation.output()) {
@@ -1946,7 +1950,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && convert.field() instanceof UnsupportedAttribute unsupported
                 && unsupported.hasCustomMessage() == false
                 && hiddenByFork.contains(unsupported.id()) == false) {
-                String name = unsupported.sourceText().isEmpty() ? unsupported.name() : unsupported.sourceText();
+                // Not the source text: a cast copied into the branches of a union of subqueries reads a column whose text is the FROM
+                String name = unsupported.name();
                 String types = String.join(", ", unsupported.originalTypes());
                 context.deferredHeaderWarnings()
                     .add(

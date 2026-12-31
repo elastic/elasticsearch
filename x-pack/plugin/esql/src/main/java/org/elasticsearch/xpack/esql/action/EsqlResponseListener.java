@@ -17,12 +17,15 @@ import org.elasticsearch.logging.Level;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
+import org.elasticsearch.rest.OffThreadXContentResponse;
 import org.elasticsearch.rest.RestChannel;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.RestRefCountedChunkedToXContentListener;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xcontent.MediaType;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.formatter.TextFormat;
@@ -98,23 +101,70 @@ public final class EsqlResponseListener extends RestRefCountedChunkedToXContentL
      * {@link EsqlResponseListener} might be used from different threads.
      */
     private final ThreadSafeStopWatch stopWatch = new ThreadSafeStopWatch();
+    private final EsqlResponseRenderer renderer;
+    private final ThreadPool threadPool;
 
     /**
      * To correctly time the execution of a request, a {@link EsqlResponseListener} must be constructed immediately before execution begins.
      */
     public EsqlResponseListener(RestChannel channel, RestRequest restRequest, EsqlQueryRequest esqlRequest) {
-        this(channel, restRequest, esqlRequest.queryDescription(), EsqlMediaTypeParser.getResponseMediaType(restRequest, esqlRequest));
+        this(channel, restRequest, esqlRequest, EsqlResponseRenderer.DISABLED, null);
+    }
+
+    /**
+     * As {@link #EsqlResponseListener(RestChannel, RestRequest, EsqlQueryRequest)}, but a response that cannot be written cheaply is
+     * rendered off the network thread by {@code renderer}, on a thread of {@code threadPool}.
+     */
+    public EsqlResponseListener(
+        RestChannel channel,
+        RestRequest restRequest,
+        EsqlQueryRequest esqlRequest,
+        EsqlResponseRenderer renderer,
+        ThreadPool threadPool
+    ) {
+        this(
+            channel,
+            restRequest,
+            esqlRequest.queryDescription(),
+            EsqlMediaTypeParser.getResponseMediaType(restRequest, esqlRequest),
+            renderer,
+            threadPool
+        );
     }
 
     /**
      * Async query GET API does not have an EsqlQueryRequest.
      */
     public EsqlResponseListener(RestChannel channel, RestRequest getRequest) {
-        this(channel, getRequest, getRequest.param("id"), EsqlMediaTypeParser.getResponseMediaType(getRequest, XContentType.JSON));
+        this(channel, getRequest, EsqlResponseRenderer.DISABLED, null);
     }
 
-    private EsqlResponseListener(RestChannel channel, RestRequest restRequest, String esqlQueryOrId, MediaType mediaType) {
+    /**
+     * As {@link #EsqlResponseListener(RestChannel, RestRequest)}, but a response that cannot be written cheaply is rendered off the
+     * network thread by {@code renderer}, on a thread of {@code threadPool}.
+     */
+    public EsqlResponseListener(RestChannel channel, RestRequest getRequest, EsqlResponseRenderer renderer, ThreadPool threadPool) {
+        this(
+            channel,
+            getRequest,
+            getRequest.param("id"),
+            EsqlMediaTypeParser.getResponseMediaType(getRequest, XContentType.JSON),
+            renderer,
+            threadPool
+        );
+    }
+
+    private EsqlResponseListener(
+        RestChannel channel,
+        RestRequest restRequest,
+        String esqlQueryOrId,
+        MediaType mediaType,
+        EsqlResponseRenderer renderer,
+        ThreadPool threadPool
+    ) {
         super(channel);
+        this.renderer = renderer;
+        this.threadPool = threadPool;
         this.channel = channel;
         this.restRequest = restRequest;
         this.esqlQueryOrId = esqlQueryOrId;
@@ -125,12 +175,38 @@ public final class EsqlResponseListener extends RestRefCountedChunkedToXContentL
     @Override
     protected void processResponse(EsqlQueryResponse esqlQueryResponse) throws IOException {
         logPartialFailures(channel.request().rawPath(), channel.request().params(), esqlQueryResponse.getExecutionInfo());
+        if (rendersOffTheNetworkThread() && Transports.isTransportThread(Thread.currentThread())) {
+            // The first part of the response is rendered by the thread that builds it, which would be a network thread.
+            final Releasable keepAlive = releasableFromResponse(esqlQueryResponse);
+            try {
+                EsqlResponseRenderer.executor(threadPool).execute(() -> {
+                    try (keepAlive) {
+                        channel.sendResponse(buildResponse(esqlQueryResponse));
+                    } catch (Exception e) {
+                        onFailure(e);
+                    }
+                });
+            } catch (Exception e) {
+                keepAlive.close();
+                throw e;
+            }
+            return;
+        }
         channel.sendResponse(buildResponse(esqlQueryResponse));
+    }
+
+    /**
+     * @return whether the response to this request is rendered by an {@link OffThreadXContentResponse}, when the format is JSON-like
+     * x-content. Text and Arrow formats never are.
+     */
+    private boolean rendersOffTheNetworkThread() {
+        return renderer.applies(restRequest, mediaType);
     }
 
     private RestResponse buildResponse(EsqlQueryResponse esqlResponse) throws IOException {
         boolean success = false;
         final Releasable releasable = releasableFromResponse(esqlResponse);
+        OffThreadXContentResponse offThreadResponse = null;
         try {
             RestResponse restResponse;
             if (mediaType instanceof TextFormat format) {
@@ -146,6 +222,10 @@ public final class EsqlResponseListener extends RestRefCountedChunkedToXContentL
                     ? new ArrowResponse(columns, esqlResponse.pages(), esqlResponse.nullColumns())
                     : new ArrowResponse(columns, esqlResponse.pages());
                 restResponse = RestResponse.chunked(RestStatus.OK, arrowResponse, Releasables.wrap(arrowResponse, releasable));
+            } else if (rendersOffTheNetworkThread()) {
+                // On success this owns the releasable. On failure the caller still does.
+                offThreadResponse = renderer.render(esqlResponse, channel, threadPool, releasable);
+                restResponse = RestResponse.chunked(RestStatus.OK, offThreadResponse.firstBodyPart(), offThreadResponse);
             } else {
                 restResponse = RestResponse.chunked(
                     RestStatus.OK,
@@ -158,7 +238,11 @@ public final class EsqlResponseListener extends RestRefCountedChunkedToXContentL
             return restResponse;
         } finally {
             if (success == false) {
-                releasable.close();
+                if (offThreadResponse != null) {
+                    offThreadResponse.close();
+                } else {
+                    releasable.close();
+                }
             }
         }
     }

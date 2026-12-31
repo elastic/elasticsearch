@@ -29,9 +29,15 @@ public class RestEsqlAsyncQueryAction extends BaseRestHandler {
     private static final Logger LOGGER = LogManager.getLogger(RestEsqlAsyncQueryAction.class);
 
     private final EsqlCapabilities capabilities;
+    private final EsqlResponseRenderer renderer;
 
     public RestEsqlAsyncQueryAction(EsqlCapabilities capabilities) {
+        this(capabilities, EsqlResponseRenderer.DISABLED);
+    }
+
+    public RestEsqlAsyncQueryAction(EsqlCapabilities capabilities, EsqlResponseRenderer renderer) {
         this.capabilities = capabilities;
+        this.renderer = renderer;
     }
 
     @Override
@@ -52,7 +58,7 @@ public class RestEsqlAsyncQueryAction extends BaseRestHandler {
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) throws IOException {
         try (XContentParser parser = request.contentOrSourceParamParser()) {
-            return RestEsqlQueryAction.restChannelConsumer(RequestXContent.parseAsync(parser), request, client);
+            return RestEsqlQueryAction.restChannelConsumer(RequestXContent.parseAsync(parser), request, client, renderer);
         }
     }
 

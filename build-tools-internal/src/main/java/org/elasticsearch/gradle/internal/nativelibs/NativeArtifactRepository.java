@@ -39,6 +39,9 @@ class NativeArtifactRepository {
 
     private static final IntPredicate RETRYABLE = status -> status / 100 == 5 || status == 429;
 
+    /** Runbook covering problems publishing the native libraries. */
+    private static final String PUBLISHING_RUNBOOK = "https://codex.elastic.dev/r/elasticsearch-team/development/native-ci-publish";
+
     private final String baseUrl;
     private final HttpUtils.Sleeper sleeper;
 
@@ -63,7 +66,15 @@ class NativeArtifactRepository {
             return Optional.empty();
         }
         if (response.status() != HttpURLConnection.HTTP_OK) {
-            throw new GradleException("Unexpected status " + response.status() + " fetching " + url + formatServerMessage(response));
+            throw new GradleException(
+                "Unexpected status "
+                    + response.status()
+                    + " fetching "
+                    + url
+                    + formatServerMessage(response)
+                    + ". See "
+                    + PUBLISHING_RUNBOOK
+            );
         }
         return Optional.of(response.body());
     }
@@ -106,12 +117,12 @@ class NativeArtifactRepository {
 
     private void requirePublishedCorrect(String artifactName, String hash, Consumer<byte[]> checkCorrectness, String failure) {
         byte[] published = download(artifactName, hash).orElseThrow(
-            () -> new GradleException(failure + ", but nothing is published for this hash")
+            () -> new GradleException(failure + ", but nothing is published for this hash. See " + PUBLISHING_RUNBOOK)
         );
         try {
             checkCorrectness.accept(published);
         } catch (RuntimeException e) {
-            throw new GradleException(failure + ", but the artifact published for this hash is not usable", e);
+            throw new GradleException(failure + ", but the artifact published for this hash is not usable. See " + PUBLISHING_RUNBOOK, e);
         }
     }
 

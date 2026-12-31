@@ -319,11 +319,22 @@ public class TransportActionProxyTests extends ESTestCase {
      * {@code breaker}, and connects B to C.
      */
     private void registerRelayingProxy(CircuitBreaker breaker) throws Exception {
+        registerRelayingProxy(breaker, null);
+    }
+
+    /**
+     * @param responseHeaderValue a value that C sends back as a response header, so that the header written with the relayed response
+     *                            takes more than a page, or null for none
+     */
+    private void registerRelayingProxy(CircuitBreaker breaker, String responseHeaderValue) throws Exception {
         serviceC.registerRequestHandler(
             "internal:test",
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             SimpleTestRequest::new,
             (request, channel, task) -> {
+                if (responseHeaderValue != null) {
+                    serviceC.getThreadPool().getThreadContext().addResponseHeader("X-Test-Large-Header", responseHeaderValue);
+                }
                 final SimpleTestResponse response = new SimpleTestResponse("TS_C");
                 channel.sendResponse(response);
                 response.decRef();
@@ -474,21 +485,40 @@ public class TransportActionProxyTests extends ESTestCase {
     }
 
     /**
-     * The copy that the proxy writes of a response for an older caller is sent with a header, which takes a page. If the breaker has room
-     * for the copy but not for that page, the transport would trip while it writes the header and tell only the caller, so the proxy
-     * charges the page with the copy, where a trip cancels the child request.
+     * The response headers, such as warnings, have no size limit by default, so the header written with a relayed response can take more
+     * than a page. The proxy charges the pages that the header takes, so that a response with a large header trips where the cancel of
+     * the child request is seen, and does not allocate pages beyond the breaker's limit.
      */
-    public void testResponseForAnOlderCallerLeavingNoRoomForItsHeaderCancelsTheChildRequest() throws Exception {
+    public void testRelayedResponseWithLargeHeaderIsChargedForTheHeaderPages() throws Exception {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(2L * PageCacheRecycler.BYTE_PAGE_SIZE);
+        registerRelayingProxy(breaker, "x".repeat(2 * PageCacheRecycler.BYTE_PAGE_SIZE + 1));
+        AbstractSimpleTransportTestCase.connectToNode(serviceD, nodeB);
+        AtomicInteger cancelRequests = countCancelChildRequestsReceivedByC();
+
+        Exception failure = safeAwaitFailure(SimpleTestResponse.class, this::sendThroughProxy);
+        assertThat(ExceptionsHelper.unwrapCause(failure).toString(), containsString("CircuitBreakingException"));
+
+        assertBusy(() -> assertThat("C must be told that the response was dropped", cancelRequests.get(), greaterThan(0)));
+        assertEquals("a response that tripped must leave nothing charged", 0L, breaker.getUsed());
+    }
+
+    /**
+     * A small response for an older caller is written with its header into one page, which the proxy checks against the breaker before it
+     * sends the response typed. A breaker with room for exactly that page must not trip, so the check must not reserve more than the
+     * transport charges, and the response is not cancelled.
+     */
+    public void testResponseForAnOlderCallerFittingTheBreakerIsRelayed() throws Exception {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(PageCacheRecycler.BYTE_PAGE_SIZE);
         registerRelayingProxy(breaker);
         AbstractSimpleTransportTestCase.connectToNode(serviceA, nodeB);
         AtomicInteger cancelRequests = countCancelChildRequestsReceivedByC();
 
-        Exception failure = safeAwaitFailure(SimpleTestResponse.class, listener -> sendThroughProxy(serviceA, listener));
-        assertThat(ExceptionsHelper.unwrapCause(failure).toString(), containsString("CircuitBreakingException"));
+        assertNotNull(safeAwait((ActionListener<SimpleTestResponse> listener) -> sendThroughProxy(serviceA, listener)));
+        // The caller has its response, but the transport gives back what it charged for it a moment later
 
-        assertBusy(() -> assertThat("C must be told that the response was dropped", cancelRequests.get(), greaterThan(0)));
-        assertEquals("a response that tripped must leave nothing charged", 0L, breaker.getUsed());
+        assertEquals("the response must have been charged while it was written", PageCacheRecycler.BYTE_PAGE_SIZE, breaker.peak());
+        assertEquals("nothing may stay charged once it is written", 0L, breaker.getUsed());
+        assertEquals("a response that fits must not cancel the child request", 0, cancelRequests.get());
     }
 
     /**

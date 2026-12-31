@@ -18,6 +18,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -39,10 +40,12 @@ import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.spill.FramedRunLayout;
+import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
@@ -1076,6 +1079,115 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * The pools that turn tasks away, with the store completing on another thread and the codec on a pool, where the
+     * two tests above have neither: writes are then in flight while the driver drains the input itself, workers park
+     * behind them, and the driver waits for a write as well as for room. The pools: one that takes nothing; one that
+     * starts rejecting; one that rejects every other task where it is submitted; one that takes every other task and
+     * rejects it later from another thread, as the compute executor does to a queued task when a later submission
+     * finds it full; and one that rejects in bursts.
+     */
+    public void testPoolsThatRejectSpillWithWritesOnOtherThreads() {
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            Executor pool = four.executor("four");
+            Executor elsewhere = threadPool.generic();
+            AtomicInteger taken = new AtomicInteger();
+            List<Executor> pools = List.of(ParallelHashAggregationOperatorTests::reject, command -> {
+                if (taken.getAndIncrement() < 3) {
+                    pool.execute(command);
+                } else {
+                    reject(command);
+                }
+            }, command -> {
+                if (taken.getAndIncrement() % 2 == 0) {
+                    reject(command);
+                } else {
+                    pool.execute(command);
+                }
+            }, command -> {
+                if (taken.getAndIncrement() % 2 == 0) {
+                    elsewhere.execute(() -> reject(command));
+                } else {
+                    pool.execute(command);
+                }
+            }, command -> {
+                if (taken.getAndIncrement() / 7 % 2 == 1) {
+                    reject(command);
+                } else {
+                    pool.execute(command);
+                }
+            });
+            long budget = ByteSizeValue.ofMb(8).getBytes();
+            for (Executor rejecting : pools) {
+                taken.set(0);
+                int[] shape = randomFrom(new int[] { 1, 10 }, new int[] { 1, 4 }, new int[] { 2, 5 }, new int[] { 4, 9 });
+                var config = new HashAggregationOperator.ParallelConfig(
+                    rejecting,
+                    shape[0],
+                    shape[1],
+                    1024,
+                    HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+                );
+                assertWideKeysSpillWithinTheBreaker(
+                    budget,
+                    0,
+                    config,
+                    4,
+                    false,
+                    64,
+                    (int) (3 * budget / (4 * 124)),
+                    new StoreAndCodec(newStore(MemorySpillStore.Completion.EXECUTOR), elsewhere)
+                );
+            }
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The scope's own-state minimum at its default of sixteen megabytes, under a breaker that refuses at twice a
+     * budget of three times that: sixteen workers on sixteen threads, the default thresholds and pages of 5000 rows,
+     * the store completing on another thread and the codec on a pool. Four 120-byte keys promote the operator on its
+     * memory, at the minimum. One such key, from a source that outruns the workers, promotes it on its key count with
+     * twelve megabytes, under the minimum: the registry then admits nothing for as long as no worker has split, and
+     * is armed on what the workers hold and on what waits for them.
+     */
+    public void testSpillsWithinTwiceTheBudgetAtTheDefaultMinimum() {
+        long minimum = ByteSizeValue.ofMb(16).getBytes();
+        long budget = 3 * minimum;
+        TestThreadPool sixteen = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "sixteen", 16, 1024, "sixteen", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            var config = new HashAggregationOperator.ParallelConfig(
+                sixteen.executor("sixteen"),
+                16,
+                ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+                HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+            );
+            for (int keyColumns : new int[] { 4, 1 }) {
+                assertWideKeysSpillWithinTheBreaker(
+                    budget,
+                    minimum,
+                    config,
+                    keyColumns,
+                    keyColumns == 1,
+                    5000,
+                    (int) (2 * budget / (keyColumns * 124)),
+                    new StoreAndCodec(newStore(MemorySpillStore.Completion.EXECUTOR), threadPool.generic())
+                );
+            }
+        } finally {
+            ThreadPool.terminate(sixteen, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * An operator promoted with less than the scope's own-state minimum, whose workers do not split before the query
      * is past its budget: batches larger than the breaker has room for, as a source faster than sixteen workers leaves
      * each of them with nearly a batch before the first splits. The registry has admitted the promoted batch alone, under the minimum,
@@ -1573,6 +1685,96 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 assertThat("budget " + budget, sc.store().bytesInUse(), equalTo(0L));
                 assertThat("budget " + budget, sc.store().liveReaders(), equalTo(0));
                 assertBusy(() -> assertThat("budget " + budget, node.breaker().getUsed(), equalTo(0L)));
+            }
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A breaker that refuses while the workers combine, by chance rather than by a held step as in the two tests
+     * below: the driver and the workers keep megabytes reserved in their local breakers, as the planner's do on a
+     * large heap, under a breaker of a few megabytes, so the query spills and then fails in phase two, on a worker's
+     * thread or on the driver's, with the pool running its tasks or rejecting every other, the store completing on
+     * another thread and the codec on a pool. The driver comes back with the breaker's exception, as every run of
+     * this shape has so far, or with every group, and nothing stays.
+     */
+    public void testABreakerThatRefusesWhileCombiningFailsTheQueryAndNothingStays() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int rowsPerPage = 64;
+        long rowBytes = 4 * 124;
+        long pageBytes = rowsPerPage * rowBytes;
+        long floor = pageBytes;
+        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes) == false) {
+            floor += pageBytes;
+        }
+        long budget = 4 * floor;
+        int rows = (int) (3 * budget / rowBytes);
+        LocalCircuitBreaker.SizeSettings megabytes = new LocalCircuitBreaker.SizeSettings(
+            ByteSizeValue.ofKb(512).getBytes(),
+            ByteSizeValue.ofMb(4).getBytes()
+        );
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            Executor pool = four.executor("four");
+            AtomicInteger taken = new AtomicInteger();
+            Executor rejectsEveryOther = command -> {
+                if (taken.getAndIncrement() % 2 == 0) {
+                    reject(command);
+                } else {
+                    pool.execute(command);
+                }
+            };
+            for (int run = 0; run < 6; run++) {
+                var config = new HashAggregationOperator.ParallelConfig(
+                    run % 3 == 2 ? rejectsEveryOther : pool,
+                    4,
+                    ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                    1024,
+                    HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+                );
+                MemorySpillStore store = newStore(MemorySpillStore.Completion.EXECUTOR);
+                BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
+                // the fixture's context makes the scope, and closes it; the driver's own reserves megabytes
+                QueryScope scope = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, store, threadPool.generic()).queryScope();
+                AtomicLong groups = new AtomicLong();
+                try (QueryScope.DriverAllocation allocation = scope.newDriverAllocation(megabytes)) {
+                    DriverContext driverContext = new DriverContext(
+                        allocation.bigArrays(),
+                        allocation.blockFactory(),
+                        megabytes,
+                        "megabytes reserved",
+                        scope
+                    );
+                    try (
+                        Driver d = TestDriverFactory.create(
+                            driverContext,
+                            new WideKeysSource(driverContext.blockFactory(), 4, rows, rowsPerPage),
+                            List.of(sumByWideKeysOperator(driverContext, config, 4)),
+                            new PageConsumerOperator(page -> {
+                                groups.addAndGet(page.getPositionCount());
+                                page.releaseBlocks();
+                            })
+                        )
+                    ) {
+                        new TestDriverRunner().run(d);
+                        assertThat("every group of a query that completes", groups.get(), equalTo((long) rows));
+                    } catch (CircuitBreakingException e) {
+                        // the query fails as it does without spilling, here with groups out already
+                    }
+                    driverContext.finish();
+                    PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+                    driverContext.waitForAsyncActions(asyncActionsDone);
+                    asyncActionsDone.get(30, TimeUnit.SECONDS);
+                }
+                closeSpillingScopes();
+                assertBusy(() -> assertThat(store.pendingOperations(), equalTo(0)));
+                assertThat(store.bytesInUse(), equalTo(0L));
+                assertThat(store.liveReaders(), equalTo(0));
+                assertBusy(() -> assertThat(node.breaker().getUsed(), equalTo(0L)));
             }
         } finally {
             ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
@@ -2176,17 +2378,34 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         int rows,
         Executor codec
     ) {
+        assertWideKeysSpillWithinTheBreaker(budget, 0, config, 4, false, rowsPerPage, rows, new StoreAndCodec(newStore(), codec));
+    }
+
+    /**
+     * An aggregation of {@code rows} unique rows of {@code keyColumns} wide keys spills and completes under a breaker
+     * that refuses at twice the {@code budget}, in a scope whose own-state minimum is {@code minSpillBytes}. A
+     * {@code fastSource} makes its keys without formatting them.
+     */
+    private void assertWideKeysSpillWithinTheBreaker(
+        long budget,
+        long minSpillBytes,
+        HashAggregationOperator.ParallelConfig config,
+        int keyColumns,
+        boolean fastSource,
+        int rowsPerPage,
+        int rows,
+        StoreAndCodec sc
+    ) {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
         BlockFactory node = blockFactory(ByteSizeValue.ofBytes(2 * budget));
-        DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), 0, newStore(), codec);
-        int keyColumns = 4;
+        DriverContext driverContext = spillingDriverContext(node, ByteSizeValue.ofBytes(budget), minSpillBytes, sc.store(), sc.codec());
         HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, keyColumns);
         List<Page> results = new ArrayList<>();
         DriverStatus status;
         try (
             Driver d = TestDriverFactory.create(
                 driverContext,
-                new WideKeysSource(driverContext.blockFactory(), keyColumns, rows, rowsPerPage),
+                new WideKeysSource(driverContext.blockFactory(), keyColumns, rows, rowsPerPage, fastSource),
                 List.of(hash),
                 new TestResultPageSinkOperator(results::add)
             )
@@ -2247,21 +2466,30 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
 
     /**
      * Unique rows of {@code keyColumns} 120-byte keys and a constant one, made a page at a time by the driver's block
-     * factory, so that the pages count against the query as the pages an exchange receives do.
+     * factory, so that the pages count against the query as the pages an exchange receives do. A key is its number,
+     * formatted, or, from a source that is to outrun the workers as an exchange fed by many drivers does, written as
+     * eight bytes at the head of the 120.
      */
     private static final class WideKeysSource extends SourceOperator {
         private final BlockFactory blockFactory;
         private final int keyColumns;
         private final int rows;
         private final int rowsPerPage;
+        private final boolean fast;
+        private final BytesRef fastKey = new BytesRef(new byte[120]);
         private int next;
         private boolean finished;
 
         WideKeysSource(BlockFactory blockFactory, int keyColumns, int rows, int rowsPerPage) {
+            this(blockFactory, keyColumns, rows, rowsPerPage, false);
+        }
+
+        WideKeysSource(BlockFactory blockFactory, int keyColumns, int rows, int rowsPerPage, boolean fast) {
             this.blockFactory = blockFactory;
             this.keyColumns = keyColumns;
             this.rows = rows;
             this.rowsPerPage = rowsPerPage;
+            this.fast = fast;
         }
 
         @Override
@@ -2276,7 +2504,13 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 for (int c = 0; c < keyColumns; c++) {
                     try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(count)) {
                         for (int r = next; r < next + count; r++) {
-                            builder.appendBytesRef(new BytesRef(Strings.format("%120d", (long) r * keyColumns + c)));
+                            long key = (long) r * keyColumns + c;
+                            if (fast) {
+                                ByteUtils.writeLongBE(key, fastKey.bytes, 0);
+                                builder.appendBytesRef(fastKey);
+                            } else {
+                                builder.appendBytesRef(new BytesRef(Strings.format("%120d", key)));
+                            }
                         }
                         blocks[c] = builder.build();
                     }

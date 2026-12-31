@@ -151,7 +151,8 @@ public final class TaskLoadAttribution {
 
     /**
      * Charges the task running on this thread to {@code target} from {@code nowNanos} on, and up to then to the target it had.
-     * Use it when the same task goes on with work for another target.
+     * Use it when the same task goes on with work for another target, or with {@code null} when it goes on with work that has none
+     * yet, so that the next {@link #attribute} takes it.
      */
     public static void retarget(Target target, long nowNanos) {
         Task task = task();

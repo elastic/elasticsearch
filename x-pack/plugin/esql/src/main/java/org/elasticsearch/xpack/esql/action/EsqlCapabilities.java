@@ -1272,6 +1272,12 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * A filter on subquery columns after a {@code JOIN} on a subquery runs inside the subquery when the join is, or can become, an
+         * {@code INNER} join. It then sees every row of the subquery, so its warnings can come from rows that no left row matches.
+         */
+        JOIN_ON_SUBQUERY_FILTER_PUSHDOWN(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -5319,6 +5325,13 @@ public class EsqlCapabilities {
         RUNTIME_FIELDS_UNDER_NESTED_PATH,
 
         /**
+         * A child of a nested object that indices map as {@code date} and {@code date_nanos} reads as {@code date_nanos}, as a field
+         * outside a nested object does, for {@code NESTED_EXPAND} and {@code NESTED_ANY}. Nodes without this reject such a child as
+         * ambiguous, so a mixed cluster must not run tests of the new behavior.
+         */
+        NESTED_MIXED_DATE_TYPES(NESTED_EXPAND.isEnabled()),
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
@@ -5606,6 +5619,13 @@ public class EsqlCapabilities {
          * See <a href="https://github.com/elastic/elasticsearch/issues/171624">#171624</a>.
          */
         APPROXIMATION_FIX_FORK_WITH_INLINE_STATS,
+
+        /**
+         * A {@code LOOKUP JOIN} over a dataset resolves its lookup index on the local cluster, also when another part of the
+         * query, such as an {@code IN} subquery, reads an index. It used to fail with {@code Unknown index}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/171753">#171753</a>.
+         */
+        FIX_LOOKUP_JOIN_SCOPE_AFTER_DATASET,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

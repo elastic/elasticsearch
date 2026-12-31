@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171772
+summary: INTO sends bulks sized from the node budget
+type: enhancement

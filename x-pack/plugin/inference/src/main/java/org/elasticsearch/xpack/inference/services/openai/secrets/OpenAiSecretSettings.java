@@ -15,6 +15,7 @@ import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SecretSettings;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 
 import java.util.Collections;
@@ -73,16 +74,17 @@ public abstract class OpenAiSecretSettings implements SecretSettings {
      */
     public static Map<String, SettingsConfiguration> configurations(EnumSet<TaskType> supportedTaskTypes) {
         var configurationMap = new HashMap<String, SettingsConfiguration>();
-        configurationMap.putAll(
-            DefaultSecretSettings.toSettingsConfigurationWithDescription(
-                Strings.format(
-                    "The OpenAI API authentication key. For more details about generating OpenAI API keys, "
-                        + "refer to the https://platform.openai.com/account/api-keys. %s",
-                    EXACTLY_ONE_CONFIG_DESCRIPTION
-                ),
-                supportedTaskTypes,
-                false
-            )
+        var apiKeyConfigurations = DefaultSecretSettings.toSettingsConfigurationWithDescription(
+            Strings.format(
+                "The OpenAI API authentication key. For more details about generating OpenAI API keys, "
+                    + "refer to the https://platform.openai.com/account/api-keys. %s",
+                EXACTLY_ONE_CONFIG_DESCRIPTION
+            ),
+            supportedTaskTypes,
+            false
+        );
+        apiKeyConfigurations.forEach(
+            (name, configuration) -> configurationMap.put(name, configuration.withAuthenticationMethod(AuthenticationMethod.API_KEY))
         );
         configurationMap.putAll(OpenAiOAuth2SecretsSettings.getClientSecretConfiguration(supportedTaskTypes));
         return Collections.unmodifiableMap(configurationMap);

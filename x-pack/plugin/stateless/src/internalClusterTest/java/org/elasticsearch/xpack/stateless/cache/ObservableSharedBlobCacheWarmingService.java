@@ -66,7 +66,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
     private final ThreadPool threadPool;
     private final CopyOnWriteArrayList<ActionListener<Void>> mergeWarmingCompleteListeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<ActionListener<CompletedWarmingDetails>> warmingCompletedListeners = new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArrayList<Consumer<Type>> beforeWarmingStartsListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Consumer<WarmingType>> beforeWarmingStartsListeners = new CopyOnWriteArrayList<>();
 
     private final CopyOnWriteArrayList<Set<BccBlob>> bccHeaderReadWarmedBlobs = new CopyOnWriteArrayList<>();
 
@@ -156,7 +156,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
-        SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
@@ -182,7 +182,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             onShardOpenReady,
             warmDurationAttributes,
             recoveryCancelled,
-            wrapWarmingListener(Type.SEARCH, commit, effectiveListener)
+            wrapWarmingListener(WarmingType.SEARCH, commit, effectiveListener)
         );
         var callback = warmCacheReturnedCallback;
         if (callback != null) {
@@ -235,6 +235,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             // can install an object-store ban before recovery resumes; with onShardOpenReady disabled, runBefore
             // serializes both listeners on a single generic thread.
             final var recoveryCancelled = new AtomicBoolean();
+            final var metricAttributes = new SubscribableListener<SearchRecoveryMetricAttributes>();
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -242,7 +243,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
-                SubscribableListener.newSucceeded(Map.of()),
+                metricAttributes,
                 recoveryCancelled::get,
                 recoveryWaitService.registerRecoveryWait(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
@@ -250,7 +251,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
-                    ActionListener.noop(),
+                    metricAttributes,
                     () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )
@@ -272,7 +273,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
 
     @Override
     public void warmCacheForShardRecoveryOrUnhollowing(
-        Type type,
+        WarmingType type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
@@ -307,7 +308,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
     }
 
     /// These aren't [ActionListener]s because they never fail, and are called repeatedly
-    public void addBeforeWarmingStartsListener(Consumer<Type> actionListener) {
+    public void addBeforeWarmingStartsListener(Consumer<WarmingType> actionListener) {
         beforeWarmingStartsListeners.add(actionListener);
     }
 
@@ -347,14 +348,14 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         }
     }
 
-    private ActionListener<Void> wrapWarmingListener(Type type, StatelessCompoundCommit commit, ActionListener<Void> listener) {
+    private ActionListener<Void> wrapWarmingListener(WarmingType type, StatelessCompoundCommit commit, ActionListener<Void> listener) {
         var wrappedListener = new SubscribableListener<Void>();
         CompletedWarmingDetails results = new CompletedWarmingDetails(type, commit);
         for (ActionListener<CompletedWarmingDetails> voidActionListener : warmingCompletedListeners) {
             wrappedListener.addListener(voidActionListener.map(nothing -> results));
         }
         wrappedListener.addListener(listener); // completed last
-        for (Consumer<Type> beforeWarmingStartsListener : beforeWarmingStartsListeners) {
+        for (Consumer<WarmingType> beforeWarmingStartsListener : beforeWarmingStartsListeners) {
             beforeWarmingStartsListener.accept(type);
         }
         return wrappedListener;

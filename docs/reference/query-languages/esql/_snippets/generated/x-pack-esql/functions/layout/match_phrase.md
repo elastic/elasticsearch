@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/match_phrase.svg
-:alt: Embedded
+:alt: Syntax diagram for the MATCH_PHRASE function
 :class: text-center
 :::
+
+```esql
+MATCH_PHRASE(field, query[, options])
+```
 
 
 :::{include} ../parameters/match_phrase.md

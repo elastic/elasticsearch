@@ -1,0 +1,8 @@
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (
+    FROM languages METADATA _score
+    | WHERE MATCH(language_name, "French")
+    | KEEP language_code, language_name, _score
+  ) ON language_code
+| WHERE _score > 0

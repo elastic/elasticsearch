@@ -40,7 +40,14 @@ public class SearchProfileDfsPhaseResultTests extends AbstractXContentSerializin
 
     @Override
     protected SearchProfileDfsPhaseResult mutateInstance(SearchProfileDfsPhaseResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        ProfileResult dfsShardResult = instance.getDfsShardResult();
+        List<QueryProfileShardResult> queryProfileShardResult = instance.getQueryProfileShardResult();
+        if (randomBoolean()) {
+            dfsShardResult = dfsShardResult == null ? ProfileResultTests.createTestItem(1) : null;
+        } else {
+            queryProfileShardResult = queryProfileShardResult == null ? List.of(QueryProfileShardResultTests.createTestItem()) : null;
+        }
+        return new SearchProfileDfsPhaseResult(dfsShardResult, queryProfileShardResult);
     }
 
     @Override

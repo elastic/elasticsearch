@@ -58,7 +58,9 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
@@ -116,6 +118,7 @@ import org.elasticsearch.xpack.esql.planner.PlanConcurrencyCalculator;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
@@ -123,6 +126,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -1185,7 +1189,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ExchangeSinkExec dataNodePlan,
         List<ExternalSplit> splits,
         long requiredClusterStateVersion,
-        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef,
+        boolean sameNodeAsCoordinator
     ) {
         return new DataNodeRequest(
             sessionId,
@@ -1197,9 +1202,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             dataNodePlan,
             new String[0],
             IndicesOptions.STRICT_EXPAND_OPEN,
-            configuration.pragmas().nodeLevelReduction(),
+            configuration.pragmas().nodeLevelReduction() && sameNodeAsCoordinator == false,
             false,
-            false,
+            sameNodeAsCoordinator && configuration.pragmas().singleNodeOptimizations(),
             splits,
             requiredClusterStateVersion,
             null,
@@ -1790,6 +1795,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 final AtomicBoolean sent;
                 final DataNodeRequest request;
                 try {
+                    final boolean sameNodeAsCoordinator = worker.node().getId().equals(transportService.getLocalNode().getId());
                     request = externalRequest(
                         childSessionId,
                         queryId,
@@ -1797,7 +1803,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         dispatch.dataNodePlan(),
                         splits,
                         dispatch.requiredClusterStateVersion(),
-                        dispatch.dynamicSplitSourceRef()
+                        dispatch.dynamicSplitSourceRef(),
+                        sameNodeAsCoordinator
                     );
                     sinkPart = computeService.remoteSinkPart(queryId, groupTask);
                     sinkPartToCloseOnError = sinkPart;
@@ -2354,6 +2361,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     }
                 });
                 EsqlFlags flags = computeService.createFlags();
+                // planned before anything is started, so a failure here leaves nothing to complete
+                PhysicalPlan nodeReducePlan = runNodeReduce ? nodeReducePlan(request, reductionPlan, plannerSettings, flags) : null;
                 int maxConcurrentShards = request.pragmas().maxConcurrentShardsPerNode();
                 DataNodeRequestExecutor dataNodeRequestExecutor = new DataNodeRequestExecutor(
                     flags,
@@ -2405,7 +2414,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         null,
                         null
                     ),
-                    reductionPlan.nodeReducePlan(),
+                    nodeReducePlan,
                     plannerSettings,
                     // Local physical optimization is aimed at data nodes. For node-reduce-level reduction we precompute the final physical
                     // plan and pass it in reducePlan. We don't need any additional optimizations.
@@ -2426,6 +2435,58 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 parentListener.onFailure(e);
             }
         }
+    }
+
+    /**
+     * The plan of the node reduce driver, with the calls it evaluates for the rows of the node computed in the field loaders. The
+     * driver reads the fields of rows from any shard of the request, so the choice follows the mappings of all its indices, which
+     * are known before any shard is searched.
+     */
+    private PhysicalPlan nodeReducePlan(
+        DataNodeRequest request,
+        ReductionPlan reductionPlan,
+        PlannerSettings plannerSettings,
+        EsqlFlags flags
+    ) {
+        PhysicalPlan plan = reductionPlan.nodeReducePlan();
+        if (request.pragmas().evaluateOnDataNodes() == false) {
+            return plan;
+        }
+        Map<Index, SearchExecutionContext> contexts = new LinkedHashMap<>();
+        try {
+            for (DataNodeRequest.Shard shard : request.shards()) {
+                Index index = shard.shardId().getIndex();
+                if (contexts.containsKey(index) == false) {
+                    IndexService indexService = searchService.getIndicesService().indexServiceSafe(index);
+                    contexts.put(
+                        index,
+                        indexService.newSearchExecutionContext(
+                            shard.shardId().id(),
+                            0,
+                            null,
+                            System::currentTimeMillis,
+                            request.clusterAlias(),
+                            Map.of(),
+                            null,
+                            null
+                        )
+                    );
+                }
+            }
+        } catch (RuntimeException e) {
+            // an index that is gone or closed fails its own shards later, and until then the calls are evaluated
+            return plan;
+        }
+        Configuration configuration = request.configuration();
+        return PlannerUtils.pushToFieldLoading(
+            plannerSettings,
+            flags,
+            configuration,
+            configuration.newFoldContext(),
+            plan,
+            reductionPlan.dataNodePlan().child() instanceof FragmentExec fragment ? fragment.estimatedRowSize() : 0,
+            SearchContextStats.from(new ArrayList<>(contexts.values()))
+        );
     }
 
     /**
@@ -3155,7 +3216,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }, onFailed::accept), EsExecutors.DIRECT_EXECUTOR_SERVICE, threadContext);
     }
 
-    private void startExternalCompute(
+    void startExternalCompute(
         DataNodeRequest request,
         CancellableTask task,
         ActionListener<DataNodeComputeResponse> listener,
@@ -3169,7 +3230,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         PhysicalPlan planWithSplits,
         @Nullable QueryScheduler.QueryPart admittedPart
     ) {
+        assert request.singleNodeOptimizations() == false
+            || task.getParentTaskId().getNodeId().equals(transportService.getLocalNode().getId())
+            : "single node optimizations enabled but wrong parent task: " + task + " vs " + transportService.getLocalNode().getId();
         final ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
+        TopKWorkerRelay topKWorkerRelay = null;
         try (
             ComputeListener computeListener = new ComputeListener(
                 computeService.cancelQueryOnFailure(task),
@@ -3187,6 +3252,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 final DynamicSplitSourceRef splitSourceRef = request.dynamicSplitSourceRef();
                 LocalExecutionPlanner.RemoteSplitSource remoteSplitSource = null;
                 if (splitSourceRef != null) {
+                    if (splitSourceRef.topKBoundRelayEnabled()
+                        && TopKBoundRelay.isWorkerEnabled(
+                            plannerSettings.crossNodeTopKBoundEnabled(),
+                            configuration.allowPartialResults()
+                        )) {
+                        topKWorkerRelay = new TopKWorkerRelay();
+                    }
+                    final TopKWorkerRelay relay = topKWorkerRelay;
                     Supplier<ThreadContext.StoredContext> restorable = threadContext.newRestorableContext(true);
                     LocalExecutionPlanner.RemoteSplitPuller puller = (ref, isCancelled, pullListener) -> {
                         if (task.isCancelled() || isCancelled.getAsBoolean()) {
@@ -3200,30 +3273,28 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                             );
                             return;
                         }
+                        TopKRelayBound localBound = relay != null ? relay.copyLocalBound() : null;
                         try (ThreadContext.StoredContext ignored = restorable.get()) {
                             transportService.sendChildRequest(
                                 coordinatorNode,
                                 ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
-                                new NextExternalSplitsRequest(ref.sessionId(), sessionId, ref.batchSize()),
+                                new NextExternalSplitsRequest(ref.sessionId(), sessionId, ref.batchSize(), localBound),
                                 task,
                                 TransportRequestOptions.EMPTY,
-                                new ActionListenerResponseHandler<>(
-                                    ActionListener.wrap(
-                                        resp -> pullListener.onResponse(
-                                            new ExternalSliceQueue.RemoteBatch(resp.splits(), resp.eof(), resp.warnings())
-                                        ),
-                                        pullListener::onFailure
-                                    ),
-                                    NextExternalSplitsResponse::new,
-                                    searchExecutor
-                                )
+                                new ActionListenerResponseHandler<>(ActionListener.wrap(resp -> {
+                                    if (relay != null && resp.topKBound() != null) {
+                                        relay.offerRemote(resp.topKBound());
+                                    }
+                                    pullListener.onResponse(new ExternalSliceQueue.RemoteBatch(resp.splits(), resp.eof(), resp.warnings()));
+                                }, pullListener::onFailure), NextExternalSplitsResponse::new, searchExecutor)
                             );
                         } catch (Exception e) {
                             pullListener.onFailure(e);
                         }
                     };
-                    remoteSplitSource = new LocalExecutionPlanner.RemoteSplitSource(splitSourceRef, puller);
+                    remoteSplitSource = new LocalExecutionPlanner.RemoteSplitSource(splitSourceRef, puller, relay);
                 }
+                final TopKWorkerRelay relayToClose = topKWorkerRelay;
                 var computeContext = new ComputeContext(
                     internalSessionId,
                     queryId(request, task),
@@ -3235,7 +3306,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     configuration.newFoldContext(),
                     null,
                     () -> externalSink.createExchangeSink(() -> {}),
-                    false,
+                    request.singleNodeOptimizations(),
                     null,
                     ComputeService.datasetLoad(projectResolver.getProjectId(), sinkExec),
                     FetchOperatorProvider.UNSUPPORTED,
@@ -3256,6 +3327,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     new ComputeCompletionListener() {
                         @Override
                         public void onResponse(DriverCompletionInfo resp) {
+                            Releasables.closeExpectNoException(relayToClose);
                             try {
                                 // don't return until all pages are fetched
                                 externalSink.addCompletionListener(ActionListener.running(() -> {
@@ -3269,6 +3341,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
                         @Override
                         public void onFailure(Exception e, DriverCompletionInfo usage) {
+                            Releasables.closeExpectNoException(relayToClose);
                             LOGGER.warn(
                                 "external source compute failed on data node [{}] with {} splits, session [{}]",
                                 transportService.getLocalNode().getName(),
@@ -3283,6 +3356,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
+                Releasables.closeExpectNoException(topKWorkerRelay);
                 if (admittedPart != null) {
                     admittedPart.close();
                 }
@@ -3297,6 +3371,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 parentListener.onFailure(e);
             }
         } catch (Throwable t) {
+            Releasables.closeExpectNoException(topKWorkerRelay);
             // Close admittedPart if ComputeListener setup or an Error exits before runCompute takes ownership; close() is idempotent.
             if (admittedPart != null) {
                 admittedPart.close();

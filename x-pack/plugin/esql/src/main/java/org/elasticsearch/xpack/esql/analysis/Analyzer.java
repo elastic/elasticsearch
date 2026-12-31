@@ -1906,22 +1906,57 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (context.minimumVersion().supports(ConvertFunction.LENIENT_CAST) == false) {
                 return plan;
             }
-            return plan.transformExpressionsUp(Expression.class, e -> nullifyInput(e, context));
+            Set<NameId> hiddenByDedup = hiddenByDedup(plan);
+            return plan.transformExpressionsUp(Expression.class, e -> nullifyInput(e, hiddenByDedup, context));
         }
 
-        private static Expression nullifyInput(Expression e, AnalyzerContext context) {
+        /**
+         * The columns above a {@code DEDUP} that are {@code null} only because it doesn't compare them: a conversion before it can
+         * still read their values. Found by name below the {@code DEDUP}, as a union of subqueries doesn't keep the ids.
+         */
+        private static Set<NameId> hiddenByDedup(LogicalPlan plan) {
+            Set<NameId> hidden = new HashSet<>();
+            plan.forEachDown(Dedup.class, dedup -> {
+                Set<String> partlyUnsupported = new HashSet<>();
+                dedup.child().forEachDown(EsRelation.class, relation -> {
+                    for (Attribute a : relation.output()) {
+                        if (a instanceof FieldAttribute fa && fa.hasTypeConflicts() && fa.isAlwaysNull()) {
+                            partlyUnsupported.add(a.name());
+                        }
+                    }
+                });
+                if (partlyUnsupported.isEmpty() == false) {
+                    for (Attribute a : dedup.output()) {
+                        if (partlyUnsupported.contains(a.name())) {
+                            hidden.add(a.id());
+                        }
+                    }
+                }
+            });
+            return hidden;
+        }
+
+        private static Expression nullifyInput(Expression e, Set<NameId> hiddenByDedup, AnalyzerContext context) {
             if (e instanceof ConvertFunction convert
                 && convert.lenientOnInputType()
                 && convert.field() instanceof UnsupportedAttribute unsupported
                 && unsupported.hasCustomMessage() == false) {
+                String name = unsupported.sourceText().isEmpty() ? unsupported.name() : unsupported.sourceText();
+                String types = String.join(", ", unsupported.originalTypes());
                 context.deferredHeaderWarnings()
                     .add(
-                        Strings.format(
-                            "[%s] of type [%s] cannot be converted to [%s] and will be null.",
-                            unsupported.sourceText().isEmpty() ? unsupported.name() : unsupported.sourceText(),
-                            String.join(", ", unsupported.originalTypes()),
-                            e.dataType().nameUpper()
-                        )
+                        hiddenByDedup.contains(unsupported.id())
+                            ? Strings.format(
+                                "DEDUP returns null for [%s], which has type [%s] in some indices; cast it before DEDUP to keep its values.",
+                                name,
+                                types
+                            )
+                            : Strings.format(
+                                "[%s] of type [%s] cannot be converted to [%s] and will be null.",
+                                name,
+                                types,
+                                e.dataType().nameUpper()
+                            )
                     );
                 List<Expression> children = new ArrayList<>(e.children());
                 children.set(

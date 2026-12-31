@@ -31,6 +31,7 @@ import org.hamcrest.Matcher;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldCapabilitiesIndexResponse;
@@ -456,7 +457,7 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
     public void testUnsupportedTypeAndUnmappedUnderLoad() {
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
-                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("value", "rank_feature")),
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap(Map.of("value", "rank_feature", "value.raw", "keyword"))),
                 fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword"))
             ),
             List.of()
@@ -474,6 +475,8 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
         LogicalPlan kept = analyzer.statement(load + " | KEEP value | LIMIT 1");
         assertThat(kept.output().getFirst().dataType(), equalTo(DataType.UNSUPPORTED));
         analyzer.statementError(load + " | EVAL x = value + 1 | LIMIT 1", containsString("with unsupported type [rank_feature]"));
+
+        analyzer.statementError(load + " | EVAL x = value.raw + 1 | LIMIT 1", containsString("Cannot use field [value.raw]"));
 
         if (lenient() == false) {
             analyzer.statementError(load + " | EVAL x = value::keyword | LIMIT 1", containsString("with unsupported type [rank_feature]"));

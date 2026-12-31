@@ -368,4 +368,62 @@ public class ScriptValuesTests extends ESTestCase {
             }
         }
     }
+
+    public void testNumericValueScriptLongsNonNumberThrowsIllegalArgument() {
+        final SortedNumericLongValues source = new SortedNumericLongValues(null) {
+            @Override
+            public boolean advanceExact(int target) {
+                return true;
+            }
+
+            @Override
+            public int docValueCount() {
+                return 1;
+            }
+
+            @Override
+            public long nextValue() {
+                return 42L;
+            }
+        };
+        final ValuesSource.Numeric.WithScript.LongValues scriptValues = new ValuesSource.Numeric.WithScript.LongValues(
+            source,
+            new AggregationScript() {
+                @Override
+                public Object execute() {
+                    return String.valueOf(get_value());
+                }
+            }
+        );
+        expectThrows(IllegalArgumentException.class, () -> scriptValues.advanceExact(0));
+    }
+
+    public void testNumericValueScriptDoublesNonNumberThrowsIllegalArgument() {
+        final SortedNumericDoubleValues source = new SortedNumericDoubleValues(null) {
+            @Override
+            public boolean advanceExact(int target) {
+                return true;
+            }
+
+            @Override
+            public int docValueCount() {
+                return 1;
+            }
+
+            @Override
+            public double nextValue() {
+                return 42.0;
+            }
+        };
+        final ValuesSource.Numeric.WithScript.DoubleValues scriptValues = new ValuesSource.Numeric.WithScript.DoubleValues(
+            source,
+            new AggregationScript() {
+                @Override
+                public Object execute() {
+                    return String.valueOf(get_value());
+                }
+            }
+        );
+        expectThrows(IllegalArgumentException.class, () -> scriptValues.advanceExact(0));
+    }
 }

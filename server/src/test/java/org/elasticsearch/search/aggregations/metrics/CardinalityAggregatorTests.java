@@ -111,6 +111,8 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
 
         scripts.put(VALUE_SCRIPT, vars -> vars.get("_value"));
 
+        scripts.put("string_returning_value_script", vars -> String.valueOf(vars.get("_value")));
+
         scripts.put(NULL_RETURNING_VALUE_SCRIPT, vars -> null);
 
         scripts.put(PARTIAL_NULL_RETURNING_VALUE_SCRIPT, vars -> {
@@ -625,6 +627,23 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
             assertEquals(4, card.getValue(), 0); // "one", "two", "three", "four"
             assertTrue(AggregationInspectionHelper.hasValue(card));
         }, mappedFieldTypes);
+    }
+
+    public void testNumericValueScriptReturningStringRepro() throws IOException {
+        final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("name").field("number")
+            .script(new Script(ScriptType.INLINE, MockScriptEngine.NAME, "string_returning_value_script", emptyMap()));
+        final MappedFieldType mappedFieldType = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.INTEGER);
+
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> testAggregation(
+                aggregationBuilder,
+                Queries.ALL_DOCS_INSTANCE,
+                iw -> iw.addDocument(singleton(new SortedNumericDocValuesField("number", 42L))),
+                card -> {},
+                mappedFieldType
+            )
+        );
     }
 
     public void testSingleValuedStringScript() throws IOException {

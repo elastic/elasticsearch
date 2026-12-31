@@ -72,7 +72,7 @@ public class ScriptDoubleValues extends SortingNumericDoubleValues implements Sc
         return true;
     }
 
-    private static double toDoubleValue(Object o) {
+    public static double toDoubleValue(Object o) {
         if (o instanceof Number) {
             return ((Number) o).doubleValue();
         } else if (o instanceof ZonedDateTime) {

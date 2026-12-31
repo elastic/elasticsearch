@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 167683
+pr: 171821
+summary: Return 400 for non-numeric value script results
+type: bug

@@ -107,6 +107,8 @@ public final class SearchCapabilities {
     private static final String COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE = "composite_agg_rejects_non_positive_size";
     /** A numeric value script that returns {@code null} treats that value as missing. */
     private static final String NUMERIC_VALUE_SCRIPT_NULL_IS_MISSING = "numeric_value_script_null_is_missing";
+    /** A numeric value script that returns a non-numeric value is rejected with a 400 instead of a 500. */
+    private static final String NUMERIC_VALUE_SCRIPT_UNSUPPORTED_TYPE_BAD_REQUEST = "numeric_value_script_unsupported_type_bad_request";
     /** Scripts that enumerate or return the {@code doc} or {@code _fields} lookup are rejected with a 400. */
     private static final String DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT = "doc_lookup_enumeration_illegal_argument";
     /** The response reports failures that are not bound to a shard and did not fail the search in {@code phase_failures}. */
@@ -166,6 +168,7 @@ public final class SearchCapabilities {
         capabilities.add(SLICE_REQUIRED_TO_SEARCH);
         capabilities.add(COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE);
         capabilities.add(NUMERIC_VALUE_SCRIPT_NULL_IS_MISSING);
+        capabilities.add(NUMERIC_VALUE_SCRIPT_UNSUPPORTED_TYPE_BAD_REQUEST);
         capabilities.add(DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT);
         capabilities.add(SEARCH_PHASE_FAILURES);
         capabilities.add(DISTANCE_FEATURE_NO_DOC_VALUES_BAD_REQUEST);

@@ -74,7 +74,7 @@ public final class ScriptLongValues extends SortingNumericLongValues implements 
         return true;
     }
 
-    private static long toLongValue(Object o) {
+    public static long toLongValue(Object o) {
         if (o instanceof Number) {
             return ((Number) o).longValue();
         } else if (o instanceof ZonedDateTime) {

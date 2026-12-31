@@ -14,6 +14,7 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -36,13 +37,11 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 
 /**
- * One run removes the expired streams of one project: it searches their metadata, and {@link SystemIndexStreamDeleter#reap} removes each of
- * them. One delete by query on the expiration, as for async results, would leave the pages, which have no expiration.
+ * One run removes the expired streams of one project, whatever their status: it searches their metadata, and
+ * {@link SystemIndexStreamDeleter#reap} removes each of them. One delete by query on the expiration, as for async results, would leave the
+ * pages, which have no expiration.
  * <p>
- * A {@link StreamMetadata.Status#RUNNING} stream may still have a writer, and pages stored after its removal would stay forever. So it is
- * skipped.
- * <p>
- * TODO: run it periodically, and remove the running streams whose writer is gone.
+ * TODO: run it periodically, and remove the pages that a query stores after its stream was removed.
  * <p>
  * A stream that fails, or whose metadata cannot be read, is left for the next run. Runs of one reaper must not overlap.
  */
@@ -149,7 +148,7 @@ final class ExpiredStreamReaper {
             }
             Object[] last = hits[hits.length - 1].getSortValues();
             boolean more = allExpired && hits.length == size;
-            reapNext(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
+            reapEach(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (more) {
                     searchAndReap(run, last, next);
                 } else {
@@ -160,29 +159,16 @@ final class ExpiredStreamReaper {
     }
 
     /** Reaps the streams one after the other. One that fails does not stop the others. */
-    private void reapNext(Run run, Iterator<StreamMetadata> streams, ActionListener<Void> listener) {
-        while (streams.hasNext()) {
-            StreamMetadata stream = streams.next();
+    private void reapEach(Run run, Iterator<StreamMetadata> streams, ActionListener<Void> listener) {
+        // the listener does not start the next stream: requests can fail on this thread, and many failures would fill the stack
+        ThrottledIterator.run(streams, (ref, stream) -> {
+            String streamId = stream.streamId();
             run.found.incrementAndGet();
-            if (stream.completionInfo() != null) {
-                ActionListener.run(new ActionListener<Boolean>() {
-                    @Override
-                    public void onResponse(Boolean reaped) {
-                        (reaped ? run.deleted : run.skipped).incrementAndGet();
-                        reapNext(run, streams, listener);
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        logger.debug(() -> Strings.format("failed to remove the expired stream [%s]", stream.streamId()), e);
-                        run.failed.incrementAndGet();
-                        reapNext(run, streams, listener);
-                    }
-                }, l -> deleter.reap(stream.streamId(), run.nowMillis, l));
-                return;
-            }
-            run.skipped.incrementAndGet();
-        }
-        listener.onResponse(null);
+            ActionListener<Boolean> done = ActionListener.wrap(reaped -> (reaped ? run.deleted : run.skipped).incrementAndGet(), e -> {
+                logger.debug(() -> Strings.format("failed to remove the expired stream [%s]", streamId), e);
+                run.failed.incrementAndGet();
+            });
+            ActionListener.run(ActionListener.releaseAfter(done, ref), l -> deleter.reap(streamId, run.nowMillis, l));
+        }, 1, () -> listener.onResponse(null));
     }
 }

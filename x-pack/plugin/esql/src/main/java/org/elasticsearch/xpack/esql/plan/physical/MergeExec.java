@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -28,11 +29,18 @@ public class MergeExec extends PhysicalPlan {
      */
     public enum Kind {
         FORK,
-        UNION
+        UNION,
+        /**
+         * The single child is a plan that several {@code FORK} branches read, which {@link #sharedId()} names. The branches each hold
+         * one such merge, and the plan runs once for all of them, see {@code SubPlansExecutor}.
+         */
+        SHARED
     }
 
     private final List<Attribute> output;
     private final Kind kind;
+    @Nullable
+    private final String sharedId;
 
     /**
      * Full constructor. {@code kind} must be preserved across plan copies so a FORK merge
@@ -41,12 +49,22 @@ public class MergeExec extends PhysicalPlan {
     // initExchange only stores a field. A subclass cannot observe the node before it has an exchange.
     @SuppressWarnings("this-escape")
     public MergeExec(Source source, List<PhysicalPlan> children, List<Attribute> output, Kind kind) {
+        this(source, children, output, kind, null);
+    }
+
+    /**
+     * @param sharedId names the shared plan of a {@link Kind#SHARED} merge, which the merges of all the branches that read it have in
+     *                 common; {@code null} for the other kinds
+     */
+    @SuppressWarnings("this-escape")
+    public MergeExec(Source source, List<PhysicalPlan> children, List<Attribute> output, Kind kind, @Nullable String sharedId) {
         super(source, children);
         if (kind == null) {
             throw new IllegalArgumentException("kind must not be null");
         }
         this.output = output;
         this.kind = kind;
+        this.sharedId = sharedId;
         // The hop that carries the children's pages to the coordinator. Every child's sink and the merge's source share it.
         initExchange(ExchangeRef.newExchange());
     }
@@ -62,6 +80,11 @@ public class MergeExec extends PhysicalPlan {
         return kind;
     }
 
+    @Nullable
+    public String sharedId() {
+        return sharedId;
+    }
+
     @Override
     public String getWriteableName() {
         throw new UnsupportedOperationException("not serialized");
@@ -74,12 +97,12 @@ public class MergeExec extends PhysicalPlan {
 
     @Override
     public PhysicalPlan replaceChildren(List<PhysicalPlan> newChildren) {
-        return passIdentityTo(new MergeExec(source(), newChildren, output(), kind));
+        return passIdentityTo(new MergeExec(source(), newChildren, output(), kind, sharedId));
     }
 
     @Override
     protected NodeInfo<MergeExec> info() {
-        return NodeInfo.create(this, MergeExec::new, children(), output, kind);
+        return NodeInfo.create(this, MergeExec::new, children(), output, kind, sharedId);
     }
 
     @Override
@@ -89,7 +112,7 @@ public class MergeExec extends PhysicalPlan {
 
     @Override
     public int hashCode() {
-        return Objects.hash(children(), kind);
+        return Objects.hash(children(), kind, sharedId);
     }
 
     @Override
@@ -97,6 +120,6 @@ public class MergeExec extends PhysicalPlan {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         MergeExec other = (MergeExec) o;
-        return Objects.equals(this.children(), other.children()) && this.kind == other.kind;
+        return Objects.equals(this.children(), other.children()) && this.kind == other.kind && Objects.equals(sharedId, other.sharedId);
     }
 }

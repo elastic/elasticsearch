@@ -42,6 +42,8 @@ public record SiblingPlacement(int index, int count, boolean sourceSiblings) {
         return switch (kind) {
             case FORK -> new SiblingPlacement(index, count, false);
             case UNION -> new SiblingPlacement(index, count, true);
+            // the one producer of a shared plan reads for all the branches, it has no siblings
+            case SHARED -> SINGLE;
         };
     }
 

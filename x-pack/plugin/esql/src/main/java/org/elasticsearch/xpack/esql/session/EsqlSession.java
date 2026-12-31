@@ -1042,10 +1042,23 @@ public class EsqlSession {
                     SubscribableListener.<LogicalPlan>newForked(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
                         .<LogicalPlan>andThen((l, p) -> {
                             assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
-                            preMapper.preMapper(
-                                new Versioned<>(optimizedPlan(p, logicalPlanOptimizer, planTimeProfile), minimumVersion),
-                                planningCpu.meteredCpu(l)
-                            );
+                            // FORK branches that start with the same plan read it once: see SharedForkPrefix
+                            // Approximation rewrites the plan between its runs, and finds the branches of a FORK in it, where a shared
+                            // prefix
+                            // is not. A query that is approximated keeps a copy of the prefix in each branch.
+                            LogicalPlan sharedPrefixes = ApproximationSettings.isOn(
+                                QuerySettings.APPROXIMATION.get(finalConfiguration.resolvedSettings())
+                            ) ? p : SharedForkPrefix.share(p, finalConfiguration.pragmas().forkSharePrefix());
+                            LogicalPlan optimized = optimizedPlan(sharedPrefixes, logicalPlanOptimizer, planTimeProfile);
+                            if (sharedPrefixes != p) {
+                                LogicalPlan withPrefixes = SharedForkPrefix.canRun(optimized)
+                                    ? SharedForkPrefix.optimizePrefixes(optimized, logicalPlanOptimizer::optimize)
+                                    : null;
+                                // Not every plan can run with its prefixes shared. Then it is the plan with a copy of the prefix in each
+                                // branch, as it was.
+                                optimized = withPrefixes != null ? withPrefixes : optimizedPlan(p, logicalPlanOptimizer, planTimeProfile);
+                            }
+                            preMapper.preMapper(new Versioned<>(optimized, minimumVersion), planningCpu.meteredCpu(l));
                         })
                         .<LogicalPlan>andThen(
                             (l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(

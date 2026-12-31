@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
+import org.elasticsearch.xpack.esql.plan.logical.SharedPrefixRef;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
@@ -134,7 +135,29 @@ public class Mapper {
             return new FragmentExec(external);
         }
 
+        if (leaf instanceof SharedPrefixRef ref) {
+            return mapSharedPrefix(ref);
+        }
+
         return MapperUtils.mapLeaf(leaf);
+    }
+
+    /**
+     * A {@code FORK} branch reads the plan it shares with the other branches through a merge of its own, whose one child is that plan.
+     * Every branch maps the same plan, and the executor runs the plans of the merges that name the same prefix once, for all of them,
+     * see {@code SubPlansExecutor}. The branch above the merge is a coordinator plan: it reads the rows of the prefix from an exchange,
+     * and not from the data nodes.
+     * <p>
+     * The columns of the reference are those of the prefix by position, though not the same attributes: the branch has its own.
+     */
+    private PhysicalPlan mapSharedPrefix(SharedPrefixRef ref) {
+        PhysicalPlan prefix = mapInner(ref.prefix().plan());
+        assert prefix.output().size() == ref.output().size()
+            : "a shared prefix and its reference have the same columns, got " + prefix.output() + " and " + ref.output();
+        if (prefix instanceof FragmentExec) {
+            prefix = new ExchangeExec(prefix.source(), prefix);
+        }
+        return new MergeExec(ref.source(), List.of(prefix), ref.output(), MergeExec.Kind.SHARED, ref.prefix().id());
     }
 
     private PhysicalPlan mapUnary(UnaryPlan unary) {

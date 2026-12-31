@@ -10,6 +10,7 @@
 package org.elasticsearch.index.codec.tsdb.es95;
 
 import org.apache.lucene.index.SegmentWriteState;
+import org.apache.lucene.util.compress.LZ4;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesConsumer;
 import org.elasticsearch.index.codec.tsdb.DocOffsetsCodec;
 import org.elasticsearch.index.codec.tsdb.NumericBlockCodec;
@@ -56,5 +57,14 @@ final class ES95TSDBDocValuesConsumer extends AbstractTSDBDocValuesConsumer {
             numericCodec,
             ordinalCodec
         );
+    }
+
+    /**
+     * ES95 searches harder for matches than the default. The blocks stay plain LZ4, so readers are unaffected.
+     */
+    @Override
+    protected TermsDictBlockCompressor newTermsDictBlockCompressor() {
+        final LZ4.HighCompressionHashTable hashTable = new LZ4.HighCompressionHashTable();
+        return (bytes, dictLength, length, out) -> LZ4.compressWithDictionary(bytes, 0, dictLength, length, out, hashTable);
     }
 }

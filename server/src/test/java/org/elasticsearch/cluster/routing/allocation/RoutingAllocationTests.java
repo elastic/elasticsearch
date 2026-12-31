@@ -236,6 +236,78 @@ public class RoutingAllocationTests extends ESTestCase {
     }
 
     /**
+     * A simulated cluster info with the same search capacities keeps the cached calculation. Starting a relocating search copy still
+     * updates that calculation.
+     */
+    public void testSetSimulatedClusterInfoDoesNotReplaceSearchCapacitiesWhenIdentical() {
+        final String sourceSearchNodeId = randomIdentifier();
+        final String targetSearchNodeId = randomValueOtherThan(sourceSearchNodeId, ESTestCase::randomIdentifier);
+        final String indexNodeId = randomValueOtherThanMany(
+            Set.of(sourceSearchNodeId, targetSearchNodeId)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final IndexMetadata index = indexWithReplicas(1, randomIntBetween(1, 3));
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final SearchCopyDemand measuredSearchCopyDemand = new SearchCopyDemand(
+            randomDoubleBetween(0.2d, 2d, true),
+            randomDoubleBetween(0.05d, 0.5d, true)
+        );
+        final SearchCopyDemand perShardDemand = new SearchCopyDemand(
+            randomDoubleBetween(0.2d, 4d, true),
+            randomDoubleBetween(0.05d, 1d, true)
+        );
+        final NodeSearchCapacity sourceCapacity = randomCapacity();
+        final NodeSearchCapacity targetCapacity = randomCapacity();
+        final ClusterInfo original = clusterInfoWithCapacities(
+            shardId,
+            perShardDemand,
+            Map.of(new ClusterInfo.NodeAndShard(sourceSearchNodeId, shardId), measuredSearchCopyDemand),
+            Map.of(sourceSearchNodeId, sourceCapacity, targetSearchNodeId, targetCapacity)
+        );
+        final RoutingAllocation allocation = searchAllocation(
+            sourceSearchNodeId,
+            indexNodeId,
+            index,
+            original,
+            searchCopy(index, sourceSearchNodeId, STARTED),
+            targetSearchNodeId
+        ).mutableCloneForSimulation();
+
+        assertNotNull(allocation.searchNodeLoad(sourceSearchNodeId));
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation = allocation.searchLoadCalculation;
+
+        final ClusterInfo sameCapacities = clusterInfoWithCapacities(
+            shardId,
+            perShardDemand,
+            Map.of(new ClusterInfo.NodeAndShard(sourceSearchNodeId, shardId), measuredSearchCopyDemand),
+            Map.of(sourceSearchNodeId, sourceCapacity, targetSearchNodeId, targetCapacity)
+        );
+        assertNotSame(original.getNodeSearchCapacities(), sameCapacities.getNodeSearchCapacities());
+        allocation.setSimulatedClusterInfo(sameCapacities);
+
+        assertSame(calculation, allocation.searchLoadCalculation);
+
+        allocation.routingNodes()
+            .relocateShard(
+                allocation.routingNodes().node(sourceSearchNodeId).getByShardId(shardId),
+                targetSearchNodeId,
+                0L,
+                MoveReason.CANNOT_REMAIN,
+                allocation.changes(),
+                RecoveryPriority.RELOCATION_CAN_REMAIN_NO
+            );
+        allocation.routingNodes()
+            .startShard(allocation.routingNodes().node(targetSearchNodeId).getByShardId(shardId), allocation.changes(), 0L);
+
+        assertSame(calculation, allocation.searchLoadCalculation);
+        assertThat(
+            allocation.searchNodeLoad(targetSearchNodeId).cpuCharge(),
+            equalTo(perShardDemand.cpuDemand() / index.getNumberOfReplicas())
+        );
+        assertSearchLoadMatchesFreshCalculation(allocation);
+    }
+
+    /**
      * Starting a search copy should update the cached calculation in place.
      * Starting a relocation should keep the cache, and the source node should stay charged.
      * Starting the relocation target keeps that calculation, clears the source, and charges the target once.
@@ -345,6 +417,36 @@ public class RoutingAllocationTests extends ESTestCase {
 
     private static ShardRouting searchCopy(IndexMetadata index, String nodeId, org.elasticsearch.cluster.routing.ShardRoutingState state) {
         return shardRoutingBuilder(new ShardId(index.getIndex(), 0), nodeId, false, state).withRole(ShardRouting.Role.SEARCH_ONLY).build();
+    }
+
+    private static void assertSearchLoadMatchesFreshCalculation(RoutingAllocation allocation) {
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation fresh =
+            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                allocation.routingNodes(),
+                allocation.clusterInfo().getNodeSearchCapacities(),
+                allocation.searchCopyDemandResolver()
+            );
+        for (RoutingNode node : allocation.routingNodes()) {
+            final NodeSearchLoadCalculator.NodeLoad expected = fresh.nodeLoad(node.nodeId());
+            if (expected == null) {
+                assertNull(allocation.searchNodeLoad(node.nodeId()));
+            } else {
+                assertThat(allocation.searchNodeLoad(node.nodeId()), equalTo(expected));
+            }
+        }
+    }
+
+    private static ClusterInfo clusterInfoWithCapacities(
+        ShardId shardId,
+        SearchCopyDemand perShardDemand,
+        Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands,
+        Map<String, NodeSearchCapacity> capacities
+    ) {
+        return ClusterInfo.builder()
+            .searchCopyDemands(searchCopyDemands)
+            .nodeSearchCapacities(capacities)
+            .perShardDemands(Map.of(shardId, perShardDemand))
+            .build();
     }
 
     private static ClusterInfo clusterInfoWithMeasurement(

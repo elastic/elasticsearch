@@ -11,6 +11,7 @@ package org.elasticsearch.cluster.routing.allocation;
 
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.NodeSearchCapacity;
 import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
@@ -24,6 +25,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
+import java.util.Map;
 import java.util.function.UnaryOperator;
 
 final class MutableRoutingAllocation extends RoutingAllocation {
@@ -140,11 +142,13 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         assert isSimulating : "Should be called only while simulating";
         assert searchCopyDemandResolver().sourceMetricsAreUnchanged(clusterInfo)
             : "simulated cluster info must not change the search copy demands or per-shard demands";
+        final Map<String, NodeSearchCapacity> currentCapacities = clusterInfo().getNodeSearchCapacities();
+        final Map<String, NodeSearchCapacity> newCapacities = clusterInfo.getNodeSearchCapacities();
         this.clusterInfo = clusterInfo;
-        // The proportions and the search load calculation are derived from the RoutingNodes and the ClusterInfo,
-        // so they must be recomputed for the new ClusterInfo.
         invalidateNodeMaxShardWriteLoadProportion();
-        invalidateSearchLoadCalculation();
+        if (currentCapacities != newCapacities && currentCapacities.equals(newCapacities) == false) {
+            invalidateSearchLoadCalculation();
+        }
     }
 
     /**

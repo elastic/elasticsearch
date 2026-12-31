@@ -2054,8 +2054,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 commit,
                 node.searchDirectory,
                 mock(WarmingRatioProvider.class),
-                new WarmingTargets(), // don't do any warming besides the regular shard recovery kind: FakeStatelessNode has no BCC blob
-                                      // data
+                new WarmingTargets(), // only regular recovery warming: FakeStatelessNode has no BCC blob data
                 () -> {},
                 SubscribableListener.newSucceeded(SearchRecoveryMetricAttributes.noWait(TimeoutContext.SKIP, 0L)),
                 NO_RECOVERY_WAIT_TO_CANCEL,
@@ -3185,19 +3184,19 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         ) {
             final var indexShard = mockSearchShard(fakeNode);
 
-            record WarmingTarget(BccBlob blobFile, long endOffset, long blobSize) {
+            record BlobSpec(BccBlob blobFile, long endOffset, long blobSize) {
                 double ratio() {
                     return (double) endOffset / blobSize;
                 }
             }
             final int numBlobs = randomIntBetween(1, 3);
-            final List<WarmingTarget> blobSpecs = new ArrayList<>(numBlobs);
+            final List<BlobSpec> blobSpecs = new ArrayList<>(numBlobs);
             for (int i = 0; i < numBlobs; i++) {
                 final long gen = i + 1L;
                 final long blobSize = randomLongBetween(1, 1024 * 1024);
                 final long warmEndOffset = randomLongBetween(1, blobSize);
                 blobSpecs.add(
-                    new WarmingTarget(
+                    new BlobSpec(
                         new BccBlob(BccBlob.blobNameFromGeneration(gen), new PrimaryTermAndGeneration(primaryTerm, gen)),
                         warmEndOffset,
                         blobSize

@@ -46,6 +46,24 @@ public class WarmingTargetsTests extends ESTestCase {
         assertThat(toMap(warmingTargets), equalTo(Map.of(blob, new WarmingTarget(endOffset, blobSize, timestampMillis))));
     }
 
+    public void testSetEndOffsetKeepsTheBlobSizeAndTheTimestampOfTheExistingTarget() {
+        final var blob = randomBlob(1);
+        final var endOffset = randomLongBetween(1, 1_000);
+        // a blob is always at least as large as the part of it that is warmed
+        final var blobSize = randomLongBetween(2_000, 3_000);
+        final var timestampMillis = randomKnownTimestamp();
+        final var warmingTargets = WarmingTargets.of(blob, new WarmingTarget(endOffset, blobSize, timestampMillis));
+
+        // a commit that ends further in the blob moves the end offset, and only the end offset
+        final var furtherEndOffset = endOffset + randomLongBetween(1, 1_000);
+        warmingTargets.setEndOffset(blob, furtherEndOffset);
+        assertThat(toMap(warmingTargets), equalTo(Map.of(blob, new WarmingTarget(furtherEndOffset, blobSize, timestampMillis))));
+
+        // a commit that ends earlier in the blob changes nothing
+        warmingTargets.setEndOffset(blob, randomLongBetween(1, furtherEndOffset));
+        assertThat(toMap(warmingTargets), equalTo(Map.of(blob, new WarmingTarget(furtherEndOffset, blobSize, timestampMillis))));
+    }
+
     public void testBlobSizesAreKnownOnlyOnceTheSizeOfEveryBlobIsSet() {
         final var first = randomBlob(1);
         final var second = randomBlob(2);

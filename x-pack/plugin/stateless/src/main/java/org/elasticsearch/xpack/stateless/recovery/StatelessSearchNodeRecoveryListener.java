@@ -199,18 +199,18 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                             metadataReadDirectory,
                             IOContext.DEFAULT,
                             bccHeaderReadExecutor,
-                            referencedCc -> {
+                            referencedCC -> {
                                 blobFileRanges.putAll(
                                     computeBlobFileRanges(
                                         true,
-                                        referencedCc.statelessCompoundCommitReference().compoundCommit(),
-                                        referencedCc.statelessCompoundCommitReference().headerOffsetInTheBccBlobFile(),
-                                        referencedCc.referencedInternalFiles()
+                                        referencedCC.statelessCompoundCommitReference().compoundCommit(),
+                                        referencedCC.statelessCompoundCommitReference().headerOffsetInTheBccBlobFile(),
+                                        referencedCC.referencedInternalFiles()
                                     )
                                 );
                                 // Aggregate a single warming target per BCC blob: the furthest offset to warm, stamped with the most recent
                                 // representative timestamp among the referenced CCs sharing that blob.
-                                warmingService.addWarmingTarget(warmingTargets, warmingRatioProvider, referencedCc, searchDirectory);
+                                warmingService.addWarmingTarget(warmingTargets, warmingRatioProvider, referencedCC, searchDirectory);
                             },
                             // blobSize is 0 as a sentinel until this bccBlobSizeConsumer fills it in.
                             warmingTargets::setBlobSize,

@@ -1038,21 +1038,16 @@ public class SharedBlobCacheWarmingService {
                             // cannot run on the {@link PREWARM_THREAD_POOL} because this triggers AND waits for cache population,
                             // which itself runs on the {@link PREWARM_THREAD_POOL}, potentially triggering a deadlock
                             readCommitsForSearchWarmingExecutor,
-                            referencedCompoundCommit -> {
-                                long resolvedTs = directory.resolveRegionTimestampMillis(
-                                    referencedCompoundCommit.statelessCompoundCommitReference()
-                                        .compoundCommit()
-                                        .getTimestampFieldValueRange()
+                            referencedCC -> {
+                                final long resolvedTs = directory.resolveRegionTimestampMillis(
+                                    referencedCC.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
                                 );
-                                var offset = byteRangeToWarmForCC(warmingRatioProvider, referencedCompoundCommit, resolvedTs).end();
+                                final var offset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, resolvedTs).end();
                                 // blobSize is 0 as a sentinel until the bccBlobSizeConsumer fills it in;
                                 // We use unknown timestamps here: timestamps are only relevant to timestamp-based eviction
                                 // policies, which rely on internal files replicated content for search shards.
                                 // This branch is only taken when replicated content is disabled.
-                                fallbackWarmingTargets.setEndOffset(
-                                    referencedCompoundCommit.statelessCompoundCommitReference().bccBlob(),
-                                    offset
-                                );
+                                fallbackWarmingTargets.setEndOffset(referencedCC.statelessCompoundCommitReference().bccBlob(), offset);
                             },
                             fallbackWarmingTargets::setBlobSize,
                             l1.map(aVoid -> {

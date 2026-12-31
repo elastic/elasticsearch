@@ -10,6 +10,7 @@
 package org.elasticsearch.monitor.metrics;
 
 import org.apache.lucene.analysis.TokenStream;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
@@ -41,6 +42,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
@@ -48,6 +50,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -720,7 +723,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
             .orElseThrow();
         testTelemetryPlugin.resetMeter();
 
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         AtomicBoolean nextPage = new AtomicBoolean(false);
@@ -779,10 +782,11 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         );
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        handler.lastItems(List.of(indexRequest), refCounted::decRef, future);
+        handler.lastItems(List.of(indexRequest), refCounted::decRef, retaining(future));
 
         BulkResponse bulkResponse = safeGet(future);
         assertNoFailures(bulkResponse);
+        bulkResponse.decRef();
         assertFalse(refCounted.hasReferences());
     }
 
@@ -817,7 +821,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         for (int i = 0; i < 5; ++i) {
             ArrayList<DocWriteRequest<?>> requests = new ArrayList<>();
             add512BRequests(requests, index);
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             handlers.add(handler);
             refCounted.incRef();
             handler.addItems(requests, refCounted::decRef, () -> nextPage.set(true));
@@ -828,7 +832,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         // Test that a request smaller than SPLIT_BULK_HIGH_WATERMARK_SIZE (1KB) is not throttled
         ArrayList<DocWriteRequest<?>> requestsNoThrottle = new ArrayList<>();
         add512BRequests(requestsNoThrottle, index);
-        IncrementalBulkService.Handler handlerNoThrottle = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handlerNoThrottle = newBulkRequest(incrementalBulkService);
         handlers.add(handlerNoThrottle);
         refCounted.incRef();
         handlerNoThrottle.addItems(requestsNoThrottle, refCounted::decRef, () -> nextPage.set(true));
@@ -861,7 +865,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
 
         CountDownLatch finishLatch = new CountDownLatch(1);
         blockWriteCoordinationPool(threadPool, finishLatch);
-        IncrementalBulkService.Handler handlerThrottled = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handlerThrottled = newBulkRequest(incrementalBulkService);
         refCounted.incRef();
         handlerThrottled.addItems(requestsThrottle, refCounted::decRef, () -> nextPage.set(true));
         assertFalse(nextPage.get());
@@ -893,9 +897,10 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         for (IncrementalBulkService.Handler h : handlers) {
             refCounted.incRef();
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-            h.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
+            h.lastItems(List.of(indexRequest(index)), refCounted::decRef, retaining(future));
             BulkResponse bulkResponse = safeGet(future);
             assertNoFailures(bulkResponse);
+            bulkResponse.decRef();
         }
 
         assertBusy(() -> assertThat(indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(0L)));
@@ -963,5 +968,20 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
             threadPool.executor(ThreadPool.Names.WRITE_COORDINATION).execute(blockingTask);
         }
         safeAwait(startBarrier);
+    }
+
+    private static IncrementalBulkService.Handler newBulkRequest(IncrementalBulkService incrementalBulkService) {
+        return incrementalBulkService.newBulkRequest(null, null, null, Set.of(), new FakeRestRequest.FakeHttpChannel(null));
+    }
+
+    /**
+     * Acquires a reference to the response, which the caller must release once it is done with it. The response is otherwise only
+     * valid while the listener is called, since the handler releases its own reference afterwards, and it must not be read after that.
+     */
+    private static ActionListener<BulkResponse> retaining(ActionListener<BulkResponse> listener) {
+        return listener.map(response -> {
+            response.mustIncRef();
+            return response;
+        });
     }
 }

@@ -772,6 +772,53 @@ public class Netty4IncrementalRequestHandlingIT extends ESNetty4IntegTestCase {
         }
     }
 
+    /**
+     * Verifies that a connection whose streamed bulk request has accumulated more failed items than the limit on what the responses of
+     * a connection may retain, {@link IncrementalBulkService#MAX_RETAINED_RESPONSE_SIZE}, is closed by the server. A client
+     * cannot read the response before the request is complete, so these are retained for as long as it keeps the request open. The limit
+     * is changed on the running node, as it is dynamic.
+     */
+    public void testConnectionIsClosedWhenResponsesRetainTooMuch() throws Exception {
+        final var nodeName = internalCluster().startCoordinatingOnlyNode(
+            Settings.builder()
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), "1b")
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), "1b")
+                .put(IndexingPressure.SPLIT_BULK_HIGH_WATERMARK.getKey(), "1b")
+                .put(IndexingPressure.SPLIT_BULK_HIGH_WATERMARK_SIZE.getKey(), "1b")
+                .build()
+        );
+        final var index = randomIndexName();
+        createIndex(index);
+        final var docCount = between(1, 10);
+        for (int i = 0; i < docCount; i++) {
+            prepareIndex(index).setId("doc-" + i).setSource("field", "value").get();
+        }
+        // creating them again fails each item with a version conflict, which is retained until the response has been written
+        final var failingChunk = new StringBuilder();
+        for (int i = 0; i < docCount; i++) {
+            failingChunk.append(Strings.format("""
+                {"create":{"_index":"%s","_id":"doc-%d"}}
+                {"field":"value"}
+                """, index, i));
+        }
+
+        updateClusterSettings(Settings.builder().put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), "1b"));
+        try (var clientContext = newClientContext(nodeName, cause -> ExceptionsHelper.maybeDieOnAnotherThread(new AssertionError(cause)))) {
+            final var request = new DefaultHttpRequest(HTTP_1_1, POST, "/_bulk");
+            request.headers().add(CONTENT_TYPE, APPLICATION_JSON);
+            HttpUtil.setTransferEncodingChunked(request, true);
+
+            final var channel = clientContext.channel();
+            channel.writeAndFlush(request);
+            // not the last chunk: the client is still sending, and has not been able to read anything
+            channel.writeAndFlush(new DefaultHttpContent(buffered(failingChunk.toString())));
+
+            assertBusy(() -> assertFalse("the server must close a connection that retains too much", channel.isOpen()));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey()));
+        }
+    }
+
     static FullHttpRequest fullHttpRequest(String opaqueId, ByteBuf content) {
         var request = new DefaultFullHttpRequest(HTTP_1_1, POST, ControlServerRequestPlugin.ROUTE, Unpooled.wrappedBuffer(content));
         request.headers().add(CONTENT_LENGTH, content.readableBytes());

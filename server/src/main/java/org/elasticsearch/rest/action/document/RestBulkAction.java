@@ -153,7 +153,13 @@ public class RestBulkAction extends BaseRestHandler {
             return new ChunkHandler(
                 allowExplicitIndex,
                 request,
-                () -> bulkHandler.newBulkRequest(activeShardCount, timeout, refreshPolicy, request.params().keySet())
+                () -> bulkHandler.newBulkRequest(
+                    activeShardCount,
+                    timeout,
+                    refreshPolicy,
+                    request.params().keySet(),
+                    request.getHttpChannel()
+                )
             );
         }
     }

@@ -180,7 +180,7 @@ public class BulkItemResponse implements Writeable, ToXContentObject {
             this(index, id, cause, ExceptionsHelper.status(cause), seqNo, term, aborted, failureStoreStatus);
         }
 
-        private Failure(
+        Failure(
             String index,
             String id,
             Exception cause,

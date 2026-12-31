@@ -9,6 +9,7 @@
 
 package org.elasticsearch.datastreams;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BulkResponse;
@@ -41,6 +42,7 @@ import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -49,6 +51,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.backingIndexEqualTo;
@@ -91,7 +94,15 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, coordinatingOnlyNode);
-        try (IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest()) {
+        try (
+            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest(
+                null,
+                null,
+                null,
+                Set.of(),
+                new FakeRestRequest.FakeHttpChannel(null)
+            )
+        ) {
 
             AtomicBoolean nextRequested = new AtomicBoolean(true);
             int successfullyStored = 0;
@@ -136,7 +147,7 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
             assertBusy(() -> assertTrue(nextRequested.get()));
 
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-            handler.lastItems(List.of(indexRequest(DATA_STREAM_NAME)), refCounted::decRef, future);
+            handler.lastItems(List.of(indexRequest(DATA_STREAM_NAME)), refCounted::decRef, retaining(future));
 
             BulkResponse bulkResponse = safeGet(future);
 
@@ -146,15 +157,12 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
                 assertThat(bulkResponse.getItems()[i].isFailed(), is(hasFailed));
                 assertThat(bulkResponse.getItems()[i].getFailureStoreStatus(), is(IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN));
             }
+            final int itemCount = bulkResponse.getItems().length;
+            bulkResponse.decRef();
 
             metrics = collectTelemetry();
-            assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_TOTAL, DATA_STREAM_NAME, bulkResponse.getItems().length);
-            assertDataStreamMetric(
-                metrics,
-                FailureStoreMetrics.METRIC_REJECTED,
-                DATA_STREAM_NAME,
-                bulkResponse.getItems().length - successfullyStored
-            );
+            assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_TOTAL, DATA_STREAM_NAME, itemCount);
+            assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_REJECTED, DATA_STREAM_NAME, itemCount - successfullyStored);
             assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_FAILURE_STORE, DATA_STREAM_NAME, 0);
         }
     }
@@ -248,5 +256,16 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
             }
         }
         throw new AssertionError("IndexShard instance not found for shard " + new ShardId(index, shardId));
+    }
+
+    /**
+     * Acquires a reference to the response, which the caller must release once it is done with it. The response is otherwise only
+     * valid while the listener is called, since the handler releases its own reference afterwards, and it must not be read after that.
+     */
+    private static ActionListener<BulkResponse> retaining(ActionListener<BulkResponse> listener) {
+        return listener.map(response -> {
+            response.mustIncRef();
+            return response;
+        });
     }
 }

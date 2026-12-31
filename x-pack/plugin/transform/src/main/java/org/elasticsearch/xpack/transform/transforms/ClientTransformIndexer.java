@@ -21,6 +21,7 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.SearchContextMissingNodesException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
@@ -751,15 +752,21 @@ class ClientTransformIndexer extends TransformIndexer {
 
                 recordingListener.onResponse(response);
             }, e -> {
-                // check if the error has been caused by a missing search context, which could be a timed out pit
+                // check if the error has been caused by a missing search context, which could be a timed out pit,
+                // or by a pit referencing nodes that have left the cluster, e.g. during a rolling restart
                 // re-try this search without pit, if it fails again the normal failure handler is called, if it
                 // succeeds a new pit gets created at the next run
                 Throwable unwrappedException = ExceptionsHelper.findSearchExceptionRootCause(e);
-                if (unwrappedException instanceof SearchContextMissingException) {
+                if (unwrappedException instanceof SearchContextMissingException
+                    || unwrappedException instanceof SearchContextMissingNodesException) {
                     logger.warn(
                         () -> format("[%s] Search context missing, falling back to normal search; request [%s]", getJobId(), name),
                         e
                     );
+                    if (pit != null && unwrappedException instanceof SearchContextMissingNodesException) {
+                        // the pit may still hold contexts on the nodes that are available, release them; closing is best effort
+                        closePointInTime(pit, ActionListener.noop());
+                    }
                     namedPits.remove(name);
                     originalRequest.source().pointInTimeBuilder(null);
                     ClientHelper.executeWithHeadersAsync(

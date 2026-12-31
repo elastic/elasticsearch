@@ -197,6 +197,10 @@ final class SpillReplay implements Releasable {
         this.depth = depth;
         this.seed = seed;
         this.spillCapable = depth < MAX_DEPTH;
+        if (depth == 0) {
+            // a planned operator that may spill: the scope's own-state minimum is a share among those
+            scope.countSpiller();
+        }
     }
 
     boolean frozen() {

@@ -1430,6 +1430,8 @@ public class TopNOperator implements Operator, Accountable {
         LazyValueStore(DriverContext driverContext, QueryScope scope) {
             this.driverContext = driverContext;
             this.scope = scope;
+            // an operator that may spill: the scope's own-state minimum is a share among those
+            scope.countSpiller();
         }
 
         synchronized TopNValueStore get() {

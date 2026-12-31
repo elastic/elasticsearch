@@ -188,6 +188,70 @@ public class QueryScopeTests extends ComputeTestCase {
     }
 
     /**
+     * The own-state minimum is the configured one, or an operator's even share of half the budget where that is less:
+     * the budget over twice the operators counted. It is the configured one for as long as the budget is twice that
+     * for every operator, and both questions answer from it.
+     */
+    public void testTheMinimumIsAnOperatorsShareOfHalfTheBudget() {
+        // room for 32 operators at the configured minimum, twice over
+        long budget = 64 * MIN;
+        QueryScope scope = newScope(blockFactory(), budget, inlineStore(), new ArrayList<>());
+        QueryScope.Lease lease = scope.tryAcquire();
+        assertThat("no operator counted", scope.minSpillBytes(), equalTo(MIN));
+        for (int operators = 1; operators <= 32; operators++) {
+            scope.countSpiller();
+            assertThat("the share of [" + operators + "] is the configured minimum or more", scope.minSpillBytes(), equalTo(MIN));
+        }
+        scope.countSpiller();
+        assertThat("the share of 33, rounded up", scope.minSpillBytes(), equalTo(budget / 66 + 1));
+        assertThat(scope.minSpillBytes(), lessThan(MIN));
+        while (scope.minSpillBytes() > MIN / 2) {
+            scope.countSpiller();
+        }
+        long share = MIN / 2;
+        assertThat("the share of 64", scope.minSpillBytes(), equalTo(share));
+
+        // half way to the budget, which is when 64 operators that hold it evenly hold the share each
+        scope.breaker().addEstimateBytesAndMaybeBreak(budget / 2, "test");
+        assertTrue("an operator at its share may prepare", scope.mayArm(share));
+        assertFalse("one under it may not", scope.mayArm(share - 1));
+        assertTrue("an operator at its share spills at a crossing", scope.shouldSpill(share, budget / 2 + 1));
+        assertFalse("one under it does not", scope.shouldSpill(share - 1, budget / 2 + 1));
+        assertFalse("and none without a crossing", scope.shouldSpill(share, budget / 2));
+        scope.breaker().addWithoutBreaking(-budget / 2);
+        lease.close();
+    }
+
+    /**
+     * The share never raises the minimum: a configured minimum of nothing stays nothing, and one under the share stays
+     * as configured however large the budget. And it is rounded up: of a budget of a byte, which every page crosses,
+     * an operator that holds nothing has no share, so a minimum of a byte still keeps it from preparing.
+     */
+    public void testTheShareNeverRaisesTheMinimum() {
+        QueryScope none = QueryScope.create("q", blockFactory(), 64 * MIN, 0, inlineStore(), s -> {});
+        QueryScope.Lease lease = none.tryAcquire();
+        none.countSpiller();
+        assertThat(none.minSpillBytes(), equalTo(0L));
+        lease.close();
+
+        QueryScope tiny = QueryScope.create("q", blockFactory(), 1, 1, inlineStore(), s -> {});
+        lease = tiny.tryAcquire();
+        for (int operators = 0; operators < 10; operators++) {
+            tiny.countSpiller();
+            assertThat(tiny.minSpillBytes(), equalTo(1L));
+        }
+        lease.close();
+
+        QueryScope roomy = QueryScope.create("q", blockFactory(), Long.MAX_VALUE / 4, MIN, inlineStore(), s -> {});
+        lease = roomy.tryAcquire();
+        for (int operators = 0; operators < 1000; operators++) {
+            roomy.countSpiller();
+        }
+        assertThat(roomy.minSpillBytes(), equalTo(MIN));
+        lease.close();
+    }
+
+    /**
      * A query on a node as a compute builds it: a part of a scheduler over the node's request breaker and the query's
      * factory over the part's breaker. What the query holds is read through the part, where the node counts it, and
      * what the node holds through the query's breaker, which reports the request breaker's count and limit as its own.

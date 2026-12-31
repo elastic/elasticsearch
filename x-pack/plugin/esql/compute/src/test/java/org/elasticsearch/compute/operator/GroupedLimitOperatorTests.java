@@ -724,6 +724,72 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * A state spread over several operators of one query that are each small: the minimum an operator has to hold is
+     * production's 16 MB, which none of them ever holds, and the query's budget is far under it. Each operator arms at
+     * its even share of half the budget and spills when the query crosses the budget, and no key is lost or doubled.
+     */
+    public void testOperatorsThatShareTheStateSpillAtTheirShare() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        int operators = between(2, 6);
+        long min = ByteSizeValue.ofMb(16).getBytes();
+        // 128 KB an operator at half the budget
+        ByteSizeValue budget = ByteSizeValue.ofKb(256L * operators);
+        List<DriverContext> contexts = new ArrayList<>();
+        contexts.add(spillingDriverContext(budget, min, store, EsExecutors.DIRECT_EXECUTOR_SERVICE));
+        while (contexts.size() < operators) {
+            contexts.add(spillingDriverContext(contexts.get(0)));
+        }
+        List<GroupedLimitOperator> ops = new ArrayList<>();
+        List<List<Long>> seen = new ArrayList<>();
+        try {
+            for (DriverContext ctx : contexts) {
+                ops.add(new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx));
+                seen.add(new ArrayList<>());
+            }
+            assertThat(
+                "the share of half the budget",
+                contexts.get(0).queryScope().minSpillBytes(),
+                equalTo(budget.getBytes() / 2 / operators)
+            );
+            long largest = 0;
+            int pages = 40;
+            int keysPerPage = 1000;
+            // every row a new key, the operators taking their pages in turn, well past the budget
+            for (int p = 0; p < pages; p++) {
+                for (int o = 0; o < operators; o++) {
+                    long from = ((long) p * operators + o) * keysPerPage;
+                    GroupedLimitOperator op = ops.get(o);
+                    op.addInput(longPage(contexts.get(o).blockFactory(), LongStream.range(from, from + keysPerPage).toArray()));
+                    largest = Math.max(largest, op.ramBytesUsed());
+                    Page out = op.getOutput();
+                    if (out != null) {
+                        seen.get(o).addAll(longs(out, 0));
+                        out.releaseBlocks();
+                    }
+                }
+            }
+            assertThat("no operator ever held the configured minimum", largest, lessThan(min));
+            for (int o = 0; o < operators; o++) {
+                GroupedLimitOperator op = ops.get(o);
+                assertThat("operator [" + o + "] of [" + operators + "] spilled", op.status().rowsSpilled(), greaterThan(0L));
+                for (Page out : drain(op)) {
+                    seen.get(o).addAll(longs(out, 0));
+                    out.releaseBlocks();
+                }
+                List<Long> expected = new ArrayList<>();
+                for (int p = 0; p < pages; p++) {
+                    long from = ((long) p * operators + o) * keysPerPage;
+                    LongStream.range(from, from + keysPerPage).forEach(expected::add);
+                }
+                Collections.sort(seen.get(o));
+                assertThat("operator [" + o + "]", seen.get(o), equalTo(expected));
+            }
+        } finally {
+            Releasables.close(ops);
+        }
+    }
+
+    /**
      * An operator whose query may spill and that is not armed runs the loop it runs without spilling, the method
      * itself and no copy of it: a trip while a page is counted comes out of that method, not out of the armed
      * operator's.

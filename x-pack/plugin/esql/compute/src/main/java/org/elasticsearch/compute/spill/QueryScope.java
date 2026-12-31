@@ -75,7 +75,15 @@ public final class QueryScope {
     @Nullable
     private final SpillStore store;
     private final Executor codecExecutor;
-    private final long minSpillBytes;
+    /** The own-state minimum as it was configured: the most {@link #minSpillBytes} ever is. */
+    private final long configuredMinSpillBytes;
+    /** The operators counted by {@link #countSpiller}. Read and written under the scope's monitor. */
+    private int spillers;
+    /**
+     * The own-state minimum in effect, see {@link #minSpillBytes()}. Written when an operator is counted, which is
+     * when it is built, and read by every question an operator asks: one read of a field, and no lock.
+     */
+    private volatile long minSpillBytes;
     private final Consumer<QueryScope> onClosing;
     private final AtomicInteger leases = new AtomicInteger();
     private final AtomicBoolean closeStarted = new AtomicBoolean();
@@ -99,6 +107,7 @@ public final class QueryScope {
         this.budgetBytes = budgetBytes;
         this.store = store;
         this.codecExecutor = codecExecutor;
+        this.configuredMinSpillBytes = minSpillBytes;
         this.minSpillBytes = minSpillBytes;
         this.onClosing = onClosing;
     }
@@ -112,8 +121,8 @@ public final class QueryScope {
      * @param memory reads what the query holds on this node
      * @param budgetBytes the soft limit: what the query may hold on this node before the operators of this scope are
      *                    asked to spill; fixed for the scope's life
-     * @param minSpillBytes the own-state minimum below which an operator never spills, see {@link #shouldSpill}; fixed
-     *                      as well
+     * @param minSpillBytes the own-state minimum as configured, see {@link #minSpillBytes()}: the most an operator
+     *                      has to hold before it may spill; fixed as well
      * @param store the backend, or null when spilling is off
      * @param codecExecutor where the query's run writers serialize, a pool a codec task may wait on an append in
      * @param onClosing called once, when the last lease is released and before the asynchronous close starts; the node's
@@ -255,10 +264,11 @@ public final class QueryScope {
 
     /**
      * Whether an operator that holds {@code ownStateBytes} may prepare to spill, the one place that decides it. Both
-     * must hold: the operator is big enough to be the one that spills, at the own-state minimum or past it, and memory
-     * is under pressure, the query half way to its budget or the node's request breaker half way to its limit. To
-     * prepare costs what a query that never spills must not pay, a backend scope, a writer and its buffers, so a small
-     * operator does not prepare whatever the query holds, and a big one does not while there is room for it.
+     * must hold: the operator is big enough to be the one that spills, at the own-state minimum or past it, see
+     * {@link #minSpillBytes()}, and memory is under pressure, the query half way to its budget or the node's request
+     * breaker half way to its limit. To prepare costs what a query that never spills must not pay, a backend scope, a
+     * writer and its buffers, so a small operator does not prepare whatever the query holds, and a big one does not
+     * while there is room for it.
      * <p>
      * What follows from the answer: an operator that has not prepared has no headroom, makes no reserve and cannot
      * turn a tripped breaker into a spill, so a trip fails the query as it does without spilling. Only one that has
@@ -280,16 +290,46 @@ public final class QueryScope {
 
     /**
      * The own-state minimum of {@link #shouldSpill} and {@link #mayArm}: what an operator holds before it may prepare
-     * to spill, and before a crossing is its to spill.
+     * to spill, and before a crossing is its to spill. It is the configured minimum, or the operator's even share of
+     * half the budget where that is less: the budget over twice the operators of this scope that may spill, see
+     * {@link #countSpiller}, rounded up.
+     * <p>
+     * The configured minimum alone fails a query whose state is spread over many operators that are each small: one
+     * operator a data driver, say, twenty-five of them on sixteen processors, on a node whose request breaker has
+     * room for less than thirteen of them at the minimum. None ever holds the minimum, none prepares, and the query
+     * goes past its budget to the breaker's limit with nothing spilled. With the share, operators that hold the
+     * query's memory between them evenly have each reached it when the query is half way to its budget, which is
+     * when {@link #mayArm} lets them prepare, and so have room to prepare in. An operator much smaller than the
+     * others stays under it and is left alone, as before.
+     * <p>
+     * Wherever the budget is twice the configured minimum for every operator counted, 32 MB an operator with the
+     * minimum at its 16 MB, the share is no less than the configured minimum and the rule is that minimum, unchanged.
+     * Preparing costs each operator its headroom, so on a small budget with many operators what they hold ahead of a
+     * spill is itself a large part of the budget, and they spill before the query's state alone would have crossed it.
      */
     public long minSpillBytes() {
         return minSpillBytes;
     }
 
     /**
+     * Counts an operator that may spill in this scope, once, when it is built: the operators of a plan, not the
+     * operators a replay builds for a partition, which stand in for the one that spilled. The count only grows; an
+     * operator that has finished is not taken out of it, so that the minimum the others answer to does not rise
+     * under them. The questions read what this writes without a lock: one asked while an operator is being counted
+     * may still get the minimum of before, and is asked again with the next page.
+     */
+    public synchronized void countSpiller() {
+        spillers++;
+        // two shares of the budget an operator: it is to prepare at half the budget, not at the whole of it. Rounded
+        // up, so that an operator holding nothing has no share of a budget of a few bytes.
+        minSpillBytes = Math.min(configuredMinSpillBytes, Math.ceilDiv(budgetBytes, 2L * spillers));
+    }
+
+    /**
      * The one policy, read at an operator's safe point: true when the query's total plus the estimate would cross the
-     * budget and the operator holds at least the own-state minimum, so that a crossing does not spill every small
-     * operator of the query at once; a smaller operator that trips the breaker fails as it does today.
+     * budget and the operator holds at least the own-state minimum, see {@link #minSpillBytes()}, so that a crossing
+     * does not spill every small operator of the query at once; a smaller operator that trips the breaker fails as it
+     * does today.
      */
     public boolean shouldSpill(long ownStateBytes, long estimateBytes) {
         return store != null && ownStateBytes >= minSpillBytes && wouldCrossBudget(estimateBytes);

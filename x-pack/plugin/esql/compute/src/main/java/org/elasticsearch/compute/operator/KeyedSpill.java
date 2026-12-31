@@ -72,9 +72,11 @@ import java.util.List;
  * <p>
  * The replay is not covered: it reads the run back and fills operators of its own, and a trip there fails
  * the query with the breaker's exception, with everything released. A replay operator that holds the own-state
- * minimum arms and takes headroom of its own, so where that minimum is set below what arming costs, a replay of a
- * partition of a few MB may take its headroom from a node that the replay's next read then finds full; at the
- * production minimum, {@code SpillSettings.MIN_SPILL_BYTES}, 16 MB, a replay under it does not arm.
+ * minimum arms and takes headroom of its own, so where that minimum is below what arming costs, set so or lowered
+ * to an operator's share of a small budget, see {@link QueryScope#minSpillBytes}, a replay of a partition of a few
+ * MB may take its headroom from a node that the replay's next read then finds full; at the production minimum,
+ * {@code SpillSettings.MIN_SPILL_BYTES}, 16 MB, under a budget that leaves it in force, a replay under it does not
+ * arm.
  */
 public abstract class KeyedSpill implements Releasable {
     /** A partition's rows make a record once they hold this much. */

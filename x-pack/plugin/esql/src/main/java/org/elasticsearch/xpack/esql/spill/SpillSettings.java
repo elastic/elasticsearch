@@ -60,7 +60,9 @@ public record SpillSettings(boolean enabled, RatioValue queryBudget) {
 
     /**
      * The own-state minimum: an operator holding less never spills, so that a query crossing its budget does not spill
-     * every small operator at once. A constant rather than a setting.
+     * every small operator at once. A constant rather than a setting, and the most an operator has to hold: where
+     * the budget is small for the operators that share it, a scope lowers the minimum to an operator's share, see
+     * {@code QueryScope#minSpillBytes}.
      */
     public static final long MIN_SPILL_BYTES = ByteSizeValue.ofMb(16).getBytes();
 

@@ -608,6 +608,65 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * A state spread over several operators of one query that are each small: the minimum an operator has to hold is
+     * production's 16 MB, which none of them ever holds, and the query's budget is far under it. Each operator arms at
+     * its even share of half the budget and spills when the query crosses the budget, with the right rows.
+     */
+    public void testOperatorsThatShareTheStateSpillAtTheirShare() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        int operators = between(2, 6);
+        long min = ByteSizeValue.ofMb(16).getBytes();
+        // 1 MB an operator at half the budget
+        ByteSizeValue budget = ByteSizeValue.ofMb(2L * operators);
+        List<DriverContext> contexts = new ArrayList<>();
+        contexts.add(spillingDriverContext(budget, min, store, EsExecutors.DIRECT_EXECUTOR_SERVICE));
+        while (contexts.size() < operators) {
+            contexts.add(spillingDriverContext(contexts.get(0)));
+        }
+        List<GroupedTopNOperator> ops = new ArrayList<>();
+        List<Map<Long, List<Long>>> expected = new ArrayList<>();
+        List<Page> output = new ArrayList<>();
+        try {
+            for (DriverContext ctx : contexts) {
+                ops.add(factory(1).get(ctx));
+                expected.add(new HashMap<>());
+            }
+            assertThat(
+                "the share of half the budget",
+                contexts.get(0).queryScope().minSpillBytes(),
+                equalTo(budget.getBytes() / 2 / operators)
+            );
+            long largest = 0;
+            long next = 0;
+            // every row a new group, the operators taking their pages in turn, well past the budget
+            for (int p = 0; p < 40; p++) {
+                for (int o = 0; o < operators; o++) {
+                    long[] sorts = new long[500];
+                    long[] groups = new long[500];
+                    for (int i = 0; i < sorts.length; i++) {
+                        sorts[i] = randomLong();
+                        groups[i] = next++;
+                        expected.get(o).put(groups[i], List.of(sorts[i]));
+                    }
+                    ops.get(o).addInput(page(contexts.get(o).blockFactory(), sorts, groups));
+                    largest = Math.max(largest, ops.get(o).ramBytesUsed());
+                }
+            }
+            assertThat("no operator ever held the configured minimum", largest, lessThan(min));
+            for (int o = 0; o < operators; o++) {
+                GroupedTopNOperatorStatus status = (GroupedTopNOperatorStatus) ops.get(o).status();
+                assertThat("operator [" + o + "] of [" + operators + "] spilled", status.rowsSpilled(), greaterThan(0L));
+                List<Page> pages = drain(ops.get(o));
+                output.addAll(pages);
+                assertThat("operator [" + o + "]", byGroup(pages), equalTo(expected.get(o)));
+            }
+        } finally {
+            output.forEach(Page::releaseBlocks);
+            Releasables.close(ops);
+        }
+    }
+
+    /**
      * Rows that grow in place create no row: wide rows that take the place of narrow ones in queues that are full. The
      * operator's own size follows them all the same, and it arms within a few pages of holding the minimum.
      */

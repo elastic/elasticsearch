@@ -126,7 +126,9 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * The own-state minimum below which an operator of this query never spills, replacing the fixed 16 MB; {@code -1}
-     * leaves the constant in charge. A test knob, so that a small working set exercises the spill paths.
+     * leaves the constant in charge. Either is the most an operator has to hold: under a small budget an operator's
+     * share of it is less, and is the minimum then, see {@code QueryScope#minSpillBytes}. A test knob, so that a
+     * small working set exercises the spill paths.
      */
     public static final Setting<ByteSizeValue> SPILL_MIN_BYTES = Setting.byteSizeSetting("spill_min_bytes", ByteSizeValue.MINUS_ONE);
 

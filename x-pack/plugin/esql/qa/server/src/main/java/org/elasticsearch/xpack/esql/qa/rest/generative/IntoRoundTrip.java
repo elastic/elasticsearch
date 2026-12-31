@@ -171,8 +171,8 @@ final class IntoRoundTrip {
         Refusal.ofField("failed to parse field \\[([^\\]]+)] of type \\[long]", IntoRoundTrip::hasUnsignedLongOutOfLongRange),
         // Dynamic mapping types a fraction as float, which cannot take a double that is out of its range.
         new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", attempt -> hasDouble(attempt, IntoRoundTrip::outOfFloatRange)),
-        // A double multi-value of 32 (vectordb) or 128 values or more is dynamically mapped as a dense_vector, whose default cosine
-        // similarity cannot take an all-zero vector.
+        // A double multi-value is dynamically mapped as a dense_vector once it has at least 32 values (vectordb index modes) or 128
+        // values (other modes). The default cosine similarity of dense_vector cannot take an all-zero vector.
         new Refusal(
             "similarity does not support vectors with zero magnitude",
             attempt -> hasDouble(attempt, value -> isZeroVector(value, attempt.mode()))
@@ -628,6 +628,11 @@ final class IntoRoundTrip {
                 || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> explains.test(row.get(i)))));
     }
 
+    /**
+     * A zero vector is a multi-value whose elements are all zero, so its magnitude is zero and cosine similarity rejects it. The
+     * cast to float is deliberate: dense_vector stores floats, so a tiny double such as 1e-50 is non-zero as a double but is
+     * parsed as 0f.
+     */
     private static boolean isZeroVector(Object value, IndexMode mode) {
         int minDims = mode.isVectorDb() ? MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING_VECTORDB : MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
         return value instanceof List<?> values

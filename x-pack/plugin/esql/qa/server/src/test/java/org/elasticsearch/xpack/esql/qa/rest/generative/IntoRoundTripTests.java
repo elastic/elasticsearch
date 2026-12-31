@@ -219,13 +219,9 @@ public class IntoRoundTripTests extends ESTestCase {
             IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(2.5)), IndexMode.STANDARD)),
             equalTo(false)
         );
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(2.5)), IndexMode.STANDARD, true)),
-            equalTo(true)
-        );
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(List.of(column("k", "keyword")), List.of(row("a")), IndexMode.STANDARD, true)),
-            equalTo(false)
+        assertTrue(IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(1.5), row(2.5)), IndexMode.STANDARD, true)));
+        assertFalse(
+            IntoRoundTrip.refusalIsExplained(error, attempt(List.of(column("k", "keyword")), List.of(row("a")), IndexMode.STANDARD, true))
         );
     }
 
@@ -235,19 +231,12 @@ public class IntoRoundTripTests extends ESTestCase {
         List<Column> schema = List.of(column("d", "double"));
         List<Double> zeros = Collections.nCopies(32, 0.0);
         List<Double> oneNonZero = Stream.concat(zeros.stream().limit(31), Stream.of(1.5)).toList();
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros)), IndexMode.VECTORDB_COLUMNAR)),
-            equalTo(true)
+        assertTrue(IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros)), IndexMode.VECTORDB_COLUMNAR)));
+        assertFalse(IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(oneNonZero)), IndexMode.VECTORDB_COLUMNAR)));
+        assertFalse(
+            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros.subList(1, 32))), IndexMode.VECTORDB_COLUMNAR))
         );
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(oneNonZero)), IndexMode.VECTORDB_COLUMNAR)),
-            equalTo(false)
-        );
-        assertThat(
-            IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros.subList(1, 32))), IndexMode.VECTORDB_COLUMNAR)),
-            equalTo(false)
-        );
-        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros)), IndexMode.STANDARD)), equalTo(false));
+        assertFalse(IntoRoundTrip.refusalIsExplained(error, attempt(schema, List.of(row(zeros)), IndexMode.STANDARD)));
     }
 
     public void testAFlattenedColumnExplainsAParseFailure() {

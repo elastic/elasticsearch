@@ -504,11 +504,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * The description of each column of {@code plan}, from the index and lookup resolutions of {@code context}.
+     * The description of each column of {@code plan}, from the index, lookup and exemplars resolutions of {@code context}.
      */
     private static Map<NameId, ColumnDescription> describeColumns(LogicalPlan plan, AnalyzerContext context) {
         List<IndexResolution> resolutions = new ArrayList<>(context.indexResolution().values());
         resolutions.addAll(context.lookupResolution().values());
+        if (context.exemplarsResolution() != null) {
+            resolutions.add(context.exemplarsResolution());
+        }
         return ColumnDescription.collect(plan, resolutions, context.configuration().newFoldContext());
     }
 

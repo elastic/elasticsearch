@@ -662,3 +662,72 @@ TS metrics-cpu | STATS avg = AVG(cpu_time)
 avg:double
 4.75
 ;
+
+// DESCRIBE describes the exemplars query, not the metrics query.
+describeExemplars
+required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
+required_capability: describe_exemplars
+SET exemplars=true\;
+TS metrics-cpu | STATS AVG(cpu_time) BY attributes.cpu
+| DESCRIBE
+| KEEP name, type, role, field, origin
+;
+
+name:keyword    | type:keyword | role:keyword | field:keyword | origin:keyword
+@timestamp      | date         | time         | @timestamp    | mapped
+metric_name     | keyword      | dimension    | metric_name   | mapped
+value           | double       | numeric      | value         | mapped
+trace_id        | keyword      | attribute    | trace_id      | mapped
+span_id         | keyword      | attribute    | span_id       | mapped
+exemplar_source | _source      | null         | null          | computed
+;
+
+// Commands after DESCRIBE apply to the description of the exemplars query.
+describeExemplarsWithTimeseries
+required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
+required_capability: describe_exemplars
+SET exemplars={"include_timeseries": true}\;
+TS metrics-cpu | STATS AVG(cpu_time)
+| DESCRIBE
+| WHERE name IN ("_timeseries", "exemplar_source")
+| KEEP name, type
+;
+
+name:keyword    | type:keyword
+_timeseries     | keyword
+exemplar_source | _source
+;
+
+// A DESCRIBE in a subquery describes that subquery, not the exemplars.
+describeInSubquery
+required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
+required_capability: describe_exemplars
+SET exemplars=true\;
+TS metrics-cpu | STATS AVG(cpu_time)
+| WHERE "value" IN (FROM k8s | DESCRIBE | KEEP name)
+;
+
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
+2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
+2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
+2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
+;
+
+// A DESCRIBE in a branch of a FROM describes that branch, not the exemplars.
+describeInFromSubquery
+required_capability: exemplars_setting_release
+required_capability: exemplars_exemplar_source_column
+required_capability: describe_exemplars
+required_capability: subquery_in_from_command
+SET exemplars=true\;
+FROM (TS metrics-cpu | STATS AVG(cpu_time)), (ROW x = 1 | DESCRIBE)
+;
+
+@timestamp:date          | metric_name:keyword | value:double | trace_id:keyword     | span_id:keyword | exemplar_source:_source
+2024-05-10T00:02:20.000Z | cpu_time            | 2.9          | trace-idle-cpu1-cpu  | span-5          | "{""@timestamp"":""2024-05-10T00:02:20.000Z"",""attributes"":{""cpu"":""cpu1"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-5"",""trace_id"":""trace-idle-cpu1-cpu"",""value"":2.9}"
+2024-05-10T00:01:10.000Z | cpu_time            | 8.1          | trace-busy-cpu0-cpu  | span-2          | "{""@timestamp"":""2024-05-10T00:01:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""busy""},""metric_name"":""cpu_time"",""span_id"":""span-2"",""trace_id"":""trace-busy-cpu0-cpu"",""value"":8.1}"
+2024-05-10T00:00:10.000Z | cpu_time            | 1.7          | trace-idle-cpu0-cpu  | span-1          | "{""@timestamp"":""2024-05-10T00:00:10.000Z"",""attributes"":{""cpu"":""cpu0"",""state"":""idle""},""metric_name"":""cpu_time"",""span_id"":""span-1"",""trace_id"":""trace-idle-cpu0-cpu"",""value"":1.7}"
+;

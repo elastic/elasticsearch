@@ -170,6 +170,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
+import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -182,6 +183,7 @@ import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
@@ -238,6 +240,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toSet;
@@ -3681,6 +3684,7 @@ public class EsqlSession {
             exemplarIndexPattern,
             requestFilter,
             result.minimumTransportVersion(),
+            preAnalysis.needsFieldSemantics(),
             listener.delegateFailureAndWrap((l, indexResolution) -> {
                 EsqlCCSUtils.updateExecutionInfoWithUnavailableClusters(executionInfo, indexResolution.inner().failures());
                 l.onResponse(
@@ -4106,6 +4110,40 @@ public class EsqlSession {
         return all;
     }
 
+    /**
+     * The first {@code DESCRIBE} of {@code plan}, which is the last one above its input, or null. Only the main chain is searched:
+     * the commands from the top of the query, and the left side of joins. A {@code DESCRIBE} in a subquery or in a branch of a
+     * {@code FROM} is another query's.
+     */
+    @Nullable
+    private static Describe firstDescribe(LogicalPlan plan) {
+        Describe described = null;
+        while (true) {
+            if (plan instanceof Describe describe) {
+                described = describe;
+            }
+            if (plan instanceof UnaryPlan unary) {
+                plan = unary.child();
+            } else if (plan instanceof BinaryPlan binary) {
+                plan = binary.left();
+            } else {
+                return described;
+            }
+        }
+    }
+
+    /**
+     * {@code plan} with {@code rewrite} applied to the input of its first {@code DESCRIBE}, else of its {@code INTO}, else to
+     * {@code plan}. {@code DESCRIBE} and {@code INTO} apply to the rewritten query, not to the one they are given.
+     */
+    private static LogicalPlan rewriteInput(LogicalPlan plan, UnaryOperator<LogicalPlan> rewrite) {
+        Describe describe = firstDescribe(plan);
+        if (describe != null) {
+            return plan.transformUp(Describe.class, d -> d == describe ? d.replaceChild(rewrite.apply(d.child())) : d);
+        }
+        return plan instanceof Into into ? into.replaceChild(rewrite.apply(into.child())) : rewrite.apply(plan);
+    }
+
     private LogicalPlan analyzedPlan(
         LogicalPlan parsed,
         UnmappedResolution unmappedResolution,
@@ -4138,22 +4176,26 @@ public class EsqlSession {
         );
         Analyzer analyzer = new Analyzer(analyzerContext, verifier);
         ExemplarsSettings exemplarsSettings = QuerySettings.EXEMPLARS.get(configuration.resolvedSettings());
-        // With exemplars, an INTO is not part of the metrics query: it writes the exemplars, so it is left out of the analysis of the
-        // metrics query, whose columns it would otherwise be checked against, and goes on top of the exemplars query.
-        Into exemplarsInto = exemplarsSettings.enabled() && parsed instanceof Into into ? into : null;
-        LogicalPlan plan = analyzer.analyze(exemplarsInto == null ? parsed : exemplarsInto.child());
+        LogicalPlan plan;
         if (exemplarsSettings.enabled()) {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
-            // metrics it aggregates; that query is analyzed in turn to resolve its fields. An INTO writes every row it is given, with
-            // no default limit, so the exemplars are then unlimited unless the setting limits them.
-            LogicalPlan exemplars = ExemplarsRewriter.exemplarsQuery(
-                plan,
-                r.indexResolution().values(),
-                r.exemplarsResolution(),
-                exemplarsSettings,
-                configuration.unlimitedResults() || exemplarsInto != null
+            // metrics it aggregates, analyzed in turn to resolve its fields. A DESCRIBE or an INTO stays on top of the exemplars. An
+            // INTO writes every row it is given, so the exemplars are unlimited unless the setting limits them.
+            boolean unlimited = configuration.unlimitedResults() || parsed instanceof Into;
+            plan = analyzer.analyze(
+                rewriteInput(
+                    parsed,
+                    metricsQuery -> ExemplarsRewriter.exemplarsQuery(
+                        analyzer.analyze(metricsQuery),
+                        r.indexResolution().values(),
+                        r.exemplarsResolution(),
+                        exemplarsSettings,
+                        unlimited
+                    )
+                )
             );
-            plan = analyzer.analyze(exemplarsInto == null ? exemplars : exemplarsInto.replaceChild(exemplars));
+        } else {
+            plan = analyzer.analyze(parsed);
         }
         plan.setAnalyzed();
         if (plan instanceof Into into) {

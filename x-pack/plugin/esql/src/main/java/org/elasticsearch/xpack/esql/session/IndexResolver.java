@@ -278,12 +278,14 @@ public class IndexResolver {
      * supports it; otherwise the resolution fails.
      * <p>
      * The relation is a regular one, not a time series one, so none of the time series or unmapped field handling of
-     * {@link #resolveMainIndicesVersioned} applies; {@code requestFilter} and {@code minimumVersion} work like there.
+     * {@link #resolveMainIndicesVersioned} applies; {@code requestFilter}, {@code minimumVersion} and {@code needsFieldSemantics} work
+     * like there.
      */
     public void resolveExemplarDataStreamsVersioned(
         String indexPattern,
         QueryBuilder requestFilter,
         TransportVersion minimumVersion,
+        boolean needsFieldSemantics,
         ActionListener<Versioned<IndexResolution>> listener
     ) {
         doResolveIndices(
@@ -296,7 +298,7 @@ public class IndexResolver {
             false,
             false,
             false,
-            false,
+            needsFieldSemantics,
             false,
             null,
             null,

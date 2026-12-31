@@ -1,4 +1,0 @@
-FROM employees
-| STATS language_code = MAX(languages) BY gender
-| INNER JOIN (FROM languages) ON language_code
-| KEEP gender, language_name

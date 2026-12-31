@@ -721,10 +721,9 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * After a {@code STATS} grouped by the key, the join runs on the coordinator, and the filter goes below the {@code STATS}, which
-     * still runs on the data nodes. It drops only the rows of groups the join drops.
+     * A filter doesn't go below a {@code STATS}, even one grouped by the key, so the index the {@code STATS} reads gets none.
      */
-    public void testInnerJoinAfterStatsByKeyFiltersLeftIndex() {
+    public void testInnerJoinAfterStatsByKeyDoesNotFilterLeftIndex() {
         builder("""
             FROM employees
             | STATS c = COUNT(*) BY language_code = languages
@@ -801,36 +800,6 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * A {@code STATS} grouped by an expression of a field, not by the field, gets no filter.
-     */
-    public void testInnerJoinAfterStatsByExpressionDoesNotFilterLeftIndex() {
-        builder("""
-            FROM employees
-            | STATS c = COUNT(*) BY language_code = languages * 2
-            | INNER JOIN (FROM languages) ON language_code
-            | KEEP c, language_name
-            """).stages(KEY_FILTER_STAGES)
-            .since(HASH_JOIN_ON_DATA_NODES)
-            .hashJoinBuildSide(List.of(List.of(2, new BytesRef("English")), List.of(6, new BytesRef("Spanish"))))
-            .run();
-    }
-
-    /**
-     * A key that the {@code STATS} computes, rather than groups by, gets no filter.
-     */
-    public void testInnerJoinOnAggregatedKeyDoesNotFilterLeftIndex() {
-        builder("""
-            FROM employees
-            | STATS language_code = MAX(languages) BY gender
-            | INNER JOIN (FROM languages) ON language_code
-            | KEEP gender, language_name
-            """).stages(KEY_FILTER_STAGES)
-            .since(HASH_JOIN_ON_DATA_NODES)
-            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
-            .run();
-    }
-
-    /**
      * The subquery's result never leaves the coordinating cluster, so a left side that reads a remote cluster isn't filtered on it.
      */
     public void testInnerJoinWithRemoteLeftSideDoesNotFilterLeftIndex() {
@@ -843,6 +812,134 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             .since(HASH_JOIN_ON_DATA_NODES)
             .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
             .run();
+    }
+
+    /**
+     * A filter on a subquery column turns a {@code LEFT OUTER JOIN} into an {@code INNER JOIN}, which then filters its left index as
+     * one written as an {@code INNER JOIN} does.
+     */
+    public void testLeftOuterJoinTurnedInnerFiltersLeftIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE language_name == "English"
+            | KEEP emp_no, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English"))))
+            .run();
+    }
+
+    /**
+     * A key that an {@code EVAL} computes keeps the filter above the {@code EVAL}, where the index can't answer it, so the index gets
+     * none.
+     */
+    public void testInnerJoinOnComputedKeyDoesNotFilterLeftIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages * 2
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(2, new BytesRef("English")), List.of(6, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * A key read from the lookup index of a {@code LOOKUP JOIN} filters neither index: the left index doesn't hold the key, and a
+     * lookup index is read one key at a time, not by a {@code terms} query.
+     */
+    public void testInnerJoinOnLookupFieldDoesNotFilterEitherIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | INNER JOIN (FROM languages | KEEP language_name) ON language_name
+            | KEEP emp_no, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(new BytesRef("English")), List.of(new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * A subquery that returns only a null key gets no filter: a null key matches nothing, and the index doesn't answer an empty
+     * {@code terms} query.
+     */
+    public void testInnerJoinWithOnlyNullKeyDoesNotFilterLeftIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(Arrays.asList(null, new BytesRef("Unknown"))))
+            .run();
+    }
+
+    /**
+     * The key of the second join is a column of the first join's subquery, so its filter goes into that subquery. That subquery runs
+     * first, before the second join's subquery has returned its keys, and drops the filter. The left index gets only the first join's
+     * filter.
+     */
+    public void testInnerJoinOnKeyFromEarlierSubqueryFiltersOnlyLeftIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | INNER JOIN (FROM languages | RENAME language_code AS code) ON language_name
+            | KEEP emp_no, language_name, code
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * After a {@code UNION ALL}, the filter goes into each branch. The branch that reads the key as a field filters its index, and
+     * the branch that computes the key doesn't.
+     */
+    public void testInnerJoinAfterUnionAllFiltersBranchThatReadsKey() {
+        builder("""
+            FROM
+              (FROM employees | EVAL language_code = languages | KEEP emp_no, language_code),
+              (FROM employees | EVAL language_code = languages * 2 | KEEP emp_no, language_code)
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * A join in a branch of a {@code FORK} filters the index that branch reads.
+     */
+    public void testInnerJoinInForkBranchFiltersLeftIndex() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | FORK (INNER JOIN (FROM languages) ON language_code | KEEP emp_no, language_name) (WHERE emp_no < 10010 | KEEP emp_no)
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * An {@code INNER JOIN} whose left side is empty is replaced with an empty result. The filter put on that side doesn't keep the
+     * join, nor does the optimizer keep putting it back.
+     */
+    public void testInnerJoinOnEmptyLeftSideIsPruned() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE false
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            """, STAGES);
     }
 
     // -- full-text functions on subquery columns --

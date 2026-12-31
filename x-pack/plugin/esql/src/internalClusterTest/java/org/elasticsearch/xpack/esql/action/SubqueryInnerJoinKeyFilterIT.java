@@ -252,35 +252,6 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * After a {@code STATS} grouped by the key, the filter goes below the {@code STATS}. The subquery returns {@code m-4} to {@code m-9}
-     * and a NULL for marker 7. The group {@code m-4} counts two documents: marker 4, and marker 3, which holds {@code m-3} and
-     * {@code m-4}. The filter keeps marker 3, as one of its values is among the keys, so the count stays two, the same as without the
-     * filter. The groups {@code m-5}, {@code m-6}, {@code m-8} and {@code m-9} count one document each.
-     */
-    public void testStatsByMultivaluedKey() {
-        QueryResult filtered = runProfiled("""
-            FROM events
-            | STATS docs = COUNT(*) BY k_mv
-            | INNER JOIN (FROM events | WHERE marker >= 4 AND marker < 10 | KEEP k_mv) ON k_mv
-            | STATS groups = COUNT(*), total = SUM(docs)
-            """);
-
-        assertThat(filtered.rows(), equalTo(List.of(List.of(5L, 6L))));
-        assertThat("only the left rows with a key among the subquery's were read", filtered.rowsRead(), lessThan((long) DOCS));
-
-        updateClusterSettings(Settings.builder().put(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey(), 0));
-        QueryResult unfiltered = runProfiled("""
-            FROM events
-            | STATS docs = COUNT(*) BY k_mv
-            | INNER JOIN (FROM events | WHERE marker >= 4 AND marker < 10 | KEEP k_mv) ON k_mv
-            | STATS groups = COUNT(*), total = SUM(docs)
-            """);
-
-        assertThat(unfiltered.rows(), equalTo(List.of(List.of(5L, 6L))));
-        assertThat("a threshold of 0 turns the filter off", unfiltered.rowsRead(), greaterThanOrEqualTo((long) DOCS));
-    }
-
-    /**
      * A {@code LEFT OUTER JOIN} keeps every left row, so it reads them all.
      */
     public void testLeftOuterJoinReadsEveryRow() {
@@ -321,6 +292,83 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
 
         assertThat(result.rows(), equalTo(List.of(List.of(150L, 11_175L))));
         assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * The filter goes below a {@code DISSECT} of another field, down to the index.
+     */
+    public void testAfterDissect() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | DISSECT k_keyword "k-%{n}"
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_integer) ON k_integer
+            | STATS matches = COUNT(*), total = SUM(TO_INTEGER(n))
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * The filter goes below an {@code MV_EXPAND} of another field, down to the index. Marker 3 holds two values of {@code k_mv}, so
+     * it gives two rows.
+     */
+    public void testAfterMvExpandOfOtherField() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | MV_EXPAND k_mv
+            | INNER JOIN (FROM events | WHERE marker < 4 | KEEP k_integer) ON k_integer
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(5L, 9L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * The filter goes below a {@code LOOKUP JOIN} on another field, down to the index.
+     */
+    public void testAfterLookupJoin() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("marker_labels")
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.mode", "lookup"))
+                .setMapping("marker", "type=long", "label", "type=keyword")
+        );
+        client().prepareBulk()
+            .add(new IndexRequest("marker_labels").source("marker", 0, "label", "zero"))
+            .add(new IndexRequest("marker_labels").source("marker", 1, "label", "one"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        ensureYellow("marker_labels");
+
+        QueryResult result = runProfiled("""
+            FROM events
+            | LOOKUP JOIN marker_labels ON marker
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_integer) ON k_integer
+            | STATS matches = COUNT(*), labels = COUNT(label)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 2L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * The key of the second join is a column of the first join's subquery, so the second join's filter goes into that subquery.
+     * That subquery runs first, before the second join's subquery has returned its keys, and drops the filter. The left side is still
+     * filtered on the first join's keys, markers 0 to 4, and the second join keeps markers 0 to 2.
+     */
+    public void testKeyFromEarlierSubquery() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 5 | KEEP k_keyword, k_integer) ON k_keyword
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_integer) ON k_integer
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the left rows matching the first join's keys were read", result.rowsRead(), lessThan((long) DOCS));
     }
 
     /**

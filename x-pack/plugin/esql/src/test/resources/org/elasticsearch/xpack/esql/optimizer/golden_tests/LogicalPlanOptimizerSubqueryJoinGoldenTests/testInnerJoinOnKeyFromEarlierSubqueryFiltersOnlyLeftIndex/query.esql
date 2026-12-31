@@ -1,0 +1,5 @@
+FROM employees
+| EVAL language_code = languages
+| INNER JOIN (FROM languages) ON language_code
+| INNER JOIN (FROM languages | RENAME language_code AS code) ON language_name
+| KEEP emp_no, language_name, code

@@ -36,9 +36,9 @@ import java.util.function.Predicate;
  * {@link InnerJoinKeyFilter}): with the keys, if it landed right on an index that answers them as a {@code terms} query, and with
  * nothing otherwise. Evaluated row by row, the list costs more than the hash lookup it would save.
  * <p>
- * Dropping it never changes the result: it keeps every row the join keeps. So a rule may move it wherever a {@code WHERE} may go, and
- * also below a {@code STATS} grouped by the key, which a {@code WHERE} can't pass (see {@code PushDownAndCombineFilters}). It is never
- * evaluated, folded or serialized: whatever is left of it when a plan is mapped to a physical plan is dropped (see {@link #dropAll}).
+ * Dropping it never changes the result: it keeps every row the join keeps. So a rule may move it wherever a {@code WHERE} may go. It is
+ * never evaluated, folded or serialized: whatever is left of it when a plan is mapped to a physical plan is dropped (see
+ * {@link #dropAll}).
  */
 public final class SubqueryJoinKeys extends Expression {
     private final NameId subqueryKey;

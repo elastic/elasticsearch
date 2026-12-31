@@ -142,6 +142,8 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature MULTI_VALUED_BINARY_INDEX_SORT_SPARSE_FIX = new NodeFeature(
         "mapper.multi_valued_binary_index_sort_sparse_fix"
     );
+    /** A {@code regexp} query on a {@code wildcard} field reads {@code ~} as complement instead of failing. */
+    public static final NodeFeature WILDCARD_REGEXP_COMPLEMENT_FIX = new NodeFeature("mapper.wildcard.regexp_complement_fix");
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -241,7 +243,8 @@ public class MapperFeatures implements FeatureSpecification {
             DOC_VALUES_NULLABILITY,
             FLATTENED_COLUMNAR_ROOT_VALUES,
             PUT_MAPPING_NO_TYPES_CHECK,
-            MULTI_VALUED_BINARY_INDEX_SORT_SPARSE_FIX
+            MULTI_VALUED_BINARY_INDEX_SORT_SPARSE_FIX,
+            WILDCARD_REGEXP_COMPLEMENT_FIX
         );
     }
 }

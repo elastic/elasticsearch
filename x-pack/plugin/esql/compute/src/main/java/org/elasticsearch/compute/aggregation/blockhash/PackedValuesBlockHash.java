@@ -975,7 +975,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
     public PartitionedHashTable.PartitionedHashKeys readPartitionKeys(StreamInput in, int partition, CircuitBreaker breaker)
         throws IOException {
         boolean seenNull = in.readBoolean();
-        return new PartitionedHashKeysWithSeenNull(BytesRefSwissHash.readPartitionKeys(in, partition, breaker), seenNull);
+        PartitionedHashKeys keys = fixedLongsHash != null
+            ? FixedLongsSwissHash.readPartitionKeys(in, partition, breaker)
+            : BytesRefSwissHash.readPartitionKeys(in, partition, breaker);
+        return new PartitionedHashKeysWithSeenNull(keys, seenNull);
     }
 
     @Override

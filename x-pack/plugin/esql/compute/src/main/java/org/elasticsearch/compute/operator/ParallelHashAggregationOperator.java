@@ -719,6 +719,11 @@ public final class ParallelHashAggregationOperator implements Operator {
             worker.runsCount.incrementAndGet();
         }
 
+        /** The index of the task's worker, for a test's pool that treats the tasks of some workers differently. */
+        int workerIndex() {
+            return worker.workerIndex;
+        }
+
         @Override
         protected void doRun() {
             worker.scheduled.set(false);

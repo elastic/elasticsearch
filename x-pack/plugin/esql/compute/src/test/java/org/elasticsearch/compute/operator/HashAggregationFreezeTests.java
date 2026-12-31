@@ -28,6 +28,7 @@ import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.CompositeBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
@@ -195,22 +196,36 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             // state. A query that holds nothing is not half way to any budget, so that stage prepares to spill only
             // once its first page has charged the driver, and freezes on the groups of that page
             boolean holdsNothingEmpty = sum == false && keys.equals(List.of(ElementType.BOOLEAN));
+            // Under a kilobyte, or a byte, the pages a frozen stage keeps to gather reach their cap one by one, and
+            // every page's rows go out by themselves. Half the runs have a budget whose cap holds several partial
+            // pages, with the query held past it so that the stage freezes where it does under the small one: the
+            // rows are then gathered across pages, null keys among the others, and keys of every type
+            boolean gathers = holdsNothingEmpty == false && randomBoolean();
+            long budget = gathers ? ByteSizeValue.ofKb(between(256, 1024)).getBytes() : sum ? ByteSizeValue.ofKb(1).getBytes() : 1;
             DriverContext spilling = spillingDriverContext(
-                sum ? ByteSizeValue.ofKb(1) : ByteSizeValue.ofBytes(1),
+                ByteSizeValue.ofBytes(budget),
                 minSpillBytes,
                 store,
                 EsExecutors.DIRECT_EXECUTOR_SERVICE
             );
-            Map<List<Object>, Long> actual = runChain(
-                () -> spillingDriverContext(spilling),
-                spilling,
-                keys,
-                rows,
-                rowsPerPage,
-                minSpillBytes == 0 && holdsNothingEmpty == false ? Freeze.ON_NO_GROUP : Freeze.ON_FIRST_GROUPS,
-                sum
-            );
-            assertThat("keys " + keys, actual, equalTo(expected));
+            CircuitBreaker query = spilling.queryScope().breaker();
+            long pressure = gathers ? budget : 0;
+            query.addWithoutBreaking(pressure);
+            Map<List<Object>, Long> actual;
+            try {
+                actual = runChain(
+                    () -> spillingDriverContext(spilling),
+                    spilling,
+                    keys,
+                    rows,
+                    rowsPerPage,
+                    minSpillBytes == 0 && holdsNothingEmpty == false ? Freeze.ON_NO_GROUP : Freeze.ON_FIRST_GROUPS,
+                    sum
+                );
+            } finally {
+                query.addWithoutBreaking(-pressure);
+            }
+            assertThat("keys " + keys + (gathers ? " gathered under " + budget : ""), actual, equalTo(expected));
         } finally {
             closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
@@ -403,6 +418,97 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                         if (page != null) {
                             results.add(page);
                         }
+                    }
+                }
+            } finally {
+                query.addWithoutBreaking(-budget);
+            }
+            assertThat(sums(results, stages.k()), equalTo(expected));
+        } finally {
+            Releasables.close(results);
+            Releasables.close(partials);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Pages with a block no builder gathers go out a page at a time, also when several of them wait: each page's rows
+     * for a partition are a record of their own, as before the pages were kept. The block here is a composite one
+     * that rides along in a channel the stage does not read, in every partial page; a builder for it does not exist,
+     * so that gathering these pages would throw. Six pages wait under the cap and go out when the input ends.
+     */
+    public void testPagesNoBuilderGathersGoOutAPageAtATime() throws Exception {
+        List<ElementType> keys = List.of(ElementType.LONG);
+        int rowsPerPage = 100;
+        int pages = 6;
+        List<List<Object>> rows = new ArrayList<>();
+        for (int page = 0; page < pages; page++) {
+            for (int r = 0; r < rowsPerPage; r++) {
+                List<Object> row = new ArrayList<>(2);
+                // a key in three of four rows is new, the others merge into a group of an earlier page
+                row.add((long) between(0, (page + 1) * rowsPerPage));
+                row.add(randomIntBetween(-1_000_000, 1_000_000));
+                rows.add(row);
+            }
+        }
+        Map<List<Object>, Long> expected = runChain(
+            this::residentDriverContext,
+            residentDriverContext(),
+            keys,
+            rows,
+            rowsPerPage,
+            Freeze.NONE
+        );
+        MemorySpillStore store = inlineStore();
+        // a cap of 256kb, which the six pages are far from; the query is held past its budget, so that the stage
+        // freezes before its first page
+        long budget = ByteSizeValue.ofMb(4).getBytes();
+        List<Page> results = new ArrayList<>();
+        List<Page> partials = new ArrayList<>();
+        try {
+            DriverContext ctx = spillingDriverContext(
+                blockFactory(ByteSizeValue.ofMb(64)),
+                ByteSizeValue.ofBytes(budget),
+                0,
+                store,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            );
+            Stages stages = stages(keys);
+            for (Page partial : partials(() -> spillingDriverContext(ctx), stages, rows, rowsPerPage)) {
+                Block[] blocks = new Block[partial.getBlockCount() + 1];
+                for (int b = 0; b < partial.getBlockCount(); b++) {
+                    blocks[b] = partial.getBlock(b);
+                }
+                Block[] inner = { ctx.blockFactory().newConstantIntBlockWith(partials.size(), partial.getPositionCount()) };
+                blocks[partial.getBlockCount()] = new CompositeBlock(inner);
+                partials.add(new Page(blocks));
+            }
+            assertThat(partials, hasSize(pages));
+            CircuitBreaker query = ctx.queryScope().breaker();
+            query.addWithoutBreaking(budget);
+            try (Operator op = stages.last().get(ctx)) {
+                long routed = 0;
+                while (partials.isEmpty() == false) {
+                    Page page = partials.removeFirst();
+                    routed += page.getPositionCount();
+                    op.addInput(page);
+                    HashAggregationOperator.FreezeStatus freeze = freezeOf(op.status());
+                    assertNotNull("frozen before its first page", freeze);
+                    assertThat("no group is frozen, every row is routed", freeze.groupsFrozen(), equalTo(0L));
+                    assertThat("the pages wait", freeze.rowsSpilled(), equalTo(0L));
+                }
+                op.finish();
+                assertThat("the end of the input sends them", freezeOf(op.status()).rowsSpilled(), equalTo(routed));
+                int rounds = 0;
+                while (op.isFinished() == false) {
+                    assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(10_000));
+                    assertTrue("an inline store never blocks", op.isBlocked().listener().isDone());
+                    Page page = op.getOutput();
+                    if (page != null) {
+                        results.add(page);
                     }
                 }
             } finally {

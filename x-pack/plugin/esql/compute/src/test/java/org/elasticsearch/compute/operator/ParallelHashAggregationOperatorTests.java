@@ -81,6 +81,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -770,8 +771,12 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
 
     /**
      * The same with a configured threshold under the budget's share, as the default sixteen megabytes are under a
-     * budget of gigabytes: a worker that has written a batch splits at the share from then on, so the shape is cut
-     * for batches of a share, not of the lower threshold.
+     * budget of gigabytes, a source that outruns the workers and the store completing on another thread: a worker
+     * that has written a batch splits at the share from then on, and the shape is cut for batches of a share.
+     * <p>
+     * Coverage of that shape under a breaker, which fails when the shape the model cuts does not hold. It does not
+     * tell a model that counts the share from one that counts the lower threshold: under megabytes both cut a shape
+     * that holds, and what parts them is computed for gigabytes in {@link #testInFlightCountsABatchOfAShare}.
      */
     public void testSpillsWithinTwiceTheBudgetWithAThresholdUnderTheShare() {
         int rowsPerPage = 64;
@@ -798,7 +803,16 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 // from twice the floor, where a share of four workers is above the threshold, to eight times
                 long budget = (long) (2 * floor * Math.pow(4, i / 7.0));
                 assertThat(PartitionedHashAggregations.spillSplitThreshold(budget, 4), greaterThan(threshold));
-                assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, (int) (3 * budget / rowBytes));
+                assertWideKeysSpillWithinTheBreaker(
+                    budget,
+                    0,
+                    config,
+                    4,
+                    true,
+                    rowsPerPage,
+                    (int) (3 * budget / rowBytes),
+                    new StoreAndCodec(newStore(MemorySpillStore.Completion.EXECUTOR), threadPool.generic())
+                );
             }
         } finally {
             ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
@@ -842,6 +856,10 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * A full input whose workers are parked on a backlogged write: the driver waits for the next write to end, and the
      * first that ends wakes it, with the others still on their way. The pool and the codec hold their tasks until this
      * thread runs them, so the driver hashes and splits by itself and the writes go no further than the codec's queue.
+     * <p>
+     * This is the wait and its wake. What no test can place is every write landing between the driver's look at the
+     * backlog and its taking of the listener, which left it asleep on a listener nothing completes: the two are one
+     * call now, and {@link #testAWritesListenerIsHandedOutOnlyWhileAGenerationIsQueued} is what that call answers.
      */
     public void testAFullInputWaitsForABackloggedWriteAndWakesWhenOneEnds() throws Exception {
         backloggedWriteWakesTheDriver(false);
@@ -853,6 +871,49 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      */
     public void testTheEndOfTheInputWaitsForABackloggedWriteAndWakesWhenOneEnds() throws Exception {
         backloggedWriteWakesTheDriver(true);
+    }
+
+    /**
+     * The registry hands a driver the listener of the next write's end only while a generation waits for a write
+     * slot, in one answer with the look: the write whose end takes the last generation off the queue is in flight
+     * then, and completes that very listener. Asked once nothing is queued it hands out none. A listener handed out
+     * whatever the queue holds is one no write may be left to complete, and a driver that waits on it sleeps on with
+     * an empty input and nothing in flight.
+     */
+    public void testAWritesListenerIsHandedOutOnlyWhileAGenerationIsQueued() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        List<Runnable> codecTasks = new ArrayList<>();
+        // a budget any generation crosses: each is written, and no write gets past the codec's queue
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, newStore(), codecTasks::add);
+        HashAggregationOperator op = sumByLongOperator(driverContext);
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 1);
+        try {
+            int batch = 0;
+            for (; batch < PartitionedHashAggregations.MAX_WRITES_IN_FLIGHT; batch++) {
+                splitBatch(driverContext, registry, op, batch);
+                assertNull("as many writes as may be in flight, none queued", registry.backloggedWriteDone());
+            }
+            splitBatch(driverContext, registry, op, batch++);
+            splitBatch(driverContext, registry, op, batch++);
+            SubscribableListener<Void> nextWrite = registry.backloggedWriteDone();
+            assertNotNull("two generations wait for a slot", nextWrite);
+            assertFalse(nextWrite.isDone());
+            while (nextWrite.isDone() == false) {
+                assertFalse("a write ends before the codec has run everything", codecTasks.isEmpty());
+                codecTasks.removeFirst().run();
+            }
+            assertNotNull("one generation still waits", registry.backloggedWriteDone());
+            runAll(codecTasks);
+            assertThat(registry.pendingWrites(), equalTo(0));
+            assertNull("every write has ended and none is queued: no listener to sleep on", registry.backloggedWriteDone());
+        } finally {
+            registry.close();
+            op.close();
+            runAll(codecTasks);
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
     }
 
     private void backloggedWriteWakesTheDriver(boolean atTheEndOfTheInput) throws Exception {
@@ -1085,6 +1146,13 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * starts rejecting; one that rejects every other task where it is submitted; one that takes every other task and
      * rejects it later from another thread, as the compute executor does to a queued task when a later submission
      * finds it full; and one that rejects in bursts.
+     * <p>
+     * Coverage of those pools under threads: it fails when a driver does not come back or the breaker refuses. It
+     * pins none of the waits by itself, which are placed by hand in
+     * {@link #testAFullInputWaitsForAQueuedTaskWhenTheOthersAreRejected},
+     * {@link #testATaskThatFindsItsWorkerLockedDoesNotWakeTheDriver},
+     * {@link #testTheEndOfARetiredWorkersTaskWakesTheDriver} and
+     * {@link #testAFullInputWaitsForABackloggedWriteAndWakesWhenOneEnds}.
      */
     public void testPoolsThatRejectSpillWithWritesOnOtherThreads() {
         TestThreadPool four = new TestThreadPool(
@@ -1466,6 +1534,204 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             query.addWithoutBreaking(-pressure);
             op.close();
             runAll(tasks);
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * The task of a retired worker ends without a poll, and its end is what wakes a driver that waits for it. The
+     * armed registry lets one of two workers hash; the pool rejects the tasks of the one that hashes, so the driver
+     * drains the input itself, and holds those of the retired one, which the end of a write schedules with the
+     * others. The driver finds the input full, has the hashing worker's task rejected and waits for the task that is
+     * queued. That task takes no page when it runs: with no signal at its end the driver sleeps on, a page in the
+     * input and no task left.
+     */
+    public void testTheEndOfARetiredWorkersTaskWakesTheDriver() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(8).getBytes();
+        List<Runnable> held = new ArrayList<>();
+        AtomicReference<ParallelHashAggregationOperator> built = new AtomicReference<>();
+        Executor pool = command -> {
+            PartitionedHashAggregations.Armed armed = built.get() == null ? null : built.get().armed();
+            int hashing = armed == null ? Integer.MAX_VALUE : armed.workers();
+            if (((ParallelHashAggregationOperator.WorkerTask) command).workerIndex() >= hashing) {
+                held.add(command);
+            } else {
+                reject(command);
+            }
+        };
+        DriverContext driverContext = spillingDriverContext(
+            ByteSizeValue.ofBytes(budget),
+            0,
+            newStore(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        var config = new HashAggregationOperator.ParallelConfig(
+            pool,
+            2,
+            2,
+            1024,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        int rowsPerPage = 1000;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        long rows = 0;
+        ParallelHashAggregationOperator op;
+        try {
+            // promoted on groups of its own, far from the budget: not armed, and it knows what a page takes
+            origin.addInput(source.getOutput());
+            rows += rowsPerPage;
+            op = new ParallelHashAggregationOperator(config, origin);
+        } finally {
+            origin.close();
+        }
+        built.set(op);
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        long pressure = budget;
+        // the query is held past its budget: the next page arms the registry, and under a megabyte a worker of the
+        // budget one worker hashes and one page waits
+        query.addWithoutBreaking(pressure);
+        long groups = 0;
+        try {
+            for (int fed = 0; op.needsInput(); fed++) {
+                assertThat("a write's end schedules the retired worker, and the driver waits for its task", fed, lessThan(200));
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertThat("one worker hashes", op.armed().workers(), equalTo(1));
+            assertThat("the retired worker's task is queued", held, hasSize(1));
+            assertThat(op.isBlocked().reason(), equalTo("waiting for the workers to take input"));
+            SubscribableListener<Void> wait = op.isBlocked().listener();
+            assertFalse("the driver waits for the task that is queued", wait.isDone());
+            // the task runs: its worker is retired and takes no page
+            runAll(held);
+            assertTrue("the task's end wakes the driver", wait.isDone());
+            assertTrue("which drains the input itself", op.needsInput());
+            query.addWithoutBreaking(-pressure);
+            pressure = 0;
+            op.finish();
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                runAll(held);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            assertThat(groups, equalTo(rows));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            op.close();
+            runAll(held);
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * In phase two the driver's own pass finds its worker waiting for a slice that has not landed, and waits for it:
+     * the landing schedules the worker. A task scheduled at once instead would find the same wait, and one the pool
+     * rejects signals progress as it is rejected, which brings the driver straight back to a worker it cannot move,
+     * turn after turn for as long as the restore takes. One worker here, a pool that takes no task, and a store that
+     * completes where it is called until the driver has emitted its first partition and holds what it is asked from
+     * then on, which is the reads of the next partition's slices.
+     */
+    public void testTheDriversPassWaitsForASliceThatHasNotLanded() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(4).getBytes();
+        List<Runnable> heldCompletions = new ArrayList<>();
+        AtomicBoolean hold = new AtomicBoolean();
+        MemorySpillStore store = new MemorySpillStore(MemorySpillStore.Completion.EXECUTOR, completion -> {
+            if (hold.get()) {
+                heldCompletions.add(completion);
+            } else {
+                completion.run();
+            }
+        }, Long.MAX_VALUE, "test.spill", new Random(randomLong()));
+        stores.add(store);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        var config = new HashAggregationOperator.ParallelConfig(
+            ParallelHashAggregationOperatorTests::reject,
+            1,
+            4,
+            1024,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, 4);
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        // the query is held past its budget: every generation is written out
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        long pressure = budget;
+        query.addWithoutBreaking(pressure);
+        int rowsPerPage = 64;
+        int rows = 120 * rowsPerPage;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, rows, rowsPerPage);
+        long groups = 0;
+        try {
+            Page page;
+            while ((page = source.getOutput()) != null) {
+                assertTrue("the driver drains the input the pool leaves to it", op.needsInput());
+                op.addInput(page);
+            }
+            query.addWithoutBreaking(-pressure);
+            pressure = 0;
+            op.finish();
+            // the first partition, restored and emitted where the driver asks
+            for (int turns = 0; groups == 0; turns++) {
+                assertThat("the driver emits a partition", turns, lessThan(100_000));
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            var status = (HashAggregationOperator.Status) op.status();
+            var partitioning = (ParallelHashAggregationOperator.PartitioningStatus) status.extraFields().getLast();
+            assertThat("the generations were written", partitioning.spill().spillRuns(), greaterThan(0));
+            hold.set(true);
+            Page output;
+            while ((output = op.getOutput()) != null) {
+                // what was left of the first partition
+                groups += output.getPositionCount();
+                output.releaseBlocks();
+            }
+            assertFalse(op.isFinished());
+            assertThat("the next partition's slice is held by the store", heldCompletions, not(empty()));
+            SubscribableListener<Void> wait = op.isBlocked().listener();
+            assertFalse("the driver waits for the slice", wait.isDone());
+            for (int again = 0; again < 50; again++) {
+                assertNull(op.getOutput());
+                assertFalse("asked again, it waits again", op.isBlocked().listener().isDone());
+            }
+            hold.set(false);
+            runAll(heldCompletions);
+            assertTrue("the landing wakes the driver", wait.isDone());
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            assertThat(groups, equalTo((long) rows));
+        } finally {
+            hold.set(false);
+            runAll(heldCompletions);
+            query.addWithoutBreaking(-pressure);
+            op.close();
         }
         driverContext.finish();
         PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
@@ -1896,6 +2162,11 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * thread or on the driver's, with the pool running its tasks or rejecting every other, the store completing on
      * another thread and the codec on a pool. The driver comes back with the breaker's exception, as every run of
      * this shape has so far, or with every group, and nothing stays.
+     * <p>
+     * Coverage of a failure in phase two under threads: it fails when the driver does not come back, when what comes
+     * out is not the breaker's exception, or when a reservation or a spilled byte stays. It does not notice a failed
+     * step that is not final under its worker's lock: {@link #testAFailedStepOfPhaseTwoIsFinalBeforeTheWorkerIsUnlocked}
+     * and {@link #testACombinerWhosePartitionFailedHoldsNone} are what does.
      */
     public void testABreakerThatRefusesWhileCombiningFailsTheQueryAndNothingStays() throws Exception {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());

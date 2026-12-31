@@ -188,7 +188,7 @@ public class HashAggregationOperator implements Operator {
     public static final int DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD = 100_000;
 
     // TODO: Push down LIMIT only
-    public record TopAggregation(int aggregatorIndex, boolean asc, int limit) {}
+    public record TopAggregation(int aggregatorIndex, boolean asc, int limit, boolean hasTieBreaker) {}
 
     public record ParallelConfig(
         Executor executor,
@@ -301,6 +301,10 @@ public class HashAggregationOperator implements Operator {
             this.topAggregation = builder.topAggregation;
             this.parallelConfig = builder.parallelConfig;
             this.allowPartitionedOutput = builder.allowPartitionedOutput;
+        }
+
+        public TopAggregation topAggregation() {
+            return topAggregation;
         }
 
         @Override
@@ -1660,7 +1664,7 @@ public class HashAggregationOperator implements Operator {
                     try (var allKeys = blockHash.nonEmpty()) {
                         keys = aggregators.get(topAggregation.aggregatorIndex())
                             .aggregatorFunction()
-                            .selectTopN(allKeys, topAggregation.limit(), topAggregation.asc());
+                            .selectTopN(allKeys, topAggregation.limit(), topAggregation.asc(), topAggregation.hasTieBreaker());
                     }
                 } else {
                     try (var allKeys = blockHash.nonEmpty()) {

@@ -385,6 +385,53 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
             .build();
     }
 
+    /**
+     * Runs the aggregation the way {@code SPARKLINE} companions and aggregations pushed through {@code UnionAll} run: wrapped in
+     * {@link ToPartialGroupingAggregatorFunction} through {@code INITIAL -> FINAL}, then in
+     * {@link FromPartialGroupingAggregatorFunction} through {@code INITIAL -> FINAL}. Each stage emits one group per page,
+     * so the wrappers evaluate many slices of the delegate's prepared state and must release it.
+     */
+    public final void testToPartialFromPartial() {
+        var runner = new TestDriverRunner().builder(driverContext()).collectDeepCopy();
+        int end = between(50, 60);
+        runner.input(simpleInput(runner.blockFactory(), end));
+        List<Page> results = runner.run(
+            partialFactory(AggregatorMode.INITIAL, true),
+            partialFactory(AggregatorMode.FINAL, true),
+            partialFactory(AggregatorMode.INITIAL, false),
+            partialFactory(AggregatorMode.FINAL, false)
+        );
+        assertSimpleOutput(runner.deepCopy(), results);
+    }
+
+    private Operator.OperatorFactory partialFactory(AggregatorMode mode, boolean toPartial) {
+        List<Integer> rawChannels = channels(AggregatorMode.SINGLE);
+        List<Integer> intermediateChannels = range(0, aggregatorIntermediateBlockCount()).boxed().toList();
+        GroupingAggregator.Factory factory = new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext driverContext) {
+                if (toPartial) {
+                    List<Integer> delegateChannels = mode.isInputPartial() ? intermediateChannels : rawChannels;
+                    GroupingAggregatorFunction delegate = aggregatorFunction().groupingAggregator(driverContext, delegateChannels);
+                    return new GroupingAggregator(new ToPartialGroupingAggregatorFunction(delegate, List.of(1)), mode);
+                }
+                GroupingAggregatorFunction delegate = aggregatorFunction().groupingAggregator(driverContext, intermediateChannels);
+                return new GroupingAggregator(new FromPartialGroupingAggregatorFunction(delegate, 1), mode);
+            }
+
+            @Override
+            public String describe() {
+                return (toPartial ? "to_partial(" : "from_partial(") + aggregatorFunction().describe() + ")";
+            }
+        };
+        return HashAggregationOperatorTests.randomBuilder()
+            .groups(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)))
+            .mode(mode)
+            .aggregators(List.of(factory))
+            .maxPageSize(1)
+            .build();
+    }
+
     private SourceOperator nullValues(SourceOperator source, BlockFactory blockFactory) {
         return new NullInsertingSourceOperator(source, blockFactory) {
             @Override

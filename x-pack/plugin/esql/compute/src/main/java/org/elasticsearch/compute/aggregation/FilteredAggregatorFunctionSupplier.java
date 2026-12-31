@@ -62,6 +62,11 @@ public record FilteredAggregatorFunctionSupplier(AggregatorFunctionSupplier next
     }
 
     @Override
+    public boolean supportsTopAggregation() {
+        return next.supportsTopAggregation();
+    }
+
+    @Override
     public String describe() {
         return "Filtered[next=" + next.describe() + ", filter=" + filter + "]";
     }

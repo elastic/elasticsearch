@@ -18,7 +18,9 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
@@ -161,6 +163,12 @@ final class SearchRecoveryWarmingTestUtils {
                 )
             )
         );
+    }
+
+    /// The sum of all the measurements that `registry` recorded for the long instrument `name`. For an up-down counter this is its
+    /// current value, because each measurement is a change of the counter.
+    static long measurementsTotal(RecordingMeterRegistry registry, InstrumentType type, String name) {
+        return registry.getRecorder().getMeasurements(type, name).stream().mapToLong(Measurement::getLong).sum();
     }
 
     /// [TestThreadPool] that captures the single command handed to [TestThreadPool#schedule] instead of scheduling it, so tests decide

@@ -142,8 +142,8 @@ public record FilteredGroupingAggregatorFunction(GroupingAggregatorFunction next
     }
 
     @Override
-    public IntVector selectTopN(IntVector selected, int limit, boolean asc) {
-        return next.selectTopN(selected, limit, asc);
+    public IntVector selectTopN(IntVector selected, int limit, boolean asc, boolean hasTieBreaker) {
+        return next.selectTopN(selected, limit, asc, hasTieBreaker);
     }
 
     @Override

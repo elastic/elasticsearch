@@ -89,26 +89,36 @@ public class ToPartialGroupingAggregatorFunction implements GroupingAggregatorFu
 
     @Override
     public PreparedForEvaluation prepareEvaluateIntermediate(IntVector selected, GroupingAggregatorEvaluationContext ctx) {
-        return (blocks, offset, selectedInPage) -> evaluate(blocks, offset, selectedInPage, ctx);
+        return asComposite(delegate.prepareEvaluateIntermediate(selected, ctx), delegate.intermediateBlockCount());
     }
 
     @Override
     public PreparedForEvaluation prepareEvaluateFinal(IntVector selected, GroupingAggregatorEvaluationContext ctx) {
-        return (blocks, offset, selectedInPage) -> evaluate(blocks, offset, selectedInPage, ctx);
+        return asComposite(delegate.prepareEvaluateIntermediate(selected, ctx), delegate.intermediateBlockCount());
     }
 
-    private void evaluate(Block[] blocks, int offset, IntVector selected, GroupingAggregatorEvaluationContext evaluationContext) {
-        final Block[] partialBlocks = new Block[delegate.intermediateBlockCount()];
-        boolean success = false;
-        try {
-            delegate.prepareEvaluateIntermediate(selected, evaluationContext).evaluate(partialBlocks, 0, selected);
-            blocks[offset] = new CompositeBlock(partialBlocks);
-            success = true;
-        } finally {
-            if (success == false) {
-                Releasables.close(partialBlocks);
+    static PreparedForEvaluation asComposite(PreparedForEvaluation prepared, int intermediateBlockCount) {
+        return new PreparedForEvaluation() {
+            @Override
+            public void evaluate(Block[] blocks, int offset, IntVector selectedInPage) {
+                final Block[] partialBlocks = new Block[intermediateBlockCount];
+                boolean success = false;
+                try {
+                    prepared.evaluate(partialBlocks, 0, selectedInPage);
+                    blocks[offset] = new CompositeBlock(partialBlocks);
+                    success = true;
+                } finally {
+                    if (success == false) {
+                        Releasables.close(partialBlocks);
+                    }
+                }
             }
-        }
+
+            @Override
+            public void close() {
+                prepared.close();
+            }
+        };
     }
 
     @Override

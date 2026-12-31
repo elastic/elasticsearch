@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -572,7 +573,7 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
      *                   \_EsRelation[k8s]
      */
     public void testScalarInnerAggregate() {
-        var plan = planPromql("PROMQL index=k8s step=1h result=(scalar(sum by (cluster) (network.bytes_in)))");
+        var plan = planPromql("PROMQL index=k8s step=1h start=$now-1h end=$now result=(scalar(sum by (cluster) (network.bytes_in)))");
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step")));
 
         var project = as(plan, Project.class);
@@ -582,11 +583,19 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
             .findFirst()
             .orElseThrow();
 
-        var eval = as(isNotNullFilter.child(), Eval.class);
-        assertThat(eval.fields(), hasSize(2));
-
-        var stepRangeFilter = as(eval.child(), Filter.class);
-        var scalarAgg = as(stepRangeFilter.child(), Aggregate.class);
+        // scalar() left-joins its aggregation onto every step of the range
+        // (NaN where the child is empty), so locate nodes by collecting them
+        // instead of walking the child chain.
+        assertThat(plan.collect(HashJoin.class), not(empty()));
+        var scalarAgg = plan.collect(Aggregate.class)
+            .stream()
+            .filter(
+                a -> a.groupings().size() == 1
+                    && Expressions.attribute(a.groupings().getFirst()).name().equals("step")
+                    && a.aggregates().size() == 3
+            )
+            .findFirst()
+            .orElseThrow();
         assertThat(scalarAgg.groupings(), hasSize(1));
         assertThat(Expressions.attribute(scalarAgg.groupings().getFirst()).name(), equalTo("step"));
 
@@ -616,7 +625,7 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
      *             \_EsRelation[k8s]
      */
     public void testScalar() {
-        var plan = planPromql("PROMQL index=k8s step=1h result=(scalar(network.bytes_in))");
+        var plan = planPromql("PROMQL index=k8s step=1h start=$now-1h end=$now result=(scalar(network.bytes_in))");
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step")));
 
         var project = as(plan, Project.class);
@@ -626,11 +635,19 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
             .findFirst()
             .orElseThrow();
 
-        var eval = as(isNotNullFilter.child(), Eval.class);
-        assertThat(eval.fields(), hasSize(2));
-
-        var stepRangeFilter = as(eval.child(), Filter.class);
-        var scalarAgg = as(stepRangeFilter.child(), Aggregate.class);
+        // scalar() left-joins its aggregation onto every step of the range
+        // (NaN where the child is empty), so locate nodes by collecting them
+        // instead of walking the child chain.
+        assertThat(plan.collect(HashJoin.class), not(empty()));
+        var scalarAgg = plan.collect(Aggregate.class)
+            .stream()
+            .filter(
+                a -> a.groupings().size() == 1
+                    && Expressions.attribute(a.groupings().getFirst()).name().equals("step")
+                    && a.aggregates().size() == 3
+            )
+            .findFirst()
+            .orElseThrow();
         assertThat(scalarAgg.groupings(), hasSize(1));
         assertThat(Expressions.attribute(scalarAgg.groupings().getFirst()).name(), equalTo("step"));
         assertThat(scalarAgg.aggregates(), hasSize(3));

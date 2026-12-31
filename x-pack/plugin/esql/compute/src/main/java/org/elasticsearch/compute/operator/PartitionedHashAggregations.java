@@ -108,8 +108,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * The shape of the operator as configured, which is the one it has without a query scope and keeps until its
      * registry is armed, and what the promoted operator knew of its input, which sizes the armed one.
      *
-     * @param pageRows the rows of an input page, zero when the operator has seen none
-     * @param keyBytes what a group takes, zero when the operator held none
+     * @param pageRows the rows of an input page, zero when the operator has seen none: an armed registry then takes an
+     *                 output page's rows for them
+     * @param keyBytes what a group takes, zero when the operator held none, as one promoted by a received partitioned
+     *                 block does: an armed registry then takes what its generations hold for each of their keys
      */
     record Configured(
         int workers,
@@ -360,12 +362,13 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * the scope's own-state minimum the question is that read and a comparison. Null when the answer is no, and when
      * the breaker refuses the decoder: asked again with the next page either way.
      *
-     * @param unsplitBytes what the operator holds that no generation does yet: the promoted operator's batch, before
-     *                     its split
+     * @param unsplitBytes what the operator holds that no generation does yet: the promoted operator's batch before
+     *                     its split, or a received block before it is admitted
+     * @param unsplitKeys the keys of that batch or block
      */
     @Nullable
-    Armed armIfDue(long unsplitBytes) {
-        return spill.scope.mayArm(spill.residentBytes.get() + unsplitBytes) ? spill.arm() : null;
+    Armed armIfDue(long unsplitBytes, long unsplitKeys) {
+        return spill.scope.mayArm(spill.residentBytes.get() + unsplitBytes) ? spill.arm(unsplitBytes, unsplitKeys) : null;
     }
 
     /**
@@ -438,23 +441,24 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             return;
         }
         if (spill == null) {
-            addResident(splitKeysAndAggs(breaker, op), 0);
+            addResident(splitKeysAndAggs(breaker, op), 0, 0);
         } else {
             // the admission rule counts what the resident generations hold
             MeteredBreaker metered = new MeteredBreaker(breaker);
             PartitionedKeyAndAggs partitioned = splitKeysAndAggs(metered, op);
-            addResident(partitioned, metered.bytes());
+            addResident(partitioned, metered.bytes(), op.blockHash.numKeys());
         }
         op.clearCurrentBatch();
     }
 
-    private void addResident(PartitionedKeyAndAggs partitioned, long bytes) {
+    private void addResident(PartitionedKeyAndAggs partitioned, long bytes, long keys) {
         synchronized (generations) {
             assert combined == null : "a generation admitted after phase two started";
             generations.add(partitioned);
         }
         if (spill != null) {
             spill.residentBytes.addAndGet(bytes);
+            spill.residentKeys.addAndGet(keys);
         }
     }
 
@@ -575,7 +579,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             spill.relieve(block.ramBytesUsed(), block.ramBytesUsed());
             return;
         }
-        addResident(generation, block.ramBytesUsed());
+        addResident(generation, block.ramBytesUsed(), block.getPositionCount());
     }
 
     /**
@@ -893,6 +897,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         int combiners = Integer.MAX_VALUE;
         final Events events;
         final AtomicLong residentBytes = new AtomicLong();
+        /** The keys of what {@link #residentBytes} counts: together they say what a key takes, see {@link #arm}. */
+        final AtomicLong residentKeys = new AtomicLong();
         final AtomicInteger pendingWrites = new AtomicInteger();
         private int pendingReceived;
         private SubscribableListener<Void> receivedIdle = SubscribableListener.nullSuccess();
@@ -992,9 +998,15 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * the breaker refuses the decoder, which leaves the registry as it was and the next page to ask again:
          * nothing has been written that needs it. Null also once the registry has closed: the decoder is an
          * asynchronous action of a driver that may have finished by then.
+         * <p>
+         * The bounds are sized from what a group takes and from the rows of a page. An operator promoted on groups of
+         * its own knows both. One promoted by a received partitioned block has no group and may have seen no page: a
+         * group then takes what the generations admitted so far, and the batch or block at hand, hold for each of
+         * their keys, which is a split's copy and so no less than a hash's own estimate, and an input page is taken
+         * to have an output page's rows.
          */
         @Nullable
-        synchronized Armed arm() {
+        synchronized Armed arm(long unsplitBytes, long unsplitKeys) {
             if (armed != null || closed) {
                 return armed;
             }
@@ -1012,15 +1024,20 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             );
             long budget = scope.budgetBytes();
             long keyBytes = configured.keyBytes();
+            if (keyBytes == 0) {
+                long keys = residentKeys.get() + unsplitKeys;
+                keyBytes = keys == 0 ? 0 : Math.max(1, (residentBytes.get() + unsplitBytes) / keys);
+            }
+            long pageRows = configured.pageRows() == 0 ? configured.maxPageSize() : configured.pageRows();
             InFlight inFlight = new InFlight(configured.workers(), configured.pagesPerWorker(), false).within(
                 budget,
-                configured.pageRows() * keyBytes,
+                pageRows * keyBytes,
                 configured.memoryThreshold()
             );
             long share = spillSplitThreshold(budget, inFlight.workers());
             long threshold = Math.min(configured.memoryThreshold(), share);
             // a batch under a bounded budget may be a few pages, far from the keys threshold a hash would be sized for
-            long batchKeys = inFlight.bounded() ? configured.pageRows() + threshold / keyBytes : Long.MAX_VALUE;
+            long batchKeys = inFlight.bounded() ? pageRows + threshold / keyBytes : Long.MAX_VALUE;
             armed = new Armed(
                 inFlight.workers(),
                 inFlight.pagesPerWorker(),

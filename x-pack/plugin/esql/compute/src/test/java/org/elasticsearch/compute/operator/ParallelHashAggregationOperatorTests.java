@@ -85,7 +85,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     private static final String ESQL_TEST_EXECUTOR = "esql_test_executor";
@@ -1100,6 +1102,54 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         safeGet(asyncActionsDone);
     }
 
+    /**
+     * An operator promoted by a received partitioned block has no group of its own to size its bounds from, and has
+     * seen no page. Armed, it sizes them from what the block holds for each of its keys: the output waiting for the
+     * driver stays within a quarter of the budget and fewer pages wait for the workers, as for an operator promoted on
+     * groups of its own, where the configured forty pages of half a megabyte each are five budgets.
+     */
+    public void testAnOperatorPromotedByAReceivedBlockIsBoundedWhenArmed() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(4).getBytes();
+        var config = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 4, 10, 1024);
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext first = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        DriverContext second = spillingDriverContext(first);
+        // what the rest of the query holds: charged, the query is past its budget and the registry arms with the block
+        CircuitBreaker query = second.queryScope().rootView();
+        long pressure = 0;
+        Operator promoted = sumByWideKeysOperator(second, config, 4, AggregatorMode.FINAL, false);
+        try {
+            Page partitioned = null;
+            try (HashAggregationOperator partial = sumByWideKeysOperator(first, config, 4, AggregatorMode.INITIAL, true)) {
+                WideKeysSource source = new WideKeysSource(first.blockFactory(), 4, Integer.MAX_VALUE, 64);
+                while (partitioned == null) {
+                    partial.addInput(source.getOutput());
+                    partitioned = partial.getOutput();
+                }
+            }
+            assertThat(partitioned.getBlock(0), instanceOf(PartitionedAggregationBlock.class));
+            partitioned.allowPassingToDifferentDriver();
+            pressure = budget;
+            query.addWithoutBreaking(pressure);
+            promoted.addInput(partitioned);
+            promoted = promoted.tryPromote(second);
+            PartitionedHashAggregations.Armed armed = ((ParallelHashAggregationOperator) promoted).armed();
+            assertNotNull("armed with the block that promoted it", armed);
+            // an output page is 1024 groups of four 120-byte keys with their offsets
+            long pageBytes = 1024 * 4 * 124;
+            assertThat("the output waits within a quarter of the budget", armed.outputPages() * pageBytes, lessThanOrEqualTo(budget / 4));
+            assertThat("fewer pages wait for the workers", armed.workers() * armed.pagesPerWorker(), lessThan(4 * 10));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            promoted.close();
+        }
+        second.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        second.waitForAsyncActions(asyncActionsDone);
+        safeGet(asyncActionsDone);
+    }
+
     /** Runs the tasks a holding pool was handed, and those they hand it meanwhile. */
     private static void runAll(List<Runnable> tasks) {
         while (tasks.isEmpty() == false) {
@@ -1593,7 +1643,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             }
             op.addInput(new Page(keys.build(), values.build()));
         }
-        registry.armIfDue(op.estimatedBytesForPartitioning());
+        registry.armIfDue(op.estimatedBytesForPartitioning(), op.blockHash.numKeys());
         registry.split(driverContext.breaker(), op);
     }
 
@@ -1666,9 +1716,11 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         for (int c = 0; c < keyColumns; c++) {
             groups.add(new BlockHash.GroupSpec(c, ElementType.BYTES_REF));
         }
+        // the sum's partial state is two channels after the keys
+        List<Integer> channels = mode.isInputPartial() ? List.of(keyColumns, keyColumns + 1) : List.of(keyColumns);
         return new HashAggregationOperator(
             mode,
-            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(mode, List.of(keyColumns))),
+            List.of(new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(mode, channels)),
             dc -> BlockHash.build(groups, dc.blockFactory(), 1024, false),
             HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
             HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
@@ -1944,7 +1996,10 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 op.addInput(new Page(keys.build(), values.build()));
             }
             failReplacement.set(true);
-            assertNotNull("a budget of one byte arms at once", registry.armIfDue(op.estimatedBytesForPartitioning()));
+            assertNotNull(
+                "a budget of one byte arms at once",
+                registry.armIfDue(op.estimatedBytesForPartitioning(), op.blockHash.numKeys())
+            );
             expectThrows(CircuitBreakingException.class, () -> registry.split(driverContext.breaker(), op));
             assertThat("the generation was written before the clear failed", registry.spillStatus().spillRuns(), equalTo(1));
         } finally {

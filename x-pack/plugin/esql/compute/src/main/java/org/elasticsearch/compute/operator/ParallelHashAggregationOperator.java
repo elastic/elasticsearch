@@ -168,7 +168,7 @@ public final class ParallelHashAggregationOperator implements Operator {
                 long startNanos = System.nanoTime();
                 if (askToArm) {
                     // the promoted operator's batch is this one's own state until it is split
-                    armIfDue(operator.estimatedBytesForPartitioning());
+                    armIfDue(operator.estimatedBytesForPartitioning(), operator.blockHash.numKeys());
                 }
                 partitions.split(mainDriverContext.breaker(), operator);
                 long endNanos = System.nanoTime();
@@ -232,10 +232,10 @@ public final class ParallelHashAggregationOperator implements Operator {
      * is to be armed. The bounds hold from then on: for the driver here, and for a worker when it hears, which is here
      * for one no task holds and before its next page for the others.
      *
-     * @param unsplitBytes what the operator holds that the registry does not yet
+     * @param unsplitBytes what the operator holds that the registry does not yet, and {@code unsplitKeys} its keys
      */
-    private void armIfDue(long unsplitBytes) {
-        PartitionedHashAggregations.Armed armed = partitions.armIfDue(unsplitBytes);
+    private void armIfDue(long unsplitBytes, long unsplitKeys) {
+        PartitionedHashAggregations.Armed armed = partitions.armIfDue(unsplitBytes, unsplitKeys);
         if (armed == null) {
             return;
         }
@@ -304,7 +304,7 @@ public final class ParallelHashAggregationOperator implements Operator {
     private void admitReceived(PartitionedAggregationBlock block) {
         partitionedBlocksReceived++;
         if (askToArm) {
-            armIfDue(block.ramBytesUsed());
+            armIfDue(block.ramBytesUsed(), block.getPositionCount());
         }
         partitions.addPartitionedBlock(block);
         if (partitions.pendingReceivedWrites() > 0) {
@@ -373,7 +373,7 @@ public final class ParallelHashAggregationOperator implements Operator {
         in.addPage(page);
         if (askToArm) {
             // after the page is queued: a failure while the workers take the bounds leaves it to the close
-            armIfDue(0);
+            armIfDue(0, 0);
         }
         final int pendingPages = in.size();
         // Avoid scheduling too many workers in quick succession to process only a few pages:

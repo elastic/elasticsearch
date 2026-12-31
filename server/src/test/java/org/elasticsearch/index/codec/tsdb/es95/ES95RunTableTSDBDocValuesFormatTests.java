@@ -31,11 +31,13 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.index.codec.PrefetchRecordingDirectory;
 import org.elasticsearch.index.codec.bwc.Elasticsearch93Lucene104Codec;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesFormatTests;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesProducer;
 import org.elasticsearch.index.codec.tsdb.pipeline.FieldContext;
 import org.elasticsearch.index.codec.tsdb.pipeline.FieldContextResolver;
+import org.elasticsearch.lucene.store.PrefetchableDocValues;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -43,6 +45,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.IntUnaryOperator;
+import java.util.stream.IntStream;
 
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 import static org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormat.NUMERIC_BLOCK_SHIFT;
@@ -50,6 +53,8 @@ import static org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormat.NU
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
 import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -438,6 +443,77 @@ public class ES95RunTableTSDBDocValuesFormatTests extends AbstractTSDBDocValuesF
                 assertTrue(isRunTable(DocValues.getSortedSet(leaf, "tags")));
             }
             assertVisitDiskUsageAccountsForAllFileBytes(dir);
+        }
+    }
+
+    /**
+     * A field in the run-table layout prefetches everything that reading a batch of its docs reads: the run table and
+     * the terms-dictionary addresses, then the blocks of the batch's terms. Whole series have no value, so batches
+     * also cross runs of docs without one.
+     */
+    public void testPrefetchRunTable() throws IOException {
+        final int numSeries = randomIntBetween(20, 200);
+        final int docsPerSeries = randomIntBetween(3, 30);
+        final boolean[] hasHost = new boolean[numSeries];
+        for (int series = 0; series < numSeries; series++) {
+            // the first two series always have a value, so the field has the two terms the run table needs
+            hasHost[series] = series < 2 || randomBoolean();
+        }
+        final IndexWriterConfig config = getTimeSeriesIndexWriterConfig(TSID_FIELD, TIMESTAMP_FIELD).setUseCompoundFile(false);
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int series = 0; series < numSeries; series++) {
+                    for (int seq = 0; seq < docsPerSeries; seq++) {
+                        final Document document = seriesDocument(series, seq);
+                        if (hasHost[series]) {
+                            document.add(new SortedDocValuesField("host", new BytesRef("host-" + series)));
+                        }
+                        writer.addDocument(document);
+                    }
+                }
+                writer.forceMerge(1);
+            }
+            try (
+                var recording = new PrefetchRecordingDirectory(dir, name -> name.endsWith(".dvd"));
+                DirectoryReader reader = DirectoryReader.open(recording)
+            ) {
+                final LeafReader leaf = getOnlyLeafReader(reader);
+                assertTrue(isRunTable(DocValues.getSorted(leaf, "host")));
+                final int maxDoc = leaf.maxDoc();
+                final int[] seriesOfDoc = new int[maxDoc];
+                final NumericDocValues seriesValues = leaf.getNumericDocValues(SERIES_FIELD);
+                for (int doc = 0; doc < maxDoc; doc++) {
+                    assertTrue(seriesValues.advanceExact(doc));
+                    seriesOfDoc[doc] = Math.toIntExact(seriesValues.longValue());
+                }
+
+                final int[] sampled = IntStream.range(0, maxDoc).filter(doc -> random().nextInt(10) == 0).toArray();
+                final int[] batch = sampled.length == 0 ? new int[] { 0 } : sampled;
+                final int split = randomIntBetween(1, batch.length);
+                final SortedDocValues values = leaf.getSortedDocValues("host");
+                assertThat(leaf.getSortedDocValues("host"), instanceOf(PrefetchableDocValues.class));
+                final PrefetchableDocValues column = (PrefetchableDocValues) leaf.getSortedDocValues("host");
+                recording.reset();
+                // two batches one after the other, prefetched on one instance and read through another
+                for (int[] range : new int[][] { { 0, split }, { split, batch.length } }) {
+                    final int from = range[0];
+                    final int to = range[1];
+                    if (from == to) {
+                        continue;
+                    }
+                    final int stages = recording.assertReadsArePrefetched(stage -> column.prefetch(stage, batch, from, to), () -> {
+                        for (int i = from; i < to; i++) {
+                            final int series = seriesOfDoc[batch[i]];
+                            assertThat(values.advanceExact(batch[i]), equalTo(hasHost[series]));
+                            if (hasHost[series]) {
+                                assertThat(values.lookupOrd(values.ordValue()).utf8ToString(), equalTo("host-" + series));
+                            }
+                        }
+                    });
+                    assertThat(stages, lessThanOrEqualTo(2));
+                }
+                recording.assertPrefetched();
+            }
         }
     }
 

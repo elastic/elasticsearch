@@ -2622,8 +2622,12 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                         }
                         if (isRangeEncoded(hostNameDv)) {
                             rangeEncodedLeaves++;
-                        } else if (iter == 0 && leaf.reader().maxDoc() > 1) {
-                            fail("a threshold of 1 must select the ordinal-range layout for a segment with more than one document");
+                        } else if (iter == 0 && leaf.reader().maxDoc() > 1 && hostNameDv.getValueCount() > 1) {
+                            // a field with a single value is written as a single ordinal, whatever the threshold
+                            fail(
+                                "a threshold of 1 must select the ordinal-range layout for a segment with more than one document "
+                                    + "and more than one value"
+                            );
                         }
                         {
                             int docId;

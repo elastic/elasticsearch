@@ -19,6 +19,7 @@ import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesProducer.NumericE
 import org.elasticsearch.index.codec.tsdb.DocValueFieldCountStats;
 import org.elasticsearch.index.codec.tsdb.NumericReadContext;
 import org.elasticsearch.index.codec.tsdb.NumericWriteContext;
+import org.elasticsearch.index.codec.tsdb.OrdinalPrefetcher;
 import org.elasticsearch.index.codec.tsdb.OrdinalReadContext;
 import org.elasticsearch.index.codec.tsdb.SortedFieldObserver;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalCodec;
@@ -155,6 +156,36 @@ final class RunTableSortedCodec implements SortedOrdinalCodec {
         @Override
         public NumericDocValues ordinals(final OrdinalReadContext readCtx, long maxOrd) throws IOException {
             return SortedRunTableLayout.open(meta, readCtx.data(), readCtx.maxDoc());
+        }
+
+        /**
+         * A run table grows with the number of series rather than the number of docs, so it is prefetched whole,
+         * like the tables that locate the values of other layouts.
+         */
+        @Override
+        public OrdinalPrefetcher ordinalPrefetcher(final OrdinalReadContext readCtx) throws IOException {
+            // prefetching positions the input, so it must not share the producer's
+            final IndexInput in = readCtx.data().clone();
+            final NumericDocValues ordinals = SortedRunTableLayout.open(meta, in, readCtx.maxDoc());
+            return new OrdinalPrefetcher() {
+                @Override
+                public boolean prefetchOrdinals() throws IOException {
+                    in.prefetch(meta.dataStart(), meta.dataLength());
+                    return true;
+                }
+
+                @Override
+                public int resolve(final int[] docs, int from, int to, final long[] ords) throws IOException {
+                    int count = 0;
+                    for (int i = from; i < to; i++) {
+                        // seeking backwards, to the start of a new batch, is supported by the run table
+                        if (ordinals.advanceExact(docs[i])) {
+                            ords[count++] = ordinals.longValue();
+                        }
+                    }
+                    return count;
+                }
+            };
         }
     }
 }

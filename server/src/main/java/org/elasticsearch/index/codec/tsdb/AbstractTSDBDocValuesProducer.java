@@ -2800,15 +2800,16 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
      * A single-valued sorted column: its ordinals as a numeric column, and the terms-dictionary addresses, then the blocks of
      * the terms of the batch's ordinals.
      */
-    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry) {
-        // Only the blocked ordinal layout is prefetched: its reader hands out the per-block decoder that resolves the
-        // batch's ordinals. Other layouts, such as a run table, return no decoder and are not prefetched.
+    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry) throws IOException {
         if (entry.ordsEntry.sortedOrdinals != null) {
             return NO_PREFETCH;
         }
+        // The blocked ordinal layout is prefetched here: its reader hands out the per-block decoder that resolves the
+        // batch's ordinals. Any other layout, such as a run table, prefetches its own ordinals.
         final OrdinalFieldReader.Decoder ordinalDecoder = entry.ordinalsReader.blockDecoder();
         if (ordinalDecoder == null) {
-            return NO_PREFETCH;
+            final OrdinalPrefetcher ordinalPrefetcher = entry.ordinalsReader.ordinalPrefetcher(ordinalReadContext);
+            return ordinalPrefetcher == null ? NO_PREFETCH : sortedPrefetcher(entry.termsDictEntry, ordinalPrefetcher);
         }
         final TermsDictEntry terms = entry.termsDictEntry;
         // A column of a single term stores no ordinal.
@@ -2828,7 +2829,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 entry.ordsEntry.numValues
             );
         final int blockShift = formatConfig.termsBlockLz4Shift();
-        final long numBlocks = ((terms.termsDictSize - 1) >>> blockShift) + 1;
         PrefetchSteps.Step prefetchTables = (docs, from, to) -> (ords != null
             ? ords.prefetchPresenceAndIndex()
             : presence.prefetchPresence()) | prefetchTable(in, terms.termsAddressesOffset, terms.termsAddressesLength);
@@ -2838,23 +2838,61 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             for (int i = 0; i < blocks.length; i++) {
                 blocks[i] = ords == null ? 0 : ords.valueAt(ords.ranks.ranks()[i]) >>> blockShift;
             }
-            Arrays.sort(blocks);
-            DirectMonotonicReader addresses = DirectMonotonicReader.getInstance(
-                terms.termsAddressesMeta,
-                in.randomAccessSlice(terms.termsAddressesOffset, terms.termsAddressesLength)
-            );
-            long last = -1;
-            for (long block : blocks) {
-                if (block != last) {
-                    last = block;
-                    long start = addresses.get(block);
-                    long end = block + 1 < numBlocks ? addresses.get(block + 1) : terms.termsDataLength;
-                    in.prefetch(terms.termsDataOffset + start, end - start);
-                }
-            }
-            return last != -1;
+            return prefetchTermsBlocks(in, terms, blocks, blocks.length);
         };
         return new PrefetchSteps(prefetchTables, prefetchOrds, prefetchTerms);
+    }
+
+    /**
+     * A single-valued sorted column whose ordinals are in a layout other than the blocked one: the ordinals, whole, and
+     * the terms-dictionary addresses, then the blocks of the terms of the batch's ordinals.
+     */
+    private PrefetchableDocValues sortedPrefetcher(TermsDictEntry terms, OrdinalPrefetcher ordinals) {
+        final IndexInput in = data.clone();
+        final int blockShift = formatConfig.termsBlockLz4Shift();
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ordinals.prefetchOrdinals() | prefetchTable(
+            in,
+            terms.termsAddressesOffset,
+            terms.termsAddressesLength
+        );
+        PrefetchSteps.Step prefetchTerms = (docs, from, to) -> {
+            long[] blocks = new long[to - from];
+            int count = ordinals.resolve(docs, from, to, blocks);
+            for (int i = 0; i < count; i++) {
+                blocks[i] >>>= blockShift;
+            }
+            return prefetchTermsBlocks(in, terms, blocks, count);
+        };
+        return new PrefetchSteps(prefetchTables, prefetchTerms);
+    }
+
+    /**
+     * Prefetches the terms-dictionary blocks {@code blocks[0, count)}, each once, reading the addresses table that an
+     * earlier step prefetched. It sorts {@code blocks}.
+     *
+     * @return whether it prefetched anything
+     */
+    private boolean prefetchTermsBlocks(IndexInput in, TermsDictEntry terms, long[] blocks, int count) throws IOException {
+        if (count == 0) {
+            return false;
+        }
+        Arrays.sort(blocks, 0, count);
+        final long numBlocks = ((terms.termsDictSize - 1) >>> formatConfig.termsBlockLz4Shift()) + 1;
+        DirectMonotonicReader addresses = DirectMonotonicReader.getInstance(
+            terms.termsAddressesMeta,
+            in.randomAccessSlice(terms.termsAddressesOffset, terms.termsAddressesLength)
+        );
+        long last = -1;
+        for (int i = 0; i < count; i++) {
+            long block = blocks[i];
+            if (block != last) {
+                last = block;
+                long start = addresses.get(block);
+                long end = block + 1 < numBlocks ? addresses.get(block + 1) : terms.termsDataLength;
+                in.prefetch(terms.termsDataOffset + start, end - start);
+            }
+        }
+        return true;
     }
 
     /** A compressed binary column: its presence and the two tables that locate blocks, then the blocks of the batch. */

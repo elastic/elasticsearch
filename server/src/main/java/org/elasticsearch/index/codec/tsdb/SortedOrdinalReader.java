@@ -41,10 +41,22 @@ public interface SortedOrdinalReader {
      *
      * <p>The producer prefetches the blocks of a blocked ordinal column itself and needs the decoder to
      * resolve the ordinals of a batch, which tell it which terms-dictionary blocks to prefetch. A layout
-     * that is not blocked returns {@code null}, and the producer then does not prefetch the field.
+     * that is not blocked returns {@code null}, and the producer then asks {@link #ordinalPrefetcher}.
      */
     @Nullable
     default OrdinalFieldReader.Decoder blockDecoder() {
+        return null;
+    }
+
+    /**
+     * Returns a new prefetcher of the bound field's ordinals when it is stored in a layout other than the
+     * blocked one, or {@code null} when the layout is blocked or cannot be prefetched, in which case the
+     * producer does not prefetch a field that has no {@link #blockDecoder} either.
+     *
+     * @param ctx read state of the producer instance opening the doc values
+     */
+    @Nullable
+    default OrdinalPrefetcher ordinalPrefetcher(OrdinalReadContext ctx) throws IOException {
         return null;
     }
 }

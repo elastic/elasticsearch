@@ -25,13 +25,16 @@ import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.builder.SubSearchSourceBuilder;
 import org.elasticsearch.search.dfs.AggregatedDfs;
+import org.elasticsearch.search.dfs.DfsKnnResults;
 import org.elasticsearch.search.dfs.DfsSearchResult;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.vectors.KnnScoreDocQueryBuilder;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalAggregationTestCase;
@@ -39,6 +42,7 @@ import org.elasticsearch.transport.Transport;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
@@ -386,6 +390,180 @@ public class DfsQueryPhaseTests extends ESTestCase {
             assertThat(mockSearchPhaseContext.failures, hasSize(1));
             assertThat(mockSearchPhaseContext.failures.get(0).getCause(), instanceOf(UncheckedIOException.class));
             assertThat(mockSearchPhaseContext.releasedSearchContexts, hasSize(1)); // phase execution will clean up on the contexts
+            mockSearchPhaseContext.results.close();
+        }
+    }
+
+
+    public void testMergeKnnResultsRespectsFromPagination() throws IOException {
+        AtomicArray<DfsSearchResult> results = new AtomicArray<>(2);
+        AtomicReference<AtomicArray<SearchPhaseResult>> responseRef = new AtomicReference<>();
+        results.set(
+            0,
+            newSearchResult(0, new ShardSearchContextId("", 1), new SearchShardTarget("node1", new ShardId("test", "na", 0), null))
+        );
+        results.set(
+            1,
+            newSearchResult(1, new ShardSearchContextId("", 2), new SearchShardTarget("node2", new ShardId("test", "na", 0), null))
+        );
+        results.get(0).termsStatistics(new Term[0], new TermStatistics[0]);
+        results.get(1).termsStatistics(new Term[0], new TermStatistics[0]);
+        // each shard delivers 10 candidates while k=1: a merge truncated to k would shrink the
+        // universe to a single doc and pages beyond k would come back empty
+        List<ScoreDoc> shard0Docs = new ArrayList<>();
+        List<ScoreDoc> shard1Docs = new ArrayList<>();
+        for (int d = 0; d < 10; d++) {
+            shard0Docs.add(new ScoreDoc(d, 1.0f - d / 100f));
+            shard1Docs.add(new ScoreDoc(d, 0.9f - d / 100f));
+        }
+        results.get(0).knnResults(List.of(new DfsKnnResults(null, shard0Docs.toArray(new ScoreDoc[0]))));
+        results.get(1).knnResults(List.of(new DfsKnnResults(null, shard1Docs.toArray(new ScoreDoc[0]))));
+
+        int[] universeDocs = new int[1];
+        SearchTransportService searchTransportService = new SearchTransportService(null, null, null) {
+            @Override
+            public void sendExecuteQuery(
+                Transport.Connection connection,
+                QuerySearchRequest request,
+                SearchTask task,
+                ShardResponseReservation reservation,
+                ActionListener<SearchPhaseResult> listener,
+                LongConsumer bytesConsumer,
+                LongConsumer requestBytesConsumer
+            ) {
+                SearchSourceBuilder rewritten = request.shardSearchRequest().source();
+                for (SubSearchSourceBuilder subSearchSourceBuilder : rewritten.subSearches()) {
+                    if (subSearchSourceBuilder.getQueryBuilder() instanceof KnnScoreDocQueryBuilder knnScoreDocQuery) {
+                        universeDocs[0] += knnScoreDocQuery.scoreDocs().length;
+                    }
+                }
+                QuerySearchResult queryResult = new QuerySearchResult(
+                    request.contextId(),
+                    new SearchShardTarget(request.contextId().getId() == 1 ? "node1" : "node2", new ShardId("test", "na", 0), null),
+                    null
+                );
+                try {
+                    queryResult.topDocs(
+                        new TopDocsAndMaxScore(new TopDocs(new TotalHits(0, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]), 0.0F),
+                        new DocValueFormat[0]
+                    );
+                    queryResult.size(0);
+                    listener.onResponse(queryResult);
+                } finally {
+                    queryResult.decRef();
+                }
+            }
+        };
+        SearchPhaseController searchPhaseController = searchPhaseController();
+        MockSearchDfsQueryThenFetchAsyncAction mockSearchPhaseContext = new MockSearchDfsQueryThenFetchAsyncAction(2);
+        mockSearchPhaseContext.searchTransport = searchTransportService;
+        mockSearchPhaseContext.getRequest()
+            .source(
+                new SearchSourceBuilder().from(5).size(10).knnSearch(
+                    List.of(new KnnSearchBuilder("vector", new float[] { 0.1f, 0.2f }, 10, 100, 10f, null, null))
+                )
+            );
+        try (
+            SearchPhaseResults<SearchPhaseResult> consumer = searchPhaseController.newSearchPhaseResults(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                () -> false,
+                SearchProgressListener.NOOP,
+                mockSearchPhaseContext.getRequest(),
+                results.length(),
+                exc -> {}
+            )
+        ) {
+            DfsQueryPhase phase = makeDfsPhase(results, consumer, mockSearchPhaseContext, responseRef);
+            phase.run();
+            // from=5 size=10 needs a window of 15 pool docs: the universe keeps 15 of the 20
+            // delivered candidates (10 docs from shard0 + top 5 from shard1) instead of truncating to k=10
+            assertEquals(15, universeDocs[0]);
+            mockSearchPhaseContext.results.close();
+        }
+    }
+
+    public void testMergeKnnResultsWithoutFromKeepsOfficialUniverse() throws IOException {
+        AtomicArray<DfsSearchResult> results = new AtomicArray<>(2);
+        AtomicReference<AtomicArray<SearchPhaseResult>> responseRef = new AtomicReference<>();
+        results.set(
+            0,
+            newSearchResult(0, new ShardSearchContextId("", 1), new SearchShardTarget("node1", new ShardId("test", "na", 0), null))
+        );
+        results.set(
+            1,
+            newSearchResult(1, new ShardSearchContextId("", 2), new SearchShardTarget("node2", new ShardId("test", "na", 0), null))
+        );
+        results.get(0).termsStatistics(new Term[0], new TermStatistics[0]);
+        results.get(1).termsStatistics(new Term[0], new TermStatistics[0]);
+        List<ScoreDoc> shard0Docs = new ArrayList<>();
+        List<ScoreDoc> shard1Docs = new ArrayList<>();
+        for (int d = 0; d < 10; d++) {
+            shard0Docs.add(new ScoreDoc(d, 1.0f - d / 100f));
+            shard1Docs.add(new ScoreDoc(d, 0.9f - d / 100f));
+        }
+        results.get(0).knnResults(List.of(new DfsKnnResults(null, shard0Docs.toArray(new ScoreDoc[0]))));
+        results.get(1).knnResults(List.of(new DfsKnnResults(null, shard1Docs.toArray(new ScoreDoc[0]))));
+
+        int[] universeDocs = new int[1];
+        SearchTransportService searchTransportService = new SearchTransportService(null, null, null) {
+            @Override
+            public void sendExecuteQuery(
+                Transport.Connection connection,
+                QuerySearchRequest request,
+                SearchTask task,
+                ShardResponseReservation reservation,
+                ActionListener<SearchPhaseResult> listener,
+                LongConsumer bytesConsumer,
+                LongConsumer requestBytesConsumer
+            ) {
+                SearchSourceBuilder rewritten = request.shardSearchRequest().source();
+                for (SubSearchSourceBuilder subSearchSourceBuilder : rewritten.subSearches()) {
+                    if (subSearchSourceBuilder.getQueryBuilder() instanceof KnnScoreDocQueryBuilder knnScoreDocQuery) {
+                        universeDocs[0] += knnScoreDocQuery.scoreDocs().length;
+                    }
+                }
+                QuerySearchResult queryResult = new QuerySearchResult(
+                    request.contextId(),
+                    new SearchShardTarget(request.contextId().getId() == 1 ? "node1" : "node2", new ShardId("test", "na", 0), null),
+                    null
+                );
+                try {
+                    queryResult.topDocs(
+                        new TopDocsAndMaxScore(new TopDocs(new TotalHits(0, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]), 0.0F),
+                        new DocValueFormat[0]
+                    );
+                    queryResult.size(0);
+                    listener.onResponse(queryResult);
+                } finally {
+                    queryResult.decRef();
+                }
+            }
+        };
+        SearchPhaseController searchPhaseController = searchPhaseController();
+        MockSearchDfsQueryThenFetchAsyncAction mockSearchPhaseContext = new MockSearchDfsQueryThenFetchAsyncAction(2);
+        mockSearchPhaseContext.searchTransport = searchTransportService;
+        mockSearchPhaseContext.getRequest()
+            .source(
+                new SearchSourceBuilder().from(0).size(10).knnSearch(
+                    List.of(new KnnSearchBuilder("vector", new float[] { 0.1f, 0.2f }, 10, 100, 10f, null, null))
+                )
+            );
+        try (
+            SearchPhaseResults<SearchPhaseResult> consumer = searchPhaseController.newSearchPhaseResults(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                () -> false,
+                SearchProgressListener.NOOP,
+                mockSearchPhaseContext.getRequest(),
+                results.length(),
+                exc -> {}
+            )
+        ) {
+            DfsQueryPhase phase = makeDfsPhase(results, consumer, mockSearchPhaseContext, responseRef);
+            phase.run();
+            // from=0 keeps the official semantics: the universe is truncated to k
+            assertEquals(10, universeDocs[0]);
             mockSearchPhaseContext.results.close();
         }
     }

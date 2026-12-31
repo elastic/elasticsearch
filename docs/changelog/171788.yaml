@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 171788
+summary: Respect from+size in the kNN section DFS merge universe so deep pagination returns the requested page
+type: bug

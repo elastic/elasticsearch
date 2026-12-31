@@ -17,6 +17,7 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.dfs.AggregatedDfs;
@@ -183,13 +184,25 @@ class DfsQueryPhase extends SearchPhase {
             }
         }
 
+        // Each shard delivers its top-k kNN candidates, but a request with from > 0 pages into
+        // the merged pool: the window [from, from+size) needs from+size pool docs to exist, yet
+        // truncating the merge back to k discards the rest of the pool (numShards * k candidates)
+        // and pages beyond k come back empty. Keep the merged universe deep enough to serve the
+        // requested page window; the query-time kNN path already collects from+size hits per
+        // shard (QueryPhaseCollectorManager), so this aligns the DFS path with it.
+        int requestedFrom = source.from() == -1 ? SearchService.DEFAULT_FROM : source.from();
+        int requestedSize = source.size() == -1 ? SearchService.DEFAULT_SIZE : source.size();
+        int effectiveSize = requestedFrom > 0 ? requestedFrom + requestedSize : 0;
         List<DfsKnnResults> mergedResults = new ArrayList<>(source.knnSearch().size());
         for (int i = 0; i < source.knnSearch().size(); i++) {
             List<TopDocs> topDocsList = topDocsLists.get(i);
             if (topDocsList.isEmpty()) {
                 mergedResults.add(new DfsKnnResults(nestedPath.get(i).get(), new ScoreDoc[0]));
             } else {
-                TopDocs mergedTopDocs = TopDocs.merge(source.knnSearch().get(i).k(), topDocsList.toArray(new TopDocs[0]));
+                TopDocs mergedTopDocs = TopDocs.merge(
+                    Math.max(source.knnSearch().get(i).k(), effectiveSize),
+                    topDocsList.toArray(new TopDocs[0])
+                );
                 mergedResults.add(new DfsKnnResults(nestedPath.get(i).get(), mergedTopDocs.scoreDocs));
             }
         }

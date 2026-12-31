@@ -212,8 +212,23 @@ public class SparklineGenerateEmptyBucketsOperator implements Operator {
                     for (int groupId = 0; groupId < positionCount; groupId++) {
                         int startGroupIndex = valueBlock.getFirstValueIndex(groupId);
                         int endGroupIndex = startGroupIndex + valueBlock.getValueCount(groupId);
+                        // The planner coalesces null values to zero before TOP so
+                        // that the value and key arrays always have the same length
+                        // per group; reads below rely on the two blocks staying in
+                        // lockstep.
+                        assert valueBlock.getValueCount(groupId) == dateBlock.getValueCount(groupId)
+                            : "sparkline value and key counts must match per group";
                         int currentIndex = startGroupIndex;
                         for (long dateBucket : dateBuckets) {
+                            // Skip keys before the current bucket (e.g. keys before
+                            // `from`): they can never match a later bucket either,
+                            // and leaving the read position on them would hide all
+                            // remaining buckets of this group.
+                            while (dateBlock.areAllValuesNull() == false
+                                && currentIndex < endGroupIndex
+                                && dateBlock.getLong(currentIndex) < dateBucket) {
+                                currentIndex++;
+                            }
                             if (dateBlock.areAllValuesNull() == false
                                 && currentIndex < endGroupIndex
                                 && dateBucket == dateBlock.getLong(currentIndex)) {

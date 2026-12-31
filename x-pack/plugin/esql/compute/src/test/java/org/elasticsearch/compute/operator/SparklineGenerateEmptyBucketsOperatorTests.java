@@ -161,6 +161,86 @@ public class SparklineGenerateEmptyBucketsOperatorTests extends OperatorTestCase
         }
     }
 
+    public void testKeyBeforeMinDateDoesNotHideLaterBuckets() {
+        // A key before `from` must not hide later in-range buckets: keys are
+        // [T0-1h, T0, T2] with values [7, 42, 99], so the output must be
+        // [42, 0, 99].
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+        LongBlock values;
+        LongBlock dates;
+        try (
+            LongBlock.Builder valueBuilder = blockFactory.newLongBlockBuilder(3);
+            LongBlock.Builder dateBuilder = blockFactory.newLongBlockBuilder(3)
+        ) {
+            valueBuilder.beginPositionEntry();
+            valueBuilder.appendLong(7);
+            valueBuilder.appendLong(42);
+            valueBuilder.appendLong(99);
+            valueBuilder.endPositionEntry();
+
+            dateBuilder.beginPositionEntry();
+            dateBuilder.appendLong(T0 - TimeValue.timeValueHours(1).millis());
+            dateBuilder.appendLong(T0);
+            dateBuilder.appendLong(T2);
+            dateBuilder.endPositionEntry();
+            values = valueBuilder.build();
+            dates = dateBuilder.build();
+        }
+        assertOutput(values, dates, new long[][] { { 42, 0, 99 } });
+    }
+
+    public void testCoalescedNullValueKeepsLaterValuesInTheirBuckets() {
+        // The planner coalesces null inner-aggregate results to zero before
+        // TOP, so a null bucket arrives as value 0 aligned with its key and
+        // must not shift later values into earlier buckets: keys [T0, T1]
+        // with values [0, 5] must produce [0, 5, 0].
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+        LongBlock values;
+        LongBlock dates;
+        try (
+            LongBlock.Builder valueBuilder = blockFactory.newLongBlockBuilder(2);
+            LongBlock.Builder dateBuilder = blockFactory.newLongBlockBuilder(2)
+        ) {
+            valueBuilder.beginPositionEntry();
+            valueBuilder.appendLong(0);
+            valueBuilder.appendLong(5);
+            valueBuilder.endPositionEntry();
+
+            dateBuilder.beginPositionEntry();
+            dateBuilder.appendLong(T0);
+            dateBuilder.appendLong(T1);
+            dateBuilder.endPositionEntry();
+            values = valueBuilder.build();
+            dates = dateBuilder.build();
+        }
+        assertOutput(values, dates, new long[][] { { 0, 5, 0 } });
+    }
+
+    private void assertOutput(LongBlock values, LongBlock dates, long[][] expected) {
+        DriverContext ctx = driverContext();
+        try (
+            SparklineGenerateEmptyBucketsOperator op = new SparklineGenerateEmptyBucketsOperator(
+                ctx,
+                new ElementType[] { ElementType.LONG },
+                ROUNDING,
+                MIN_DATE,
+                MAX_DATE
+            )
+        ) {
+            op.addInput(new Page(values, dates));
+            op.finish();
+            Page result = op.getOutput();
+            assertNotNull(result);
+            try {
+                assertOutputMatchesExpected(result.getBlock(0), expected);
+            } finally {
+                result.releaseBlocks();
+            }
+        }
+    }
+
     private void assertOutputMatchesExpected(LongBlock outputValues, long[][] expected) {
         assertThat(outputValues.getPositionCount(), equalTo(expected.length));
         for (int pos = 0; pos < expected.length; pos++) {

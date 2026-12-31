@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.FromPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -297,6 +298,12 @@ public class ReplaceSparklineAggregateTests extends AbstractLogicalPlanOptimizer
                 assertThat(agg, instanceOf(Alias.class));
                 Alias alias = (Alias) agg;
                 assertThat(alias.child(), instanceOf(Top.class));
+                if (sparklineAggregateNames.contains(agg.name())) {
+                    // Sparkline values are coalesced to zero before TOP so the
+                    // value and key arrays stay the same length when an inner
+                    // aggregate is null for a bucket.
+                    assertThat(((Top) alias.child()).children(), hasItem(instanceOf(Coalesce.class)));
+                }
             } else if (groupings.contains(agg.name())) {
                 assertThat(agg, instanceOf(FieldAttribute.class));
             } else {

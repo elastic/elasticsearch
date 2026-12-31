@@ -158,15 +158,17 @@ public class GroupedLimitOperator implements Operator, Accountable {
 
     @Override
     public void addInput(Page page) {
-        if (spill != null) {
-            spill.addInput(page);
-            return;
+        // A switch and no more: the two are compiled apart, and an operator that is not armed runs the second.
+        if (spill == null || spill.addInput(page) == false) {
+            admit(page);
         }
-        admit(page);
     }
 
     /**
-     * The resident path: every key is added and counted, and the accepted rows become the output.
+     * The resident path: every key is added and counted, and the accepted rows become the output. It is all an
+     * operator outside any query scope does for a page, and the one an operator runs whose query may spill for as
+     * long as it is not armed: the rows of a query that never comes under pressure go through the loop they go
+     * through without spilling, the same compiled method, with nothing of spilling to grow it.
      */
     private void admit(Page page) {
         try {
@@ -347,33 +349,45 @@ public class GroupedLimitOperator implements Operator, Accountable {
             this.elementTypes = elementTypes;
         }
 
-        void addInput(Page page) {
+        /**
+         * Takes {@code page} if the operator is frozen or armed, and returns whether it did. One that is neither has
+         * nothing to do for a page that the resident path does not do, since a trip fails the query as it does
+         * without spilling: it asks its one question, see {@link #acquireHeadroom}, and leaves the page untouched to
+         * {@link #admit}, so that no row loop of its own stands in for that one.
+         */
+        boolean addInput(Page page) {
+            boolean takes;
+            try {
+                takes = limitPerGroup > 0 && (frozen() || acquireHeadroom());
+            } catch (RuntimeException e) {
+                page.releaseBlocks();
+                throw e;
+            }
+            if (takes == false) {
+                return false;
+            }
             // the page is the operator's from here on: a throw before it was admitted or routed releases it
             boolean handedOver = false;
             try {
                 assert lastOutput == null : "has pending output page";
-                if (limitPerGroup == 0) {
-                    handedOver = true;
-                    admit(page);
-                    return;
-                }
                 if (frozen()) {
                     // only an append fails spilling, and appends start at the freeze
                     checkSpillFailure();
                     rowsReceived += page.getPositionCount();
                     handedOver = true;
                     route(page);
-                    return;
+                    return true;
                 }
-                if (acquireHeadroom() && shouldSpill(page)) {
+                if (shouldSpill(page)) {
                     freeze("the query would cross its budget");
                     rowsReceived += page.getPositionCount();
                     handedOver = true;
                     route(page);
-                    return;
+                    return true;
                 }
                 handedOver = true;
                 admitOrFreeze(page);
+                return true;
             } catch (RuntimeException e) {
                 if (handedOver == false) {
                     page.releaseBlocks();
@@ -383,9 +397,10 @@ public class GroupedLimitOperator implements Operator, Accountable {
         }
 
         /**
-         * The resident path, except that the counts grow before any row is counted, and that a breaker trip while the
-         * keys are added or the counts grow is the freeze when the headroom is in hand. Either way the trip comes before
-         * any row of the page is counted, and the page goes through the frozen path whole.
+         * The path of an armed operator: the resident one, except that the counts grow before any row is counted, and
+         * that a breaker trip while the keys are added or the counts grow is the freeze, the headroom being in hand.
+         * Either way the trip comes before any row of the page is counted, and the page goes through the frozen path
+         * whole.
          */
         private void admitOrFreeze(Page page) {
             boolean routed = false;

@@ -291,10 +291,19 @@ public class GroupedTopNOperator implements Operator, Accountable {
 
     @Override
     public void addInput(Page page) {
-        if (spill != null) {
-            spill.addInput(page);
-            return;
+        // A switch and no more: the two are compiled apart, and an operator that is not armed runs the second.
+        if (spill == null || spill.addInput(page) == false) {
+            addInputResident(page);
         }
+    }
+
+    /**
+     * {@link #addInput} for a page the spill side does not take, all of it, from the clock to the release of the page.
+     * It is the method of an operator outside any query scope, to the letter, and the one an operator runs whose
+     * query may spill for as long as it is not armed: the rows of a query that never comes under pressure go through
+     * the loop they go through without spilling, the same compiled method, with nothing of spilling to grow it.
+     */
+    private void addInputResident(Page page) {
         long start = System.nanoTime();
         try {
             if (this.topCount <= 0) {
@@ -700,7 +709,23 @@ public class GroupedTopNOperator implements Operator, Accountable {
             return frozenOutput.blocked();
         }
 
-        void addInput(Page page) {
+        /**
+         * Takes {@code page} if the operator is frozen or armed, and returns whether it did. One that is neither has
+         * nothing to do for a page that the resident path does not do, since a trip fails the query as it does
+         * without spilling: it asks its one question, see {@link #acquireHeadroom}, and leaves the page untouched to
+         * {@link #addInputResident}, so that no row loop of its own stands in for that one.
+         */
+        boolean addInput(Page page) {
+            boolean takes;
+            try {
+                takes = frozen() || acquireHeadroom();
+            } catch (RuntimeException e) {
+                page.releaseBlocks();
+                throw e;
+            }
+            if (takes == false) {
+                return false;
+            }
             long start = System.nanoTime();
             int positionCount = page.getPositionCount();
             // the page is the operator's from here on: a throw before it was admitted or routed releases it
@@ -711,16 +736,17 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     checkSpillFailure();
                     handedOver = true;
                     route(page);
-                    return;
+                    return true;
                 }
-                if (acquireHeadroom() && shouldSpill(page)) {
+                if (shouldSpill(page)) {
                     freeze("the query would cross its budget");
                     handedOver = true;
                     route(page);
-                    return;
+                    return true;
                 }
                 handedOver = true;
                 admitOrFreeze(page);
+                return true;
             } catch (RuntimeException e) {
                 if (handedOver == false) {
                     page.releaseBlocks();
@@ -734,11 +760,11 @@ public class GroupedTopNOperator implements Operator, Accountable {
         }
 
         /**
-         * The resident path, except that a breaker trip is the freeze when the headroom is in hand. A trip while the keys
-         * are added comes before any row is offered, and the page goes through the frozen path whole. A trip at a row
-         * comes before that row touched its queue, since every allocation precedes the queue's change: the rows before
-         * it stay offered, as an eviction can't be undone, and the row and the rest of the page go through the frozen
-         * path, so no row is offered twice or lost.
+         * The path of an armed operator: the resident one, except that a breaker trip is the freeze, the headroom
+         * being in hand. A trip while the keys are added comes before any row is offered, and the page goes through
+         * the frozen path whole. A trip at a row comes before that row touched its queue, since every allocation
+         * precedes the queue's change: the rows before it stay offered, as an eviction can't be undone, and the row
+         * and the rest of the page go through the frozen path, so no row is offered twice or lost.
          */
         private void admitOrFreeze(Page page) {
             boolean routed = false;

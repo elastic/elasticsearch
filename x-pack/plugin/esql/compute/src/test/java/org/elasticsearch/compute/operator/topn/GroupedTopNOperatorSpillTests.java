@@ -49,6 +49,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -66,9 +67,11 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -656,6 +659,46 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
                 }
             }
             fail("never armed, holding [" + op.ramBytesUsed() + "] bytes with a minimum of [" + min + "]");
+        }
+    }
+
+    /**
+     * An operator whose query may spill and that is not armed runs the loop it runs without spilling, the method
+     * itself and no copy of it: a trip at a row comes out of that method, not out of the armed operator's.
+     */
+    public void testAnUnarmedOperatorRunsTheResidentLoop() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        // far from its budget: the operator never arms
+        DriverContext ctx = spillingDriverContext(ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        BlockFactory blockFactory = ctx.blockFactory();
+        TrippingBreaker breaker = new TrippingBreaker(ctx.breaker());
+        try (
+            GroupedTopNOperator op = new GroupedTopNOperator(
+                blockFactory,
+                breaker,
+                1,
+                TYPES,
+                ENCODERS,
+                ASC,
+                new int[] { 1 },
+                100,
+                Long.MAX_VALUE,
+                GroupedTopNOperator.OutputOrdering.NOT_SORTED,
+                ctx,
+                0,
+                0,
+                null
+            )
+        ) {
+            op.addInput(page(blockFactory, new long[] { 5, 3, 4 }, new long[] { 1, 2, 1 }));
+            // the rows of new groups charge the breaker: trip at one of them
+            breaker.tripAt = between(0, 3);
+            Page page = page(blockFactory, new long[] { 0, 7, 6, 9 }, new long[] { 3, 4, 5, 6 });
+            CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> op.addInput(page));
+            List<String> frames = Arrays.stream(e.getStackTrace()).map(f -> f.getClassName() + "." + f.getMethodName()).toList();
+            assertThat(frames, hasItem(GroupedTopNOperator.class.getName() + ".addInputResident"));
+            assertThat(frames, not(hasItem(containsString("admitOrFreeze"))));
+            assertThat("nothing was asked of the store", store.operationsAccepted(), equalTo(0));
         }
     }
 

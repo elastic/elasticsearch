@@ -69,9 +69,11 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -718,6 +720,35 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
             assertThat(replayedPairs.stream().mapToInt(Page::getPositionCount).sum(), equalTo(1));
         } finally {
             output.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * An operator whose query may spill and that is not armed runs the loop it runs without spilling, the method
+     * itself and no copy of it: a trip while a page is counted comes out of that method, not out of the armed
+     * operator's.
+     */
+    public void testAnUnarmedOperatorRunsTheResidentLoop() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        BlockFactory node = blockFactory(ByteSizeValue.ofKb(256));
+        // far from its budget: the operator never arms
+        DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        // the input is built apart from the node breaker, so that the trip is one of the operator's own allocations
+        BlockFactory inputFactory = blockFactory();
+        try (GroupedLimitOperator op = new GroupedLimitOperator.Factory(1, List.of(0), List.of(ElementType.LONG)).get(ctx)) {
+            CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> {
+                for (int p = 0; p < 1000; p++) {
+                    op.addInput(longPage(inputFactory, LongStream.range(p * 2000L, (p + 1) * 2000L).toArray()));
+                    Page out = op.getOutput();
+                    if (out != null) {
+                        out.releaseBlocks();
+                    }
+                }
+            });
+            List<String> frames = Arrays.stream(e.getStackTrace()).map(f -> f.getClassName() + "." + f.getMethodName()).toList();
+            assertThat(frames, hasItem(GroupedLimitOperator.class.getName() + ".admit"));
+            assertThat(frames, not(hasItem(containsString("admitOrFreeze"))));
+            assertThat("nothing was asked of the store", store.operationsAccepted(), equalTo(0));
         }
     }
 

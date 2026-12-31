@@ -371,8 +371,18 @@ public final class ParallelHashAggregationOperator implements Operator {
                 // the bound may be under the buffer's capacity, which the buffer's own listener is deaf to: the worker
                 // whose poll makes room signals progress, and it looks for this after the poll
                 inputWanted = true;
+                // taken before the looks below, so that what happens after them completes it
+                SubscribableListener<Void> progressNow = progress;
                 if (in.size() >= inputCapacity) {
-                    blocked = new IsBlockedResult(progressBefore, "waiting for the workers to take input");
+                    // A task the pool rejected signalled progress as it was rejected. With another still queued or
+                    // running there is nothing for this thread to do until that one polls, ends or is rejected, each
+                    // of which signals from here on: the signal as it stood before the rejection is done already and
+                    // would bring the driver straight back, turn after turn. With none left the signal as it stood
+                    // is the one to wait on: done, it sends the driver back to drain the input itself
+                    blocked = new IsBlockedResult(
+                        scheduledOrRunningWorkers.get() > 0 ? progressNow : progressBefore,
+                        "waiting for the workers to take input"
+                    );
                     return false;
                 }
             }
@@ -582,7 +592,10 @@ public final class ParallelHashAggregationOperator implements Operator {
                 continue;
             }
             if (step.waitFor() != null) {
-                scheduleWorker(worker);
+                // the landing schedules the worker, as its own task has it. A task scheduled now would only find the
+                // same wait, and one the pool rejects now would signal progress and bring this thread straight back
+                // to a worker it cannot move, for as long as the restore takes
+                step.waitFor().listener().addListener(ActionListener.running(() -> scheduleWorker(worker)));
                 continue;
             }
             inlineEmitRows += step.rows();
@@ -822,6 +835,11 @@ public final class ParallelHashAggregationOperator implements Operator {
         @Override
         public void onAfter() {
             scheduledOrRunningWorkers.decrementAndGet();
+            if (inputWanted) {
+                // the driver waits for room in the input, maybe for this task: one that ends without a poll, a
+                // retired worker's or one that found its worker locked, leaves the driver to look again
+                signalProgress();
+            }
             if (operatorClosed) {
                 // Closing a worker removes its async action, which counts this measurement first.
                 driverContext.meteredCpu(() -> releaseWorkers());

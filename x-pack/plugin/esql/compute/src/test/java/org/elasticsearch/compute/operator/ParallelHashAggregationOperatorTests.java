@@ -1038,6 +1038,99 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * A pool with one task in its queue and no room for another, under an armed registry whose input is full: the
+     * driver's question has a worker's task rejected, which signals progress at once, and the driver has nothing to
+     * do before the queued task runs. It waits for that, rather than being sent straight back turn after turn, and is
+     * woken when the pool drops the queued task too, which leaves it to drain the input itself.
+     */
+    public void testAFullInputWaitsForAQueuedTaskWhenTheOthersAreRejected() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(8).getBytes();
+        List<Runnable> queue = new ArrayList<>();
+        AtomicBoolean full = new AtomicBoolean();
+        Executor pool = command -> {
+            if (queue.isEmpty() && full.get() == false) {
+                queue.add(command);
+            } else {
+                reject(command);
+            }
+        };
+        var config = new HashAggregationOperator.ParallelConfig(pool, 4, 4, 2048, ByteSizeValue.ofKb(512).getBytes());
+        DriverContext driverContext = spillingDriverContext(
+            ByteSizeValue.ofBytes(budget),
+            0,
+            newStore(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        int rowsPerPage = 64;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        // promoted on groups of its own, so that the registry knows what a page takes and bounds the input
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        Operator promoted = origin;
+        long rows = 0;
+        try {
+            while (promoted == origin) {
+                origin.addInput(source.getOutput());
+                rows += rowsPerPage;
+                promoted = origin.tryPromote(driverContext);
+            }
+        } finally {
+            if (promoted == origin) {
+                origin.close();
+            }
+        }
+        ParallelHashAggregationOperator op = (ParallelHashAggregationOperator) promoted;
+        // the query is held past its budget: the next page arms the registry
+        long pressure = budget;
+        query.addWithoutBreaking(pressure);
+        long groups = 0;
+        try {
+            for (int fed = 0; op.needsInput(); fed++) {
+                assertThat("the input fills up: its one task is not run", fed, lessThan(16));
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertThat("more than one worker takes input, so one of them was rejected", op.armed().workers(), greaterThan(1));
+            assertThat("a task is queued", queue, hasSize(1));
+            assertThat(op.isBlocked().reason(), equalTo("waiting for the workers to take input"));
+            assertFalse("the driver waits for the task that is queued", op.isBlocked().listener().isDone());
+            // asked again it has another task rejected, and waits again
+            assertFalse(op.needsInput());
+            SubscribableListener<Void> wait = op.isBlocked().listener();
+            assertFalse(wait.isDone());
+            // the pool drops what it had queued, as a full one does with a task it took earlier, and takes no other
+            full.set(true);
+            reject(queue.removeFirst());
+            assertTrue("with no task left the driver is woken", wait.isDone());
+            assertTrue("and drains the input itself", op.needsInput());
+            query.addWithoutBreaking(-pressure);
+            pressure = 0;
+            op.finish();
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                runAll(queue);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            assertThat(groups, equalTo(rows));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            op.close();
+            runAll(queue);
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
     /** What a pool does with a task it has no room for. */
     private static void reject(Runnable command) {
         AbstractRunnable task = (AbstractRunnable) command;

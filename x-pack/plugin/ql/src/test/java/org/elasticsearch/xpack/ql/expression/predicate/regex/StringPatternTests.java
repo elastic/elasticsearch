@@ -90,13 +90,13 @@ public class StringPatternTests extends ESTestCase {
         assertTrue(exactMatch("12345"));
     }
 
-<<<<<<< HEAD
     public void testRegexComplement() throws Exception {
         // ~ is the complement operator, so a~b is not the literal string a~b
         assertFalse(exactMatch("a~b"));
         assertTrue(matchesAll("~a|a"));
         assertFalse(matchesAll("~a"));
-=======
+    }
+
     /**
      * A pattern whose automaton exceeds Lucene's determinize work limit is a client error and must surface as
      * an {@link IllegalArgumentException} (HTTP 400), not a {@link TooComplexToDeterminizeException} (HTTP 500).
@@ -110,6 +110,5 @@ public class StringPatternTests extends ESTestCase {
     private static void assertTooComplex(IllegalArgumentException e) {
         assertEquals("Pattern was too complex to determinize", e.getMessage());
         assertThat(e.getCause(), instanceOf(TooComplexToDeterminizeException.class));
->>>>>>> f65d0dec31737f23b4cedfd625343f981394e3a5
     }
 }

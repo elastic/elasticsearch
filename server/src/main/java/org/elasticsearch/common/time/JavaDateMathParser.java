@@ -69,7 +69,11 @@ public class JavaDateMathParser implements DateMathParser {
             mathString = text.substring(index + 2);
         }
 
-        return parseMath(mathString, time, roundUpProperty, timeZone);
+        try {
+            return parseMath(mathString, time, roundUpProperty, timeZone);
+        } catch (DateTimeException e) {
+            throw new ElasticsearchParseException("failed to parse date math [{}]", e, truncateForError(mathString));
+        }
     }
 
     private static Instant parseMath(final String mathString, final Instant time, final boolean roundUpProperty, ZoneId timeZone)

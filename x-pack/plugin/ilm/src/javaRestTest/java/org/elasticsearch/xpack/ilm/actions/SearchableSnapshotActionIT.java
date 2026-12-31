@@ -1175,8 +1175,6 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
      */
     private static void assertForceMergeCloneIndexSettings(String backingIndexName, int numberOfPrimaries) throws Exception {
         final String forceMergeIndexPattern = FORCE_MERGE_CLONE_INDEX_PREFIX + "*" + backingIndexName;
-        // ILM runs through several steps (including creating a snapshot-ready clone) before the clone index exists, which can exceed
-        // the default 10s on slow CI hosts.
         assertBusy(() -> {
             // The force-merged index is hidden, so we need to expand wildcards.
             Request request = new Request("GET", "/" + forceMergeIndexPattern + "/_settings?expand_wildcards=all&flat_settings=true");
@@ -1196,7 +1194,7 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
             final Map<String, Object> forceMergeIndexSettings = (Map<String, Object>) forceMergeIndexResponse.get("settings");
             assertThat(forceMergeIndexSettings.get("index.number_of_shards"), equalTo(String.valueOf(numberOfPrimaries)));
             assertThat(forceMergeIndexSettings.get("index.number_of_replicas"), equalTo("0"));
-        }, 30, TimeUnit.SECONDS);
+        });
     }
 
     /**

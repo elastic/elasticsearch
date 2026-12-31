@@ -891,7 +891,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             context.pageSize(ts, ts.estimatedRowSize()),
             targetChunkRows,
             pragmas.partialAggregationEmitKeysThreshold(plannerSettings.partialEmitKeysThreshold()),
-            parallelConfig
+            parallelConfig,
+            pragmas.aggregationBlockHashRunCombineEnabled(plannerSettings.aggregationBlockHashRunCombineEnabled())
         );
     }
 

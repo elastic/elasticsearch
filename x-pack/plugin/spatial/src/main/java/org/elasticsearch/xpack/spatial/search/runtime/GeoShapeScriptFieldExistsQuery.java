@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.spatial.search.runtime;
 
 import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.script.Script;
 
@@ -18,7 +19,8 @@ public class GeoShapeScriptFieldExistsQuery extends AbstractGeoShapeScriptFieldQ
 
     @Override
     protected boolean matches(Geometry geometry) {
-        return geometry != null;
+        // a geometry with nothing to index has no value, as for an indexed field and for the runtime doc values
+        return geometry != null && GeoShapeIndexer.hasNothingToIndex(geometry) == false;
     }
 
     @Override

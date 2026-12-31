@@ -191,7 +191,7 @@ public class FillNullGenerator implements CommandGenerator {
         if (commandDescription == EMPTY_DESCRIPTION) {
             return VALIDATION_OK;
         }
-        ValidationResult sameColumns = CommandGenerator.expectSameColumns(previousCommands, previousColumns, columns);
+        ValidationResult sameColumns = CommandGenerator.expectSameColumns(previousCommands, commandDescription, previousColumns, columns);
         if (sameColumns.success() == false) {
             return sameColumns;
         }

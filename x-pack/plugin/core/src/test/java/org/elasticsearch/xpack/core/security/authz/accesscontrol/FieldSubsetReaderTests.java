@@ -70,6 +70,9 @@ import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressorFactory;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -995,6 +998,41 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
         }
         TestUtil.checkReader(ir);
         IOUtils.close(ir, iw, dir);
+    }
+
+    /**
+     * The first bytes of these sources don't show their content type: YAML without its leading marker, JSON that starts with a comment,
+     * and compressed JSON. The filtered source must show its type, since the next reader has to detect it again.
+     */
+    public void testSourceFilteringWithUndetectedType() throws Exception {
+        List<BytesReference> sources = List.of(
+            new BytesArray("fieldA: testA\nfieldB: testB\n"),
+            new BytesArray("/* note */ {\"fieldA\":\"testA\", \"fieldB\":\"testB\"}"),
+            CompressorFactory.COMPRESSOR.compress(new BytesArray("{\"fieldA\":\"testA\", \"fieldB\":\"testB\"}"))
+        );
+        try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, new IndexWriterConfig(null))) {
+            for (BytesReference source : sources) {
+                Document doc = new Document();
+                doc.add(new StoredField(SourceFieldMapper.NAME, source.toBytesRef()));
+                iw.addDocument(doc);
+            }
+            Automaton automaton = Automatons.patterns(Arrays.asList("fieldA", SourceFieldMapper.NAME));
+            try (
+                DirectoryReader ir = FieldSubsetReader.wrap(
+                    DirectoryReader.open(iw),
+                    new CharacterRunAutomaton(automaton),
+                    IgnoredSourceFieldMapper.IgnoredSourceFormat.NO_IGNORED_SOURCE,
+                    (fieldName) -> true
+                )
+            ) {
+                for (int i = 0; i < sources.size(); i++) {
+                    BytesReference filtered = new BytesArray(ir.storedFields().document(i).getBinaryValue(SourceFieldMapper.NAME));
+                    XContentType type = XContentHelper.xContentType(filtered);
+                    assertNotNull(filtered.utf8ToString(), type);
+                    assertEquals(Map.of("fieldA", "testA"), XContentHelper.convertToMap(filtered, true, type).v2());
+                }
+            }
+        }
     }
 
     public void testIgnoredSourceFilteringIntegration() throws Exception {

@@ -112,6 +112,11 @@ public class SharedMinCompetitive extends SideChannel {
      * {@link SharedNumericThreshold#noFurtherCandidates()}.
      */
     private volatile boolean noFurtherCandidates;
+    private boolean closed;
+    @Nullable
+    private volatile Long remoteLeadingLong;
+    @Nullable
+    private volatile BytesRef remoteLeadingBytes;
 
     private record DecodedBound(long generation, @Nullable BytesRef value) {}
 
@@ -330,24 +335,57 @@ public class SharedMinCompetitive extends SideChannel {
     @Nullable
     public BytesRef minCompetitiveValue() {
         assert keyConfig.isEmpty() == false : "minCompetitiveValue requires at least one sort key";
+        BytesRef local = localLeadingBytes();
+        BytesRef remote = remoteLeadingBytes;
+        if (local == null) {
+            return view(remote);
+        }
+        if (remote == null) {
+            return view(local);
+        }
+        int cmp = local.compareTo(remote);
+        boolean pickLocal = keyConfig.getFirst().asc() ? cmp <= 0 : cmp >= 0;
+        return view(pickLocal ? local : remote);
+    }
+
+    /**
+     * Returns an independent deep copy of this channel's <em>local</em> leading-key byte bound
+     * (excluding any remote bound offered via {@link #offerRemoteLeadingBytes(BytesRef)}), or
+     * {@code null} when no usable local bound exists, {@link #noFurtherCandidates()} is set, or
+     * the leading key exceeds {@code maxBytes}.
+     */
+    @Nullable
+    public BytesRef copyLocalLeadingBytes(int maxBytes) {
+        if (noFurtherCandidates) {
+            return null;
+        }
+        BytesRef local = localLeadingBytes();
+        if (local == null || local.length > maxBytes) {
+            return null;
+        }
+        return BytesRef.deepCopyOf(local);
+    }
+
+    @Nullable
+    private BytesRef localLeadingBytes() {
         long gen = generation;
         if (gen == 0L) {
             return null;
         }
         DecodedBound cached = cachedBound;
         if (cached != null && cached.generation == gen) {
-            return view(cached.value);
+            return cached.value;
         }
         EncodedSnapshot snapshot = snapshotIfDifferent(cached == null ? -1L : cached.generation, Integer.MAX_VALUE);
         if (snapshot == null) {
             DecodedBound current = cachedBound;
-            return current == null ? null : view(current.value);
+            return current == null ? null : current.value;
         }
         BytesRef decoded = decodeBytesRef(keyConfig.getFirst(), snapshot.copy);
         // Publish the decoded bound for this generation. A benign race (two readers decoding the same
         // generation) just recomputes an identical value; the cached bytes are immutable once stored.
         cachedBound = new DecodedBound(snapshot.generation, decoded);
-        return view(decoded);
+        return decoded;
     }
 
     /**
@@ -362,6 +400,32 @@ public class SharedMinCompetitive extends SideChannel {
     @Nullable
     public Long minCompetitiveLong() {
         assert keyConfig.isEmpty() == false : "minCompetitiveLong requires at least one sort key";
+        Long local = localLeadingLong();
+        Long remote = remoteLeadingLong;
+        if (local == null) {
+            return remote;
+        }
+        if (remote == null) {
+            return local;
+        }
+        return keyConfig.getFirst().asc() ? Math.min(local, remote) : Math.max(local, remote);
+    }
+
+    /**
+     * Returns this channel's <em>local</em> leading-key numeric bound (excluding any remote bound
+     * offered via {@link #offerRemoteLeadingLong(long)}), or {@code null} when no usable local
+     * bound exists or {@link #noFurtherCandidates()} is set.
+     */
+    @Nullable
+    public Long copyLocalLeadingLong() {
+        if (noFurtherCandidates) {
+            return null;
+        }
+        return localLeadingLong();
+    }
+
+    @Nullable
+    private Long localLeadingLong() {
         long gen = generation;
         if (gen == 0L) {
             return null;
@@ -378,6 +442,81 @@ public class SharedMinCompetitive extends SideChannel {
         Long decoded = decodeLong(keyConfig.getFirst(), snapshot.copy);
         cachedLongBound = new DecodedLong(snapshot.generation, decoded);
         return decoded;
+    }
+
+    /**
+     * Records a remote leading-key numeric bound without mutating {@link #publishedBound} (so
+     * multi-key ties handled by {@link TopNOperator} are preserved). Ignored after close or when
+     * the leading sort key is not a fixed-width numeric type.
+     */
+    public boolean offerRemoteLeadingLong(long value) {
+        if (keyConfig.isEmpty()) {
+            return false;
+        }
+        ElementType elementType = keyConfig.getFirst().elementType();
+        if (isNumericBoundType(elementType) == false) {
+            return false;
+        }
+        if (elementType == ElementType.DOUBLE && Double.isNaN(NumericUtils.sortableLongToDouble(value))) {
+            return false;
+        }
+        boolean asc = keyConfig.getFirst().asc();
+        synchronized (lock) {
+            if (closed) {
+                return false;
+            }
+            Long current = remoteLeadingLong;
+            if (current != null && (asc ? value >= current : value <= current)) {
+                return false;
+            }
+            remoteLeadingLong = value;
+            return true;
+        }
+    }
+
+    /**
+     * Records a remote leading-key byte bound without mutating {@link #publishedBound} (so
+     * multi-key ties handled by {@link TopNOperator} are preserved). Charges the breaker for the
+     * copied bytes and refunds on replacement or {@link #closeSideChannel()}.
+     */
+    public boolean offerRemoteLeadingBytes(BytesRef value) {
+        if (value == null || keyConfig.isEmpty() || keyConfig.getFirst().elementType() != ElementType.BYTES_REF) {
+            return false;
+        }
+        boolean asc = keyConfig.getFirst().asc();
+        synchronized (lock) {
+            if (closed) {
+                return false;
+            }
+            BytesRef current = remoteLeadingBytes;
+            if (current != null) {
+                int cmp = value.compareTo(current);
+                if (asc ? cmp >= 0 : cmp <= 0) {
+                    return false;
+                }
+            }
+            int newLen = value.length;
+            if (newLen > 0) {
+                breaker.addEstimateBytesAndMaybeBreak(newLen, "min_competitive_remote");
+            }
+            boolean installed = false;
+            try {
+                byte[] copy = new byte[newLen];
+                if (newLen > 0) {
+                    System.arraycopy(value.bytes, value.offset, copy, 0, newLen);
+                }
+                remoteLeadingBytes = new BytesRef(copy);
+                installed = true;
+            } finally {
+                if (installed == false && newLen > 0) {
+                    breaker.addWithoutBreaking(-newLen);
+                }
+            }
+            if (current != null && current.bytes.length > 0) {
+                breaker.addWithoutBreaking(-current.bytes.length);
+            }
+            return true;
+        }
     }
 
     // Returns null when cachedGeneration already matches the current generation, otherwise copies
@@ -464,10 +603,17 @@ public class SharedMinCompetitive extends SideChannel {
     @Override
     protected void closeSideChannel() {
         synchronized (lock) {
+            closed = true;
             BoundSnapshot current = publishedBound;
             publishedBound = null;
+            remoteLeadingLong = null;
+            BytesRef remote = remoteLeadingBytes;
+            remoteLeadingBytes = null;
             if (current != null) {
                 current.release(breaker);
+            }
+            if (remote != null && remote.bytes.length > 0) {
+                breaker.addWithoutBreaking(-remote.bytes.length);
             }
         }
     }

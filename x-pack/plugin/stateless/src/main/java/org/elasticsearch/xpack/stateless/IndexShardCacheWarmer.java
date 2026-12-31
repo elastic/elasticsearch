@@ -24,7 +24,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
+import org.elasticsearch.xpack.stateless.cache.WarmingType;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobCacheIndexInput;
@@ -36,7 +36,7 @@ import java.io.FileNotFoundException;
 import java.nio.file.NoSuchFileException;
 import java.util.concurrent.Executor;
 
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_EARLY;
+import static org.elasticsearch.xpack.stateless.cache.WarmingType.INDEXING_EARLY;
 
 public class IndexShardCacheWarmer {
 
@@ -80,13 +80,13 @@ public class IndexShardCacheWarmer {
         preWarmIndexShardCache(indexShard, INDEXING_EARLY, sourceBlobsInfo, preWarmForIdLookup, listener);
     }
 
-    public void preWarmIndexShardCache(IndexShard indexShard, SharedBlobCacheWarmingService.Type warmingType) {
+    public void preWarmIndexShardCache(IndexShard indexShard, WarmingType warmingType) {
         preWarmIndexShardCache(indexShard, warmingType, null, false, ActionListener.noop());
     }
 
     private void preWarmIndexShardCache(
         IndexShard indexShard,
-        SharedBlobCacheWarmingService.Type warmingType,
+        WarmingType warmingType,
         @Nullable StatelessCommitService.SourceBlobsInfo sourceBlobsInfo,
         boolean preWarmForIdLookup,
         ActionListener<Void> listener
@@ -111,7 +111,7 @@ public class IndexShardCacheWarmer {
 
     private void doPreWarmIndexShardCache(
         IndexShard indexShard,
-        SharedBlobCacheWarmingService.Type warmingType,
+        WarmingType warmingType,
         @Nullable StatelessCommitService.SourceBlobsInfo sourceBlobsInfo,
         boolean preWarmForIdLookup,
         ActionListener<Void> listener
@@ -127,7 +127,7 @@ public class IndexShardCacheWarmer {
                 // instance will also be copied when reading the last BCC and other referenced blobs, so it is OK to use it for warming
                 // purpose once the last BCC is known.
                 var prewarmingDirectory = createNewBlobStoreCacheDirectoryForWarming(store, blobStore, shardBasePath);
-                assert (warmingType != Type.UNHOLLOWING);
+                assert (warmingType != WarmingType.UNHOLLOWING);
                 ObjectStoreService.readIndexingShardState(
                     prewarmingDirectory,
                     BlobCacheIndexInput.WARMING,
@@ -165,7 +165,15 @@ public class IndexShardCacheWarmer {
             final var blobStore = objectStoreService.getProjectBlobStore(indexShard.shardId());
             final var shardBasePath = objectStoreService.shardBasePath(indexShard.shardId());
             var prewarmingDirectory = createNewBlobStoreCacheDirectoryForWarming(store, blobStore, shardBasePath);
-            updateMetadataAndWarmCache(indexShard, Type.UNHOLLOWING, state, prewarmingDirectory, false, false, ActionListener.noop());
+            updateMetadataAndWarmCache(
+                indexShard,
+                WarmingType.UNHOLLOWING,
+                state,
+                prewarmingDirectory,
+                false,
+                false,
+                ActionListener.noop()
+            );
         } catch (Exception e) {
             logException(indexShard.shardId(), e);
         }
@@ -184,7 +192,7 @@ public class IndexShardCacheWarmer {
 
     private void updateMetadataAndWarmCache(
         IndexShard indexShard,
-        SharedBlobCacheWarmingService.Type warmingType,
+        WarmingType warmingType,
         ObjectStoreService.IndexingShardState state,
         IndexBlobStoreCacheDirectory prewarmingDirectory,
         boolean readSingleBlobIfHollow,

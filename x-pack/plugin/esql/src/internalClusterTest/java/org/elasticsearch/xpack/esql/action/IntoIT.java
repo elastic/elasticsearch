@@ -10,15 +10,20 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.DocWriteRequest.OpType;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
+import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStreamFailureStore;
+import org.elasticsearch.cluster.metadata.DataStreamOptions;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.Template;
@@ -33,6 +38,8 @@ import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -48,6 +55,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.hamcrest.Matcher;
 import org.junit.Before;
@@ -59,6 +68,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -136,7 +146,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             IngestCommonPlugin.class,
             MockTransportService.TestPlugin.class,
             FailingFieldPlugin.class,
-            DataStreamsPlugin.class
+            DataStreamsPlugin.class,
+            // The mapping of a failure store uses match_only_text
+            MapperExtrasPlugin.class
         );
     }
 
@@ -837,6 +849,61 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testDestinationWithoutMappingsCannotAlsoBeRead() {
+        assertAcked(indicesAdmin().prepareDelete(DESTINATION));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings()));
+        assertAcked(indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).addAlias(DESTINATION, "dest-alias"));
+        expectThrows(
+            VerificationException.class,
+            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [dest-alias]"),
+            () -> run("FROM dest-alias | INTO " + DESTINATION).close()
+        );
+    }
+
+    public void testDestinationCannotAlsoBeReadWithRequestFilterAnalyzesOnce() throws Exception {
+        indexRandom(true, client().prepareIndex(DESTINATION).setSource("k", "a"));
+        for (boolean withFilter : List.of(false, true)) {
+            long into = usageCounter("features.into");
+            long from = usageCounter("features.from");
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + DESTINATION + " | INTO " + DESTINATION);
+            if (withFilter) {
+                request.filter(QueryBuilders.existsQuery("k"));
+            }
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                containsString("INTO destination [" + DESTINATION + "] is also read by the query"),
+                () -> run(request).close()
+            );
+            assertThat(usageCounter("features.into") - into, equalTo(1L));
+            assertThat(usageCounter("features.from") - from, equalTo(1L));
+        }
+    }
+
+    public void testDestinationCannotAlsoBeReadWithTimeRangeAnalyzesOnce() throws Exception {
+        createDataStream();
+        long into = usageCounter("features.into");
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> run("FROM " + DATA_STREAM + " | WHERE @timestamp >= \"2025-01-01\" | INTO " + DATA_STREAM).close()
+        );
+        assertThat(e.getClass(), equalTo(VerificationException.class));
+        assertThat(e.getMessage(), containsString("INTO destination [" + DATA_STREAM + "] is also read by the query"));
+        assertThat(usageCounter("features.into") - into, equalTo(1L));
+    }
+
+    /** Sums a usage counter over every node: the node that coordinated a query counts it. */
+    private long usageCounter(String name) throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        return client().execute(EsqlStatsAction.INSTANCE, request)
+            .get()
+            .getNodes()
+            .stream()
+            .flatMap(node -> Optional.of(node.getStats()).stream())
+            .mapToLong(stats -> stats.get(name))
+            .sum();
+    }
+
     public void testFromShardFailureFailsEvenWithPartialResults() {
         // The failing index has no @timestamp, so it sorts first on its node and no row may be written after it
         String node = clusterService().state().nodes().getDataNodes().values().iterator().next().getName();
@@ -1266,6 +1333,42 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             () -> run(query).close()
         );
         assertThat(e.status(), equalTo(RestStatus.CONFLICT));
+    }
+
+    public void testDestinationCannotAlsoBeReadThroughItsFailureStore() {
+        String dataStream = DATA_STREAM_PREFIX + "with-failure-store";
+        assertAcked(
+            client().execute(
+                TransportPutComposableIndexTemplateAction.TYPE,
+                new TransportPutComposableIndexTemplateAction.Request("into-fs-template").indexTemplate(
+                    ComposableIndexTemplate.builder()
+                        .indexPatterns(List.of(dataStream))
+                        .template(
+                            Template.builder()
+                                .dataStreamOptions(new DataStreamOptions.Template(new DataStreamFailureStore.Template(true, null)))
+                        )
+                        .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                        .build()
+                )
+            )
+        );
+        assertAcked(
+            client().execute(
+                CreateDataStreamAction.INSTANCE,
+                new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, dataStream)
+            )
+        );
+        // A document that does not fit its mapping is redirected to the failure store, which also creates it
+        client().bulk(
+            new BulkRequest().add(client().prepareIndex(dataStream).setOpType(OpType.CREATE).setSource("@timestamp", 1).request())
+                .add(client().prepareIndex(dataStream).setOpType(OpType.CREATE).setSource("@timestamp", "invalid").request())
+        ).actionGet();
+        // The rows that fail to be written to the data stream land in the failure store that the query is reading
+        expectThrows(
+            VerificationException.class,
+            containsString("INTO destination [" + dataStream + "] is also read by the query, through [" + dataStream + "::failures]"),
+            () -> run("FROM " + dataStream + "::failures | KEEP @timestamp | EVAL n = 3000000000 | INTO " + dataStream).close()
+        );
     }
 
     private void disableDestinationRefresh() {

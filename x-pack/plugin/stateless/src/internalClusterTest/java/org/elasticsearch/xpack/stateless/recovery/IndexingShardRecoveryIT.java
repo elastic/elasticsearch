@@ -784,12 +784,18 @@ public class IndexingShardRecoveryIT extends AbstractStatelessPluginIntegTestCas
         MockTransportService.getInstance(searchNode)
             .addRequestHandlingBehavior(TransportUnpromotableShardRefreshAction.NAME + "[u]", (handler, request, channel, task) -> {
                 UnpromotableShardRefreshRequest req = (UnpromotableShardRefreshRequest) request;
-                if (req.shardId().getIndexName().equals(indexName) && delayRefreshResponses.get()) {
-                    shardRefreshRequestSent.countDown();
-                    pendingRefreshRequests.add(() -> handler.messageReceived(request, channel, task));
-                } else {
-                    handler.messageReceived(request, channel, task);
+                if (req.shardId().getIndexName().equals(indexName)) {
+                    // enqueueing a request and clearing the requests must be atomic, otherwise a request could be
+                    // enqueued after the queue has been drained and never processed
+                    synchronized (pendingRefreshRequests) {
+                        if (delayRefreshResponses.get()) {
+                            shardRefreshRequestSent.countDown();
+                            pendingRefreshRequests.add(() -> handler.messageReceived(request, channel, task));
+                            return;
+                        }
+                    }
                 }
+                handler.messageReceived(request, channel, task);
             });
 
         safeAwait(shardRefreshRequestSent);
@@ -802,13 +808,17 @@ public class IndexingShardRecoveryIT extends AbstractStatelessPluginIntegTestCas
         // Ensure that ongoing refreshes time-out
         safeSleep(requestTimeout.millis() + 100);
 
+        // Stop delaying before draining, so that no request can be enqueued once the queue is empty
+        synchronized (pendingRefreshRequests) {
+            delayRefreshResponses.set(false);
+        }
+
         // Process the refresh requests, even though the search shard should have failed at that point
         CheckedRunnable<Exception> pendingRefresh;
         while ((pendingRefresh = pendingRefreshRequests.poll()) != null) {
             pendingRefresh.run();
         }
 
-        delayRefreshResponses.set(false);
         safeGet(relocationFuture);
         ensureGreen(indexName);
 

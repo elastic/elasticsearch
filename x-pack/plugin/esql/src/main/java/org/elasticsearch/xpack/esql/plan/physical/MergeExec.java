@@ -105,6 +105,15 @@ public class MergeExec extends PhysicalPlan {
         return NodeInfo.create(this, MergeExec::new, children(), output, kind, sharedId);
     }
 
+    /**
+     * Keep the existing FORK and UNION plan output while retaining the shared ID in {@link #info()} for plan rewrites.
+     */
+    @Override
+    public List<Object> nodeProperties() {
+        List<Object> properties = super.nodeProperties();
+        return sharedId == null ? properties.subList(0, properties.size() - 1) : properties;
+    }
+
     @Override
     public List<Attribute> output() {
         return output;

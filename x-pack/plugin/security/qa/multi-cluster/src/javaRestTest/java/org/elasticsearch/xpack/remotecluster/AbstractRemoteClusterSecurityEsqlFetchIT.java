@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.cluster.LogType;
+import org.elasticsearch.test.cluster.local.LocalClusterConfigProvider;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -115,6 +116,16 @@ public abstract class AbstractRemoteClusterSecurityEsqlFetchIT extends AbstractR
         + ","
         + SLOW_INDEX
         + " | SORT value DESC | LIMIT 2 | KEEP value, org";
+
+    /**
+     * Adds {@code error_query} to a cluster. A node of a release build doesn't start with a test module, and every test here is
+     * skipped in one.
+     */
+    protected static final LocalClusterConfigProvider errorQueryInSnapshotBuilds = cluster -> {
+        if (Build.current().isSnapshot()) {
+            cluster.module("test-error-query");
+        }
+    };
 
     /**
      * Connects the querying cluster to the fulfilling cluster through {@link #GATEWAY_NODE}, with {@code skip_unavailable} on. So a
@@ -302,13 +313,23 @@ public abstract class AbstractRemoteClusterSecurityEsqlFetchIT extends AbstractR
         String opaqueId = randomAlphaOfLength(10);
         RequestOptions options = userOptions().toBuilder().addHeader("X-Opaque-Id", opaqueId).build();
         String id = startAsyncQueryWithStall(options, A_AND_SLOW);
-        assertBusy(
-            () -> assertThat(grantedIndicesOf(DATA_NODE_INDEX, QUERY_PHASE_ACTION, opaqueId), hasItem(INDEX_A)),
-            STALL_SECONDS / 2,
-            TimeUnit.SECONDS
-        );
-        assertThat("the fetch waits for the stall", grantedActionsOf(DATA_NODE_INDEX, opaqueId), not(hasItem(FETCH_ACTION)));
-        putRole(indexPrivilegesAfter);
+        try {
+            assertBusy(
+                () -> assertThat(grantedIndicesOf(DATA_NODE_INDEX, QUERY_PHASE_ACTION, opaqueId), hasItem(INDEX_A)),
+                STALL_SECONDS / 2,
+                TimeUnit.SECONDS
+            );
+            assertThat("the fetch waits for the stall", grantedActionsOf(DATA_NODE_INDEX, opaqueId), not(hasItem(FETCH_ACTION)));
+            putRole(indexPrivilegesAfter);
+        } catch (Exception | AssertionError e) {
+            // a cancel doesn't end the stall, and the query holds its readers until then, which the check after the test would report
+            try {
+                awaitAsyncQuery(options, id);
+            } catch (Exception | AssertionError suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
         return awaitAsyncQuery(options, id);
     }
 

@@ -67,7 +67,7 @@ public final class RowKeyHash implements Releasable {
             List<BlockHash.GroupSpec> specs = List.of(new BlockHash.GroupSpec(0, elementTypes.get(keyChannels[0])));
             this.multivalueSpecs = specs;
             this.singleKeyChannel = keyChannels[0];
-            BlockHash singleValues = BlockHash.build(specs, blockFactory, EMIT_BATCH_SIZE, false);
+            BlockHash singleValues = BlockHash.build(specs, blockFactory, EMIT_BATCH_SIZE, false, false);
             boolean success = false;
             try {
                 this.singleValueGroups = new GroupMap();
@@ -102,7 +102,7 @@ public final class RowKeyHash implements Releasable {
     }
 
     private PackedValuesBlockHash newMultivalues() {
-        return new PackedValuesBlockHash(multivalueSpecs, blockFactory, EMIT_BATCH_SIZE, true);
+        return new PackedValuesBlockHash(multivalueSpecs, blockFactory, EMIT_BATCH_SIZE, true, false);
     }
 
     /**

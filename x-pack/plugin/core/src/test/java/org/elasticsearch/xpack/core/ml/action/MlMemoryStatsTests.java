@@ -26,16 +26,63 @@ public class MlMemoryStatsTests extends AbstractWireSerializingTestCase<MlMemory
 
     @Override
     protected MlMemoryStats createTestInstance() {
-        DiscoveryNode node = DiscoveryNodeUtils.create(
-            randomAlphaOfLength(20),
-            new TransportAddress(InetAddress.getLoopbackAddress(), randomIntBetween(1024, 65535))
-        );
-        return createTestInstance(node);
+        return createTestInstance(randomNode());
     }
 
     @Override
     protected MlMemoryStats mutateInstance(MlMemoryStats instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        DiscoveryNode node = instance.getNode();
+        ByteSizeValue memTotal = instance.getMemTotal();
+        ByteSizeValue memAdjustedTotal = instance.getMemAdjustedTotal();
+        ByteSizeValue mlMax = instance.getMlMax();
+        ByteSizeValue mlNativeCodeOverhead = instance.getMlNativeCodeOverhead();
+        ByteSizeValue mlAnomalyDetectors = instance.getMlAnomalyDetectors();
+        ByteSizeValue mlDataFrameAnalytics = instance.getMlDataFrameAnalytics();
+        ByteSizeValue mlNativeInference = instance.getMlNativeInference();
+        ByteSizeValue jvmHeapMax = instance.getJvmHeapMax();
+        ByteSizeValue jvmInferenceMax = instance.getJvmInferenceMax();
+        ByteSizeValue jvmInference = instance.getJvmInference();
+        // Change exactly one field, so that a field ignored by equals/hashCode is caught
+        switch (between(0, 10)) {
+            case 0 -> node = randomValueOtherThan(node, MlMemoryStatsTests::randomNode);
+            case 1 -> memTotal = randomValueOtherThan(memTotal, () -> ByteSizeValue.ofGb(randomLongBetween(1, 64)));
+            case 2 -> memAdjustedTotal = randomValueOtherThan(memAdjustedTotal, () -> ByteSizeValue.ofGb(randomLongBetween(1, 64)));
+            case 3 -> mlMax = randomValueOtherThan(mlMax, () -> ByteSizeValue.ofGb(randomLongBetween(0, 48)));
+            case 4 -> mlNativeCodeOverhead = randomValueOtherThan(
+                mlNativeCodeOverhead,
+                () -> ByteSizeValue.ofMb(randomLongBetween(0, 20000))
+            );
+            case 5 -> mlAnomalyDetectors = randomValueOtherThan(mlAnomalyDetectors, () -> ByteSizeValue.ofMb(randomLongBetween(0, 20000)));
+            case 6 -> mlDataFrameAnalytics = randomValueOtherThan(
+                mlDataFrameAnalytics,
+                () -> ByteSizeValue.ofMb(randomLongBetween(0, 20000))
+            );
+            case 7 -> mlNativeInference = randomValueOtherThan(mlNativeInference, () -> ByteSizeValue.ofKb(randomLongBetween(0, 30000)));
+            case 8 -> jvmHeapMax = randomValueOtherThan(jvmHeapMax, () -> ByteSizeValue.ofGb(randomLongBetween(0, 32)));
+            case 9 -> jvmInferenceMax = randomValueOtherThan(jvmInferenceMax, () -> ByteSizeValue.ofGb(randomLongBetween(0, 16)));
+            case 10 -> jvmInference = randomValueOtherThan(jvmInference, () -> ByteSizeValue.ofMb(randomLongBetween(0, 10000)));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new MlMemoryStats(
+            node,
+            memTotal,
+            memAdjustedTotal,
+            mlMax,
+            mlNativeCodeOverhead,
+            mlAnomalyDetectors,
+            mlDataFrameAnalytics,
+            mlNativeInference,
+            jvmHeapMax,
+            jvmInferenceMax,
+            jvmInference
+        );
+    }
+
+    private static DiscoveryNode randomNode() {
+        return DiscoveryNodeUtils.create(
+            randomAlphaOfLength(20),
+            new TransportAddress(InetAddress.getLoopbackAddress(), randomIntBetween(1024, 65535))
+        );
     }
 
     static MlMemoryStats createTestInstance(DiscoveryNode node) {

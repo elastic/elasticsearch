@@ -18,6 +18,7 @@ import java.util.HashSet;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -83,6 +84,33 @@ public class PlannerSettingsTests extends ESTestCase {
         );
         assertThat(holder.get().partialEmitKeysThreshold(), equalTo(12_345));
         assertThat("other settings keep the value", holder.get().wideRowPageSize(), equalTo(0));
+    }
+
+    public void testAggregationBlockHashRunCombineEnabledUpdates() {
+        assertThat(PlannerSettings.settings(), hasItem(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED));
+        assertThat(PlannerSettings.DEFAULTS.aggregationBlockHashRunCombineEnabled(), equalTo(true));
+
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, new HashSet<>(PlannerSettings.settings()));
+        // ClusterService is mocked because the Holder only reads getClusterSettings().
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
+        PlannerSettings.Holder holder = new PlannerSettings.Holder(clusterService);
+        assertThat(holder.get().aggregationBlockHashRunCombineEnabled(), equalTo(true));
+
+        clusterSettings.applySettings(Settings.builder().put(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey(), false).build());
+        assertThat(holder.get().aggregationBlockHashRunCombineEnabled(), equalTo(false));
+
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey(), false)
+                .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 12_345)
+                .build()
+        );
+        assertThat(holder.get().partialEmitKeysThreshold(), equalTo(12_345));
+        assertThat("other settings keep the value", holder.get().aggregationBlockHashRunCombineEnabled(), equalTo(false));
+
+        clusterSettings.applySettings(Settings.builder().put(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey(), true).build());
+        assertThat(holder.get().aggregationBlockHashRunCombineEnabled(), equalTo(true));
     }
 
     public void testValuesLoadingJumboSizeRejectsNonPositive() {

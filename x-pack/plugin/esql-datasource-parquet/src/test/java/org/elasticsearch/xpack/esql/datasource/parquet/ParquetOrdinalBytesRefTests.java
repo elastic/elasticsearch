@@ -289,7 +289,8 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
                 List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.BYTES_REF)),
                 blockFactory,
                 BATCH_SIZE,
-                /* allowBrokenOptimizations */ false
+                /* allowBrokenOptimizations */ false,
+                true
             )
         ) {
             try (CloseableIterator<Page> iter = openIterator(data, List.of("user_id", "search_phrase"))) {
@@ -917,7 +918,13 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         // allowBrokenOptimizations is irrelevant for a single BYTES_REF group (BlockHash.build
         // routes that case directly to BytesRefBlockHash regardless of the flag), but keep it
         // false so readers don't infer the test relies on optimizations with known caveats.
-        return BlockHash.build(List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF)), blockFactory, randomIntBetween(1, 1000), false);
+        return BlockHash.build(
+            List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF)),
+            blockFactory,
+            randomIntBetween(1, 1000),
+            false,
+            true
+        );
     }
 
     private BytesRefBlock buildPlainBytesRefBlock(int numRows, IntFunction<String> valueFor) {

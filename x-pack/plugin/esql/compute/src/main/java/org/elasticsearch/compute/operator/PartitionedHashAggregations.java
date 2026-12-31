@@ -280,23 +280,23 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     record InFlight(int workers, int pagesPerWorker, boolean bounded) {
         /**
          * This shape within {@code budgetBytes}, for input pages adding {@code pageBytes} of keys each, zero when not
-         * known, and workers splitting at {@code configuredThreshold} or the budget's share, whichever is lower.
+         * known, and workers splitting at the budget's share, see {@link #inFlightBytes}.
          */
-        InFlight within(long budgetBytes, long pageBytes, long configuredThreshold) {
+        InFlight within(long budgetBytes, long pageBytes) {
             if (pageBytes <= 0) {
                 return this;
             }
             long limit = budgetBytes / 4 * 3;
-            if (inFlightBytes(budgetBytes, pageBytes, configuredThreshold, workers, pagesPerWorker) <= limit) {
+            if (inFlightBytes(budgetBytes, pageBytes, workers, pagesPerWorker) <= limit) {
                 return this;
             }
             for (int pages = pagesPerWorker - 1; pages > 1; pages--) {
-                if (inFlightBytes(budgetBytes, pageBytes, configuredThreshold, workers, pages) <= limit) {
+                if (inFlightBytes(budgetBytes, pageBytes, workers, pages) <= limit) {
                     return new InFlight(workers, pages, true);
                 }
             }
             for (int w = workers; w > 1; w--) {
-                if (inFlightBytes(budgetBytes, pageBytes, configuredThreshold, w, 1) <= limit) {
+                if (inFlightBytes(budgetBytes, pageBytes, w, 1) <= limit) {
                     return new InFlight(w, 1, true);
                 }
             }
@@ -307,8 +307,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * Whether the smallest shape, one worker with one page waiting, fits {@code budgetBytes}: the floor under
          * which the aggregation is not promised to stay within twice its budget.
          */
-        static boolean fits(long budgetBytes, long pageBytes, long configuredThreshold) {
-            return inFlightBytes(budgetBytes, pageBytes, configuredThreshold, 1, 1) <= budgetBytes / 4 * 3;
+        static boolean fits(long budgetBytes, long pageBytes) {
+            return inFlightBytes(budgetBytes, pageBytes, 1, 1) <= budgetBytes / 4 * 3;
         }
 
         /**
@@ -317,12 +317,17 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * the batch; and a copy for every write in flight. A copy is its batch and {@link #SPLIT_FIXED_BYTES}, which
          * the generous factors above cover for a batch of megabytes and not for one of a few kilobytes.
          * <p>
+         * A batch is the budget's share, {@link #spillSplitThreshold}, whatever threshold was configured: that is what
+         * a worker's threshold is raised to with the first batch it has written, see
+         * {@link HashAggregationOperator#raiseSplitThresholds}, so that the generations of a large budget are few. A
+         * worker that has written none splits at the configured threshold where that is lower, and holds less.
+         * <p>
          * Not counted: what each worker's local breaker keeps reserved beyond what the worker uses, up to its maximum
          * over-reservation, so {@code workers * maxOverReserved} comes on top. That is 512kb a worker under a 4gb heap
          * and 4mb above 8gb: little against the budgets of such heaps, and more than a budget of a few megabytes.
          */
-        static long inFlightBytes(long budgetBytes, long pageBytes, long configuredThreshold, int workers, int pages) {
-            long batch = Math.max(pageBytes, Math.min(configuredThreshold, spillSplitThreshold(budgetBytes, workers)));
+        static long inFlightBytes(long budgetBytes, long pageBytes, int workers, int pages) {
+            long batch = Math.max(pageBytes, spillSplitThreshold(budgetBytes, workers));
             long copy = batch + SPLIT_FIXED_BYTES;
             return workers * ((pages + 1) * 2 * pageBytes + 2 * batch + copy) + MAX_WRITES_IN_FLIGHT * copy;
         }
@@ -1070,11 +1075,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 keyBytes = keys == 0 ? 0 : Math.max(1, (residentBytes.get() + unsplitBytes) / keys);
             }
             long pageRows = configured.pageRows() == 0 ? configured.maxPageSize() : configured.pageRows();
-            InFlight inFlight = new InFlight(configured.workers(), configured.pagesPerWorker(), false).within(
-                budget,
-                pageRows * keyBytes,
-                configured.memoryThreshold()
-            );
+            InFlight inFlight = new InFlight(configured.workers(), configured.pagesPerWorker(), false).within(budget, pageRows * keyBytes);
             long share = spillSplitThreshold(budget, inFlight.workers());
             long threshold = Math.min(configured.memoryThreshold(), share);
             // a batch under a bounded budget may be a few pages, far from the keys threshold a hash would be sized for

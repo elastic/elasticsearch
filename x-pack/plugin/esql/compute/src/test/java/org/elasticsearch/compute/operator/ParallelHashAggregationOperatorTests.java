@@ -740,7 +740,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         long pageBytes = rowsPerPage * rowBytes;
         long threshold = HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD;
         long floor = pageBytes;
-        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes, threshold) == false) {
+        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes) == false) {
             floor += pageBytes;
         }
         assertThat("a megabyte or so for pages of 32kb", floor, both(greaterThan(1L << 20)).and(lessThan(2L << 20)));
@@ -766,6 +766,43 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * The same with a configured threshold under the budget's share, as the default sixteen megabytes are under a
+     * budget of gigabytes: a worker that has written a batch splits at the share from then on, so the shape is cut
+     * for batches of a share, not of the lower threshold.
+     */
+    public void testSpillsWithinTwiceTheBudgetWithAThresholdUnderTheShare() {
+        int rowsPerPage = 64;
+        long rowBytes = 4 * 124;
+        long pageBytes = rowsPerPage * rowBytes;
+        long threshold = ByteSizeValue.ofKb(64).getBytes();
+        long floor = pageBytes;
+        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes) == false) {
+            floor += pageBytes;
+        }
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            var config = new HashAggregationOperator.ParallelConfig(
+                four.executor("four"),
+                4,
+                ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                1024,
+                threshold
+            );
+            for (int i = 0; i < 8; i++) {
+                // from twice the floor, where a share of four workers is above the threshold, to eight times
+                long budget = (long) (2 * floor * Math.pow(4, i / 7.0));
+                assertThat(PartitionedHashAggregations.spillSplitThreshold(budget, 4), greaterThan(threshold));
+                assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, (int) (3 * budget / rowBytes));
+            }
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * Once the registry spills, the pages waiting for the workers stay the count the budget was sized for: a source
      * that makes pages faster than the workers take them waits for room, where a registry that has not spilled queues
      * on. One worker serializes its generations on its own thread here, close to the floor and over an input of nine
@@ -776,7 +813,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         long pageBytes = rowsPerPage * 4 * 124;
         long threshold = HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD;
         long floor = pageBytes;
-        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes, threshold) == false) {
+        while (PartitionedHashAggregations.InFlight.fits(floor, pageBytes) == false) {
             floor += pageBytes;
         }
         TestThreadPool four = new TestThreadPool(
@@ -1676,24 +1713,45 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
      * 5% breaker on a 1 GB heap, against pages of 2.4mb, leaves one worker and one page.
      */
     public void testInFlightBoundsOnlyASmallBudget() {
-        long threshold = HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD;
         long mb = ByteSizeValue.ofMb(1).getBytes();
         var configured = new PartitionedHashAggregations.InFlight(16, ParallelHashAggregationOperator.PAGE_PER_WORKER, false);
-        assertSame(configured, configured.within(Long.MAX_VALUE / 4, 3 * mb, threshold));
-        assertSame(configured, configured.within(25 * mb, 0, threshold));
+        assertSame(configured, configured.within(Long.MAX_VALUE / 4, 3 * mb));
+        assertSame(configured, configured.within(25 * mb, 0));
         // half of a 60% breaker on a 30gb heap, and on an 8gb one
-        assertSame(configured, configured.within(9 * 1024 * mb, mb / 4, threshold));
-        assertSame(configured, configured.within(2 * 1024 * mb + 400 * mb, mb / 4, threshold));
+        assertSame(configured, configured.within(9 * 1024 * mb, mb / 4));
+        assertSame(configured, configured.within(2 * 1024 * mb + 400 * mb, mb / 4));
         // half of a 60% breaker on a 1gb heap
-        var oneGb = configured.within(307 * mb, mb / 4, threshold);
+        var oneGb = configured.within(307 * mb, mb / 4);
         assertTrue(oneGb.bounded());
         assertThat(oneGb.workers(), equalTo(16));
         assertThat(oneGb.pagesPerWorker(), greaterThan(1));
         // half of a 5% breaker on a 1gb heap
-        assertThat(
-            configured.within(1024 * mb / 20 / 2, 5 * mb / 2, threshold),
-            equalTo(new PartitionedHashAggregations.InFlight(1, 1, true))
-        );
+        assertThat(configured.within(1024 * mb / 20 / 2, 5 * mb / 2), equalTo(new PartitionedHashAggregations.InFlight(1, 1, true)));
+    }
+
+    /**
+     * A batch of the model is a share of the budget also where the share is above the configured threshold, since
+     * that is what a worker that has written a batch splits at. Under a budget large for sixteen megabytes, pages of
+     * megabytes leave the workers' batches less room than the configured threshold suggests: with batches of sixteen
+     * megabytes sixteen workers and ten pages each fit three quarters of 2,457 MB, with batches of a share, 30 MB,
+     * they would hold more than the budget.
+     */
+    public void testInFlightCountsABatchOfAShare() {
+        long mb = ByteSizeValue.ofMb(1).getBytes();
+        long budget = 2457 * mb;
+        long pageBytes = 286 * mb / 100;
+        var configured = new PartitionedHashAggregations.InFlight(16, ParallelHashAggregationOperator.PAGE_PER_WORKER, false);
+        long share = PartitionedHashAggregations.spillSplitThreshold(budget, 16);
+        assertThat("above the configured threshold", share, greaterThan(HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD));
+        var shape = configured.within(budget, pageBytes);
+        assertTrue("the configured shape does not fit with batches of a share", shape.bounded());
+        // what the shape holds with every batch a share: the pages at twice their keys, the hash at twice its batch,
+        // the split's copy, and a copy for each of the four writes
+        long batch = PartitionedHashAggregations.spillSplitThreshold(budget, shape.workers());
+        long held = shape.workers() * ((shape.pagesPerWorker() + 1) * 2 * pageBytes + 3 * batch) + 4 * batch;
+        assertThat("within three quarters of the budget", held, lessThanOrEqualTo(budget / 4 * 3));
+        long configuredHeld = 16 * ((ParallelHashAggregationOperator.PAGE_PER_WORKER + 1) * 2 * pageBytes + 3 * share) + 4 * share;
+        assertThat("where the configured shape holds more than the budget", configuredHeld, greaterThan(budget));
     }
 
     /**

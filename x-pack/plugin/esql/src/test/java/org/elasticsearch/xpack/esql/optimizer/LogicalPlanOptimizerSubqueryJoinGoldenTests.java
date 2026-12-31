@@ -43,9 +43,11 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     );
 
     /**
-     * The plans after the session gives the {@link HashJoin} the subquery's result, which the earlier plans don't depend on.
+     * The plan after the session gives the {@link HashJoin} the subquery's result, which the earlier plans don't depend on. It shows
+     * the filter on the keys where it lands. The index answers it as a {@code terms} query, which
+     * {@link #testInnerJoinFiltersLeftIndexOnSubqueryKeys} shows once.
      */
-    private static final EnumSet<Stage> KEY_FILTER_STAGES = EnumSet.of(Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION);
+    private static final EnumSet<Stage> KEY_FILTER_STAGES = EnumSet.of(Stage.PHYSICAL_OPTIMIZATION);
 
     /**
      * The first version where a data node can run a {@link HashJoin}. The tests cover the versions from here on, and
@@ -598,7 +600,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | EVAL language_code = languages
             | INNER JOIN (FROM languages) ON language_code
             | KEEP emp_no, language_name
-            """).stages(KEY_FILTER_STAGES)
+            """).stages(EnumSet.of(Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
             .since(HASH_JOIN_ON_DATA_NODES)
             .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
             .run();
@@ -892,7 +894,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | INNER JOIN (FROM languages) ON language_code
             | INNER JOIN (FROM languages | RENAME language_code AS code) ON language_name
             | KEEP emp_no, language_name, code
-            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION))
             .since(HASH_JOIN_ON_DATA_NODES)
             .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
             .run();
@@ -909,7 +911,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
               (FROM employees | EVAL language_code = languages * 2 | KEEP emp_no, language_code)
             | INNER JOIN (FROM languages) ON language_code
             | KEEP emp_no, language_name
-            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION))
             .since(HASH_JOIN_ON_DATA_NODES)
             .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
             .run();
@@ -923,7 +925,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             FROM employees
             | EVAL language_code = languages
             | FORK (INNER JOIN (FROM languages) ON language_code | KEEP emp_no, language_name) (WHERE emp_no < 10010 | KEEP emp_no)
-            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION))
             .since(HASH_JOIN_ON_DATA_NODES)
             .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
             .run();

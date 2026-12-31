@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceSubqueryJoinWithHashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
@@ -74,9 +75,10 @@ public final class SubqueryJoinKeys extends Expression {
         for (int k = 0; k < leftKeys.size(); k++) {
             Attribute leftKey = leftKeys.get(k);
             Attribute subqueryKey = subqueryKeys.get(k);
+            // A key the join casts is matched as a type the index doesn't store, the one the subquery's result then holds.
             if (InnerJoinKeyFilter.KEY_TYPES.contains(leftKey.dataType())
-                && hashedAsStored(leftKey.dataType(), subqueryKey.dataType())
-                && anyIn(join.left(), subqueryKey.id()) == false) {
+                && ReplaceSubqueryJoinWithHashJoin.hashType(leftKey.dataType(), subqueryKey.dataType()) == null
+                && anyIn(join.left(), keys -> keys.subqueryKey.equals(subqueryKey.id())) == false) {
                 added.add(new SubqueryJoinKeys(join.source(), leftKey, subqueryKey.id()));
             }
         }
@@ -87,21 +89,11 @@ public final class SubqueryJoinKeys extends Expression {
     }
 
     /**
-     * Whether the join matches the keys as the left side stores them. It casts numeric keys of different types to a common one,
-     * which the subquery's result then holds, and which isn't the type the index stores.
+     * Whether {@code plan} holds one that {@code matches} accepts, maybe pushed down from where it was put.
      */
-    private static boolean hashedAsStored(DataType left, DataType subquery) {
-        return left.isNumeric() == false || subquery.isNumeric() == false || left.widenSmallNumeric() == subquery.widenSmallNumeric();
-    }
-
-    /**
-     * Whether {@code plan} already holds one of these for {@code subqueryKey}, maybe pushed down from where it was put.
-     */
-    static boolean anyIn(LogicalPlan plan, NameId subqueryKey) {
+    private static boolean anyIn(LogicalPlan plan, Predicate<SubqueryJoinKeys> matches) {
         return plan.anyMatch(
-            p -> p.expressions()
-                .stream()
-                .anyMatch(e -> e.anyMatch(x -> x instanceof SubqueryJoinKeys keys && keys.subqueryKey.equals(subqueryKey)))
+            p -> p.expressions().stream().anyMatch(e -> e.anyMatch(x -> x instanceof SubqueryJoinKeys keys && matches.test(keys)))
         );
     }
 
@@ -117,10 +109,10 @@ public final class SubqueryJoinKeys extends Expression {
      * for none. A filter whose conjuncts are all gone goes too.
      */
     static LogicalPlan replace(LogicalPlan plan, Predicate<SubqueryJoinKeys> matches, Function<SubqueryJoinKeys, Expression> replacement) {
-        Predicate<Expression> isMatch = e -> e instanceof SubqueryJoinKeys keys && matches.test(keys);
-        if (plan.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(isMatch))) == false) {
+        if (anyIn(plan, matches) == false) {
             return plan;
         }
+        Predicate<Expression> isMatch = e -> e instanceof SubqueryJoinKeys keys && matches.test(keys);
         // Put the replacements in first: a conjunct of a filter may become a filter of its own, which the second step keeps.
         LogicalPlan replaced = plan.transformUp(Filter.class, filter -> {
             List<Expression> conjuncts = Predicates.splitAnd(filter.condition());

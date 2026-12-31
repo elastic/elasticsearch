@@ -153,7 +153,7 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
      * The type both keys are hashed as, or {@code null} if their values are already stored the same way. The verifier only accepts
      * numeric keys whose types share a common type, and other keys that hash the same, such as {@code keyword} and {@code text}.
      */
-    private static DataType hashType(DataType left, DataType right) {
+    public static DataType hashType(DataType left, DataType right) {
         if (left.isNumeric() == false || right.isNumeric() == false) {
             return null;
         }

@@ -2004,6 +2004,11 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
             logger.debug("Updating cluster state with force merge complete marker for {}", targetIndex);
             final var currentProject = currentState.metadata().getProject(projectId);
             IndexMetadata indexMetadata = currentProject.index(targetIndex);
+            if (indexMetadata == null) {
+                // the index might have been deleted after the force merge completed but before this task was executed
+                logger.debug("Index [{}] no longer exists, skipping adding the force merge complete marker", targetIndex);
+                return currentState;
+            }
             Map<String, String> customMetadata = indexMetadata.getCustomData(LIFECYCLE_CUSTOM_INDEX_METADATA_KEY);
             Map<String, String> newCustomMetadata = new HashMap<>();
             if (customMetadata != null) {

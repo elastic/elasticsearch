@@ -9,7 +9,6 @@
 
 package org.elasticsearch.reindex.management;
 
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
@@ -18,7 +17,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.reindex.ReindexAction;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
@@ -31,9 +29,6 @@ import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.test.rest.ObjectPath;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -43,7 +38,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.getSingleUnadjustedReindexTaskInfo;
+import static org.elasticsearch.reindex.management.ReindexRelocationTestUtils.readTaskResultFromTasksIndex;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -110,9 +106,9 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
 
         // Verify listing after relocation preserves original identity
 
-        final TaskInfo taskInfoBeforeListing = getSingleUnadjustedReindexTaskInfo();
+        final TaskInfo taskInfoBeforeListing = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
         final Map<String, Object> relocatedTask = getSingleListedReindexTask();
-        final TaskInfo taskInfoAfterListing = getSingleUnadjustedReindexTaskInfo();
+        final TaskInfo taskInfoAfterListing = getSingleUnadjustedReindexTaskInfo(clusterAdmin());
 
         assertThat("both are the same task", taskInfoAfterListing.taskId(), equalTo(taskInfoBeforeListing.taskId()));
         assertThat("original task ID is kept", taskInfoBeforeListing.originalTaskId(), equalTo(originalTaskId));
@@ -151,20 +147,6 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
         final ListReindexResponse response = client().execute(TransportListReindexAction.TYPE, new ListReindexRequest(true)).actionGet();
         final Map<String, Object> responseMap = XContentTestUtils.convertToMap(response);
         return ObjectPath.evaluate(responseMap, "reindex");
-    }
-
-    /// Unadjusted means the task info is read straight from the tasks API, without rewriting it to show the original task's ID and
-    /// start time.
-    private TaskInfo getSingleUnadjustedReindexTaskInfo() {
-        final List<TaskInfo> tasks = clusterAdmin().prepareListTasks()
-            .setActions(ReindexAction.NAME)
-            .get()
-            .getTasks()
-            .stream()
-            .filter(t -> t.parentTaskId().isSet() == false)
-            .toList();
-        assertThat("exactly one reindex task running", tasks, hasSize(1));
-        return tasks.getFirst();
     }
 
     private Map<String, Object> getSingleListedReindexTask() throws IOException {
@@ -226,19 +208,7 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
 
     private TaskId getRelocatedTaskIdFromTasksIndex(TaskId originalTaskId) {
         ensureYellowAndNoInitializingShards(TaskResultsService.TASK_INDEX);
-        assertNoFailures(indicesAdmin().prepareRefresh(TaskResultsService.TASK_INDEX).get());
-        final GetResponse getResponse = client().prepareGet(TaskResultsService.TASK_INDEX, originalTaskId.toString()).get();
-        assertThat("task exists in .tasks index", getResponse.isExists(), is(true));
-
-        final TaskResult result;
-        try (
-            XContentParser parser = XContentType.JSON.xContent()
-                .createParser(XContentParserConfiguration.EMPTY, getResponse.getSourceAsString())
-        ) {
-            result = TaskResult.PARSER.apply(parser, null);
-        } catch (IOException e) {
-            throw new AssertionError("failed to parse task result from .tasks index", e);
-        }
+        final TaskResult result = readTaskResultFromTasksIndex(client(), originalTaskId);
         assertThat("original task should be completed", result.isCompleted(), is(true));
         final Map<String, Object> errorMap = result.getErrorAsMap();
         assertThat(errorMap.get("type"), equalTo("task_relocated_exception"));

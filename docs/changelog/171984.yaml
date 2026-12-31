@@ -1,0 +1,6 @@
+pr: 171984
+summary: "ESQL: Fix SPARKLINE bucket misalignment from null values and pre-range keys"
+area: ES|QL
+type: bug
+issues:
+  - 171979

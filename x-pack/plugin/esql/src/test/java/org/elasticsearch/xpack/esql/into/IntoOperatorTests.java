@@ -63,7 +63,8 @@ public class IntoOperatorTests extends ComputeTestCase {
             COLUMNS,
             indexing,
             options,
-            false
+            false,
+            IntoTestUtils.PAGE_BYTES
         );
     }
 

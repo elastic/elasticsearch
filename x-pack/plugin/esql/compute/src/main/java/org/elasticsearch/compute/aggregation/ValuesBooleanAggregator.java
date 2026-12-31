@@ -187,55 +187,7 @@ class ValuesBooleanAggregator {
         }
 
         GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
-            PartitionedBooleanState state = new PartitionedBooleanState(breaker);
-            return new GroupingAggregatorFunction.PartitionSplitter() {
-                private PartitionedBooleanState out = state;
-
-                @Override
-                public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
-                    long bitSize = values.size();
-                    for (int p = 0; p < NUM_PARTITIONS; p++) {
-                        int count = batchPartitionCounts[p];
-                        if (count == 0) {
-                            continue;
-                        }
-                        int keyBase = partitionOffsets[p];
-                        out.ensureCapacity(breaker, p, keyBase + count);
-                        byte[] dst = out.bits[p];
-                        int base = p * PARTITION_WRITE_BATCH;
-                        for (int i = 0; i < count; i++) {
-                            int groupId = firstId + shiftedIds[base + i];
-                            long idx = ((long) groupId) << 1;
-                            byte mask = 0;
-                            if (idx < bitSize && values.get(idx)) {
-                                mask |= 1;
-                            }
-                            if ((idx | 1) < bitSize && values.get(idx | 1)) {
-                                mask |= 2;
-                            }
-                            if (mask == 0) {
-                                out.hasEmpty[p] = true;
-                            }
-                            dst[keyBase + i] = mask;
-                        }
-                    }
-                }
-
-                @Override
-                public GroupingAggregatorFunction.PartitionedState finish() {
-                    PartitionedBooleanState result = out;
-                    out = null;
-                    return result;
-                }
-
-                @Override
-                public void release(CircuitBreaker b) {
-                    if (out != null) {
-                        out.releaseAll(b);
-                        out = null;
-                    }
-                }
-            };
+            return newBooleanSplitter(breaker, values);
         }
 
         @Override
@@ -249,7 +201,59 @@ class ValuesBooleanAggregator {
         }
     }
 
-    private static final class PartitionedBooleanState implements GroupingAggregatorFunction.PartitionedState {
+    static GroupingAggregatorFunction.PartitionSplitter newBooleanSplitter(CircuitBreaker breaker, BitArray values) {
+        PartitionedBooleanState state = new PartitionedBooleanState(breaker);
+        return new GroupingAggregatorFunction.PartitionSplitter() {
+            private PartitionedBooleanState out = state;
+
+            @Override
+            public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+                long bitSize = values.size();
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    int count = batchPartitionCounts[p];
+                    if (count == 0) {
+                        continue;
+                    }
+                    int keyBase = partitionOffsets[p];
+                    out.ensureCapacity(breaker, p, keyBase + count);
+                    byte[] dst = out.bits[p];
+                    int base = p * PARTITION_WRITE_BATCH;
+                    for (int i = 0; i < count; i++) {
+                        int groupId = firstId + shiftedIds[base + i];
+                        long idx = ((long) groupId) << 1;
+                        byte mask = 0;
+                        if (idx < bitSize && values.get(idx)) {
+                            mask |= 1;
+                        }
+                        if ((idx | 1) < bitSize && values.get(idx | 1)) {
+                            mask |= 2;
+                        }
+                        if (mask == 0) {
+                            out.hasEmpty[p] = true;
+                        }
+                        dst[keyBase + i] = mask;
+                    }
+                }
+            }
+
+            @Override
+            public GroupingAggregatorFunction.PartitionedState finish() {
+                PartitionedBooleanState result = out;
+                out = null;
+                return result;
+            }
+
+            @Override
+            public void release(CircuitBreaker b) {
+                if (out != null) {
+                    out.releaseAll(b);
+                    out = null;
+                }
+            }
+        };
+    }
+
+    static final class PartitionedBooleanState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM = RamUsageEstimator.shallowSizeOfInstance(PartitionedBooleanState.class);
 
         final byte[][] bits;

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171865
+summary: Release prepared state in TO_PARTIAL and FROM_PARTIAL
+type: bug

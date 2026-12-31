@@ -75,6 +75,27 @@ public final class EscfColumnBatchBuilder implements Releasable {
         return leafBuilder(ROOT, name, true);
     }
 
+    /**
+     * As {@link #column(String)}, for the leaf {@code path} of the top-level object {@code object}: each dot of {@code path} starts an
+     * object within it, so that the leaf {@code b.c} of {@code a} is the leaf {@code c} of the object {@code b} of {@code a}. The
+     * dots of {@code object} stay in its name, as they do for {@link #objectColumns(String)}. {@code path} must have a name before,
+     * after and between its dots.
+     *
+     * <p>A document parser reads a dotted name as the objects it stands for, but each name by itself: two leaves with the names
+     * {@code a.values} and {@code a.counts} reach the mapper of {@code a} as an object with {@code values} and an object with
+     * {@code counts}. A field that takes its value as one object, such as a {@code histogram} or an {@code aggregate_metric_double},
+     * refuses both. As leaves of one object they reach it as one.
+     */
+    public EscfColumnBuilder columnUnder(String object, String path) {
+        int parent = object(ROOT, object);
+        int start = 0;
+        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', start)) {
+            parent = object(parent, path.substring(start, dot));
+            start = dot + 1;
+        }
+        return leafBuilder(parent, path.substring(start), true);
+    }
+
     /** Returns the index of the object {@code name} under {@code parent}, adding it if it is new. */
     int object(int parent, String name) {
         return schema.appendNonLeaf(name, parent);
@@ -166,6 +187,13 @@ public final class EscfColumnBatchBuilder implements Releasable {
      * them. Can only be called once.
      */
     public EscfBatch build() {
+        return build(() -> {});
+    }
+
+    /**
+     * Like {@link #build()}, and the batch runs {@code afterClose} once it released the column buffers.
+     */
+    public EscfBatch build(Releasable afterClose) {
         if (built) {
             throw new IllegalStateException("batch already built");
         }
@@ -176,7 +204,7 @@ public final class EscfColumnBatchBuilder implements Releasable {
             data[c] = columns.get(c).finish(docCount);
         }
         // Each column owns its recycler-backed buffers; the batch releases them all on close.
-        return new EscfBatch(schema, docCount, data, Releasables.wrap(data));
+        return new EscfBatch(schema, docCount, data, Releasables.wrap(Releasables.wrap(data), afterClose));
     }
 
     /** Releases the column builders, unless the batch was built, which then owns their buffers. */

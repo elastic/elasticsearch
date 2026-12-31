@@ -121,6 +121,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.fetch.FetchContextTracker;
+import org.elasticsearch.xpack.esql.fetch.FetchFailures;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
@@ -2501,6 +2502,7 @@ public class ComputeService {
         final FetchContextTracker fetchContexts = sendsDocuments && readsSnapshot == false
             ? new FetchContextTracker(searchTransportService, clusterService)
             : null;
+        final FetchFailures fetchFailures = FetchFailures.of(execInfo);
         var localOriginalIndices = clusterToOriginalIndices.remove(LOCAL_CLUSTER);
         var localConcreteIndices = clusterToConcreteIndices.remove(LOCAL_CLUSTER);
         /*
@@ -2516,6 +2518,7 @@ public class ComputeService {
             // A non-null sink means this executePlan is one FORK / UNION ALL / FROM-subquery branch. Skip the query-wide all-targets check
             // and markEndQuery; the root merge listener runs both after every branch has reported.
             if (exchangeSinkSupplier == null) {
+                fetchFailures.applyTo(execInfo);
                 failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 execInfo.markEndQuery();
             }
@@ -2546,7 +2549,8 @@ public class ComputeService {
                                 sessionId,
                                 configuration,
                                 localListener::acquireCompute,
-                                fetchContexts == null ? QueryFetchContexts.QUERY_SNAPSHOT : fetchContexts
+                                fetchContexts == null ? QueryFetchContexts.QUERY_SNAPSHOT : fetchContexts,
+                                fetchFailures
                             )
                         );
                     } else {
@@ -2721,6 +2725,11 @@ public class ComputeService {
                 && distributionPlan.nodeAssignments().keySet().equals(Set.of(clusterService.localNode().getId())) == false;
             if (useSplitBroker) {
                 int batchSize = Math.max(1, configuration.pragmas().taskConcurrency(clusterService.getSettings()));
+                TopKBoundRelay topKBoundRelay = TopKBoundRelay.isEnabled(
+                    plannerSettings.get().crossNodeTopKBoundEnabled(),
+                    configuration.allowPartialResults(),
+                    distributionPlan.nodeAssignments().size()
+                ) && TopKBoundRelay.isEligiblePlan(dataNodePlan) ? new TopKBoundRelay() : null;
                 SplitBrokerSetup brokerSetup = setupSplitBroker(
                     sessionId,
                     clusterService.localNode().getId(),
@@ -2732,7 +2741,8 @@ public class ComputeService {
                     operatorFactoryRegistry,
                     externalSplitBrokerRegistry,
                     splitBrokerRef,
-                    useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled)
+                    useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled),
+                    topKBoundRelay
                 );
                 if (execInfo != null) {
                     execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
@@ -2854,7 +2864,8 @@ public class ComputeService {
             operatorFactoryRegistry,
             registry,
             splitBrokerRef,
-            false
+            false,
+            null
         );
     }
 
@@ -2870,6 +2881,36 @@ public class ComputeService {
         ExternalSplitBrokerRegistry registry,
         AtomicReference<ExternalSplitBroker> splitBrokerRef,
         boolean affinityEnabled
+    ) {
+        return setupSplitBroker(
+            sessionId,
+            coordinatorNodeId,
+            dataNodePlan,
+            distributionPlan,
+            coalesceFloor,
+            batchSize,
+            isCancelled,
+            operatorFactoryRegistry,
+            registry,
+            splitBrokerRef,
+            affinityEnabled,
+            null
+        );
+    }
+
+    static SplitBrokerSetup setupSplitBroker(
+        String sessionId,
+        String coordinatorNodeId,
+        ExchangeSinkExec dataNodePlan,
+        ExternalDistributionPlan distributionPlan,
+        int coalesceFloor,
+        int batchSize,
+        BooleanSupplier isCancelled,
+        @Nullable OperatorFactoryRegistry operatorFactoryRegistry,
+        ExternalSplitBrokerRegistry registry,
+        AtomicReference<ExternalSplitBroker> splitBrokerRef,
+        boolean affinityEnabled,
+        @Nullable TopKBoundRelay topKBoundRelay
     ) {
         List<ListingSource> sources = extractListingSources(dataNodePlan);
         if (sources.size() != 1) {
@@ -2906,7 +2947,8 @@ public class ComputeService {
                 distributionPlan.nodeAssignments().size(),
                 isCancelled,
                 new ArrayList<>(distributionPlan.nodeAssignments().keySet()),
-                affinityEnabled
+                affinityEnabled,
+                topKBoundRelay
             );
             splitBrokerRef.set(broker);
             registry.register(sessionId, broker);
@@ -2927,7 +2969,10 @@ public class ComputeService {
             }
             throw t;
         }
-        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), dispatchedFirstPage);
+        return new SplitBrokerSetup(
+            new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize, topKBoundRelay != null),
+            dispatchedFirstPage
+        );
     }
 
     static void cleanupExternalDistribution(
@@ -3744,7 +3789,12 @@ public class ComputeService {
                 .planReduceDriverLimitBy(contextFactory, originalPlan)
                 .orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(limitBy.plan()) : passThroughReduction);
             case PlannerUtils.LimitByReduction limitBy when runNodeLevelReduction -> placePlanBetweenExchanges.apply(limitBy.plan());
-            // Not a TopN/TopNBy/LimitBy - must be an agg or a limit
+            case PlannerUtils.LimitReduction limit when reduceNodeLateMaterialization -> LateMaterializationPlanner.planReduceDriverLimit(
+                contextFactory,
+                originalPlan
+            ).orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(limit.plan()) : passThroughReduction);
+            case PlannerUtils.LimitReduction limit when runNodeLevelReduction -> placePlanBetweenExchanges.apply(limit.plan());
+            // Not a TopN/TopNBy/LimitBy/Limit - must be an agg
             case PlannerUtils.ReducedPlan rp when runNodeLevelReduction -> placePlanBetweenExchanges.apply(rp.plan());
             default -> passThroughReduction;
         };

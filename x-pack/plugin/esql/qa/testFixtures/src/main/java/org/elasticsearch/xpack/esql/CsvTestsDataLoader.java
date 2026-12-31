@@ -203,6 +203,8 @@ public class CsvTestsDataLoader {
         new TestDataset("nested_paths_unmapped", "mapping-nested_paths_unmapped.json", "nested_paths_unmapped.csv"),
         new TestDataset("nested_orders", "mapping-nested_orders.json", "nested_orders.csv"),
         new TestDataset("nested_notes", "mapping-nested_notes.json", "nested_notes.csv"),
+        new TestDataset("nested_dates_millis", "mapping-nested_dates_millis.json", "nested_dates_millis.csv"),
+        new TestDataset("nested_dates_nanos", "mapping-nested_dates_nanos.json", "nested_dates_nanos.csv"),
         new TestDataset("nested_any_nulls", "mapping-nested_any_nulls.json", "nested_any_nulls.csv"),
         new TestDataset("mv_expand_mapped", "mapping-mv_expand_mapped.json", "mv_expand_mapped.csv"),
         new TestDataset("mv_expand_unmapped", "mapping-mv_expand_unmapped.json", "mv_expand_unmapped.csv"),
@@ -484,6 +486,7 @@ public class CsvTestsDataLoader {
             "multi_column_joinable_lookup.csv",
             "lookup-settings.json"
         ),
+        new TestDataset("range_bounds_lookup").withSetting("lookup-settings.json"),
         new TestDataset("exp_histo_sample", "exp_histo_sample-mappings.json", "exp_histo_sample.csv", "exp_histo_sample-settings.json")
             .withRequiredCapabilities(EsqlCapabilities.Cap.EXPONENTIAL_HISTOGRAM_TECH_PREVIEW),
         new TestDataset("tdigest_standard_index").withRequiredCapabilities(EsqlCapabilities.Cap.TDIGEST_TECH_PREVIEW),

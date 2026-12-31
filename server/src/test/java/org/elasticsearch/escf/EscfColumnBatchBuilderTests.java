@@ -148,6 +148,65 @@ public class EscfColumnBatchBuilderTests extends ESTestCase {
         }
     }
 
+    /** The leaves under one object share it, in the same run of rows and in the next, and the dots of its name stay in the name. */
+    public void testColumnsUnderAnObjectShareIt() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            for (int run = 0; run < 2; run++) {
+                builder.columnUnder("load_time.histogram", "values").addLong(run);
+                builder.columnUnder("load_time.histogram", "counts").addLong(10 + run);
+                builder.column("load_time.p75").addLong(100 + run);
+                builder.commitRows(1);
+            }
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(2, batch.docCount());
+                assertEquals(asMap("{\"load_time.histogram\":{\"values\":0,\"counts\":10},\"load_time.p75\":100}"), reconstruct(batch, 0));
+                assertEquals(asMap("{\"load_time.histogram\":{\"values\":1,\"counts\":11},\"load_time.p75\":101}"), reconstruct(batch, 1));
+                assertEquals(3, batch.schema().leafCount());
+                // the root, and one object however many leaves and runs
+                assertEquals(1 + 1, batch.schema().nonLeafCount());
+                assertEquals("load_time.histogram.values", batch.schema().getFullPath(0));
+            }
+        }
+    }
+
+    /** Each dot of the path of a leaf starts an object within the object, which the leaves of the same start share. */
+    public void testColumnUnderAnObjectWithADottedPathNestsIt() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            builder.columnUnder("h", "scale").addLong(0L);
+            builder.columnUnder("h", "positive.indices").addLong(1L);
+            builder.columnUnder("h", "positive.counts").addLong(2L);
+            builder.columnUnder("h", "negative.deep.counts").addLong(3L);
+            builder.commitRows(1);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(
+                    asMap("{\"h\":{\"scale\":0,\"positive\":{\"indices\":1,\"counts\":2},\"negative\":{\"deep\":{\"counts\":3}}}}"),
+                    reconstruct(batch, 0)
+                );
+                assertEquals(4, batch.schema().leafCount());
+                assertEquals(1 + 4, batch.schema().nonLeafCount());
+            }
+        }
+    }
+
+    /** A leaf under an object that has no value in a row is absent in it, like a column of the top level. */
+    public void testColumnUnderAnObjectIsAbsentInTheRowsItHasNoValueFor() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfColumnBuilder x = builder.columnUnder("o", "x");
+            x.addLong(1L);
+            x.addAbsent();
+            builder.columnUnder("o", "y").addBoolean(true);
+            builder.columnUnder("o", "y").addBoolean(false);
+            builder.commitRows(2);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(asMap("{\"o\":{\"x\":1,\"y\":true}}"), reconstruct(batch, 0));
+                assertEquals(asMap("{\"o\":{\"y\":false}}"), reconstruct(batch, 1));
+            }
+        }
+    }
+
     public void testColumnAddedAfterRowsWereCommittedIsAbsentInThem() throws IOException {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
             builder.column("a").addLong(1L);

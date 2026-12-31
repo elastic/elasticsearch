@@ -12,6 +12,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
@@ -36,6 +38,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -163,6 +166,19 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     public static final TransportVersion REMOTE_MINIMUM = TransportVersion.fromName("esql_cross_cluster_fetch");
 
+    /**
+     * The lowest limit of a cut for which {@link FetchPhaseMode#AUTO} fetches from a remote cluster. This is a trade, not a better
+     * default for queries over remote clusters. The eager plan already cuts the rows inside each remote cluster, so a cluster sends no
+     * more rows than the limit. The fetch saves loading {@code _source} for the rows that this cut drops. It also gets the
+     * {@code _source} of the winners in one response per node, not in the many small pages of the exchange. It pays for that with the
+     * snapshot and a round trip of its own.
+     * <p>
+     * The planner doesn't know how long a round trip to the cluster takes. In benchmarks the saving covered the cost for a limit of
+     * 1000 both within a region and between two continents, and for a limit of 100 within a region only. No limit between them was
+     * measured.
+     */
+    static final int MIN_LIMIT_ACROSS_CLUSTERS = 1000;
+
     @Override
     public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext context) {
         FetchPhaseMode mode = mode(context.flags().fetchPhaseMode(), context.configuration().pragmas().fetchPhase());
@@ -205,19 +221,46 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * Whether the rule may plan a fetch from a remote cluster for {@code query}, which is parsed but not analyzed. Its views and
      * subqueries are part of it already, so it names every relation the plan can read. Such a fetch reads the
      * query's snapshot, also in a query that runs once. So the query needs the names its snapshot opens on, like one with a
-     * {@link MayNeedSnapshot} command. {@link FetchPhaseMode#AUTO} never plans it, see {@link #paysOff}.
+     * {@link MayNeedSnapshot} command. This must hold for every query the rule plans such a fetch for. With
+     * {@link FetchPhaseMode#AUTO} those load {@code _source}, see {@link #paysOff}, so the other queries don't pay for the names.
      *
      * @param clusterMode see {@link #mode}
-     * @param pragma      see {@link #mode}
      */
-    public static boolean mayFetchFromARemoteCluster(LogicalPlan query, FetchPhaseMode clusterMode, @Nullable Boolean pragma) {
-        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()
-            && mode(clusterMode, pragma) == FetchPhaseMode.ALWAYS
-            && query.anyMatch(
-                command -> command instanceof UnresolvedRelation relation
-                    && Arrays.stream(Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern()))
-                        .anyMatch(RemoteClusterAware::isRemoteIndexName)
-            );
+    public static boolean mayFetchFromARemoteCluster(LogicalPlan query, FetchPhaseMode clusterMode, Configuration configuration) {
+        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() == false || namesARemoteCluster(query) == false) {
+            return false;
+        }
+        return switch (mode(clusterMode, configuration.pragmas().fetchPhase())) {
+            case DISABLED -> false;
+            case AUTO -> mayLoadTheSource(query, configuration);
+            case ALWAYS -> true;
+        };
+    }
+
+    private static boolean namesARemoteCluster(LogicalPlan query) {
+        return query.anyMatch(
+            command -> command instanceof UnresolvedRelation relation
+                && Arrays.stream(Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern()))
+                    .anyMatch(RemoteClusterAware::isRemoteIndexName)
+        );
+    }
+
+    /**
+     * Whether {@code query}, which is parsed but not analyzed, can return {@code _source}: a relation asks for it, or the query returns
+     * exemplars. Those come with their {@code _source}, and the query that reads them replaces this one only during the analysis. The
+     * {@code METADATA} clause of a {@code FROM} over subqueries or views doesn't count, because it reaches none of their relations.
+     */
+    private static boolean mayLoadTheSource(LogicalPlan query, Configuration configuration) {
+        return QuerySettings.EXEMPLARS.get(configuration.resolvedSettings()).enabled()
+            || query.anyMatch(command -> command instanceof UnresolvedRelation relation && asksForTheSource(relation));
+    }
+
+    /** A name of a {@code METADATA} clause can be a pattern, which the analyzer matches like this. */
+    private static boolean asksForTheSource(UnresolvedRelation relation) {
+        return relation.metadataFields()
+            .stream()
+            .map(MetadataAttribute::metadataName)
+            .anyMatch(name -> SourceFieldMapper.NAME.matches(StringUtils.wildcardToJavaPattern(name, '\\')));
     }
 
     private static LogicalPlan declined(LogicalPlan plan, String reason) {
@@ -1007,17 +1050,46 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
      * <p>
-     * A fetch from a remote cluster pays for a round trip between the clusters. No benchmark shows yet when that is worth
-     * it, so such a plan stays eager.
+     * A fetch from a remote cluster costs more, see {@link #tooLittleAcrossClusters}, so it must pass that check too.
      */
     private static Shape paysOff(Candidate candidate) {
         // the branches of a FORK read the same indices, so the relation of the first one tells for all of them
         if (isLocal(candidate.relation()) == false) {
-            return new Declined("the cost of the fetch phase across clusters is not modeled yet");
+            Declined tooLittle = tooLittleAcrossClusters(candidate);
+            if (tooLittle != null) {
+                return tooLittle;
+            }
         }
         return candidate.branchRows().isPresent()
             ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong())
             : paysOffOverOneRelation(candidate);
+    }
+
+    /**
+     * Why a fetch from a remote cluster saves too little to pay for its round trips between the clusters, or {@code null} if it
+     * saves enough. The bar is higher than for local indices, because the query also has to open its snapshot on every cluster.
+     * <ul>
+     *     <li>The fetch must load {@code _source}. Without it, the fetch lost at every limit in benchmarks.</li>
+     *     <li>The cut must keep at least {@link #MIN_LIMIT_ACROSS_CLUSTERS} rows. A {@code SORT} without a {@code LIMIT} does by
+     *     default.</li>
+     * </ul>
+     */
+    @Nullable
+    private static Declined tooLittleAcrossClusters(Candidate candidate) {
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isSource)) {
+            return new Declined("the fetch loads no [_source], so it saves too little to pay for its round trips to a remote cluster");
+        }
+        int rowsOfTheCut = limitOf(candidate.cut());
+        if (rowsOfTheCut < MIN_LIMIT_ACROSS_CLUSTERS) {
+            return new Declined(
+                "the cut keeps ["
+                    + rowsOfTheCut
+                    + "] rows, fewer than the ["
+                    + MIN_LIMIT_ACROSS_CLUSTERS
+                    + "] that pay for the round trips to a remote cluster"
+            );
+        }
+        return null;
     }
 
     /**
@@ -1033,7 +1105,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.fetched().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isSource)) {
             return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
         }
         return candidate;
@@ -1071,7 +1143,11 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     private static boolean isLarge(Attribute fetched) {
-        return fetched.dataType() == DataType.SOURCE || fetched.dataType() == DataType.TEXT;
+        return isSource(fetched) || fetched.dataType() == DataType.TEXT;
+    }
+
+    private static boolean isSource(Attribute fetched) {
+        return fetched.dataType() == DataType.SOURCE;
     }
 
     /** How many rows {@code cut} keeps at most. Every cut is a {@code TopN}, see {@link #isCut}. */

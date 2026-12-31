@@ -496,8 +496,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
         final DiscoveryNode localNode,
         @Nullable final DiscoveryNode sourceNode,
         final GlobalCheckpointSyncer globalCheckpointSyncer,
-        final RetentionLeaseSyncer retentionLeaseSyncer,
-        final int localRecoveryRetries
+        final RetentionLeaseSyncer retentionLeaseSyncer
     ) throws IOException {
         Objects.requireNonNull(retentionLeaseSyncer);
         /*
@@ -599,7 +598,6 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 recoveryStateFactory,
                 localNode,
                 sourceNode,
-                localRecoveryRetries,
                 this.indexSettings,
                 path,
                 store,

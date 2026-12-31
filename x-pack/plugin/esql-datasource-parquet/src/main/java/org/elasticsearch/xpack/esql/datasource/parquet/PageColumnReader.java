@@ -36,6 +36,7 @@ import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -134,6 +135,8 @@ final class PageColumnReader implements Releasable {
      */
     @Nullable
     private IntConsumer failedPositionSink;
+    @Nullable
+    private OptimizedParquetColumnIterator.DeferredStrictErrors deferredStrictErrors;
     private final int maxDefLevel;
     private final int maxRepLevel;
 
@@ -327,6 +330,78 @@ final class PageColumnReader implements Releasable {
         this.failedPositionSink = sink;
     }
 
+    void setDeferredStrictErrors(@Nullable OptimizedParquetColumnIterator.DeferredStrictErrors deferredStrictErrors) {
+        this.deferredStrictErrors = deferredStrictErrors;
+    }
+
+    private Block castBlockWithDeferredStrict(
+        Block physical,
+        DataType fileType,
+        DataType declared,
+        BlockFactory blockFactory,
+        @Nullable int[] sourcePositions,
+        int sourceOffset
+    ) {
+        try {
+            return DeclaredTypeCoercions.castBlock(
+                physical,
+                fileType,
+                declared,
+                info.dateFormatter(),
+                blockFactory,
+                name,
+                coercionWarnings,
+                failedPositionSink
+            );
+        } catch (InvalidArgumentException e) {
+            if (deferredStrictErrors == null || failedPositionSink != null || coercionWarnings != null) {
+                throw e;
+            }
+            return deferredStrictErrors.recordAndCastValid(
+                physical,
+                fileType,
+                declared,
+                info.dateFormatter(),
+                blockFactory,
+                name,
+                sourcePositions,
+                sourceOffset,
+                e
+            );
+        }
+    }
+
+    private Block datetimeBlockWithDeferredStrict(
+        Block bytes,
+        BlockFactory blockFactory,
+        @Nullable int[] sourcePositions,
+        int sourceOffset
+    ) {
+        try {
+            return ParquetColumnDecoding.bytesBlockToDatetimeMillis(
+                bytes,
+                info.dateFormatter(),
+                blockFactory,
+                name,
+                coercionWarnings,
+                failedPositionSink
+            );
+        } catch (InvalidArgumentException e) {
+            if (deferredStrictErrors == null || failedPositionSink != null || coercionWarnings != null) {
+                throw e;
+            }
+            return deferredStrictErrors.recordAndParseDatetimeValid(
+                bytes,
+                info.dateFormatter(),
+                blockFactory,
+                name,
+                sourcePositions,
+                sourceOffset,
+                e
+            );
+        }
+    }
+
     /**
      * Makes each batch of a dictionary-encoded chunk record its {@link IntegerDictionaryIds}, read back through
      * {@link #dictionaryIds}, when {@link #hasIntegerDictionaryIds} holds for the column.
@@ -358,6 +433,10 @@ final class PageColumnReader implements Releasable {
     }
 
     Block readBatch(int maxRows, BlockFactory blockFactory) {
+        return readBatch(maxRows, blockFactory, null, 0);
+    }
+
+    private Block readBatch(int maxRows, BlockFactory blockFactory, @Nullable int[] sourcePositions, int sourceOffset) {
         // Declared-type coercion beyond the fused pairs: decode the column at the file's own type
         // with the arms below, then coerce the block to the declared type. Per-value failures
         // follow the read's error policy: a live coercionWarnings sink nulls the cell + emits a
@@ -365,23 +444,14 @@ final class PageColumnReader implements Releasable {
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
         if (ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
-            Block physical = decodeBatchAs(fileType, maxRows, blockFactory);
+            Block physical = decodeBatchAs(fileType, maxRows, blockFactory, sourcePositions, sourceOffset);
             try {
-                return DeclaredTypeCoercions.castBlock(
-                    physical,
-                    fileType,
-                    declared,
-                    info.dateFormatter(),
-                    blockFactory,
-                    name,
-                    coercionWarnings,
-                    failedPositionSink
-                );
+                return castBlockWithDeferredStrict(physical, fileType, declared, blockFactory, sourcePositions, sourceOffset);
             } finally {
                 physical.close();
             }
         }
-        return decodeBatchAs(declared, maxRows, blockFactory);
+        return decodeBatchAs(declared, maxRows, blockFactory, sourcePositions, sourceOffset);
     }
 
     /**
@@ -391,21 +461,25 @@ final class PageColumnReader implements Releasable {
      * ahead of the caller's position, which would read the wrong rows and undercount silently.
      */
     private Block decodeBatchAs(DataType type, int maxRows, BlockFactory blockFactory) {
+        return decodeBatchAs(type, maxRows, blockFactory, null, 0);
+    }
+
+    private Block decodeBatchAs(DataType type, int maxRows, BlockFactory blockFactory, @Nullable int[] sourcePositions, int sourceOffset) {
         if (pendingPrejumped != 0) {
             throw new IllegalStateException(
                 "batch decode called with " + pendingPrejumped + " banked pre-jump rows; physical cursor is ahead of logical position"
             );
         }
         loadDictionaryIfNeeded();
-        return readBatchAs(type, maxRows, blockFactory);
+        return readBatchAs(type, maxRows, blockFactory, sourcePositions, sourceOffset);
     }
 
-    private Block readBatchAs(DataType type, int maxRows, BlockFactory blockFactory) {
+    private Block readBatchAs(DataType type, int maxRows, BlockFactory blockFactory, @Nullable int[] sourcePositions, int sourceOffset) {
         lastIds = null;
         batchHasPlainRows = false;
         batchIds = recordIds && dictionary != null ? chunkDictionary(blockFactory).ids(maxRows) : null;
         try {
-            Block block = decodeAs(type, maxRows, blockFactory);
+            Block block = decodeAs(type, maxRows, blockFactory, sourcePositions, sourceOffset);
             if (batchIds != null) {
                 lastIds = new IntegerDictionaryIds(block, chunkDictionary, batchIds, batchHasPlainRows);
             }
@@ -427,7 +501,7 @@ final class PageColumnReader implements Releasable {
         return chunkDictionary;
     }
 
-    private Block decodeAs(DataType type, int maxRows, BlockFactory blockFactory) {
+    private Block decodeAs(DataType type, int maxRows, BlockFactory blockFactory, @Nullable int[] sourcePositions, int sourceOffset) {
         // WARNING: the dispatching logic below is duplicated in ParquetFormatReader#readColumnBlock
         // KEEP IN SYNC!
         return switch (type) {
@@ -446,7 +520,7 @@ final class PageColumnReader implements Releasable {
             case DOUBLE -> readDoubleBatch(maxRows, blockFactory);
             case KEYWORD, TEXT -> readBytesBatch(maxRows, blockFactory, null);
             case IP -> readBytesBatch(maxRows, blockFactory, ParquetColumnDecoding.requireRawIpDecode(info));
-            case DATETIME -> readDatetimeBatch(maxRows, blockFactory);
+            case DATETIME -> readDatetimeBatch(maxRows, blockFactory, sourcePositions, sourceOffset);
             case DATE_NANOS -> readDateNanosBatch(maxRows, blockFactory);
             default -> {
                 skipRows(maxRows);
@@ -601,7 +675,8 @@ final class PageColumnReader implements Releasable {
     static final int BULK_DECODE_MIN_SURVIVOR_PERCENT = 10;
 
     /**
-     * Decodes the surviving rows of one two-phase batch. Per-run ({@link #readBatchSparse}) when
+     * Decodes the surviving rows of one two-phase batch, or the selected rows of a standard batch
+     * under row ranges. Per-run ({@link #readBatchSparse}) when
      * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
      * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
      * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.
@@ -657,7 +732,7 @@ final class PageColumnReader implements Releasable {
      * rejects is never converted: under a strict policy it does not fail the read, and under a
      * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
      * coordinates. Callers ({@link #readSurvivors} and late materialization) do not arm
-     * {@link #failedPositionSink}.
+     * {@link #failedPositionSink}, or read partial row ranges, which never take this path.
      * Columns read without a page reader (LIST columns) do not come through here and are still
      * cast before the filter, as are casts fused into the decode itself (see
      * {@link DeclaredTypeCoercions#fusedInDecode(DataType, DataType, boolean)}, e.g. string to datetime).
@@ -686,16 +761,7 @@ final class PageColumnReader implements Releasable {
             return survivors;
         }
         try {
-            return DeclaredTypeCoercions.castBlock(
-                survivors,
-                fileType,
-                declared,
-                info.dateFormatter(),
-                blockFactory,
-                name,
-                coercionWarnings,
-                failedPositionSink
-            );
+            return castBlockWithDeferredStrict(survivors, fileType, declared, blockFactory, survivorPositions, 0);
         } finally {
             survivors.close();
         }
@@ -708,7 +774,7 @@ final class PageColumnReader implements Releasable {
      * safe when the reader has {@link RowRanges} that cause page skipping in
      * {@link #loadNextPage()}, because every skip/read call advances the reader's cursor
      * in the same sequential order as a plain read — no post-read coordinate translation
-     * is needed.
+     * is needed. Failed rows are reported at their output positions.
      *
      * @param sourceRows        total rows in the source batch (defines the coordinate space)
      * @param blockFactory      factory for block construction
@@ -741,7 +807,7 @@ final class PageColumnReader implements Releasable {
             if (leadingGap > 0) {
                 skipRows(leadingGap);
             }
-            Block result = readBatch(survivorCount, blockFactory);
+            Block result = readBatch(survivorCount, blockFactory, survivorPositions, 0);
             int trailing = sourceRows - survivorPositions[survivorCount - 1] - 1;
             if (trailing > 0) {
                 try {
@@ -785,7 +851,19 @@ final class PageColumnReader implements Releasable {
                 }
                 int runLength = runEnd - runStart;
 
-                chunks.add(coerceOnce ? decodeBatchAs(fileType, runLength, blockFactory) : readBatch(runLength, blockFactory));
+                if (coerceOnce) {
+                    chunks.add(decodeBatchAs(fileType, runLength, blockFactory, survivorPositions, runStart));
+                } else {
+                    // A run reports its failed rows from its own first one: shift them to the output's positions.
+                    IntConsumer sink = failedPositionSink;
+                    int offset = runStart;
+                    failedPositionSink = sink == null ? null : p -> sink.accept(offset + p);
+                    try {
+                        chunks.add(readBatch(runLength, blockFactory, survivorPositions, runStart));
+                    } finally {
+                        failedPositionSink = sink;
+                    }
+                }
                 cursor += runLength;
                 runStart = runEnd;
             }
@@ -825,16 +903,7 @@ final class PageColumnReader implements Releasable {
             return joined;
         }
         try {
-            return DeclaredTypeCoercions.castBlock(
-                joined,
-                fileType,
-                declared,
-                info.dateFormatter(),
-                blockFactory,
-                name,
-                coercionWarnings,
-                failedPositionSink
-            );
+            return castBlockWithDeferredStrict(joined, fileType, declared, blockFactory, survivorPositions, 0);
         } finally {
             joined.close();
         }
@@ -3002,7 +3071,7 @@ final class PageColumnReader implements Releasable {
 
     // --- Datetime ---
 
-    private Block readDatetimeBatch(int maxRows, BlockFactory blockFactory) {
+    private Block readDatetimeBatch(int maxRows, BlockFactory blockFactory, @Nullable int[] sourcePositions, int sourceOffset) {
         ParquetColumnDecoding.DatetimeDecode decode = ParquetColumnDecoding.datetimeDecodeFor(info);
         if (decode == ParquetColumnDecoding.DatetimeDecode.INT96) {
             return readInt96Batch(maxRows, blockFactory);
@@ -3014,14 +3083,7 @@ final class PageColumnReader implements Releasable {
             // a live sink nulls the position + warns, a null sink (fail_fast) fails the read.
             Block bytes = readBytesBatch(maxRows, blockFactory, null);
             try {
-                return ParquetColumnDecoding.bytesBlockToDatetimeMillis(
-                    bytes,
-                    info.dateFormatter(),
-                    blockFactory,
-                    name,
-                    coercionWarnings,
-                    failedPositionSink
-                );
+                return datetimeBlockWithDeferredStrict(bytes, blockFactory, sourcePositions, sourceOffset);
             } finally {
                 bytes.close();
             }

@@ -185,8 +185,16 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
      *                                 null handling and remove this flag, but we need to disable these in
      *                                 production until we can. And this lets us continue to compile and
      *                                 test them.
+     * @param runCombineEnabled true to enable in-loop consecutive-run combining on {@link PackedValuesBlockHash},
+     *                          {@link LongIntBlockHash}, and {@link LongBytesRefBlockHash}.
      */
-    public static BlockHash build(List<GroupSpec> groups, BlockFactory blockFactory, int emitBatchSize, boolean allowBrokenOptimizations) {
+    public static BlockHash build(
+        List<GroupSpec> groups,
+        BlockFactory blockFactory,
+        int emitBatchSize,
+        boolean allowBrokenOptimizations,
+        boolean runCombineEnabled
+    ) {
         if (groups.size() == 1) {
             GroupSpec group = groups.get(0);
             if (group.topNDef() != null) {
@@ -210,7 +218,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
         // Multi-key with a pushed TopN hint: route to the composite TopN hash for primary-key pruning.
         TopNDef multiTopN = groups.stream().map(GroupSpec::topNDef).filter(Objects::nonNull).findFirst().orElse(null);
         if (multiTopN != null) {
-            return new CompositeTopNBlockHash(groups, multiTopN, blockFactory, emitBatchSize);
+            return new CompositeTopNBlockHash(groups, multiTopN, blockFactory, emitBatchSize, runCombineEnabled);
         }
         if (groups.stream().allMatch(g -> g.elementType == ElementType.BYTES_REF)) {
             switch (groups.size()) {
@@ -230,14 +238,14 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
             var g1 = groups.get(0);
             var g2 = groups.get(1);
             if (g1.elementType == ElementType.LONG && g2.elementType == ElementType.INT) {
-                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, false);
+                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, false, runCombineEnabled);
             } else if (g1.elementType == ElementType.INT && g2.elementType == ElementType.LONG) {
-                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, true);
+                return new LongIntBlockHash(groups, blockFactory, emitBatchSize, true, runCombineEnabled);
             }
             if (g1.elementType() == ElementType.LONG && g2.elementType() == ElementType.BYTES_REF) {
-                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, false);
+                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, false, runCombineEnabled);
             } else if (g1.elementType() == ElementType.BYTES_REF && g2.elementType() == ElementType.LONG) {
-                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, true);
+                return new LongBytesRefBlockHash(groups, blockFactory, emitBatchSize, true, runCombineEnabled);
             }
             // TODO: wire (LONG, LONG) with adaptive
             if (allowBrokenOptimizations) {
@@ -246,7 +254,7 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
                 }
             }
         }
-        return new PackedValuesBlockHash(groups, blockFactory, emitBatchSize);
+        return new PackedValuesBlockHash(groups, blockFactory, emitBatchSize, false, runCombineEnabled);
     }
 
     /**
@@ -266,6 +274,21 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
         AnalysisRegistry analysisRegistry,
         int emitBatchSize
     ) {
+        return buildCategorizeBlockHash(groups, aggregatorMode, blockFactory, analysisRegistry, emitBatchSize, true);
+    }
+
+    /**
+     * Same as {@link #buildCategorizeBlockHash(List, AggregatorMode, BlockFactory, AnalysisRegistry, int)} with explicit
+     * control over in-loop consecutive-run combining on the backing {@link PackedValuesBlockHash}.
+     */
+    public static BlockHash buildCategorizeBlockHash(
+        List<GroupSpec> groups,
+        AggregatorMode aggregatorMode,
+        BlockFactory blockFactory,
+        AnalysisRegistry analysisRegistry,
+        int emitBatchSize,
+        boolean runCombineEnabled
+    ) {
         if (groups.size() == 1) {
             return new CategorizeBlockHash(
                 blockFactory,
@@ -277,7 +300,14 @@ public abstract class BlockHash implements Releasable, SeenGroupIds {
         } else {
             assert groups.get(0).isCategorize();
             assert groups.subList(1, groups.size()).stream().noneMatch(GroupSpec::isCategorize);
-            return new CategorizePackedValuesBlockHash(groups, blockFactory, aggregatorMode, analysisRegistry, emitBatchSize);
+            return new CategorizePackedValuesBlockHash(
+                groups,
+                blockFactory,
+                aggregatorMode,
+                analysisRegistry,
+                emitBatchSize,
+                runCombineEnabled
+            );
         }
     }
 

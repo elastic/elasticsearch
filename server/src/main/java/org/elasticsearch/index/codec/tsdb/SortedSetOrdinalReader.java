@@ -10,6 +10,7 @@
 package org.elasticsearch.index.codec.tsdb;
 
 import org.apache.lucene.index.SortedNumericDocValues;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 
@@ -33,4 +34,15 @@ public interface SortedSetOrdinalReader {
      * @return per-doc ordinal doc values
      */
     SortedNumericDocValues ordinals(OrdinalReadContext ctx, long maxOrd) throws IOException;
+
+    /**
+     * A prefetcher of the field's ordinals, or {@code null} if the layout has none, in which case the field is not
+     * prefetched.
+     *
+     * @param ctx read state of the producer instance the prefetcher is for
+     */
+    @Nullable
+    default SortedSetOrdinalPrefetcher ordinalPrefetcher(OrdinalReadContext ctx) throws IOException {
+        return null;
+    }
 }

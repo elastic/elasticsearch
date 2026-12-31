@@ -20,7 +20,7 @@ import org.elasticsearch.core.Nullable;
  * run costs O(1), so a forward scan across run boundaries stays amortized O(1); a longer forward jump is a
  * binary search, O(log numRuns); a backward target restarts the search from run 0.
  *
- * <p>Given the {@link StartDocBlocks} of the column, a seek reads {@code startDoc[]} only inside the blocks
+ * <p>Given the {@link MonotonicBlocks} of the column, a seek reads {@code startDoc[]} only inside the blocks
  * that can hold the target's run. That is what lets a prefetch fetch those blocks instead of the column.
  */
 final class RunTableCursor {
@@ -31,7 +31,7 @@ final class RunTableCursor {
     private final int numRuns;
     private final int maxDoc;
     @Nullable
-    private final StartDocBlocks blocks;
+    private final MonotonicBlocks blocks;
 
     private int currentRun = 0;
     /** First doc of the current run. Run 0 starts at doc 0, so it is known without a read. */
@@ -47,7 +47,7 @@ final class RunTableCursor {
      * @param blocks bounds that confine every seek to part of {@code startDocs}; {@code null} lets a seek read
      *               any of it
      */
-    RunTableCursor(final LongValues startDocs, int numRuns, int maxDoc, @Nullable final StartDocBlocks blocks) {
+    RunTableCursor(final LongValues startDocs, int numRuns, int maxDoc, @Nullable final MonotonicBlocks blocks) {
         this.startDocs = startDocs;
         this.numRuns = numRuns;
         this.maxDoc = maxDoc;
@@ -92,12 +92,12 @@ final class RunTableCursor {
         int hi = numRuns - 1;
         int hiEnd = maxDoc;
         if (blocks != null) {
-            final int firstRun = blocks.firstRun(target);
+            final int firstRun = (int) blocks.firstIndex(target);
             if (firstRun > lo) {
                 lo = firstRun;
                 loStart = UNKNOWN;
             }
-            final int lastRun = blocks.lastRun(target);
+            final int lastRun = (int) blocks.lastIndex(target);
             if (lastRun < hi) {
                 hi = lastRun;
                 hiEnd = UNKNOWN;

@@ -21,6 +21,7 @@ import org.elasticsearch.index.codec.tsdb.NumericReadContext;
 import org.elasticsearch.index.codec.tsdb.NumericWriteContext;
 import org.elasticsearch.index.codec.tsdb.OrdinalReadContext;
 import org.elasticsearch.index.codec.tsdb.SortedSetOrdinalCodec;
+import org.elasticsearch.index.codec.tsdb.SortedSetOrdinalPrefetcher;
 import org.elasticsearch.index.codec.tsdb.SortedSetOrdinalReader;
 import org.elasticsearch.index.codec.tsdb.SortedSetOrdinalWriter;
 import org.elasticsearch.index.codec.tsdb.TsdbDocValuesProducer;
@@ -153,6 +154,12 @@ final class RunTableSortedSetCodec implements SortedSetOrdinalCodec {
         @Override
         public SortedNumericDocValues ordinals(final OrdinalReadContext readCtx, long maxOrd) throws IOException {
             return SortedSetRunTableLayout.open(meta, readCtx.data(), readCtx.maxDoc());
+        }
+
+        @Override
+        public SortedSetOrdinalPrefetcher ordinalPrefetcher(final OrdinalReadContext readCtx) throws IOException {
+            // prefetching positions the input, so it must not share the producer's
+            return SortedSetRunTableLayout.openPrefetcher(meta, readCtx.data().clone(), readCtx.maxDoc());
         }
     }
 }

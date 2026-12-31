@@ -1850,7 +1850,22 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         }
     }
 
-    public abstract static class BaseSortedSetDocValues extends SortedSetDocValues {
+    public abstract static class BaseSortedSetDocValues extends SortedSetDocValues implements PrefetchableDocValues {
+
+        private PrefetchableDocValues prefetcher;
+
+        /** This column's prefetch, created on first use. */
+        PrefetchableDocValues newPrefetcher() throws IOException {
+            return NO_PREFETCH;
+        }
+
+        @Override
+        public final boolean prefetch(int stage, int[] docs, int from, int to) throws IOException {
+            if (prefetcher == null) {
+                prefetcher = newPrefetcher();
+            }
+            return prefetcher.prefetch(stage, docs, from, to);
+        }
 
         final SortedSetEntry entry;
         final IndexInput data;
@@ -2147,6 +2162,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             int i = 0;
             int count = 0;
             boolean set = false;
+
+            @Override
+            PrefetchableDocValues newPrefetcher() throws IOException {
+                return sortedSetPrefetcher(entry);
+            }
 
             @Override
             public long nextOrd() throws IOException {
@@ -2864,6 +2884,34 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             return prefetchTermsBlocks(in, terms, blocks, count);
         };
         return new PrefetchSteps(prefetchTables, ordinals::prefetchOrdinals, prefetchTerms);
+    }
+
+    /**
+     * A multi-valued sorted column, which only a layout that prefetches its own ordinals supports: what locates the
+     * batch's documents and the terms-dictionary addresses, then where their ordinals are, then the ordinals, then the
+     * blocks of their terms.
+     */
+    private PrefetchableDocValues sortedSetPrefetcher(SortedSetEntry entry) throws IOException {
+        final SortedSetOrdinalPrefetcher ordinals = entry.ordinalsReader.ordinalPrefetcher(ordinalReadContext);
+        if (ordinals == null) {
+            return NO_PREFETCH;
+        }
+        final TermsDictEntry terms = entry.termsDictEntry;
+        final IndexInput in = data.clone();
+        final int blockShift = formatConfig.termsBlockLz4Shift();
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ordinals.prefetchLocators(docs, from, to) | prefetchTable(
+            in,
+            terms.termsAddressesOffset,
+            terms.termsAddressesLength
+        );
+        PrefetchSteps.Step prefetchTerms = (docs, from, to) -> {
+            long[] blocks = ordinals.resolve(docs, from, to);
+            for (int i = 0; i < blocks.length; i++) {
+                blocks[i] >>>= blockShift;
+            }
+            return prefetchTermsBlocks(in, terms, blocks, blocks.length);
+        };
+        return new PrefetchSteps(prefetchTables, ordinals::prefetchOrdinalBounds, ordinals::prefetchOrdinals, prefetchTerms);
     }
 
     /**

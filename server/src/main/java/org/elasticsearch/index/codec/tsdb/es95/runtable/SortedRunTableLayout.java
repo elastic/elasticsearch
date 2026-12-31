@@ -43,10 +43,7 @@ public final class SortedRunTableLayout {
     static final int START_DOCS_BLOCK_SHIFT = 16;
 
     /** The most bytes one read of a packed ordinal touches. */
-    private static final int MAX_ORD_READ_BYTES = Long.BYTES;
-
-    /** Ordinals this close to each other are prefetched as one range: fetching the gap is cheaper than a second request. */
-    private static final int PREFETCH_MERGE_GAP_BYTES = 4096;
+    static final int MAX_ORD_READ_BYTES = Long.BYTES;
 
     private SortedRunTableLayout() {}
 
@@ -70,7 +67,7 @@ public final class SortedRunTableLayout {
         int valueCount,
         int maxOrd,
         DirectMonotonicReader.Meta startDocsMeta,
-        StartDocBlocks startDocBlocks,
+        MonotonicBlocks startDocBlocks,
         long dataStart,
         long startDocsLength
     ) {
@@ -121,7 +118,7 @@ public final class SortedRunTableLayout {
         final int maxOrd = meta.readVInt();
         // The metadata of startDoc[] is read twice, once by Lucene and once for the block bounds, and the meta stream
         // only reads forwards.
-        final byte[] startDocsMetaBytes = new byte[StartDocBlocks.metaBytes(numRuns, START_DOCS_BLOCK_SHIFT)];
+        final byte[] startDocsMetaBytes = new byte[MonotonicBlocks.metaBytes(numRuns, START_DOCS_BLOCK_SHIFT)];
         meta.readBytes(startDocsMetaBytes, 0, startDocsMetaBytes.length);
         final DirectMonotonicReader.Meta startDocsMeta = DirectMonotonicReader.loadMeta(
             new ByteArrayIndexInput("startDocs meta", startDocsMetaBytes),
@@ -130,7 +127,7 @@ public final class SortedRunTableLayout {
         );
         final long dataStart = meta.readVLong();
         final long startDocsLength = meta.readVLong();
-        final StartDocBlocks startDocBlocks = StartDocBlocks.read(
+        final MonotonicBlocks startDocBlocks = MonotonicBlocks.read(
             new ByteArrayDataInput(startDocsMetaBytes),
             numRuns,
             START_DOCS_BLOCK_SHIFT,
@@ -163,7 +160,7 @@ public final class SortedRunTableLayout {
     public static OrdinalPrefetcher openPrefetcher(final Meta meta, final IndexInput data, int maxDoc) throws IOException {
         final RunTableCursor cursor = cursor(meta, data, maxDoc);
         final LongValues ordsPerRun = ordsPerRun(meta, data);
-        final StartDocBlocks blocks = meta.startDocBlocks();
+        final MonotonicBlocks blocks = meta.startDocBlocks();
         final int bitsPerOrd = DirectWriter.bitsRequired(meta.maxOrd());
         final long ordsStart = meta.dataStart() + meta.startDocsLength();
         final long ordsLength = DirectWriter.bytesRequired(meta.numRuns(), bitsPerOrd);
@@ -171,42 +168,19 @@ public final class SortedRunTableLayout {
         return new OrdinalPrefetcher() {
             @Override
             public boolean prefetchLocators(final int[] docs, int from, int to) throws IOException {
-                if (from == to) {
-                    return false;
-                }
-                final long start = blocks.startOffset(docs[from]);
-                final long end = blocks.endOffset(docs[to - 1]);
-                // a block whose runs are evenly spaced has no bytes
-                if (start == end) {
-                    return false;
-                }
-                data.prefetch(meta.dataStart() + start, end - start);
-                return true;
+                return prefetchStartDocBlocks(blocks, data, meta.dataStart(), docs, from, to);
             }
 
             @Override
             public boolean prefetchOrdinals(final int[] docs, int from, int to) throws IOException {
-                // The ordinals of the runs of the batch, as byte ranges: neighbouring ones are fetched together.
-                long start = -1;
-                long end = -1;
+                final PrefetchRanges ranges = new PrefetchRanges(data, ordsStart);
                 for (int i = from; i < to; i++) {
                     // seeking backwards, to the start of a new batch, is supported by the cursor
                     cursor.seekDoc(docs[i]);
                     final long ordStart = ((long) cursor.run() * bitsPerOrd) >>> 3;
-                    final long ordEnd = Math.min(ordsLength, ordStart + MAX_ORD_READ_BYTES);
-                    if (start == -1) {
-                        start = ordStart;
-                    } else if (ordStart > end + PREFETCH_MERGE_GAP_BYTES) {
-                        data.prefetch(ordsStart + start, end - start);
-                        start = ordStart;
-                    }
-                    end = ordEnd;
+                    ranges.add(ordStart, Math.min(ordsLength, ordStart + MAX_ORD_READ_BYTES));
                 }
-                if (start == -1) {
-                    return false;
-                }
-                data.prefetch(ordsStart + start, end - start);
-                return true;
+                return ranges.finish();
             }
 
             @Override
@@ -222,6 +196,33 @@ public final class SortedRunTableLayout {
                 return count;
             }
         };
+    }
+
+    /**
+     * Prefetches the blocks of a {@code startDoc[]} column that can hold the runs of {@code docs[from, to)}.
+     *
+     * @param columnStart absolute offset of the column in {@code data}
+     * @return whether it prefetched anything
+     */
+    static boolean prefetchStartDocBlocks(
+        final MonotonicBlocks blocks,
+        final IndexInput data,
+        long columnStart,
+        final int[] docs,
+        int from,
+        int to
+    ) throws IOException {
+        if (from == to) {
+            return false;
+        }
+        final long start = blocks.startOffset(docs[from]);
+        final long end = blocks.endOffset(docs[to - 1]);
+        // a block whose runs are evenly spaced has no bytes
+        if (start == end) {
+            return false;
+        }
+        data.prefetch(columnStart + start, end - start);
+        return true;
     }
 
     private static RunTableCursor cursor(final Meta meta, final IndexInput data, int maxDoc) throws IOException {

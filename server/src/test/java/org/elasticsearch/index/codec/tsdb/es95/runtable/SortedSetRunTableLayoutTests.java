@@ -12,17 +12,23 @@ package org.elasticsearch.index.codec.tsdb.es95.runtable;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.store.ByteBuffersDataOutput;
 import org.apache.lucene.store.ByteBuffersIndexOutput;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.common.lucene.store.ByteArrayIndexInput;
+import org.elasticsearch.index.codec.PrefetchRecordingDirectory;
+import org.elasticsearch.index.codec.tsdb.SortedSetOrdinalPrefetcher;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Round trips per-doc ordinal sets through {@link RunTableSortedSetOrdinalWriter},
@@ -178,6 +184,96 @@ public class SortedSetRunTableLayoutTests extends ESTestCase {
                 if (target >= maxDoc) {
                     assertThat(advanced.advance(target), equalTo(NO_MORE_DOCS));
                     break;
+                }
+            }
+        }
+    }
+
+    /**
+     * A run table of several {@code startDoc[]} blocks, prefetched for batches of docs: the prefetcher and a reader of
+     * the same batch read only what was prefetched, and a batch of neighbouring docs fetches a fraction of the table.
+     */
+    public void testPrefetchFetchesOnlyTheRunsOfTheBatch() throws IOException {
+        final int numRuns = (5 << SortedRunTableLayout.START_DOCS_BLOCK_SHIFT) + randomIntBetween(1, 1000);
+        final int valueCount = randomIntBetween(6, 1000);
+        final int[][] sets = new int[numRuns * 3][];
+        final RunTableSortedSetOrdinalWriter writer = new RunTableSortedSetOrdinalWriter(valueCount);
+        int maxDoc = 0;
+        int numDocsWithField = 0;
+        long numValues = 0;
+        int[] previous = null;
+        for (int run = 0; run < numRuns; run++) {
+            // uneven run lengths and set sizes, so that the start docs and the set offsets need bits
+            final int length = randomIntBetween(1, 3);
+            int[] set = randomInt(9) == 0 ? EMPTY : randomSet(valueCount);
+            while (Arrays.equals(set, previous)) {
+                // a run differs from the one before it
+                set = randomSet(valueCount);
+            }
+            previous = set;
+            for (int i = 0; i < length; i++) {
+                sets[maxDoc++] = set;
+                writer.add(set, set.length);
+            }
+            if (set.length > 0) {
+                numDocsWithField += length;
+                numValues += (long) length * set.length;
+            }
+        }
+        assertThat(writer.numRuns(), equalTo(numRuns));
+
+        final ByteBuffersDataOutput metaBytes = new ByteBuffersDataOutput();
+        try (Directory dir = newDirectory()) {
+            try (
+                IndexOutput meta = new ByteBuffersIndexOutput(metaBytes, "meta", "meta");
+                IndexOutput data = dir.createOutput("data", IOContext.DEFAULT)
+            ) {
+                SortedSetRunTableLayout.encode(writer, numDocsWithField, numValues, data, meta);
+            }
+            final SortedSetRunTableLayout.Meta meta;
+            try (IndexInput metaIn = new ByteArrayIndexInput("meta", metaBytes.toArrayCopy())) {
+                meta = SortedSetRunTableLayout.readMeta(metaIn);
+                assertThat("metadata stream not fully consumed", metaIn.getFilePointer(), equalTo(metaIn.length()));
+            }
+            try (
+                PrefetchRecordingDirectory recording = new PrefetchRecordingDirectory(dir, name -> true);
+                IndexInput data = recording.openInput("data", IOContext.DEFAULT)
+            ) {
+                final SortedSetOrdinalPrefetcher prefetcher = SortedSetRunTableLayout.openPrefetcher(meta, data.clone(), maxDoc);
+                final SortedNumericDocValues values = SortedSetRunTableLayout.open(meta, data, maxDoc);
+                for (int iteration = 0; iteration < 20; iteration++) {
+                    final boolean neighbours = iteration % 2 == 0;
+                    final int count = randomIntBetween(1, 200);
+                    final int first = randomIntBetween(0, maxDoc - 1);
+                    final int[] docs = new int[count];
+                    int size = 0;
+                    for (int doc = first; doc < maxDoc && size < count; doc += randomIntBetween(1, neighbours ? 5 : maxDoc / count)) {
+                        docs[size++] = doc;
+                    }
+                    final int to = size;
+                    recording.reset();
+                    recording.assertReadsArePrefetched(stage -> switch (stage) {
+                        case 0 -> prefetcher.prefetchLocators(docs, 0, to) | true;
+                        case 1 -> prefetcher.prefetchOrdinalBounds(docs, 0, to) | true;
+                        default -> prefetcher.prefetchOrdinals(docs, 0, to) & false;
+                    }, () -> {
+                        final LongStream.Builder expected = LongStream.builder();
+                        for (int i = 0; i < to; i++) {
+                            final int[] set = sets[docs[i]];
+                            assertThat("doc " + docs[i], values.advanceExact(docs[i]), equalTo(set.length > 0));
+                            if (set.length > 0) {
+                                assertSet(values, set, docs[i]);
+                            }
+                            for (int ord : set) {
+                                expected.add(ord);
+                            }
+                        }
+                        assertArrayEquals(expected.build().toArray(), prefetcher.resolve(docs, 0, to));
+                    });
+                    if (neighbours) {
+                        // at most two of the five blocks of start docs, and the sets of a thousand docs
+                        assertThat(recording.prefetchedBytes(), lessThan(meta.dataLength() / 4));
+                    }
                 }
             }
         }

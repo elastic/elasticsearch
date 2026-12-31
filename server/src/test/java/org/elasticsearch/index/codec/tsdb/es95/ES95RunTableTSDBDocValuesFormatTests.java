@@ -518,6 +518,83 @@ public class ES95RunTableTSDBDocValuesFormatTests extends AbstractTSDBDocValuesF
     }
 
     /**
+     * A multi-valued dimension in the run-table layout is prefetched in stages, and reading the batch then reads only
+     * what a stage prefetched.
+     */
+    public void testPrefetchRunTableSortedSet() throws IOException {
+        final int numSeries = randomIntBetween(20, 200);
+        final int docsPerSeries = randomIntBetween(3, 30);
+        final String[][] tagsOfSeries = new String[numSeries][];
+        for (int series = 0; series < numSeries; series++) {
+            // the first series always has two values, so the field is multi-valued
+            final int count = series == 0 ? 2 : randomIntBetween(0, 4);
+            tagsOfSeries[series] = new String[count];
+            for (int i = 0; i < count; i++) {
+                tagsOfSeries[series][i] = String.format(Locale.ROOT, "tag-%04d-%d", series, i);
+            }
+        }
+        final IndexWriterConfig config = getTimeSeriesIndexWriterConfig(TSID_FIELD, TIMESTAMP_FIELD).setUseCompoundFile(false);
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int series = 0; series < numSeries; series++) {
+                    for (int seq = 0; seq < docsPerSeries; seq++) {
+                        final Document document = seriesDocument(series, seq);
+                        for (String tag : tagsOfSeries[series]) {
+                            document.add(new SortedSetDocValuesField("tags", new BytesRef(tag)));
+                        }
+                        writer.addDocument(document);
+                    }
+                }
+                writer.forceMerge(1);
+            }
+            try (
+                var recording = new PrefetchRecordingDirectory(dir, name -> name.endsWith(".dvd"));
+                DirectoryReader reader = DirectoryReader.open(recording)
+            ) {
+                final LeafReader leaf = getOnlyLeafReader(reader);
+                assertTrue(isRunTable(DocValues.getSortedSet(leaf, "tags")));
+                final int maxDoc = leaf.maxDoc();
+                final int[] seriesOfDoc = new int[maxDoc];
+                final NumericDocValues seriesValues = leaf.getNumericDocValues(SERIES_FIELD);
+                for (int doc = 0; doc < maxDoc; doc++) {
+                    assertTrue(seriesValues.advanceExact(doc));
+                    seriesOfDoc[doc] = Math.toIntExact(seriesValues.longValue());
+                }
+
+                final int[] sampled = IntStream.range(0, maxDoc).filter(doc -> random().nextInt(10) == 0).toArray();
+                final int[] batch = sampled.length == 0 ? new int[] { 0 } : sampled;
+                final int split = randomIntBetween(1, batch.length);
+                final SortedSetDocValues values = leaf.getSortedSetDocValues("tags");
+                assertThat(leaf.getSortedSetDocValues("tags"), instanceOf(PrefetchableDocValues.class));
+                final PrefetchableDocValues column = (PrefetchableDocValues) leaf.getSortedSetDocValues("tags");
+                recording.reset();
+                // two batches one after the other, prefetched on one instance and read through another
+                for (int[] range : new int[][] { { 0, split }, { split, batch.length } }) {
+                    final int from = range[0];
+                    final int to = range[1];
+                    if (from == to) {
+                        continue;
+                    }
+                    final int stages = recording.assertReadsArePrefetched(stage -> column.prefetch(stage, batch, from, to), () -> {
+                        for (int i = from; i < to; i++) {
+                            final String[] tags = tagsOfSeries[seriesOfDoc[batch[i]]];
+                            assertThat(values.advanceExact(batch[i]), equalTo(tags.length > 0));
+                            if (tags.length > 0) {
+                                assertThat(values.docValueCount(), equalTo(tags.length));
+                                for (String tag : tags) {
+                                    assertThat(values.lookupOrd(values.nextOrd()).utf8ToString(), equalTo(tag));
+                                }
+                            }
+                        }
+                    });
+                    assertThat(stages, lessThanOrEqualTo(4));
+                }
+                recording.assertPrefetched();
+            }
+        }
+    }
+
+    /**
      * Indexes {@code numDocs} docs for every series, with {@code dims} as a multi-valued field, committing a
      * segment after each group of {@code segments}.
      */

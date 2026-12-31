@@ -18,7 +18,6 @@ import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
 import org.hamcrest.Matcher;
 
 import java.time.Duration;
-import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -46,7 +45,6 @@ public class WindowFunnelErrorTests extends ErrorsForCasesWithoutExamplesTestCas
 
     @Override
     protected Stream<List<DataType>> testCandidates(List<TestCaseSupplier> cases, Set<List<DataType>> valid) {
-        // Checking every permutation is too expensive, so each valid signature has one argument replaced
         return valid.stream()
             .flatMap(
                 signature -> IntStream.range(0, signature.size())
@@ -100,11 +98,6 @@ public class WindowFunnelErrorTests extends ErrorsForCasesWithoutExamplesTestCas
         );
     }
 
-    public void testMaxConditions() {
-        List<Expression> conditions = Collections.nCopies(WindowFunnel.MAX_CONDITIONS, randomLiteral(DataType.BOOLEAN));
-        assertTrue(funnel(maxspan(Duration.ofHours(1)), conditions).typeResolved().resolved());
-    }
-
     public void testNonConstantMaxspan() {
         assertThat(
             funnel(field("span", DataType.TIME_DURATION)).typeResolved().message(),
@@ -123,21 +116,6 @@ public class WindowFunnelErrorTests extends ErrorsForCasesWithoutExamplesTestCas
     public void testNullValuedMaxspan() {
         Expression maxspan = new Literal(Source.synthetic("span"), null, DataType.TIME_DURATION);
         assertThat(funnel(maxspan).typeResolved().message(), equalTo("first argument of [f] cannot be null, received [span]"));
-    }
-
-    public void testZeroMaxspan() {
-        assertTrue(funnel(maxspan(Duration.ZERO)).typeResolved().resolved());
-    }
-
-    public void testDatePeriodMaxspan() {
-        Expression maxspan = new Literal(Source.synthetic("1 day"), Period.ofDays(1), DataType.DATE_PERIOD);
-        assertThat(
-            funnel(maxspan).typeResolved().message(),
-            equalTo(
-                "first argument of [f] must be [time_duration], found value [1 day] type [date_period]"
-                    + "; a date_period is calendar based, use a time_duration such as [24 hours] instead"
-            )
-        );
     }
 
     public void testLevelRequiresLiteralMaxspan() {

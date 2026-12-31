@@ -890,8 +890,8 @@ required_capability: fn_window_funnel
 ROW ts = TO_DATETIME("2024-01-01T00:00:00Z"), c1 = true, c2 = [true, false]
 | STATS level = WINDOW_FUNNEL(1 hour, ts, c1, c2)
 ;
-warning:Line 2:17: evaluation of [WINDOW_FUNNEL(1 hour, ts, c1, c2)] failed, treating result as false. Only first 20 failures recorded.
-warning:Line 2:17: java.lang.IllegalArgumentException: single-value function encountered multi-value
+warning:Line 2:47: evaluation of [c2] failed, treating result as false. Only first 20 failures recorded.
+warning:Line 2:47: java.lang.IllegalArgumentException: single-value function encountered multi-value
 
 level:integer
 1
@@ -1078,8 +1078,8 @@ FROM employees
 | STATS level = WINDOW_FUNNEL(1 hour, hire_date, emp_no > 0, is_rehired) BY emp_no
 | SORT emp_no
 ;
-warning:Line 3:17: evaluation of [WINDOW_FUNNEL(1 hour, hire_date, emp_no > 0, is_rehired)] failed, treating result as false. Only first 20 failures recorded.
-warning:Line 3:17: java.lang.IllegalArgumentException: single-value function encountered multi-value
+warning:Line 3:62: evaluation of [is_rehired] failed, treating result as false. Only first 20 failures recorded.
+warning:Line 3:62: java.lang.IllegalArgumentException: single-value function encountered multi-value
 
 level:integer | emp_no:integer
 1             | 10001

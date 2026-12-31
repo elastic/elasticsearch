@@ -296,6 +296,6 @@ public class WindowFunnel extends AggregateFunction implements OnlySurrogateExpr
     }
 
     private static Expression stepMask(Source s, Expression condition, int step) {
-        return new Case(s, condition, List.of(Literal.fromLong(s, 1L << step), Literal.fromLong(s, 0L)));
+        return new Case(condition.source(), condition, List.of(Literal.fromLong(s, 1L << step), Literal.fromLong(s, 0L)));
     }
 }

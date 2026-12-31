@@ -32,10 +32,13 @@ public class WindowFunnelGroupingAggregatorFunctionTests extends GroupingAggrega
 
     @Override
     protected SourceOperator simpleInput(BlockFactory blockFactory, int size) {
+        long maxGroup = randomFrom(4L, 1_000L);
         return new ListRowsBlockSourceOperator(
             blockFactory,
             List.of(ElementType.LONG, ElementType.LONG, ElementType.LONG),
-            IntStream.range(0, size).mapToObj(l -> List.<Object>of(randomLongBetween(0, 4), funnel.timestamp(), funnel.mask())).toList()
+            IntStream.range(0, size)
+                .mapToObj(l -> List.<Object>of(randomLongBetween(0, maxGroup), funnel.timestamp(), funnel.mask()))
+                .toList()
         );
     }
 

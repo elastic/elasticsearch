@@ -9195,6 +9195,27 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         dropped.forEachExpressionDown(WindowFunnelLevel.class, level -> fail("unexpected " + level));
     }
 
+    public void testWindowFunnelMaskEvaluatedBelowAndCoalescedAboveAggregate() {
+        assumeFunctionEnabled("window_funnel");
+        LogicalPlan plan = plan("FROM test | STATS f = WINDOW_FUNNEL(1 hour, hire_date, salary > 1000, languages > 2) BY gender");
+        List<Aggregate> aggregates = plan.collect(Aggregate.class);
+        assertThat(aggregates, hasSize(1));
+        Aggregate aggregate = aggregates.getFirst();
+
+        Holder<WindowFunnelLevel> level = new Holder<>();
+        aggregate.forEachExpression(WindowFunnelLevel.class, level::set);
+        assertNotNull(level.get());
+        ReferenceAttribute mask = as(level.get().mask(), ReferenceAttribute.class);
+        Eval maskEval = as(aggregate.child(), Eval.class);
+        Alias maskAlias = maskEval.fields().stream().filter(a -> a.id().equals(mask.id())).findFirst().orElseThrow();
+        as(maskAlias.child(), Add.class);
+
+        Holder<Expression> funnel = new Holder<>();
+        plan.forEachDown(Eval.class, eval -> eval.fields().stream().filter(a -> a.name().equals("f")).forEach(a -> funnel.set(a.child())));
+        Coalesce coalesce = as(funnel.get(), Coalesce.class);
+        assertThat(as(coalesce.children().get(1), Literal.class).value(), equalTo(0));
+    }
+
     private Object foldedWindowFunnelMaxspan(String maxspan) {
         LogicalPlan plan = plan("FROM test | STATS WINDOW_FUNNEL(" + maxspan + ", hire_date, salary > 1000)");
         Holder<WindowFunnelLevel> level = new Holder<>();

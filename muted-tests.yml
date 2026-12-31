@@ -468,3 +468,8 @@ tests:
   - :x-pack:plugin:esql-datasource-parquet-rs:qa:csvSpecTests
   method: test {csv-spec:external-multifile.multiFileFilterAndSort [AZURE]}
   issue: https://github.com/elastic/elasticsearch/issues/171856
+- class: org.elasticsearch.xpack.ilm.TimeSeriesDataStreamsIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testDataStreamWithMultipleIndicesAndWriteIndexInDeletePhase
+  issue: https://github.com/elastic/elasticsearch/issues/171948

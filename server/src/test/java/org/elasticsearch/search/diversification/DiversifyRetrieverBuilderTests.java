@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.diversification;
 
+import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.SetOnce;
@@ -507,38 +508,50 @@ public class DiversifyRetrieverBuilderTests extends ESTestCase {
         ScoreDoc[] hits = getTestSearchHits();
         docs.add(hits);
 
-        var result = retriever.combineInnerRetrieverResults(docs, false);
+        try {
+            var result = retriever.combineInnerRetrieverResults(docs, false);
+            var explained = retriever.combineInnerRetrieverResults(docs, true);
 
-        assertEquals(3, result.length);
-        assertEquals(3, result[0].rank);
-        assertEquals(4, result[1].rank);
-        assertEquals(6, result[2].rank);
+            assertEquals(3, result.length);
+            assertEquals(3, result[0].rank);
+            assertEquals(4, result[1].rank);
+            assertEquals(6, result[2].rank);
+            assertEquals(result.length, explained.length);
+            for (int i = 0; i < result.length; i++) {
+                assertEquals(result[i].doc, explained[i].doc);
+                assertEquals(result[i].shardIndex, explained[i].shardIndex);
+                assertEquals(result[i].score, explained[i].score, 0f);
+                Explanation explanation = explained[i].explain(new Explanation[0], new String[0]);
+                assertEquals(i + 1, explanation.getValue());
+                assertThat(explanation.getDescription(), containsString("rank [" + (i + 1) + "]"));
+            }
 
-        var retrieverWithoutRewrite = new DiversifyRetrieverBuilder(
-            getInnerRetriever(),
-            ResultDiversificationType.MMR,
-            "dense_vector_field",
-            10,
-            3,
-            new VectorData(new float[] { 0.5f, 0.2f, 0.4f, 0.4f }),
-            null,
-            0.3f
-        );
+            var retrieverWithoutRewrite = new DiversifyRetrieverBuilder(
+                getInnerRetriever(),
+                ResultDiversificationType.MMR,
+                "dense_vector_field",
+                10,
+                3,
+                new VectorData(new float[] { 0.5f, 0.2f, 0.4f, 0.4f }),
+                null,
+                0.3f
+            );
 
-        retrieverWithoutRewrite.doRewrite(queryRewriteContext);
+            retrieverWithoutRewrite.doRewrite(queryRewriteContext);
 
-        var emptyDocs = retrieverWithoutRewrite.combineInnerRetrieverResults(List.of(), false);
-        assertEquals(0, emptyDocs.length);
+            var emptyDocs = retrieverWithoutRewrite.combineInnerRetrieverResults(List.of(), false);
+            assertEquals(0, emptyDocs.length);
 
-        docs.add(hits);
-        ElasticsearchStatusException exMultipleDocs = assertThrows(
-            ElasticsearchStatusException.class,
-            () -> retrieverWithoutRewrite.combineInnerRetrieverResults(docs, false)
-        );
-        assertEquals("rank results must have only one result set", exMultipleDocs.getMessage());
-        assertEquals(400, exMultipleDocs.status().getStatus());
-
-        cleanDocsAndHits(docs, hits);
+            docs.add(hits);
+            ElasticsearchStatusException exMultipleDocs = assertThrows(
+                ElasticsearchStatusException.class,
+                () -> retrieverWithoutRewrite.combineInnerRetrieverResults(docs, false)
+            );
+            assertEquals("rank results must have only one result set", exMultipleDocs.getMessage());
+            assertEquals(400, exMultipleDocs.status().getStatus());
+        } finally {
+            cleanDocsAndHits(docs, hits);
+        }
     }
 
     public void testMmrResultDiversificationStopsWhenCancelled() {

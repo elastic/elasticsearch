@@ -15,6 +15,8 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
@@ -22,12 +24,26 @@ import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.bucket.terms.Terms;
+import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.elasticsearch.search.aggregations.metrics.Min;
+import org.elasticsearch.search.aggregations.metrics.Sum;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
+import org.elasticsearch.xpack.metering.usagestore.transport.GetUsageTotalsAction;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,11 +53,21 @@ import java.util.TreeMap;
  * The store over {@link StoreUsageAction#USAGE_INDEX}.
  * <p>
  * Writes a batch of usage records as one bulk, deduplicated by id.
- * Bulks run under {@link StoreUsageAction#METERING_ORIGIN} to grant access to the system index.
+ * Reads totals and first usage per instance group and usage type via aggregations.
+ * Bulks and searches run under {@link StoreUsageAction#METERING_ORIGIN} to grant access to the system index.
  */
 public class IndexUsageRecordStore implements UsageRecordStore, ClusterStateListener {
 
     static final TimeValue WRITE_TIMEOUT = TimeValue.timeValueSeconds(30);
+    static final TimeValue READ_TIMEOUT = TimeValue.timeValueSeconds(30);
+
+    static final int MAX_INSTANCE_GROUPS = 10;
+    static final int MAX_USAGE_TYPES = 50;
+
+    static final String INSTANCE_GROUPS_AGG = "instance_groups";
+    static final String USAGE_TYPES_AGG = "usage_types";
+    static final String TOTAL_AGG = "total";
+    static final String FIRST_USAGE_AGG = "first_usage";
 
     private static final Logger logger = LogManager.getLogger(IndexUsageRecordStore.class);
     private static final int MAX_LOGGED_TYPE_LENGTH = 50;
@@ -103,6 +129,110 @@ public class IndexUsageRecordStore implements UsageRecordStore, ClusterStateList
                 listener.onFailure(retryTheBatch(e));
             }
         });
+    }
+
+    @Override
+    public void read(
+        @Nullable LocalDate since,
+        @Nullable LocalDate until,
+        ActionListener<Map<String, Map<String, GetUsageTotalsAction.UsageTotal>>> listener
+    ) {
+        if (clusterUUID == null) {
+            listener.onFailure(new ElasticsearchStatusException("store not ready, try later", RestStatus.SERVICE_UNAVAILABLE));
+            return;
+        }
+        client.search(totalsSearch(since, until), new ActionListener<>() {
+            @Override
+            public void onResponse(SearchResponse response) {
+                // the search action releases the response after onResponse returns (ActionListener.respondAndRelease)
+                Map<String, Map<String, GetUsageTotalsAction.UsageTotal>> totals;
+                try {
+                    totals = parseTotals(response);
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                    return;
+                }
+                listener.onResponse(totals);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
+                    listener.onResponse(Map.of());
+                } else {
+                    listener.onFailure(new ElasticsearchStatusException("failed to read usage totals", RestStatus.SERVICE_UNAVAILABLE, e));
+                }
+            }
+        });
+    }
+
+    static SearchRequest totalsSearch(@Nullable LocalDate since, @Nullable LocalDate until) {
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).trackTotalHits(false).timeout(READ_TIMEOUT);
+        if (since != null || until != null) {
+            RangeQueryBuilder range = QueryBuilders.rangeQuery(UsageStoreIndex.USAGE_TIMESTAMP_FIELD);
+            if (since != null) {
+                range.gte(since.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli());
+            }
+            if (until != null) {
+                range.lt(until.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli());
+            }
+            source.query(range);
+        }
+        TermsAggregationBuilder usageTypes = AggregationBuilders.terms(USAGE_TYPES_AGG)
+            .field(UsageStoreIndex.USAGE_TYPE_FIELD)
+            .size(MAX_USAGE_TYPES)
+            .subAggregation(AggregationBuilders.sum(TOTAL_AGG).field(UsageStoreIndex.QUANTITY_FIELD))
+            .subAggregation(AggregationBuilders.min(FIRST_USAGE_AGG).field(UsageStoreIndex.USAGE_TIMESTAMP_FIELD));
+        source.aggregation(
+            AggregationBuilders.terms(INSTANCE_GROUPS_AGG)
+                .field(UsageStoreIndex.INSTANCE_GROUP_ID_FIELD)
+                .size(MAX_INSTANCE_GROUPS)
+                .subAggregation(usageTypes)
+        );
+        SearchRequest request = new SearchRequest(StoreUsageAction.USAGE_INDEX);
+        request.source(source);
+        request.allowPartialSearchResults(false);
+        return request;
+    }
+
+    static Map<String, Map<String, GetUsageTotalsAction.UsageTotal>> parseTotals(SearchResponse response) {
+        if (response.getAggregations() == null) {
+            return Map.of();
+        }
+        Terms instanceGroups = response.getAggregations().get(INSTANCE_GROUPS_AGG);
+        if (instanceGroups == null) {
+            return Map.of();
+        }
+        requireNoOtherBuckets(instanceGroups, "instance groups");
+        Map<String, Map<String, GetUsageTotalsAction.UsageTotal>> totals = new HashMap<>();
+        for (Terms.Bucket instanceGroup : instanceGroups.getBuckets()) {
+            Terms usageTypes = instanceGroup.getAggregations().get(USAGE_TYPES_AGG);
+            requireNoOtherBuckets(usageTypes, "usage types");
+            Map<String, GetUsageTotalsAction.UsageTotal> byType = new HashMap<>();
+            for (Terms.Bucket usageType : usageTypes.getBuckets()) {
+                Sum total = usageType.getAggregations().get(TOTAL_AGG);
+                Min firstUsage = usageType.getAggregations().get(FIRST_USAGE_AGG);
+                byType.put(usageType.getKeyAsString(), new GetUsageTotalsAction.UsageTotal((long) total.value(), utcDay(firstUsage)));
+            }
+            totals.put(instanceGroup.getKeyAsString(), byType);
+        }
+        return totals;
+    }
+
+    private static void requireNoOtherBuckets(Terms terms, String level) {
+        if (terms.getSumOfOtherDocCounts() > 0) {
+            throw new ElasticsearchStatusException(
+                "too many distinct {}; the usage store can report at most [{}] instance groups and [{}] usage types",
+                RestStatus.BAD_REQUEST,
+                level,
+                MAX_INSTANCE_GROUPS,
+                MAX_USAGE_TYPES
+            );
+        }
+    }
+
+    private static LocalDate utcDay(Min min) {
+        return Instant.ofEpochMilli((long) min.value()).atZone(ZoneOffset.UTC).toLocalDate();
     }
 
     private static Map<String, Object> source(StoreUsageAction.UsageRecord record, String instanceGroupId) {

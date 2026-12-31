@@ -17,6 +17,7 @@ import org.elasticsearch.action.support.replication.ReplicationRequest;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressorFactory;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
@@ -47,6 +48,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -672,6 +674,38 @@ public class UpdateRequestTests extends ESTestCase {
 
         assertThat(result.action(), instanceOf(UpdateResponse.class));
         assertThat(result.getResponseResult(), equalTo(DocWriteResponse.Result.NOOP));
+    }
+
+    /**
+     * The first bytes of these stored sources don't show their content type: YAML without its leading marker, JSON that starts with a
+     * comment, and compressed JSON. The updated source must show it, since the primary rejects a source whose type can't be detected.
+     */
+    public void testUpdateSourceWithUndetectedType() throws Exception {
+        IndexShard indexShard = createMockIndexShard(new ShardId("test", "", 0));
+        List<BytesReference> sources = List.of(
+            new BytesArray("body: bar\nother: 1\n"),
+            new BytesArray("/* note */ {\"body\": \"bar\", \"other\": 1}"),
+            CompressorFactory.COMPRESSOR.compress(new BytesArray("{\"body\": \"bar\", \"other\": 1}"))
+        );
+        for (BytesReference source : sources) {
+            GetResult getResult = new GetResult("test", "1", 0, 1, 0, true, source, null, null);
+
+            UpdateRequest docRequest = new UpdateRequest("test", "1").doc(Map.of("body", "foo"));
+            assertUpdatedSource(updateHelper.prepareUpdateIndexRequest(indexShard, docRequest, getResult, true, false));
+
+            UpdateRequest scriptRequest = new UpdateRequest("test", "1").script(mockInlineScript("ctx._source.body = \"foo\""));
+            assertUpdatedSource(
+                updateHelper.prepareUpdateScriptRequest(indexShard, scriptRequest, getResult, ESTestCase::randomNonNegativeLong, false)
+            );
+        }
+    }
+
+    private static void assertUpdatedSource(UpdateHelper.Result result) {
+        assertThat(result.getResponseResult(), equalTo(DocWriteResponse.Result.UPDATED));
+        IndexRequest indexRequest = result.action();
+        XContentType type = XContentHelper.xContentType(indexRequest.source());
+        assertThat(type, notNullValue());
+        assertThat(XContentHelper.convertToMap(indexRequest.source(), true, type).v2(), equalTo(Map.of("body", "foo", "other", 1)));
     }
 
     public void testRoutingFromSlicePropagatesToGeneratedWriteRequests() throws Exception {

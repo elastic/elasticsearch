@@ -9,7 +9,10 @@ package org.elasticsearch.compute.aggregation;
 
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BitArray;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.ConstantBooleanExpressionEvaluator;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHashWrapper;
@@ -41,6 +44,7 @@ import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.NullInsertingSourceOperator;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
+import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.hamcrest.Matcher;
@@ -48,8 +52,10 @@ import org.hamcrest.Matcher;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.DoubleStream;
@@ -60,6 +66,7 @@ import java.util.stream.Stream;
 import static java.util.stream.IntStream.range;
 import static org.elasticsearch.compute.test.BlockTestUtils.append;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -404,6 +411,71 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
         assertSimpleOutput(runner.deepCopy(), results);
     }
 
+    /**
+     * The chain of {@link #testToPartialFromPartial} under a query budget its first page crosses. The two {@code FINAL}
+     * stages consume intermediate pages, so where the function may freeze each of them freezes before its first page,
+     * sends every row to a run and replays the runs through its wrapper's intermediate input, which evaluates and
+     * releases the delegate's prepared state for every replayed partition. A function that may not freeze leaves the
+     * stages resident and the store untouched. The result is the one of the run that fits either way.
+     */
+    public final void testToPartialFromPartialWithSpilling() throws Exception {
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            boolean eligible;
+            try (
+                GroupingAggregatorFunction function = aggregatorFunction().groupingAggregator(
+                    driverContext,
+                    channels(AggregatorMode.SINGLE)
+                )
+            ) {
+                eligible = function.freezeEligible();
+            }
+            var runner = new TestDriverRunner().builder(driverContext).collectDeepCopy();
+            int end = between(50, 60);
+            runner.input(simpleInput(runner.blockFactory(), end));
+            List<Page> results = runner.run(
+                partialFactory(AggregatorMode.INITIAL, true),
+                partialFactory(AggregatorMode.FINAL, true),
+                partialFactory(AggregatorMode.INITIAL, false),
+                partialFactory(AggregatorMode.FINAL, false)
+            );
+            assertSimpleOutput(runner.deepCopy(), results);
+            List<HashAggregationOperator.FreezeStatus> freezes = new ArrayList<>();
+            for (Operator.Status status : runner.statuses()) {
+                if (status instanceof HashAggregationOperator.Status hashStatus) {
+                    for (Operator.Status.ExtraStatus extra : hashStatus.extraFields()) {
+                        if (extra instanceof HashAggregationOperator.FreezeStatus freeze) {
+                            freezes.add(freeze);
+                        }
+                    }
+                }
+            }
+            if (eligible) {
+                assertThat("both final stages froze: " + runner.statuses(), freezes, hasSize(2));
+                for (HashAggregationOperator.FreezeStatus freeze : freezes) {
+                    assertThat("froze before its first page", freeze.groupsFrozen(), equalTo(0L));
+                    assertThat("every row went to a run", freeze.rowsSpilled(), greaterThan(0L));
+                    assertThat(freeze.spill().spillRuns(), greaterThan(0));
+                }
+            } else {
+                assertThat("no stage froze: " + runner.statuses(), freezes, hasSize(0));
+                assertThat("nothing reached the store", store.operationsAccepted(), equalTo(0));
+            }
+        } finally {
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
     private Operator.OperatorFactory partialFactory(AggregatorMode mode, boolean toPartial) {
         List<Integer> rawChannels = channels(AggregatorMode.SINGLE);
         List<Integer> intermediateChannels = range(0, aggregatorIntermediateBlockCount()).boxed().toList();
@@ -417,6 +489,12 @@ public abstract class GroupingAggregatorFunctionTestCase extends ForkingOperator
                 }
                 GroupingAggregatorFunction delegate = aggregatorFunction().groupingAggregator(driverContext, intermediateChannels);
                 return new GroupingAggregator(new FromPartialGroupingAggregatorFunction(delegate, 1), mode);
+            }
+
+            @Override
+            public boolean freezeEligible() {
+                // what the factories of TO_PARTIAL and FROM_PARTIAL answer: the wrapped function's
+                return aggregatorFunction().groupingFreezeEligible();
             }
 
             @Override

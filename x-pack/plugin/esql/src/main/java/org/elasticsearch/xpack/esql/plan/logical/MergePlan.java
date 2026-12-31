@@ -497,14 +497,14 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     }
 
     /**
-     * The names of the columns that some branch outputs as anything but an {@link UnsupportedAttribute#isAlwaysNull() always null}
-     * unsupported column. A branch without the column supplies {@code null}, so it does not add the name.
+     * The names of the columns that some branch outputs as anything but an {@link Attribute#isAlwaysNull() always null} field, like
+     * one of an unsupported type. A branch without the column supplies {@code null}, so it does not add the name.
      */
     private static Set<String> namesNotAlwaysNullInSomeBranch(List<LogicalPlan> subplans) {
         Set<String> names = new HashSet<>();
         for (LogicalPlan subplan : subplans) {
             for (Attribute attr : subplan.output()) {
-                if ((attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                if ((attr instanceof FieldAttribute && attr.isAlwaysNull()) == false) {
                     names.add(attr.name());
                 }
             }

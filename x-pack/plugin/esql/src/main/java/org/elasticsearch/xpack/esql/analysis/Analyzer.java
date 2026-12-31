@@ -192,6 +192,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetShadowRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -6951,10 +6952,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Map<LogicalPlan, LogicalPlan> parentOf
         ) {
             Map<String, Set<AbstractConvertFunction>> convertFunctions = new HashMap<>();
+            Set<String> alwaysNullInDedup = new HashSet<>();
             LogicalPlan current = parentOf.get(unionAll);
             while (current != null) {
                 current.forEachExpression(AbstractConvertFunction.class, f -> {
-                    if (f.field() instanceof Attribute attr) {
+                    if (f.field() instanceof Attribute attr && alwaysNullInDedup.contains(attr.name()) == false) {
                         // get the attribute from the UnionAll output by name and id
                         unionAll.output()
                             .stream()
@@ -6967,6 +6969,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     // Parent plans see aggregate output, not union branch columns, even when a grouping key
                     // preserves the same name and id. Stop here, as ResolveUnionTypes does for its isAfterAggregate guard.
                     break;
+                }
+                if (current instanceof Dedup dedup) {
+                    // DEDUP doesn't compare a column that is always null, so a conversion above it must not read its values below it
+                    dedup.output().stream().filter(Attribute::isAlwaysNull).forEach(a -> alwaysNullInDedup.add(a.name()));
                 }
                 current = parentOf.get(current);
             }

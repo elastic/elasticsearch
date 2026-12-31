@@ -59,8 +59,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
             return List.of();
         }
         List<Attribute> columns = new ArrayList<>();
-        for (Attribute childAttr : child.output()) {
-            Attribute attr = flagUnsupported(childAttr);
+        for (Attribute attr : child.output()) {
             if (attr.dataType() != DataType.DOC_DATA_TYPE && attr.synthetic() == false && attr.isAlwaysNull() == false) {
                 columns.add(attr.withLocation(new Source(source.source(), attr.name(), source.viewName())));
             }

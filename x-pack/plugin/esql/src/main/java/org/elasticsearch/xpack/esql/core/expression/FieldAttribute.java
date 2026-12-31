@@ -343,6 +343,14 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
+     * A field with a type ES|QL doesn't support in some indices is also {@code null} in every row where nothing casts it.
+     */
+    @Override
+    public boolean isAlwaysNull() {
+        return super.isAlwaysNull() || field instanceof TypeConflictedField tcf && tcf.hasUnsupportedType();
+    }
+
+    /**
      * If the underlying field is a {@link TypeConflictedField} (ambiguous type across indices),
      * converts this attribute into an {@link UnsupportedAttribute} with a descriptive error message
      * so the analyzer can surface a clear user-facing error.

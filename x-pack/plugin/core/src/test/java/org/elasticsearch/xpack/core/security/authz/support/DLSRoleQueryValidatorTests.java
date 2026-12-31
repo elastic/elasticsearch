@@ -49,14 +49,14 @@ public class DLSRoleQueryValidatorTests extends ESTestCase {
             IllegalArgumentException.class,
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder2), XCONTENT_REGISTRY)
         );
-        assertThat(e.getMessage(), equalTo("terms query with terms lookup isn't supported as part of a role query"));
+        assertThat(e.getMessage(), equalTo("terms query with lookup isn't supported as part of a role query"));
 
         QueryBuilder queryBuilder3 = new GeoShapeQueryBuilder("field", "_id");
         e = expectThrows(
             IllegalArgumentException.class,
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder3), XCONTENT_REGISTRY)
         );
-        assertThat(e.getMessage(), equalTo("geoshape query referring to indexed shapes isn't supported as part of a role query"));
+        assertThat(e.getMessage(), equalTo("geo_shape query with lookup isn't supported as part of a role query"));
 
         QueryBuilder queryBuilder4 = new HasChildQueryBuilder("_type", new MatchAllQueryBuilder(), ScoreMode.None);
         e = expectThrows(
@@ -77,31 +77,28 @@ public class DLSRoleQueryValidatorTests extends ESTestCase {
             IllegalArgumentException.class,
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder6), XCONTENT_REGISTRY)
         );
-        assertThat(
-            e.getCause().getMessage(),
-            equalTo("geoshape query referring to indexed shapes isn't supported as part of a role query")
-        );
+        assertThat(e.getCause().getMessage(), equalTo("geo_shape query with lookup isn't supported as part of a role query"));
 
         QueryBuilder queryBuilder7 = new ConstantScoreQueryBuilder(new GeoShapeQueryBuilder("field", "_id"));
         e = expectThrows(
             IllegalArgumentException.class,
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder7), XCONTENT_REGISTRY)
         );
-        assertThat(e.getMessage(), equalTo("geoshape query referring to indexed shapes isn't supported as part of a role query"));
+        assertThat(e.getMessage(), equalTo("geo_shape query with lookup isn't supported as part of a role query"));
 
         QueryBuilder queryBuilder8 = new FunctionScoreQueryBuilder(new GeoShapeQueryBuilder("field", "_id"));
         e = expectThrows(
             IllegalArgumentException.class,
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder8), XCONTENT_REGISTRY)
         );
-        assertThat(e.getMessage(), equalTo("geoshape query referring to indexed shapes isn't supported as part of a role query"));
+        assertThat(e.getMessage(), equalTo("geo_shape query with lookup isn't supported as part of a role query"));
 
         QueryBuilder queryBuilder9 = new BoostingQueryBuilder(new GeoShapeQueryBuilder("field", "_id"), new MatchAllQueryBuilder());
         e = expectThrows(
             IllegalArgumentException.class,
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder9), XCONTENT_REGISTRY)
         );
-        assertThat(e.getMessage(), equalTo("geoshape query referring to indexed shapes isn't supported as part of a role query"));
+        assertThat(e.getMessage(), equalTo("geo_shape query with lookup isn't supported as part of a role query"));
     }
 
     public void testBitmapTermsLookupIsRejected() throws Exception {

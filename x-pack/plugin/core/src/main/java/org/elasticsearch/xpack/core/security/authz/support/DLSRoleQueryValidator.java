@@ -14,9 +14,7 @@ import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.DocumentLookupQueryBuilder;
-import org.elasticsearch.index.query.GeoShapeQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
-import org.elasticsearch.index.query.TermsQueryBuilder;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.script.ScriptType;
@@ -156,23 +154,12 @@ public final class DLSRoleQueryValidator {
                 @Override
                 public <T, C> T parseNamedObject(Class<T> categoryClass, String name, XContentParser parser, C context) throws IOException {
                     T namedObject = xContentRegistry.parseNamedObject(categoryClass, name, parser, context);
-                    if (categoryClass.equals(QueryBuilder.class)) {
-                        if (namedObject instanceof TermsQueryBuilder termsQueryBuilder) {
-                            if (termsQueryBuilder.termsLookup() != null) {
-                                throw new IllegalArgumentException("terms query with terms lookup isn't supported as part of a role query");
-                            }
-                        } else if (namedObject instanceof GeoShapeQueryBuilder geoShapeQueryBuilder) {
-                            if (geoShapeQueryBuilder.shape() == null) {
-                                throw new IllegalArgumentException(
-                                    "geoshape query referring to indexed shapes isn't supported as part of a role query"
-                                );
-                            }
-                        } else if (namedObject instanceof DocumentLookupQueryBuilder lookupQueryBuilder
-                            && lookupQueryBuilder.usesDocumentLookup()) {
-                                throw new IllegalArgumentException(
-                                    ((QueryBuilder) namedObject).getName() + " query with lookup isn't supported as part of a role query"
-                                );
-                            }
+                    if (categoryClass.equals(QueryBuilder.class)
+                        && namedObject instanceof DocumentLookupQueryBuilder lookupQueryBuilder
+                        && lookupQueryBuilder.usesDocumentLookup()) {
+                        throw new IllegalArgumentException(
+                            ((QueryBuilder) namedObject).getName() + " query with lookup isn't supported as part of a role query"
+                        );
                     }
                     return namedObject;
                 }

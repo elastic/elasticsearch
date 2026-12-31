@@ -87,6 +87,8 @@ public abstract class KeyedSpill implements Releasable {
      * the first part stays held between pages, less the rows gathered, and the second is the breaker's again.
      */
     public static final long ROUTING_RESERVE_BYTES = GATHERED_BYTES + 4L * Operator.TARGET_PAGE_SIZE;
+    /** The depth of the last level of replays, whose operators stay in memory. */
+    public static final int MAX_DEPTH = SpillReplay.MAX_DEPTH;
 
     protected final DriverContext driverContext;
     protected final QueryScope scope;
@@ -109,7 +111,10 @@ public abstract class KeyedSpill implements Releasable {
     private boolean inputEnded;
     /** Whether the writer landed and the encoder exists, with the reserve held: the operator may freeze. */
     private boolean ready;
-    /** Whether the breaker refused the reserve or the store the writer: the operator stays in memory for good. */
+    /**
+     * Whether the operator stays in memory for good: the breaker refused the reserve or the store the writer, or it
+     * replays at {@link #MAX_DEPTH}, where nothing spills and so nothing is asked for.
+     */
     private boolean unarmable;
     /** Whether rows of every type the operator holds can be copied into another page, as gathering them takes. */
     private final boolean gathers;
@@ -144,6 +149,7 @@ public abstract class KeyedSpill implements Releasable {
         this.groupChannels = groupChannels;
         this.elementTypes = elementTypes;
         this.gathers = elementTypes.stream().noneMatch(type -> type == ElementType.COMPOSITE || type == ElementType.UNKNOWN);
+        this.unarmable = depth >= MAX_DEPTH;
         // the replay reads nothing of its host before the host's constructor is done
         this.replay = new SpillReplay(driverContext, scope, new SpillReplay.Host() {
             @Override

@@ -898,6 +898,51 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * A replay at the deepest level never spills, so it asks for nothing: not for the reserve, which the node here
+     * would refuse, at any page, and not for a writer.
+     */
+    public void testTheDeepestReplayAsksForNoReserve() {
+        MemorySpillStore store = store(MemorySpillStore.Completion.INLINE);
+        long otherDrivers = ByteSizeValue.ofMb(64).getBytes();
+        BlockFactory node = blockFactory(ByteSizeValue.ofBytes(otherDrivers + ROUTING_RESERVE_BYTES / 2));
+        DriverContext ctx = spillingDriverContext(
+            node,
+            ByteSizeValue.ofBytes(2 * otherDrivers),
+            0,
+            store,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        // the query's other drivers hold half its budget, which arms an operator that can spill from its first page
+        ctx.queryScope().breaker().addEstimateBytesAndMaybeBreak(otherDrivers, "other drivers");
+        List<Long> seen = new ArrayList<>();
+        try (
+            GroupedLimitOperator op = new GroupedLimitOperator(
+                1,
+                new int[] { 0 },
+                List.of(ElementType.LONG),
+                ctx.blockFactory(),
+                ctx,
+                KeyedSpill.MAX_DEPTH,
+                0
+            )
+        ) {
+            for (long[] keys : new long[][] { { 1, 2, 1 }, { 3, 1, 4 }, { 4, 5, 2 } }) {
+                op.addInput(longPage(ctx.blockFactory(), keys));
+                assertThat("the reserve was not asked for", node.breaker().getTrippedCount(), equalTo(0L));
+                Page out = op.getOutput();
+                if (out != null) {
+                    seen.addAll(longs(out, 0));
+                    out.releaseBlocks();
+                }
+            }
+        } finally {
+            ctx.queryScope().breaker().addWithoutBreaking(-otherDrivers);
+        }
+        assertThat("no writer was asked for", store.operationsAccepted(), equalTo(0));
+        assertThat(seen, equalTo(List.of(1L, 2L, 3L, 4L, 5L)));
+    }
+
+    /**
      * After the freeze the node's other drivers take what is free between two pages, but for what routing one page
      * takes for the moment. The frozen path goes on: the room its gathered rows grow into stays the operator's.
      */

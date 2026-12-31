@@ -32,8 +32,8 @@ import java.util.Set;
  * <p>
  * The fetch side loads every attribute through the same per-shard block loader resolution the data drivers use, so an
  * attribute is fetchable only when that resolution alone produces the value the eager path would. The only planning it
- * runs is the field-loading push of the calls the fetch computes. Both lists below are allowlists: an attribute or field class that is not listed crosses the exchange
- * as a value, which is always correct.
+ * runs is the field-loading push of the calls the fetch computes. Both lists below are allowlists: an attribute or field
+ * class that is not listed crosses the exchange as a value, which is always correct.
  */
 public final class Fetchability {
 

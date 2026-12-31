@@ -66,10 +66,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * two-phase flow above, when the driver's query has a {@link QueryScope} that spills and every key
  * and state family of the aggregation has a partition codec. Such an operator is shaped as it is
  * without a scope, with the same workers, queues and thresholds, until its registry is armed: the
- * driver asks the scope once with every page, and under the scope's own-state minimum that is one
- * comparison. Armed, it takes the bounds of {@link PartitionedHashAggregations.Armed}: fewer workers
- * hash and fewer pages wait for them and for the driver when the budget is small for the pages, and
- * a worker splits at a share of the budget. In the first phase, once the armed registry
+ * driver asks the scope once with every page, and under the scope's own-state minimum that is a few
+ * reads without a lock and a comparison. Armed, it takes the bounds of
+ * {@link PartitionedHashAggregations.Armed}: fewer workers hash and fewer pages wait for them and
+ * for the driver when the budget is small for the pages, and a worker splits at a share of the
+ * budget. In the first phase, once the armed registry
  * holds the own-state minimum and the query crosses its budget, a split generation is written to a
  * slice run instead of being kept in memory, received partitioned blocks are admitted by the same
  * rule as they arrive, and the workers' split threshold rises to a share of the budget. In the

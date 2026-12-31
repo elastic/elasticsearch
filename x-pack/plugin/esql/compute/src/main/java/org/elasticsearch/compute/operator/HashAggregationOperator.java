@@ -1064,7 +1064,9 @@ public class HashAggregationOperator implements Operator {
      * scope is asked, with the bytes estimated for the answer anyway, whether it arms an operator holding as much: a
      * batch is split, into a copy, before it can spill, and both must fit while the workers hold theirs, so from
      * then on the batch is a share of the budget, which the workers inherit from {@link #spawnWorker}. Until then
-     * the thresholds are the configured ones, as without a scope.
+     * the thresholds are the configured ones, as without a scope. The registry asks the scope again when it is built,
+     * and is not armed when that answer is no, the decoder refused or the query's count lower by then: the workers
+     * split at the share all the same, which is what the arming a later page brings needs of them.
      */
     boolean partitioningThresholdReached() {
         if (blockHash.numKeys() >= partitioningRowThreshold) {

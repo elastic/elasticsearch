@@ -24,6 +24,8 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.delete.DeleteResponse;
 import org.elasticsearch.action.delete.TransportDeleteAction;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.update.TransportUpdateAction;
 import org.elasticsearch.action.update.UpdateRequest;
@@ -31,6 +33,8 @@ import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.routing.OperationRouting;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
@@ -48,7 +52,9 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
@@ -667,16 +673,81 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         }
     }
 
-    /** The reaper does not ask for this, but the status may have changed since its search. */
-    public void testReapLeavesRunningStreamUntouched() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        long expiration = System.currentTimeMillis() - 1;
-        setExpiration(writer.id, expiration);
+    public void testReapDeletesThePagesItFinds() {
+        int batchSize = randomIntBetween(2, 4);
+        int pages = randomIntBetween(batchSize, 4 * batchSize);
+        Writer writer = createStream(streamId(randomNonNegativeLong()));
+        for (int seq = 0; seq < pages; seq++) {
+            writer.append(1);
+        }
+        int missing = randomIntBetween(0, pages - 1);
+        storeClient().prepareDelete(INDEX, pageId(writer.id, missing)).setRouting(writer.id).get();
+        setExpiration(writer.id, 0);
+        List<String> neighbours = List.of(
+            createStream(neighbour(writer.id, true)).append(1).append(1).id,
+            createStream(neighbour(writer.id, false)).append(1).append(1).id
+        );
+        // the reaper refreshes before it searches
+        indicesAdmin().prepareRefresh(INDEX).get();
+        StreamIndexClient client = new StreamIndexClient();
+        SystemIndexStreamDeleter deleter = streamDeleter(client, batchSize);
 
-        assertThat(safeAwait((ActionListener<Boolean> l) -> streamDeleter(client(nodeName)).reap(writer.id, expiration + 1, l)), is(false));
+        assertThat(safeAwait((ActionListener<Boolean> l) -> deleter.reap(writer.id, 1, l)), is(true));
 
-        assertThat("no tombstone", metadata(writer.id).expiration().toEpochMilli(), equalTo(expiration));
-        assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
+        List<String> deleted = new ArrayList<>();
+        for (BulkRequest bulk : client.bulks()) {
+            assertThat(bulk.requests().size() <= batchSize, is(true));
+            bulk.requests().forEach(item -> deleted.add(item.id()));
+        }
+        List<String> expected = new ArrayList<>();
+        for (int seq = 0; seq < pages; seq++) {
+            if (seq != missing) {
+                expected.add(pageId(writer.id, seq));
+            }
+        }
+        assertThat("every stored page once, in the order of the page numbers", deleted, equalTo(expected));
+        assertThat(storedDocuments(writer.id), equalTo(0L));
+        for (String id : neighbours) {
+            assertThat("the metadata and two pages", storedDocuments(id), equalTo(3L));
+        }
+    }
+
+    /** What a search returns after the last page of its stream is read for nothing, so the first search is small. */
+    public void testSearchForPagesStartsSmallAndGrows() {
+        record Case(int pages, int batchSize, List<Integer> sizes) {}
+        List<Case> cases = List.of(
+            new Case(1, 1000, List.of(10)),
+            new Case(9, 1000, List.of(10)),
+            new Case(10, 1000, List.of(10, 100)),
+            new Case(110, 1000, List.of(10, 100, 1000)),
+            new Case(130, 50, List.of(10, 50, 50, 50)),
+            new Case(3, 2, List.of(2, 2))
+        );
+        for (Case c : cases) {
+            String id = createStream(streamId(randomNonNegativeLong())).append(1).id;
+            copyFirstPage(id, c.pages);
+            setExpiration(id, 0);
+            indicesAdmin().prepareRefresh(INDEX).get();
+            List<Integer> sizes = Collections.synchronizedList(new ArrayList<>());
+            SystemIndexStreamDeleter deleter = streamDeleter(new FilterClient(client(nodeName)) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    if (request instanceof SearchRequest search) {
+                        sizes.add(search.source().size());
+                    }
+                    super.doExecute(action, request, listener);
+                }
+            }, c.batchSize);
+
+            assertThat(safeAwait((ActionListener<Boolean> l) -> deleter.reap(id, 1, l)), is(true));
+
+            assertThat(c.toString(), sizes, equalTo(c.sizes));
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
     }
 
     /** A failed delete has the status of its cause, not a 500, whether the cause fails a page or the whole bulk. */
@@ -713,6 +784,18 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
     }
 
     // Helpers
+
+    private StreamId neighbour(String id, boolean before) {
+        ProjectMetadata project = clusterService().state().metadata().getProject(ProjectId.DEFAULT);
+        int shard = OperationRouting.shardId(project, INDEX, id, id).id();
+        while (true) {
+            StreamId candidate = streamId(randomNonNegativeLong());
+            String encoded = candidate.encoded();
+            if (encoded.compareTo(id) < 0 == before && OperationRouting.shardId(project, INDEX, encoded, encoded).id() == shard) {
+                return candidate;
+            }
+        }
+    }
 
     /** Deletes a stream that has a final status, for which {@code force} makes no difference. */
     private boolean delete(SystemIndexStreamDeleter deleter, StreamMetadata metadata) {
@@ -813,6 +896,20 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         List<BulkRequest> bulks() {
             return requests().stream().filter(BulkRequest.class::isInstance).map(BulkRequest.class::cast).toList();
         }
+    }
+
+    /** Stores the first page of a stream again as each of the next ones, so that it has {@code pages} pages. */
+    private void copyFirstPage(String id, int pages) {
+        if (pages == 1) {
+            return;
+        }
+        Map<String, Object> page = new HashMap<>(storeClient().prepareGet(INDEX, pageId(id, 0)).setRouting(id).get().getSourceAsMap());
+        BulkRequest bulk = new BulkRequest();
+        for (int seq = 1; seq < pages; seq++) {
+            page.put(PAGE_SEQ_FIELD, seq);
+            bulk.add(new IndexRequest(INDEX).id(pageId(id, seq)).routing(id).source(page));
+        }
+        assertNoFailures(storeClient().bulk(bulk).actionGet(SAFE_AWAIT_TIMEOUT));
     }
 
     /** A deleter whose client is scoped the way the stream delete scopes it. */

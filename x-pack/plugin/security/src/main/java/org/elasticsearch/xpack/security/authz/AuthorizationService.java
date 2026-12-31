@@ -797,51 +797,33 @@ public class AuthorizationService {
             return;
         }
         // A DLS query needs the principal and no node resolved it for this request yet. It is resolved once here, and travels
-        // with the request so that every shard renders the same value.
+        // with the request so that every shard renders the same value. A resolver that fails, throws or answers with null
+        // fails the request: dispatching without a principal would turn an outage into a search that matches nothing.
         final Authentication authentication = requestInfo.getAuthentication();
-        final Consumer<ResolvedDlsPrincipal> dispatchWithPrincipal = principal -> ActionListener.run(
-            listener,
-            l -> securityContext.executeWithResolvedDlsPrincipal(
-                principal,
-                () -> dispatchAuthorizedIndexAction(
-                    result,
-                    requestInfo,
-                    requestId,
-                    authzInfo,
-                    authzEngine,
-                    resolvedIndicesAsyncSupplier,
-                    projectMetadata,
-                    l,
-                    indicesAccessControl
-                )
-            )
-        );
-        final ActionListener<Map<String, Object>> principalListener = wrapPreservingContext(new ActionListener<>() {
-            @Override
-            public void onResponse(Map<String, Object> value) {
+        final ActionListener<Map<String, Object>> principalListener = wrapPreservingContext(
+            listener.delegateFailureAndWrap((delegate, value) -> {
                 if (value == null) {
-                    logger.debug(
-                        "DLS principal resolver returned no value for authentication [{}], continuing without one",
-                        authentication
+                    throw new IllegalStateException(
+                        "DLS principal resolver [" + dlsPrincipalResolver.getClass().getName() + "] returned no principal"
                     );
-                    dispatchWithPrincipal.accept(ResolvedDlsPrincipal.UNKNOWN);
-                } else {
-                    dispatchWithPrincipal.accept(new ResolvedDlsPrincipal(value));
                 }
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                logger.debug(
-                    () -> Strings.format(
-                        "failed to resolve the DLS principal for authentication [%s], continuing without one",
-                        authentication
-                    ),
-                    e
+                securityContext.executeWithResolvedDlsPrincipal(
+                    new ResolvedDlsPrincipal(value),
+                    () -> dispatchAuthorizedIndexAction(
+                        result,
+                        requestInfo,
+                        requestId,
+                        authzInfo,
+                        authzEngine,
+                        resolvedIndicesAsyncSupplier,
+                        projectMetadata,
+                        delegate,
+                        indicesAccessControl
+                    )
                 );
-                dispatchWithPrincipal.accept(ResolvedDlsPrincipal.UNKNOWN);
-            }
-        }, threadContext);
+            }),
+            threadContext
+        );
         ActionListener.run(principalListener, l -> dlsPrincipalResolver.resolve(authentication, l));
     }
 

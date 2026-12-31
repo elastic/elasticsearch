@@ -62,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import static java.util.Collections.singletonList;
 import static org.elasticsearch.xpack.core.security.SecurityField.DOCUMENT_LEVEL_SECURITY_FEATURE;
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -391,6 +392,63 @@ public class FileRolesStoreTests extends ESTestCase {
                     + "[monitor_enrich, monitor_stats] are the only values allowed for [privileges] within [remote_cluster]. "
                     + "Found [junk]. skipping role..."
             )
+        );
+    }
+
+    public void testParseFileSkipsRolesWhoseQueryReadsTheDlsPrincipal() throws Exception {
+        final String principalTemplate = """
+            '{"template":{"source":"{\\"term\\":{\\"principal_id\\":\\"{{_kibana_principal.id}}\\"}}"}}'""";
+        final String userTemplate = """
+            '{"template":{"source":"{\\"term\\":{\\"owner\\":\\"{{_user.username}}\\"}}"}}'""";
+        final Path path = createTempFile();
+        Files.write(
+            path,
+            List.of(
+                "role_local_principal:",
+                "  indices:",
+                "    - names: 'docs'",
+                "      privileges: ['read']",
+                "      query: " + principalTemplate,
+                "role_remote_principal:",
+                "  remote_indices:",
+                "    - clusters: ['other']",
+                "      names: 'docs'",
+                "      privileges: ['read']",
+                "      query: " + principalTemplate,
+                "role_user_template:",
+                "  indices:",
+                "    - names: 'docs'",
+                "      privileges: ['read']",
+                "      query: " + userTemplate,
+                "  remote_indices:",
+                "    - clusters: ['other']",
+                "      names: 'docs'",
+                "      privileges: ['read']",
+                "      query: " + userTemplate
+            ),
+            StandardCharsets.UTF_8
+        );
+        Logger logger = CapturingLogger.newCapturingLogger(Level.ERROR, null);
+        List<String> events = CapturingLogger.output(logger.getName(), Level.ERROR);
+        events.clear();
+
+        Map<String, RoleDescriptor> roles = FileRolesStore.parseFile(
+            path,
+            logger,
+            Settings.builder().put(XPackSettings.DLS_FLS_ENABLED.getKey(), true).build(),
+            TestUtils.newTestLicenseState(),
+            xContentRegistry(),
+            new FileRoleValidator.Default()
+        );
+
+        // the variable is reserved for implicitly granted queries, in the queries of local and of remote indices
+        assertThat(roles.keySet(), contains("role_user_template"));
+        assertThat(events, hasSize(2));
+        assertThat(events.get(0), startsWith("invalid role definition [role_local_principal] in roles file ["));
+        assertThat(events.get(1), startsWith("invalid role definition [role_remote_principal] in roles file ["));
+        assertThat(
+            events.get(1),
+            containsString("[_kibana_principal] is not supported in a role query, found for remote indices [docs] of clusters [other]")
         );
     }
 

@@ -6,8 +6,9 @@
  */
 package org.elasticsearch.xpack.security.authz;
 
-import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.client.Request;
@@ -17,6 +18,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.script.mustache.MustachePlugin;
@@ -25,6 +27,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xpack.core.security.SecurityExtension;
+import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyRequestBuilder;
 import org.elasticsearch.xpack.core.security.action.privilege.PutPrivilegesAction;
 import org.elasticsearch.xpack.core.security.action.privilege.PutPrivilegesRequest;
 import org.elasticsearch.xpack.core.security.action.role.PutRoleRequestBuilder;
@@ -48,8 +51,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Collections.emptyMap;
+import static org.elasticsearch.action.admin.cluster.storedscripts.StoredScriptIntegTestUtils.putJsonStoredScript;
 import static org.elasticsearch.action.support.WriteRequest.RefreshPolicy.IMMEDIATE;
 import static org.elasticsearch.test.SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -75,17 +81,38 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
     private static final String APPLICATION_PRIVILEGE = "reader";
     private static final String APPLICATION_ACTION = "test:read";
     private static final String ROLE = "principal_reader";
+    /** Grants the documents marked as shared, with a DLS query of the role definition, on top of the implicit grant. */
+    private static final String MIXED_ROLE = "principal_and_shared_reader";
+    /** Has no implicit grant. Its role definition reads the index through a stored template that reads the variable. */
+    private static final String STORED_TEMPLATE_ROLE = "stored_template_reader";
+    private static final String STORED_TEMPLATE_ID = "own-documents-template";
     private static final String INDEX = "principal-docs";
 
     private static final String OWNER_1 = "owner1";
     private static final String OWNER_2 = "owner2";
+    /** Has {@link #MIXED_ROLE}. */
+    private static final String OWNER_MIXED = "owner_mixed";
+    /** Has {@link #STORED_TEMPLATE_ROLE} only. */
+    private static final String OWNER_STORED = "owner_stored";
     /** The resolver answers {@code {"known":false}} for this user. */
     private static final String STRANGER = "stranger";
-    /** The resolver fails for this user. */
+    /** The resolver fails its listener for this user. */
     private static final String BROKEN = "broken";
+    /** The resolver throws for this user. */
+    private static final String THROWING = "throwing";
+    /** The resolver answers {@code null} for this user, against its contract. */
+    private static final String UNANSWERED = "unanswered";
 
     private static final Set<String> OWNER_1_DOCS = Set.of("o1-1", "o1-2", "o1-3", "o1-4");
     private static final Set<String> OWNER_2_DOCS = Set.of("o2-1", "o2-2", "o2-3", "o2-4", "o2-5", "o2-6", "o2-7");
+    private static final Set<String> OWNER_MIXED_DOCS = Set.of("om-1", "om-2");
+    private static final Set<String> OWNER_STORED_DOCS = Set.of("os-1", "os-2");
+    private static final Set<String> SHARED_DOCS = Set.of("shared-1", "shared-2", "shared-3");
+
+    /** The number of times the resolver ran. All nodes of the test cluster share the JVM, so they share the counter. */
+    private static final AtomicInteger RESOLVER_CALLS = new AtomicInteger();
+    /** While set, the resolver fails for every user, as it would while something it depends on is unavailable. */
+    private static final AtomicBoolean RESOLVER_OUTAGE = new AtomicBoolean();
 
     /**
      * The template source that a consumer of the variable uses for its own-documents clause.
@@ -116,7 +143,9 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
     }
 
     @Before
-    public void setupUsersAndDocuments() {
+    public void setupUsersAndDocuments() throws IOException {
+        RESOLVER_CALLS.set(0);
+        RESOLVER_OUTAGE.set(false);
         final var putPrivilegesRequest = new PutPrivilegesRequest();
         putPrivilegesRequest.setPrivileges(
             List.of(new ApplicationPrivilegeDescriptor(APPLICATION, APPLICATION_PRIVILEGE, Set.of(APPLICATION_ACTION), emptyMap()))
@@ -134,12 +163,55 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
                     .build()
             );
         putRole.get();
-        for (String username : List.of(OWNER_1, OWNER_2, STRANGER, BROKEN)) {
-            new PutUserRequestBuilder(client()).username(username)
-                .password(TEST_PASSWORD_SECURE_STRING, getFastStoredHashAlgoForTests())
-                .roles(ROLE)
-                .get();
+        for (String username : List.of(OWNER_1, OWNER_2, STRANGER, BROKEN, THROWING, UNANSWERED)) {
+            putUser(username, ROLE);
         }
+
+        // this role has the same implicit grant, and its definition adds the shared documents of the same index
+        final var putMixedRole = new PutRoleRequestBuilder(client()).name(MIXED_ROLE)
+            .addIndices(
+                new String[] { INDEX },
+                new String[] { "read" },
+                null,
+                null,
+                new BytesArray("{\"term\":{\"principal_type\":\"shared\"}}"),
+                false
+            );
+        putMixedRole.request()
+            .addApplicationPrivileges(
+                RoleDescriptor.ApplicationResourcePrivileges.builder()
+                    .application(APPLICATION)
+                    .privileges(APPLICATION_PRIVILEGE)
+                    .resources("*")
+                    .build()
+            );
+        putMixedRole.get();
+        putUser(OWNER_MIXED, MIXED_ROLE);
+
+        // The body of a stored template is not known when a role is stored, so this role definition is accepted although
+        // the template reads the variable
+        putJsonStoredScript(
+            STORED_TEMPLATE_ID,
+            BytesReference.bytes(
+                jsonBuilder().startObject()
+                    .startObject("script")
+                    .field("lang", "mustache")
+                    .field("source", OWN_DOCUMENTS_CLAUSE)
+                    .endObject()
+                    .endObject()
+            )
+        );
+        new PutRoleRequestBuilder(client()).name(STORED_TEMPLATE_ROLE)
+            .addIndices(
+                new String[] { INDEX },
+                new String[] { "read" },
+                null,
+                null,
+                new BytesArray("{\"template\":{\"id\":\"" + STORED_TEMPLATE_ID + "\"}}"),
+                false
+            )
+            .get();
+        putUser(OWNER_STORED, STORED_TEMPLATE_ROLE);
 
         assertAcked(
             indicesAdmin().prepareCreate(INDEX)
@@ -148,6 +220,9 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
         );
         OWNER_1_DOCS.forEach(id -> indexDocument(id, OWNER_1));
         OWNER_2_DOCS.forEach(id -> indexDocument(id, OWNER_2));
+        OWNER_MIXED_DOCS.forEach(id -> indexDocument(id, OWNER_MIXED));
+        OWNER_STORED_DOCS.forEach(id -> indexDocument(id, OWNER_STORED));
+        SHARED_DOCS.forEach(id -> indexDocument(id, "shared", "nobody"));
         // a document of another principal type with an owner's id is not that owner's document
         indexDocument("sa-1", "service_account", OWNER_1);
         ensureGreen(INDEX);
@@ -162,22 +237,113 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
         assertHitCount(clientFor(STRANGER).prepareSearch(INDEX), 0);
     }
 
-    public void testFailingResolverMeansNoDocumentsAndNoError() {
-        assertHitCount(clientFor(BROKEN).prepareSearch(INDEX), 0);
+    public void testFailingResolverFailsTheSearch() {
+        // A resolver that cannot tell who the caller is must not look like a caller that owns nothing
+        for (String username : List.of(BROKEN, THROWING)) {
+            final Exception e = expectThrows(Exception.class, clientFor(username).prepareSearch(INDEX));
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("simulated failure to resolve the principal of [" + username + "]"));
+        }
+        final Exception e = expectThrows(Exception.class, clientFor(UNANSWERED).prepareSearch(INDEX));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("returned no principal"));
+    }
+
+    public void testSearchWorksAgainRightAfterResolverOutage() {
+        final Client owner1 = clientFor(OWNER_1);
+        assertThat(searchIds(owner1.prepareSearch(INDEX)), equalTo(OWNER_1_DOCS));
+
+        RESOLVER_OUTAGE.set(true);
+        try {
+            final Exception e = expectThrows(Exception.class, owner1.prepareSearch(INDEX));
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("simulated outage"));
+            // also when the request cache could answer
+            expectThrows(Exception.class, owner1.prepareSearch(INDEX).setRequestCache(true).setSize(0));
+        } finally {
+            RESOLVER_OUTAGE.set(false);
+        }
+
+        // nothing of the failure is remembered
+        assertThat(searchIds(owner1.prepareSearch(INDEX)), equalTo(OWNER_1_DOCS));
+    }
+
+    public void testRoleQueryAndImplicitQueryOnTheSameIndex() {
+        final int callsBefore = RESOLVER_CALLS.get();
+
+        // the documents of both grants are accessible: the own documents and the shared ones
+        assertThat(searchIds(clientFor(OWNER_MIXED).prepareSearch(INDEX)), equalTo(Sets.union(OWNER_MIXED_DOCS, SHARED_DOCS)));
+        // and the principal was resolved once for the search, although two shards on different nodes evaluate the queries
+        assertThat(RESOLVER_CALLS.get() - callsBefore, equalTo(1));
+    }
+
+    public void testStoredTemplateOfRoleDefinitionDoesNotGetThePrincipal() {
+        final int callsBefore = RESOLVER_CALLS.get();
+
+        // The stored template is the same own-documents clause that the implicit grant uses, and the user has documents.
+        // It is a query of a role definition, so it is evaluated without the principal and matches nothing.
+        assertHitCount(clientFor(OWNER_STORED).prepareSearch(INDEX), 0);
+        assertThat("a role definition does not make the resolver run", RESOLVER_CALLS.get(), equalTo(callsBefore));
+
+        // sending the header does not help either
+        final ResolvedDlsPrincipal forged = new ResolvedDlsPrincipal(
+            Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", OWNER_STORED)
+        );
+        assertHitCount(
+            client().filterWithHeader(
+                Map.of(
+                    "Authorization",
+                    basicAuthHeaderValue(OWNER_STORED, TEST_PASSWORD_SECURE_STRING),
+                    AuthorizationServiceField.DLS_PRINCIPAL_KEY,
+                    forged.encode()
+                )
+            ).prepareSearch(INDEX),
+            0
+        );
     }
 
     public void testRoleDefinitionThatUsesTheVariableIsRejected() {
         final BytesReference query = new BytesArray(
             "{\"template\":{\"source\":\"{\\\"term\\\":{\\\"principal_id\\\":\\\"{{_kibana_principal.id}}\\\"}}\"}}"
         );
-        final ElasticsearchParseException e = expectThrows(
-            ElasticsearchParseException.class,
+        final ActionRequestValidationException e = expectThrows(
+            ActionRequestValidationException.class,
             () -> new PutRoleRequestBuilder(client()).name("uses_principal_variable")
                 .addIndices(new String[] { INDEX }, new String[] { "read" }, null, null, query, false)
                 .get()
         );
-        assertThat(e.getDetailedMessage(), containsString("failed to parse field 'query' for indices [" + INDEX + "]"));
-        assertThat(e.getDetailedMessage(), containsString("[_kibana_principal] is not supported in a role query"));
+        assertThat(
+            e.getMessage(),
+            containsString("[_kibana_principal] is not supported in a role query, found for indices [" + INDEX + "]")
+        );
+
+        // the same holds for the query of a remote index
+        final var putRoleWithRemoteIndex = new PutRoleRequestBuilder(client()).name("uses_principal_variable_remotely");
+        putRoleWithRemoteIndex.request()
+            .addRemoteIndex(
+                RoleDescriptor.RemoteIndicesPrivileges.builder("other").indices("remote-docs").privileges("read").query(query).build()
+            );
+        final ActionRequestValidationException remoteFailure = expectThrows(ActionRequestValidationException.class, putRoleWithRemoteIndex);
+        assertThat(
+            remoteFailure.getMessage(),
+            containsString("[_kibana_principal] is not supported in a role query, found for remote indices [remote-docs]")
+        );
+
+        // and for the role descriptors of an API key
+        final RoleDescriptor keyRole = new RoleDescriptor(
+            "key-role",
+            null,
+            new RoleDescriptor.IndicesPrivileges[] {
+                RoleDescriptor.IndicesPrivileges.builder().indices(INDEX).privileges("read").query(query).build() },
+            null
+        );
+        final ActionRequestValidationException keyFailure = expectThrows(
+            ActionRequestValidationException.class,
+            new CreateApiKeyRequestBuilder(clientFor(OWNER_1)).setName("uses_principal_variable")
+                .setRoleDescriptors(List.of(keyRole))
+                .setRefreshPolicy(IMMEDIATE)
+        );
+        assertThat(
+            keyFailure.getMessage(),
+            containsString("[_kibana_principal] is not supported in a role query, found for indices [" + INDEX + "]")
+        );
     }
 
     public void testRequestCacheIsKeyedOnThePrincipal() {
@@ -231,6 +397,13 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
         }
         assertThat(ids, equalTo(OWNER_2_DOCS));
         assertThat("the documents come in several pages", pages, greaterThan(1));
+    }
+
+    private void putUser(String username, String role) {
+        new PutUserRequestBuilder(client()).username(username)
+            .password(TEST_PASSWORD_SECURE_STRING, getFastStoredHashAlgoForTests())
+            .roles(role)
+            .get();
     }
 
     private void indexDocument(String id, String owner) {
@@ -334,18 +507,26 @@ public class DlsPrincipalIntegTests extends SecurityIntegTestCase {
     }
 
     /**
-     * Resolves users whose name starts with {@code owner} to themselves, fails for {@link #BROKEN} and knows no principal for
-     * anybody else.
+     * Resolves users whose name starts with {@code owner} to themselves and knows no principal for anybody else, apart from
+     * the users it fails for: {@link #BROKEN}, {@link #THROWING}, {@link #UNANSWERED}, and everybody during a
+     * {@link #RESOLVER_OUTAGE}.
      */
     static class UsernameDlsPrincipalResolver implements DlsPrincipalResolver {
 
         @Override
         public void resolve(Authentication authentication, ActionListener<Map<String, Object>> listener) {
+            RESOLVER_CALLS.incrementAndGet();
             final String username = authentication.getEffectiveSubject().getUser().principal();
-            if (username.startsWith("owner")) {
+            if (RESOLVER_OUTAGE.get()) {
+                listener.onFailure(new IllegalStateException("simulated outage while resolving the principal of [" + username + "]"));
+            } else if (username.startsWith("owner")) {
                 listener.onResponse(Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", username));
             } else if (BROKEN.equals(username)) {
                 listener.onFailure(new IllegalStateException("simulated failure to resolve the principal of [" + username + "]"));
+            } else if (THROWING.equals(username)) {
+                throw new IllegalStateException("simulated failure to resolve the principal of [" + username + "]");
+            } else if (UNANSWERED.equals(username)) {
+                listener.onResponse(null);
             } else {
                 listener.onResponse(Map.of(ResolvedDlsPrincipal.KNOWN_KEY, false));
             }

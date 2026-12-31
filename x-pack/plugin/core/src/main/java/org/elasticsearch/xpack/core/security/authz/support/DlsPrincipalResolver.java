@@ -17,15 +17,18 @@ import java.util.Map;
  * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}.
  * <p>
  * The rules for who the principal behind an authentication is belong to the extension that installs the resolver. The security
- * plugin only knows that a resolver has to run, once per request, before a query that mentions the variable is evaluated. See
- * {@link org.elasticsearch.xpack.core.security.SecurityExtension#getDlsPrincipalResolver}.
+ * plugin only knows that a resolver has to run, once per request, before an implicitly granted query that uses the variable is
+ * evaluated. See {@link org.elasticsearch.xpack.core.security.SecurityExtension#getDlsPrincipalResolver}.
  */
 public interface DlsPrincipalResolver {
 
     /**
-     * Completes with a JSON-compatible map that has a boolean {@link ResolvedDlsPrincipal#KNOWN_KEY} entry, also when there is no
-     * principal for the authentication. Should not complete with {@code null}. A {@code null} response and a failure are both
-     * treated as {@link ResolvedDlsPrincipal#UNKNOWN}.
+     * Completes with a JSON-compatible map that has a boolean {@link ResolvedDlsPrincipal#KNOWN_KEY} entry. An authentication
+     * that has no principal is answered with {@link ResolvedDlsPrincipal#UNKNOWN}'s value, which is a successful response.
+     * <p>
+     * Fails the listener when the principal could not be determined, for example because a lookup the resolver depends on
+     * failed. The request that needed the principal then fails too, instead of running as if the caller owned no documents.
+     * Completing with {@code null} breaks this contract and fails the request as well.
      */
     void resolve(Authentication authentication, ActionListener<Map<String, Object>> listener);
 }

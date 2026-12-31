@@ -30,7 +30,8 @@ public final class SecurityQueryTemplateEvaluator {
 
     /**
      * Name of the template variable that holds the principal resolved for the request by the installed
-     * {@code DlsPrincipalResolver}. A query uses the variable when its text contains this name.
+     * {@code DlsPrincipalResolver}. The variable is reserved for queries that an {@code ImplicitPrivilegesProvider}
+     * contributes: no other query is evaluated with it, see {@link DlsQueryEvaluationContext#evaluateImplicit}.
      */
     public static final String KIBANA_PRINCIPAL_TEMPLATE_VARIABLE = "_kibana_principal";
 
@@ -59,9 +60,13 @@ public final class SecurityQueryTemplateEvaluator {
     /**
      * Same as {@link #evaluateTemplate(String, ScriptService, User)}, and additionally exposes the principal resolved for the
      * request to the template as {@link #KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}.
+     * <p>
+     * Every template evaluated with a principal can read it, whoever wrote the template. A caller must therefore pass a
+     * principal only for a query that an {@code ImplicitPrivilegesProvider} contributed, and {@code null} for a query that
+     * comes from a role definition.
      *
-     * @param principal the principal resolved for the request, or {@code null} when nothing was resolved. The variable is then
-     * absent from the template parameters.
+     * @param principal the principal resolved for the request, or {@code null} when nothing was resolved or the query must
+     * not read it. The variable is then absent from the template parameters.
      */
     public static String evaluateTemplate(
         final String querySource,
@@ -111,15 +116,36 @@ public final class SecurityQueryTemplateEvaluator {
 
     /**
      * Same as {@link #wrap(User, ScriptService)}, with the principal resolved for the request, or {@code null} when nothing was
-     * resolved.
+     * resolved. Only {@link DlsQueryEvaluationContext#evaluateImplicit} exposes the principal to a template.
      */
     public static DlsQueryEvaluationContext wrap(User user, ScriptService scriptService, @Nullable ResolvedDlsPrincipal principal) {
-        return q -> SecurityQueryTemplateEvaluator.evaluateTemplate(q.utf8ToString(), scriptService, user, principal);
+        return new DlsQueryEvaluationContext() {
+            @Override
+            public String evaluate(BytesReference query) {
+                return SecurityQueryTemplateEvaluator.evaluateTemplate(query.utf8ToString(), scriptService, user, null);
+            }
+
+            @Override
+            public String evaluateImplicit(BytesReference query) {
+                return SecurityQueryTemplateEvaluator.evaluateTemplate(query.utf8ToString(), scriptService, user, principal);
+            }
+        };
     }
 
     @FunctionalInterface
     public interface DlsQueryEvaluationContext {
+        /**
+         * Evaluates a query that comes from a role definition. Such a query never receives the DLS principal.
+         */
         String evaluate(BytesReference query);
+
+        /**
+         * Evaluates a query that an {@code ImplicitPrivilegesProvider} contributed. It is the only kind of query that may read
+         * {@link #KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}. A context that holds no principal evaluates it as any other query.
+         */
+        default String evaluateImplicit(BytesReference query) {
+            return evaluate(query);
+        }
     }
 
 }

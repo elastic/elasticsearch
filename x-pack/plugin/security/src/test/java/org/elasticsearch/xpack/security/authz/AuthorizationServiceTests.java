@@ -201,6 +201,7 @@ import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivileg
 import org.elasticsearch.xpack.core.security.authz.privilege.ClusterPrivilegeResolver;
 import org.elasticsearch.xpack.core.security.authz.privilege.ConfigurableClusterPrivilege;
 import org.elasticsearch.xpack.core.security.authz.privilege.ConfigurableClusterPrivileges;
+import org.elasticsearch.xpack.core.security.authz.privilege.ImplicitPrivilegesProvider;
 import org.elasticsearch.xpack.core.security.authz.store.ReservedRolesStore;
 import org.elasticsearch.xpack.core.security.authz.store.RoleReference;
 import org.elasticsearch.xpack.core.security.authz.support.DlsPrincipalResolver;
@@ -302,6 +303,8 @@ public class AuthorizationServiceTests extends ESTestCase {
     private ThreadContext threadContext;
     private ThreadPool threadPool;
     private Map<String, RoleDescriptor> roleMap = new HashMap<>();
+    // The providers of implicit index privileges that the roles of a test are built with
+    private List<ImplicitPrivilegesProvider> implicitPrivilegesProviders = List.of();
     private CompositeRolesStore rolesStore;
     private FieldPermissionsCache fieldPermissionsCache;
     private OperatorPrivileges.OperatorPrivilegesService operatorPrivilegesService;
@@ -448,8 +451,8 @@ public class AuthorizationServiceTests extends ESTestCase {
                     roleCache.put(names, r);
                     listener.onResponse(r);
                 }, listener::onFailure),
-                List.of(),
-                false
+                implicitPrivilegesProviders,
+                true
             );
         }
     }
@@ -5349,9 +5352,16 @@ public class AuthorizationServiceTests extends ESTestCase {
     private static final String USER_TEMPLATE_QUERY = """
         {"template":{"source":"{\\"term\\":{\\"owner\\":\\"{{_user.username}}\\"}}"}}""";
 
-    public void testDlsPrincipalIsResolvedOnceForQueryThatUsesIt() {
+    private static final String STORED_TEMPLATE_QUERY = """
+        {"template":{"id":"a-stored-template"}}""";
+
+    public void testDlsPrincipalIsResolvedOnceForImplicitQueryThatUsesIt() {
         final Map<String, Object> value = Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", randomAlphaOfLength(12));
-        final Authentication authentication = createAuthenticationWithDlsQuery(DLS_PRINCIPAL_QUERY);
+        // a query of the role definition on the same index changes nothing, whether or not it is a template
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(
+            DLS_PRINCIPAL_QUERY,
+            randomFrom(USER_TEMPLATE_QUERY, "{\"match_none\":{}}", STORED_TEMPLATE_QUERY, null)
+        );
         final AtomicInteger resolverCalls = new AtomicInteger();
         final boolean resolveOnAnotherThread = randomBoolean();
         authorizationService = createAuthorizationServiceWithDlsPrincipalResolver((resolvedAuthentication, listener) -> {
@@ -5373,8 +5383,38 @@ public class AuthorizationServiceTests extends ESTestCase {
         assertThat(securityContext.getResolvedDlsPrincipal(), nullValue());
     }
 
+    public void testDlsPrincipalIsResolvedForImplicitStoredTemplate() {
+        // the body of a stored template is not known when the request is authorized, so it may read the principal
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(STORED_TEMPLATE_QUERY, null);
+        final AtomicInteger resolverCalls = new AtomicInteger();
+        authorizationService = createAuthorizationServiceWithDlsPrincipalResolver(countingDlsPrincipalResolver(resolverCalls));
+
+        final ResolvedDlsPrincipal seenByAction = authorizeSearchAndCaptureDlsPrincipal(authentication);
+
+        assertThat(resolverCalls.get(), equalTo(1));
+        assertThat(seenByAction, notNullValue());
+    }
+
     public void testDlsPrincipalIsNotResolvedForQueryThatDoesNotUseIt() {
-        final Authentication authentication = createAuthenticationWithDlsQuery(randomFrom(USER_TEMPLATE_QUERY, "{\"match_all\":{}}", null));
+        final Authentication authentication = randomBoolean()
+            ? createAuthenticationWithRoleDlsQuery(randomFrom(USER_TEMPLATE_QUERY, "{\"match_all\":{}}", null))
+            : createAuthenticationWithImplicitDlsQuery(
+                randomFrom(USER_TEMPLATE_QUERY, "{\"match_all\":{}}"),
+                randomFrom(USER_TEMPLATE_QUERY, null)
+            );
+        final AtomicInteger resolverCalls = new AtomicInteger();
+        authorizationService = createAuthorizationServiceWithDlsPrincipalResolver(countingDlsPrincipalResolver(resolverCalls));
+
+        final ResolvedDlsPrincipal seenByAction = authorizeSearchAndCaptureDlsPrincipal(authentication);
+
+        assertThat(resolverCalls.get(), equalTo(0));
+        assertThat(seenByAction, nullValue());
+    }
+
+    public void testDlsPrincipalIsNotResolvedForQueryOfRoleDefinition() {
+        // Validation keeps the inline form out of role definitions, and cannot see the body of a stored template. Neither
+        // of them makes the resolver run when it does reach a role.
+        final Authentication authentication = createAuthenticationWithRoleDlsQuery(randomFrom(DLS_PRINCIPAL_QUERY, STORED_TEMPLATE_QUERY));
         final AtomicInteger resolverCalls = new AtomicInteger();
         authorizationService = createAuthorizationServiceWithDlsPrincipalResolver(countingDlsPrincipalResolver(resolverCalls));
 
@@ -5385,7 +5425,7 @@ public class AuthorizationServiceTests extends ESTestCase {
     }
 
     public void testDlsPrincipalIsNotResolvedWithoutAccessControl() {
-        final Authentication authentication = createAuthenticationWithDlsQuery(DLS_PRINCIPAL_QUERY);
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(DLS_PRINCIPAL_QUERY, null);
         final AtomicInteger resolverCalls = new AtomicInteger();
         authorizationService = createAuthorizationServiceWithDlsPrincipalResolver(countingDlsPrincipalResolver(resolverCalls));
         mockEmptyMetadata();
@@ -5405,7 +5445,7 @@ public class AuthorizationServiceTests extends ESTestCase {
     }
 
     public void testDlsPrincipalIsNotResolvedAgainWhenHeaderIsPresent() {
-        final Authentication authentication = createAuthenticationWithDlsQuery(DLS_PRINCIPAL_QUERY);
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(DLS_PRINCIPAL_QUERY, null);
         final AtomicInteger resolverCalls = new AtomicInteger();
         authorizationService = createAuthorizationServiceWithDlsPrincipalResolver(countingDlsPrincipalResolver(resolverCalls));
         // another node resolved the principal for this request and sent it along
@@ -5420,37 +5460,73 @@ public class AuthorizationServiceTests extends ESTestCase {
         assertThat(seenByAction, equalTo(alreadyResolved));
     }
 
-    public void testFailingDlsPrincipalResolverStillDispatchesWithUnknownPrincipal() {
-        final Authentication authentication = createAuthenticationWithDlsQuery(DLS_PRINCIPAL_QUERY);
+    public void testFailingDlsPrincipalResolverFailsTheRequest() {
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(DLS_PRINCIPAL_QUERY, null);
         final AtomicInteger resolverCalls = new AtomicInteger();
+        final IllegalStateException failure = new IllegalStateException("simulated resolver failure");
         final boolean throwInsteadOfFailingListener = randomBoolean();
+        final boolean failOnAnotherThread = throwInsteadOfFailingListener == false && randomBoolean();
         authorizationService = createAuthorizationServiceWithDlsPrincipalResolver((resolvedAuthentication, listener) -> {
             resolverCalls.incrementAndGet();
-            final IllegalStateException failure = new IllegalStateException("simulated resolver failure");
             if (throwInsteadOfFailingListener) {
                 throw failure;
             }
-            listener.onFailure(failure);
+            if (failOnAnotherThread) {
+                new Thread(() -> listener.onFailure(failure)).start();
+            } else {
+                listener.onFailure(failure);
+            }
         });
+        final AtomicBoolean dispatched = new AtomicBoolean();
 
-        final ResolvedDlsPrincipal seenByAction = authorizeSearchAndCaptureDlsPrincipal(authentication);
+        final IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> authorizeSearch(authentication, () -> dispatched.set(true))
+        );
 
+        assertThat(e, sameInstance(failure));
         assertThat(resolverCalls.get(), equalTo(1));
-        assertThat(seenByAction, equalTo(ResolvedDlsPrincipal.UNKNOWN));
+        assertThat("the action does not run without a principal", dispatched.get(), is(false));
+        assertThat(securityContext.getResolvedDlsPrincipal(), nullValue());
     }
 
-    public void testDlsPrincipalResolverAnsweringNullStillDispatchesWithUnknownPrincipal() {
-        final Authentication authentication = createAuthenticationWithDlsQuery(DLS_PRINCIPAL_QUERY);
+    public void testDlsPrincipalResolverAnsweringNullFailsTheRequest() {
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(DLS_PRINCIPAL_QUERY, null);
         final AtomicInteger resolverCalls = new AtomicInteger();
         authorizationService = createAuthorizationServiceWithDlsPrincipalResolver((resolvedAuthentication, listener) -> {
             resolverCalls.incrementAndGet();
             listener.onResponse(null);
         });
+        final AtomicBoolean dispatched = new AtomicBoolean();
 
+        final IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> authorizeSearch(authentication, () -> dispatched.set(true))
+        );
+
+        assertThat(e.getMessage(), containsString("returned no principal"));
+        assertThat(resolverCalls.get(), equalTo(1));
+        assertThat("the action does not run without a principal", dispatched.get(), is(false));
+    }
+
+    public void testDlsPrincipalIsResolvedAgainAfterFailure() {
+        final Authentication authentication = createAuthenticationWithImplicitDlsQuery(DLS_PRINCIPAL_QUERY, null);
+        final Map<String, Object> value = Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", randomAlphaOfLength(12));
+        final AtomicInteger resolverCalls = new AtomicInteger();
+        authorizationService = createAuthorizationServiceWithDlsPrincipalResolver((resolvedAuthentication, listener) -> {
+            if (resolverCalls.incrementAndGet() == 1) {
+                listener.onFailure(new IllegalStateException("simulated resolver failure"));
+            } else {
+                listener.onResponse(value);
+            }
+        });
+
+        expectThrows(IllegalStateException.class, () -> authorizeSearch(authentication, () -> {}));
+        // nothing of the failed request is left behind, the next request resolves the principal
         final ResolvedDlsPrincipal seenByAction = authorizeSearchAndCaptureDlsPrincipal(authentication);
 
-        assertThat(resolverCalls.get(), equalTo(1));
-        assertThat(seenByAction, equalTo(ResolvedDlsPrincipal.UNKNOWN));
+        assertThat(resolverCalls.get(), equalTo(2));
+        assertThat(seenByAction, equalTo(new ResolvedDlsPrincipal(value)));
     }
 
     private static DlsPrincipalResolver countingDlsPrincipalResolver(AtomicInteger resolverCalls) {
@@ -5461,9 +5537,10 @@ public class AuthorizationServiceTests extends ESTestCase {
     }
 
     /**
-     * @param query the DLS query of the user's only role on {@link #DLS_PRINCIPAL_INDEX}, or {@code null} for no DLS
+     * @param query the DLS query of the user's only role on {@link #DLS_PRINCIPAL_INDEX}, or {@code null} for no DLS. The role
+     * is not validated, so the query can be one that the role APIs reject.
      */
-    private Authentication createAuthenticationWithDlsQuery(@Nullable String query) {
+    private Authentication createAuthenticationWithRoleDlsQuery(@Nullable String query) {
         final RoleDescriptor role = new RoleDescriptor(
             "dls_principal_role",
             null,
@@ -5475,20 +5552,63 @@ public class AuthorizationServiceTests extends ESTestCase {
     }
 
     /**
+     * Creates a user whose role holds an application privilege, for which an {@code ImplicitPrivilegesProvider} grants
+     * {@code read} on {@link #DLS_PRINCIPAL_INDEX} with a DLS query.
+     *
+     * @param implicitQuery the DLS query of the implicit grant
+     * @param roleQuery the DLS query that the role definition has on the same index, or {@code null} when the role definition
+     * grants nothing on the index
+     */
+    private Authentication createAuthenticationWithImplicitDlsQuery(String implicitQuery, @Nullable String roleQuery) {
+        implicitPrivilegesProviders = List.of(
+            applicationPrivileges -> List.of(
+                IndicesPrivileges.builder().indices(DLS_PRINCIPAL_INDEX).privileges("read").query(implicitQuery).build()
+            )
+        );
+        final RoleDescriptor role = new RoleDescriptor(
+            "dls_principal_role",
+            null,
+            roleQuery == null
+                ? null
+                : new IndicesPrivileges[] {
+                    IndicesPrivileges.builder().indices(DLS_PRINCIPAL_INDEX).privileges("read").query(roleQuery).build() },
+            new RoleDescriptor.ApplicationResourcePrivileges[] {
+                RoleDescriptor.ApplicationResourcePrivileges.builder()
+                    .application("dls-principal-app")
+                    .privileges("action:read")
+                    .resources("*")
+                    .build() },
+            null,
+            null,
+            null,
+            null
+        );
+        roleMap.put(role.getName(), role);
+        return createAuthentication(new User("dls principal user", role.getName()));
+    }
+
+    /**
      * Authorizes a search on {@link #DLS_PRINCIPAL_INDEX} and returns the DLS principal that the authorized action finds in its
      * thread context, where it is decoded from the request header.
      */
     private ResolvedDlsPrincipal authorizeSearchAndCaptureDlsPrincipal(Authentication authentication) {
-        mockMetadataWithIndex(DLS_PRINCIPAL_INDEX);
-        AuditUtil.getOrGenerateRequestId(threadContext);
         final AtomicReference<ResolvedDlsPrincipal> seenByAction = new AtomicReference<>();
         final AtomicBoolean dispatched = new AtomicBoolean();
-        authorize(authentication, TransportSearchAction.TYPE.name(), new SearchRequest(DLS_PRINCIPAL_INDEX), true, () -> {
+        authorizeSearch(authentication, () -> {
             assertThat("the action is dispatched once", dispatched.compareAndSet(false, true), is(true));
             seenByAction.set(securityContext.getResolvedDlsPrincipal());
         });
         assertThat(dispatched.get(), is(true));
         return seenByAction.get();
+    }
+
+    /**
+     * Authorizes a search on {@link #DLS_PRINCIPAL_INDEX}, and runs {@code authorizedAction} when it is authorized.
+     */
+    private void authorizeSearch(Authentication authentication, Runnable authorizedAction) {
+        mockMetadataWithIndex(DLS_PRINCIPAL_INDEX);
+        AuditUtil.getOrGenerateRequestId(threadContext);
+        authorize(authentication, TransportSearchAction.TYPE.name(), new SearchRequest(DLS_PRINCIPAL_INDEX), true, authorizedAction);
     }
 
     private AuthorizationService createAuthorizationServiceWithDlsPrincipalResolver(DlsPrincipalResolver dlsPrincipalResolver) {

@@ -32,6 +32,8 @@ import org.elasticsearch.xpack.core.security.support.CacheKey;
 import org.elasticsearch.xpack.core.security.user.User;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -52,6 +54,11 @@ public final class DocumentPermissions implements CacheKey {
 
     @Nullable
     private final List<Set<BytesReference>> listOfQueries;
+    // For each entry of listOfQueries, those of its queries that an ImplicitPrivilegesProvider contributed. An entry is empty
+    // when none of its queries was. The list is null when no query at all was, which is the case for every role that only
+    // has the queries of its role definitions.
+    @Nullable
+    private final List<Set<BytesReference>> listOfImplicitQueries;
     @Nullable
     private List<List<String>> listOfEvaluatedQueries;
     // Computed on first use, see requiresDlsPrincipal()
@@ -62,21 +69,29 @@ public final class DocumentPermissions implements CacheKey {
 
     private DocumentPermissions() {
         this.listOfQueries = null;
+        this.listOfImplicitQueries = null;
     }
 
-    private DocumentPermissions(Set<BytesReference> queries) {
+    private DocumentPermissions(Set<BytesReference> queries, Set<BytesReference> implicitQueries) {
         assert queries != null && false == queries.isEmpty() : "null or empty queries not permitted";
+        assert implicitQueries != null && queries.containsAll(implicitQueries) : "implicit queries must be among the queries";
         this.listOfQueries = List.of(new TreeSet<>(queries));
+        this.listOfImplicitQueries = implicitQueries.isEmpty() ? null : List.of(Set.copyOf(implicitQueries));
     }
 
-    private DocumentPermissions(List<Set<BytesReference>> listOfQueries) {
+    private DocumentPermissions(List<Set<BytesReference>> listOfQueries, @Nullable List<Set<BytesReference>> listOfImplicitQueries) {
         assert listOfQueries != null && false == listOfQueries.isEmpty() : "null or empty list of queries not permitted";
         assert listOfQueries.stream().allMatch(queries -> queries != null && false == queries.isEmpty())
             : "null or empty queries not permitted";
+        assert listOfImplicitQueries == null || listOfImplicitQueries.size() == listOfQueries.size()
+            : "implicit queries must be given for every set of queries";
         // SortedSet because orders are important when they get serialised for request cache key
         this.listOfQueries = listOfQueries.stream()
             .map(queries -> queries instanceof SortedSet<BytesReference> ? queries : new TreeSet<>(queries))
             .toList();
+        this.listOfImplicitQueries = listOfImplicitQueries == null || listOfImplicitQueries.stream().allMatch(Set::isEmpty)
+            ? null
+            : List.copyOf(listOfImplicitQueries);
     }
 
     public List<Set<BytesReference>> getListOfQueries() {
@@ -109,20 +124,32 @@ public final class DocumentPermissions implements CacheKey {
     }
 
     /**
-     * @return {@code true} if the text of any query mentions
-     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}, which means that a principal has to be resolved
-     * for the request before the queries are evaluated. Only the text of the query is inspected, so the body of a stored script
-     * is not taken into account.
+     * @return for each set of {@link #getListOfQueries()}, in the same order, those of its queries that an
+     * {@code ImplicitPrivilegesProvider} contributed rather than a role definition. A set is empty when none of the queries
+     * was. Only these queries are evaluated with the DLS principal resolved for the request. A query that both a role
+     * definition and a provider contributed with the same text is one of them.
+     */
+    public List<Set<BytesReference>> getListOfImplicitQueries() {
+        if (listOfQueries == null) {
+            return null;
+        }
+        return listOfImplicitQueries != null ? listOfImplicitQueries : Collections.nCopies(listOfQueries.size(), Set.of());
+    }
+
+    /**
+     * @return {@code true} if a query that was granted implicitly may read
+     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}, see
+     * {@link DLSRoleQueryValidator#mayReadDlsPrincipal}. A principal then has to be resolved for the request before the
+     * queries are evaluated. A query that comes from a role definition never counts, whatever it contains, because it is not
+     * evaluated with the principal.
      */
     public boolean requiresDlsPrincipal() {
-        if (listOfQueries == null) {
+        if (listOfImplicitQueries == null) {
             return false;
         }
         Boolean required = requiresDlsPrincipal;
         if (required == null) {
-            required = listOfQueries.stream()
-                .flatMap(Set::stream)
-                .anyMatch(query -> query.utf8ToString().contains(SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE));
+            required = listOfImplicitQueries.stream().flatMap(Set::stream).anyMatch(DLSRoleQueryValidator::mayReadDlsPrincipal);
             requiresDlsPrincipal = required;
         }
         return required;
@@ -152,7 +179,7 @@ public final class DocumentPermissions implements CacheKey {
 
     /**
      * Same as {@link #filter(User, ScriptService, ShardId, Function)}, with the DLS principal resolved for the request made
-     * available to query templates.
+     * available to the templates of the queries that were granted implicitly, see {@link #getListOfImplicitQueries()}.
      *
      * @param principal the principal resolved for the request, or {@code null} when nothing was resolved
      */
@@ -183,7 +210,18 @@ public final class DocumentPermissions implements CacheKey {
 
     private void evaluateQueries(DlsQueryEvaluationContext context) {
         if (listOfQueries != null && listOfEvaluatedQueries == null) {
-            listOfEvaluatedQueries = listOfQueries.stream().map(queries -> queries.stream().map(context::evaluate).toList()).toList();
+            final List<Set<BytesReference>> listOfImplicitQueries = getListOfImplicitQueries();
+            final List<List<String>> evaluated = new ArrayList<>(listOfQueries.size());
+            for (int i = 0; i < listOfQueries.size(); i++) {
+                final Set<BytesReference> implicitQueries = listOfImplicitQueries.get(i);
+                evaluated.add(
+                    listOfQueries.get(i)
+                        .stream()
+                        .map(query -> implicitQueries.contains(query) ? context.evaluateImplicit(query) : context.evaluate(query))
+                        .toList()
+                );
+            }
+            listOfEvaluatedQueries = List.copyOf(evaluated);
         }
     }
 
@@ -241,7 +279,18 @@ public final class DocumentPermissions implements CacheKey {
      * @return {@link DocumentPermissions}
      */
     public static DocumentPermissions filteredBy(Set<BytesReference> queries) {
-        return new DocumentPermissions(queries);
+        return new DocumentPermissions(queries, Set.of());
+    }
+
+    /**
+     * Create {@link DocumentPermissions} for given set of queries, some of which were granted implicitly
+     * @param queries set of queries
+     * @param implicitQueries those of the queries that an {@code ImplicitPrivilegesProvider} contributed, see
+     * {@link #getListOfImplicitQueries()}
+     * @return {@link DocumentPermissions}
+     */
+    public static DocumentPermissions filteredBy(Set<BytesReference> queries, Set<BytesReference> implicitQueries) {
+        return new DocumentPermissions(queries, implicitQueries);
     }
 
     public static DocumentPermissions allowAll() {
@@ -258,12 +307,19 @@ public final class DocumentPermissions implements CacheKey {
     public DocumentPermissions limitDocumentPermissions(DocumentPermissions limitedByDocumentPermissions) {
         if (hasDocumentLevelPermissions() && limitedByDocumentPermissions.hasDocumentLevelPermissions()) {
             return new DocumentPermissions(
-                Stream.concat(getListOfQueries().stream(), limitedByDocumentPermissions.getListOfQueries().stream()).toList()
+                Stream.concat(getListOfQueries().stream(), limitedByDocumentPermissions.getListOfQueries().stream()).toList(),
+                listOfImplicitQueries == null && limitedByDocumentPermissions.listOfImplicitQueries == null
+                    ? null
+                    : Stream.concat(getListOfImplicitQueries().stream(), limitedByDocumentPermissions.getListOfImplicitQueries().stream())
+                        .toList()
             );
         } else if (hasDocumentLevelPermissions()) {
-            return new DocumentPermissions(getListOfQueries());
+            return new DocumentPermissions(getListOfQueries(), listOfImplicitQueries);
         } else if (limitedByDocumentPermissions.hasDocumentLevelPermissions()) {
-            return new DocumentPermissions(limitedByDocumentPermissions.getListOfQueries());
+            return new DocumentPermissions(
+                limitedByDocumentPermissions.getListOfQueries(),
+                limitedByDocumentPermissions.listOfImplicitQueries
+            );
         } else {
             return DocumentPermissions.allowAll();
         }
@@ -271,7 +327,7 @@ public final class DocumentPermissions implements CacheKey {
 
     @Override
     public String toString() {
-        return "DocumentPermissions [listOfQueries=" + listOfQueries + "]";
+        return "DocumentPermissions [listOfQueries=" + listOfQueries + ", listOfImplicitQueries=" + listOfImplicitQueries + "]";
     }
 
     @Override
@@ -286,11 +342,11 @@ public final class DocumentPermissions implements CacheKey {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         DocumentPermissions that = (DocumentPermissions) o;
-        return Objects.equals(listOfQueries, that.listOfQueries);
+        return Objects.equals(listOfQueries, that.listOfQueries) && Objects.equals(listOfImplicitQueries, that.listOfImplicitQueries);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(listOfQueries);
+        return Objects.hash(listOfQueries, listOfImplicitQueries);
     }
 }

@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.core.security.authz.privilege.ClusterPrivilegeRes
 import org.elasticsearch.xpack.core.security.authz.privilege.IndexComponentSelectorPredicate;
 import org.elasticsearch.xpack.core.security.authz.privilege.IndexPrivilege;
 import org.elasticsearch.xpack.core.security.authz.restriction.WorkflowResolver;
+import org.elasticsearch.xpack.core.security.authz.support.DLSRoleQueryValidator;
 import org.elasticsearch.xpack.core.security.support.MetadataUtils;
 import org.elasticsearch.xpack.core.security.support.Validation;
 
@@ -79,6 +80,11 @@ public class RoleDescriptorRequestValidator {
             for (String indexName : ridp.indicesPrivileges().getIndices()) {
                 validationException = validateIndexNameExpression(indexName, validationException);
             }
+        }
+        try {
+            DLSRoleQueryValidator.validateNoDlsPrincipalReference(roleDescriptor);
+        } catch (IllegalArgumentException e) {
+            validationException = addValidationError(e.getMessage(), validationException);
         }
         if (roleDescriptor.hasRemoteClusterPermissions()) {
             try {

@@ -157,6 +157,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -1777,21 +1778,55 @@ public class ProfileServiceTests extends ESTestCase {
         assertThat(searches.get(), equalTo(0));
     }
 
-    public void testLookupReturnsNullWhenSearchFailsAndDoesNotCacheIt() {
+    public void testLookupFailsWhenSearchFailsAndDoesNotCacheIt() {
         final Authentication authentication = randomRealmUserAuthentication();
         final ProfileDocument profileDocument = ProfileDocument.fromSubject(authentication.getEffectiveSubject());
+        final ElasticsearchException failure = new ElasticsearchException("simulated profile search failure");
         final AtomicInteger searches = new AtomicInteger();
         final ProfileService service = profileServiceWithProfileSearch(subject -> {
             if (searches.incrementAndGet() == 1) {
-                throw new ElasticsearchException("simulated profile search failure");
+                throw failure;
             }
             return profileDocument;
         });
 
-        assertThat(lookup(service, authentication), nullValue());
-        // the failure was not remembered, so the next call searches again and finds the profile
+        // a failed search is not the same as a missing profile
+        assertThat(expectThrows(ElasticsearchException.class, () -> lookup(service, authentication)), sameInstance(failure));
+        // the failure was not remembered as a miss, so the next call searches again and finds the profile
         assertThat(lookup(service, authentication), equalTo(profileDocument.uid()));
         assertThat(searches.get(), equalTo(2));
+    }
+
+    public void testLookupFailsWhenSearchThrows() {
+        final Authentication authentication = randomRealmUserAuthentication();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> null);
+        final IllegalStateException failure = new IllegalStateException("simulated failure before the search is sent");
+        doThrow(failure).when(service).searchVersionedDocumentForSubject(any(), anyActionListener());
+
+        assertThat(expectThrows(IllegalStateException.class, () -> lookup(service, authentication)), sameInstance(failure));
+    }
+
+    public void testLookupFailsWhileProfileIndexIsUnavailableAndWorksOnceItIsBack() {
+        final Authentication authentication = randomRealmUserAuthentication();
+        final SecurityIndexManager.IndexState projectIndex = profileIndex.forCurrentProject();
+        final ElasticsearchException unavailable = new ElasticsearchException("simulated unavailable profile index");
+        when(projectIndex.indexExists()).thenReturn(true);
+        when(projectIndex.isAvailable(any())).thenReturn(false);
+        when(projectIndex.getUnavailableReason(any())).thenReturn(unavailable);
+
+        assertThat(expectThrows(ElasticsearchException.class, () -> lookup(profileService, authentication)), sameInstance(unavailable));
+        assertThat(expectThrows(ElasticsearchException.class, () -> lookup(profileService, authentication)), sameInstance(unavailable));
+
+        // The outage left no cached miss behind. A profile index that does not exist holds no profile, which is an answer.
+        when(projectIndex.indexExists()).thenReturn(false);
+        assertThat(lookup(profileService, authentication), nullValue());
+    }
+
+    public void testLookupReturnsNullWhenProfileIndexDoesNotExist() {
+        final Authentication authentication = randomRealmUserAuthentication();
+        when(profileIndex.forCurrentProject().indexExists()).thenReturn(false);
+
+        assertThat(lookup(profileService, authentication), nullValue());
     }
 
     private static String lookup(ProfileService service, Authentication authentication) {

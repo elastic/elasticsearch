@@ -385,6 +385,18 @@ public class FileRolesStore implements BiConsumer<Set<String>, ActionListener<Ro
                 }
             }
         }
+        try {
+            // Covers the queries of remote indices too, which are not looked at above
+            DLSRoleQueryValidator.validateNoDlsPrincipalReference(descriptor);
+        } catch (IllegalArgumentException e) {
+            logger.error(
+                "invalid role definition [{}] in roles file [{}]. {}. skipping role...",
+                roleName,
+                path.toAbsolutePath(),
+                e.getMessage()
+            );
+            return null;
+        }
         ActionRequestValidationException ex = roleValidator.validatePredefinedRole(descriptor);
         if (ex != null) {
             throw ex;

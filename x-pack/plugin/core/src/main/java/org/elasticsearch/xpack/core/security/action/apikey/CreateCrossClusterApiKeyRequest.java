@@ -13,11 +13,14 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.security.action.role.RoleDescriptorRequestValidator;
 import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
+import org.elasticsearch.xpack.core.security.authz.support.DLSRoleQueryValidator;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+
+import static org.elasticsearch.action.ValidateActions.addValidationError;
 
 public final class CreateCrossClusterApiKeyRequest extends AbstractCreateApiKeyRequest {
 
@@ -45,13 +48,26 @@ public final class CreateCrossClusterApiKeyRequest extends AbstractCreateApiKeyR
 
     @Override
     public ActionRequestValidationException validate() {
+        // The query of a search access entry comes from the request, so this check runs whether or not assertions are enabled
+        String dlsPrincipalError = null;
+        for (RoleDescriptor roleDescriptor : roleDescriptors) {
+            try {
+                DLSRoleQueryValidator.validateNoDlsPrincipalReference(roleDescriptor);
+            } catch (IllegalArgumentException e) {
+                dlsPrincipalError = e.getMessage();
+            }
+        }
         if (Assertions.ENABLED) {
             assert roleDescriptors.size() == 1;
             final RoleDescriptor roleDescriptor = roleDescriptors.iterator().next();
             CrossClusterApiKeyRoleDescriptorBuilder.validate(roleDescriptor);
-            assert RoleDescriptorRequestValidator.validate(roleDescriptor) == null;
+            assert dlsPrincipalError != null || RoleDescriptorRequestValidator.validate(roleDescriptor) == null;
         }
-        return super.validate();
+        ActionRequestValidationException validationException = super.validate();
+        if (dlsPrincipalError != null) {
+            validationException = addValidationError(dlsPrincipalError, validationException);
+        }
+        return validationException;
     }
 
     @Override

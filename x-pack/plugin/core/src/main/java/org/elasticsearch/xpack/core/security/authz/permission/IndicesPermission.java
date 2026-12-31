@@ -751,6 +751,8 @@ public final class IndicesPermission {
         // have to be merged in.
         Set<BytesReference> queries = null;
         boolean queriesCopied = false;
+        // Those of the queries that come from an implicitly granted group. Only they may read the DLS principal.
+        Set<BytesReference> implicitQueries = null;
         boolean allowAllDocuments = false;
         boolean hasExplicitDlsFls = false;
 
@@ -786,6 +788,12 @@ public final class IndicesPermission {
                                 }
                                 queries.addAll(query);
                             }
+                            if (group.implicitlyGranted()) {
+                                if (implicitQueries == null) {
+                                    implicitQueries = new HashSet<>();
+                                }
+                                implicitQueries.addAll(query);
+                            }
                         }
                     } else {
                         // if more than one permission matches for a concrete index here and if
@@ -793,6 +801,7 @@ public final class IndicesPermission {
                         // applied even when other permissions do have a role query
                         allowAllDocuments = true;
                         queries = null;
+                        implicitQueries = null;
                     }
 
                     // Tracked at the resource level rather than per concrete index: all concrete
@@ -802,7 +811,15 @@ public final class IndicesPermission {
                 }
             }
         }
-        return granted ? new IndexAccess(fieldPermissions, allowAllDocuments, queries, hasExplicitDlsFls) : null;
+        return granted
+            ? new IndexAccess(
+                fieldPermissions,
+                allowAllDocuments,
+                queries,
+                implicitQueries == null ? Set.of() : implicitQueries,
+                hasExplicitDlsFls
+            )
+            : null;
     }
 
     /** One {@code IndexAccessControl} per granted name; names sharing an {@code IndexAccess} share the object. */
@@ -1155,8 +1172,9 @@ public final class IndicesPermission {
 
     /**
      * The access granted to one index by the groups that matched it and allowed the action: the field
-     * permissions still to be unioned, the document queries or allow-all, and whether a group declared in
-     * the role, rather than contributed by an {@code ImplicitPrivilegesProvider}, supplied DLS or FLS.
+     * permissions still to be unioned, the document queries or allow-all, which of the queries an
+     * {@code ImplicitPrivilegesProvider} contributed, and whether a group declared in the role, rather than
+     * contributed by a provider, supplied DLS or FLS.
      *
      * <p>One instance is built per requested resource and shared by reference across every concrete index
      * that resource resolves to; an index reached through several resources gets a merged instance. The
@@ -1173,6 +1191,11 @@ public final class IndicesPermission {
         /** {@code null} iff {@link #allowAllDocuments}. */
         @Nullable
         private final Set<BytesReference> queries;
+        /**
+         * The members of {@link #queries} that an implicitly granted group contributed, possibly alongside a group
+         * declared in the role. Empty when there is none, and always when {@link #allowAllDocuments}.
+         */
+        private final Set<BytesReference> implicitQueries;
         /** A group declared in the role contributed DLS or FLS; decides {@code dlsFlsImplicit}. */
         private final boolean hasExplicitDlsFls;
         @Nullable
@@ -1182,13 +1205,17 @@ public final class IndicesPermission {
             Set<FieldPermissions> fieldPermissions,
             boolean allowAllDocuments,
             @Nullable Set<BytesReference> queries,
+            Set<BytesReference> implicitQueries,
             boolean hasExplicitDlsFls
         ) {
             assert fieldPermissions.isEmpty() == false : "granted access carries at least one group's field permissions";
             assert allowAllDocuments == (queries == null) : "queries are tracked only while documents are restricted";
+            assert allowAllDocuments ? implicitQueries.isEmpty() : queries.containsAll(implicitQueries)
+                : "implicit queries are a subset of the tracked queries";
             this.fieldPermissions = fieldPermissions;
             this.allowAllDocuments = allowAllDocuments;
             this.queries = queries;
+            this.implicitQueries = implicitQueries;
             this.hasExplicitDlsFls = hasExplicitDlsFls;
         }
 
@@ -1208,6 +1235,7 @@ public final class IndicesPermission {
                 Sets.union(a.fieldPermissions, b.fieldPermissions),
                 allowAllDocuments,
                 allowAllDocuments ? null : Sets.union(a.queries, b.queries),
+                allowAllDocuments ? Set.of() : Sets.union(a.implicitQueries, b.implicitQueries),
                 a.hasExplicitDlsFls || b.hasExplicitDlsFls
             );
         }
@@ -1215,7 +1243,10 @@ public final class IndicesPermission {
         /** True when merging {@code other} into this instance would change nothing. */
         private boolean covers(IndexAccess other) {
             return fieldPermissions.containsAll(other.fieldPermissions)
-                && (allowAllDocuments || (other.allowAllDocuments == false && queries.containsAll(other.queries)))
+                && (allowAllDocuments
+                    || (other.allowAllDocuments == false
+                        && queries.containsAll(other.queries)
+                        && implicitQueries.containsAll(other.implicitQueries)))
                 && (hasExplicitDlsFls || other.hasExplicitDlsFls == false);
         }
 
@@ -1232,7 +1263,7 @@ public final class IndicesPermission {
                 : fieldPermissionsCache.union(fieldPermissions);
             final DocumentPermissions documentPermissions = allowAllDocuments
                 ? DocumentPermissions.allowAll()
-                : DocumentPermissions.filteredBy(queries);
+                : DocumentPermissions.filteredBy(queries, implicitQueries);
             // dlsFlsImplicit: this IAC carries DLS or FLS, and every contributing group with DLS or
             // FLS was itself implicit. If any explicit DLS/FLS group covered this index, the IAC is
             // treated as explicit and downstream license checks apply normally.

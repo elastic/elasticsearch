@@ -178,23 +178,25 @@ public class ProfileService implements ProfileUidLookup {
     /**
      * Completes with the uid of the activated profile of the user behind the authentication, or {@code null} when there is
      * none. An API key resolves to the profile of the user that created it. Run-as, internal and anonymous users, service
-     * accounts and API keys they created, and every other kind of subject have no profile. Never fails: a failed search is
-     * answered with {@code null}.
+     * accounts and API keys they created, and every other kind of subject have no profile. A profile index that does not
+     * exist holds no profile either, and is answered with {@code null}.
+     * <p>
+     * A lookup that could not be carried out fails the listener, for example when the profile index is unavailable or the
+     * search fails. The caller then cannot tell whether a profile exists, so it must not treat the failure as a missing
+     * profile.
      * <p>
      * Results are cached per project, realm and username, so that a caller on a hot path does not search the profile index
-     * for every request.
+     * for every request. A failed lookup is not cached, so the next lookup for the same user searches again.
      */
     @Override
     public void lookup(Authentication authentication, ActionListener<String> listener) {
-        final Subject subject;
-        final ProfileUidCacheKey cacheKey;
-        try {
-            subject = getProfileSubject(authentication);
+        ActionListener.run(listener, l -> {
+            final Subject subject = getProfileSubject(authentication);
             if (subject == null) {
-                listener.onResponse(null);
+                l.onResponse(null);
                 return;
             }
-            cacheKey = new ProfileUidCacheKey(
+            final ProfileUidCacheKey cacheKey = new ProfileUidCacheKey(
                 projectResolver.getProjectId(),
                 subject.getRealm().getType(),
                 subject.getRealm().getName(),
@@ -202,32 +204,23 @@ public class ProfileService implements ProfileUidLookup {
             );
             final String cachedUid = profileUidCache.get(cacheKey);
             if (cachedUid != null) {
-                listener.onResponse(cachedUid);
+                l.onResponse(cachedUid);
                 return;
             }
             if (profileUidMissCache.get(cacheKey) != null) {
-                listener.onResponse(null);
+                l.onResponse(null);
                 return;
             }
-        } catch (Exception e) {
-            logger.debug(() -> format("failed to look up the profile uid for authentication [%s]", authentication), e);
-            listener.onResponse(null);
-            return;
-        }
-        final ActionListener<VersionedDocument> searchListener = ActionListener.wrap(versionedDocument -> {
-            if (versionedDocument == null) {
-                profileUidMissCache.put(cacheKey, Boolean.TRUE);
-                listener.onResponse(null);
-            } else {
+            searchVersionedDocumentForSubject(subject, l.map(versionedDocument -> {
+                if (versionedDocument == null) {
+                    profileUidMissCache.put(cacheKey, Boolean.TRUE);
+                    return null;
+                }
                 final String uid = versionedDocument.doc().uid();
                 profileUidCache.put(cacheKey, uid);
-                listener.onResponse(uid);
-            }
-        }, e -> {
-            logger.debug(() -> format("failed to search the profile for authentication [%s]", authentication), e);
-            listener.onResponse(null);
+                return uid;
+            }));
         });
-        ActionListener.run(searchListener, l -> searchVersionedDocumentForSubject(subject, l));
     }
 
     /**

@@ -22,7 +22,11 @@ public interface ProfileUidLookup {
     ProfileUidLookup NONE = (authentication, listener) -> listener.onResponse(null);
 
     /**
-     * Completes with the uid of the activated profile behind the authentication, or null. Never fails.
+     * Completes with the uid of the activated profile behind the authentication, or with {@code null} when the lookup found
+     * that there is none.
+     * <p>
+     * Fails the listener when the lookup could not be carried out, for example because the profile index is unavailable. A
+     * failure says nothing about whether a profile exists, so a caller must not handle it as a missing profile.
      */
     void lookup(Authentication authentication, ActionListener<String> listener);
 }

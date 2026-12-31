@@ -32,7 +32,9 @@ import java.util.Map;
  * and the owner of every Elasticsearch API key, resolves through the profile lookup and has no principal until a profile is
  * activated.
  * <p>
- * The result is always a map with a boolean {@code known} entry, and never {@code null}.
+ * The result is always a map with a boolean {@code known} entry, and never {@code null}. A user without an activated profile
+ * resolves to {@code {"known":false}}. A profile lookup that fails is not such a user: the failure is passed on, and the
+ * request that needed the principal fails.
  */
 public class KibanaPrincipalResolver implements DlsPrincipalResolver {
 

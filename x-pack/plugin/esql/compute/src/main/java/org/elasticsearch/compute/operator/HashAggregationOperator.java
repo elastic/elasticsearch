@@ -1483,10 +1483,22 @@ public class HashAggregationOperator implements Operator {
      * So a flush writes at most {@link SpillReplay#PARTITIONS} records whatever the size of the pages, where a part
      * for every page and partition made a run of small pages mostly index: a record takes 16 to 32 bytes of the
      * writer's index while the run is open and 16 more at its seal, counted without a check up to the writer's
-     * allowance, {@link FramedRunWriter.Options#UNCHECKED_INDEX_ENTRIES}. With pages under the cap that is at most
-     * 3 kb of index for every cap of pages routed, and the allowance is 16,384 flushes away: 16 GB of pages routed
-     * under a budget of 16 MB or more, a thousand budgets under a smaller one. A page larger than the cap is 3 kb of
+     * allowance, {@link FramedRunWriter.Options#UNCHECKED_INDEX_ENTRIES}. A page larger than the cap is 3 kb of
      * index by itself, as every page was.
+     * <p>
+     * The index is not bounded by this: it grows with what is routed, 3 kb at most for every flush, and is what ends
+     * the route under a small budget. A flush is at least a cap of pages, so under a budget of 16 MB or more the
+     * index is at most a three-hundredth of the bytes the routed pages take. Under a smaller budget a cap is a
+     * sixteenth of it: sixteen flushes, 48 kb at most, for every budget of pages routed, which is a budget of index
+     * after twenty budgets of pages at the earliest under 1 MB and after eighty under 4 MB. The cap counts what the
+     * blocks take, and pages that are mostly air reach it with a row or two for each partition: the index is then
+     * that much of the rows themselves. Four 120-byte keys in pages of sixteen rows take 66 kb for 8 kb of keys; a
+     * stage of them completes twelve budgets of groups under 1 MB and fails at twenty-four, is at the breaker's
+     * limit at twelve under 4 MB when its writes are on other threads, and from 16 MB up holds a budget of index
+     * after about a hundred budgets of groups. Past that point the breaker refuses the index or what is next to it,
+     * and the query fails as it does without spilling. Letting pages of few rows wait for more was tried and left
+     * out: under a small budget the pages that wait take the room the index saves, and a stage that is within its
+     * bound without them is not with them.
      * <p>
      * What it holds: the pending pages, whole, the rows merged into the frozen groups included, and five bytes a row
      * to tell their rows for the run apart, up to the cap and the page that reached it; and, while it gathers, the parts it has
@@ -1494,8 +1506,8 @@ public class HashAggregationOperator implements Operator {
      * for the run, copied once, as the filter copied them when each page was sent by itself. That is the cap twice, an
      * eighth of the budget at most, on top of the four chunks the route takes whatever the input, see
      * {@link SpillReplay#CHUNK_BYTES}. So the route stays within twice the budget from four chunks and an eighth of
-     * the budget up, for as long as the index above, which grows with the pages routed, fits beside them. None of it
-     * exists before the freeze.
+     * the budget up, for as long as the index above fits beside them: that is a bound for the input sizes named
+     * there, not one in the pages routed. None of it exists before the freeze.
      */
     private void flushRouted() {
         if (routed == null || routed.isEmpty()) {

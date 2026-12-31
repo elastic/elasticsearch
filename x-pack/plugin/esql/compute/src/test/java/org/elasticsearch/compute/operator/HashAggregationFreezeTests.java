@@ -266,6 +266,10 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
      * fourteen partitions on average, and a record per page and partition is a run of more records than the query has
      * room to index: the stage gathers the rows of a partition from the pages it holds, so that what it writes is a
      * record per partition for every sixteenth of the budget routed, whatever the pages are.
+     * <p>
+     * And wide keys sixteen to a page, whose blocks take 66kb for 8kb of keys: such a page is a sixteenth of this
+     * budget by itself and goes out alone, a record for nearly every row, so that the run's index is a good part of
+     * what it holds. Three budgets of groups complete; the index is what ends such a stage, two dozen budgets on.
      */
     public void testSmallPagesFreezeWithinTwiceTheBudget() throws Exception {
         List<ElementType> keys = List.of(ElementType.LONG);
@@ -274,6 +278,8 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
                 assertFreezesWithinTwiceTheBudget(keys, (int) (budgets * FLOOR_BYTES / 48), rowsPerPage, FLOOR_BYTES);
             }
         }
+        List<ElementType> wide = List.of(ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF, ElementType.BYTES_REF);
+        assertFreezesWithinTwiceTheBudget(wide, (int) (3 * FLOOR_BYTES / (4 * 124)), 16, FLOOR_BYTES);
     }
 
     private void assertFreezesWithinTwiceTheBudget(List<ElementType> keys, int rows, int rowsPerPage, long budget) throws Exception {

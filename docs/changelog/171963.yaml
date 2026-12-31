@@ -1,0 +1,6 @@
+area: EQL
+issues:
+ - 160366
+pr: 171963
+summary: Fix join key constraints on missing optional keys
+type: bug

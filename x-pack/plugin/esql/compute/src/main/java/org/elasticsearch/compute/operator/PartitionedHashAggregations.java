@@ -140,6 +140,16 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * scope's own-state minimum, arms when it reaches it: what it holds is what its generations hold, what its
      * workers hash and what waits in its input, see {@link #armIfDue}, so that is within the minimum and a page a
      * worker.
+     * <p>
+     * Within the minimum as the registry counts it, that is. A worker's batch is counted by the estimate its split
+     * threshold is checked with, see {@link #batchChanged}: the bytes of its keys and what its functions say of their
+     * states. The table those keys sit in is not in it, and a worker sizes its table for the configured key count
+     * with its first page: 1.6mb for 100,000 long keys, of which the estimate knows 8 bytes a key. So workers of
+     * long keys hold three times what is counted when their batches are full and forty times after a page of 5,000
+     * rows each: sixteen of them hold 26mb then and have told 0.6mb. Under a budget that is not several times what
+     * the configured workers hold with a page each, such an operator is past its budget before it is armed, and the
+     * breaker fails the query as it does without spilling: sixteen workers of long keys under 24mb, where the
+     * minimum is 16mb, is the case measured.
      */
     record Armed(int workers, int pagesPerWorker, int outputPages, long splitThreshold, long spillSplitThreshold, int batchKeys) {}
 
@@ -398,6 +408,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * admitted, and the workers of an operator promoted with less than the scope's own-state minimum may each hold
      * nearly a batch before the first of them splits: without their word the registry would not be armed until then,
      * however far the query is past its budget.
+     * <p>
+     * The word is the estimate the worker's split threshold is checked with, which costs it nothing more to know: its
+     * keys' bytes and its functions' own count of their states. It leaves out the table the keys sit in and whatever
+     * a function does not count, so it is under what the breaker holds for the worker: by an eighth to a third for
+     * wide keys, by two thirds for long keys in a full batch, and by far more while a batch is small in the table
+     * sized for it, see {@link Armed}.
      */
     void batchChanged(long delta) {
         spill.batchBytes.addAndGet(delta);

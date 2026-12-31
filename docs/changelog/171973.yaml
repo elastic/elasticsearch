@@ -1,0 +1,6 @@
+area: DLM
+issues:
+ - 167123
+pr: 171973
+summary: "DLM frozen: skip error recording for interrupted transitions"
+type: bug

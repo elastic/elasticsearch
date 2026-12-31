@@ -15,7 +15,6 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocOriginTable;
 import org.elasticsearch.compute.data.ElementType;
@@ -23,6 +22,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.KeyedSpill;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.spill.DriverSpillOperation;
 import org.elasticsearch.compute.spill.QueryScope;
@@ -848,18 +848,6 @@ public class TopNOperator implements Operator, Accountable {
         return run.startPage(page);
     }
 
-    /**
-     * The bytes of the page's blocks, which is {@link Page#ramBytesUsedByBlocks}, summed without the stream that method
-     * makes: an armed operator asks at every page, and one that never switches is to allocate nothing main does not.
-     */
-    private static long blockBytes(Page page) {
-        long bytes = 0;
-        for (int b = 0, count = page.getBlockCount(); b < count; b++) {
-            bytes += page.<Block>getBlock(b).ramBytesUsed();
-        }
-        return bytes;
-    }
-
     /** Whether a value run would pay over a heap that has to hold {@code minBytes}: see {@link #worthwhileHeapBytes}. */
     private boolean heapWorthSpilling(long minBytes) {
         long heapBytes = worthwhileHeapBytes();
@@ -999,7 +987,7 @@ public class TopNOperator implements Operator, Accountable {
             }
             QueryScope scope = valueStore.scope;
             // the query's side of the policy first, as when the run was armed; the heap may have changed since then
-            if (scope.wouldCrossBudget(blockBytes(page)) == false || heapWorthSpilling(scope.minSpillBytes()) == false) {
+            if (scope.wouldCrossBudget(KeyedSpill.blockBytes(page)) == false || heapWorthSpilling(scope.minSpillBytes()) == false) {
                 return false;
             }
             switchToValueRun();

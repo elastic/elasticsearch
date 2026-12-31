@@ -268,6 +268,14 @@ public abstract class KeyedSpill implements Releasable {
     }
 
     /**
+     * What the blocks of {@code page} hold, summed without the stream {@link Page#ramBytesUsedByBlocks} builds with
+     * every call: the replay's sum, here for an operator that puts a page to the scope's policy itself, as Top-N does.
+     */
+    public static long blockBytes(Page page) {
+        return SpillReplay.blockBytes(page);
+    }
+
+    /**
      * Takes the reserve, makes the key encoder and asks for the writer once the scope says the operator may arm, see
      * {@link QueryScope#mayArm}, and returns whether the operator may freeze: once the writer landed. Called once per
      * page; until armed it costs one {@code mayArm} with what the query holds on this node in place of the operator's

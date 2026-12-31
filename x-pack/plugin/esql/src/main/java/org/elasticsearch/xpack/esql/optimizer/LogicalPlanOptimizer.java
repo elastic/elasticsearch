@@ -93,6 +93,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTrivialTypeCo
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTsInfoWithMetricsInfo;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteDateFunctionComparisons;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteSumOfExpressionPlusConstant;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteUngroupedCountDistinctExact;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteUngroupedMvCountValues;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SearchExpandedChildrenByMappedName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SelectSlicesFromFilter;
@@ -340,6 +341,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ReplaceAggregateAggExpressionWithEval(),
             // rewrite ungrouped MV_COUNT(VALUES(x)) to two-stage STATS BY x | STATS COUNT(x)
             new RewriteUngroupedMvCountValues(),
+            // rewrite ungrouped single-agg COUNT_DISTINCT_EXACT(x) to two-stage Filter(x IS NOT NULL) | STATS BY x | STATS COUNT(x)
+            new RewriteUngroupedCountDistinctExact(),
             // lastly replace surrogate functions
             new SubstituteSurrogateAggregations(),
             // re-executing the next two rules is a relic of when time series aggregates were translated after surrogate substitution

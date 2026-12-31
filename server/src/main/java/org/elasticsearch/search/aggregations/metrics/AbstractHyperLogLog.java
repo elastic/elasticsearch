@@ -710,17 +710,10 @@ public abstract class AbstractHyperLogLog extends AbstractCardinalityAlgorithm {
         350000 };
 
     protected final int m;
-    private final double alphaMM;
 
     public AbstractHyperLogLog(int precision) {
         super(precision);
         m = 1 << p;
-        final double alpha = switch (p) {
-            case 4 -> 0.673;
-            case 5 -> 0.697;
-            default -> 0.7213 / (1 + 1.079 / m);
-        };
-        alphaMM = alpha * m * m;
     }
 
     /** Add a new runLen to the register. Implementor should only keep the value if it is
@@ -748,15 +741,30 @@ public abstract class AbstractHyperLogLog extends AbstractCardinalityAlgorithm {
                 ++zeros;
             }
         }
+        return cardinality(p, inverseSum, zeros);
+    }
+
+    /**
+     * Estimates the cardinality of a HyperLogLog of precision {@code p} from the sum of {@code 2^-runLen}
+     * over its registers and the number of its registers that are empty.
+     */
+    public static long cardinality(int p, double inverseSum, int zeros) {
+        final int m = 1 << p;
+        final double alpha = switch (p) {
+            case 4 -> 0.673;
+            case 5 -> 0.697;
+            default -> 0.7213 / (1 + 1.079 / m);
+        };
+        final double alphaMM = alpha * m * m;
         double e1 = alphaMM / inverseSum;
-        double e2 = e1 <= 5 * m ? e1 - estimateBias(e1) : e1;
+        double e2 = e1 <= 5 * m ? e1 - estimateBias(e1, p) : e1;
         long h;
         if (zeros != 0) {
             h = linearCounting(m, zeros);
         } else {
             h = Math.round(e2);
         }
-        if (h <= threshold()) {
+        if (h <= THRESHOLDS[p - 4]) {
             return h;
         } else {
             return Math.round(e2);
@@ -797,9 +805,9 @@ public abstract class AbstractHyperLogLog extends AbstractCardinalityAlgorithm {
         return (int) (index >>> (P2 - p));
     }
 
-    private double estimateBias(double e) {
-        final double[] rawEstimateData = rawEstimateData();
-        final double[] biasData = biasData();
+    private static double estimateBias(double e, int p) {
+        final double[] rawEstimateData = RAW_ESTIMATE_DATA[p - 4];
+        final double[] biasData = BIAS_DATA[p - 4];
 
         final double[] weights = new double[BIAS_K];
         int index = biasData.length - BIAS_K;
@@ -824,18 +832,6 @@ public abstract class AbstractHyperLogLog extends AbstractCardinalityAlgorithm {
             weightSum += w;
         }
         return biasSum / weightSum;
-    }
-
-    private double[] biasData() {
-        return BIAS_DATA[p - 4];
-    }
-
-    private double[] rawEstimateData() {
-        return RAW_ESTIMATE_DATA[p - 4];
-    }
-
-    private long threshold() {
-        return THRESHOLDS[p - 4];
     }
 
     /** Iterator over a HyperLogLog register */

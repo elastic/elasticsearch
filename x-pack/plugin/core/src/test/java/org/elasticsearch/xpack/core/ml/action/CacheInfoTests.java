@@ -26,16 +26,29 @@ public class CacheInfoTests extends AbstractWireSerializingTestCase<CacheInfo> {
 
     @Override
     protected CacheInfo createTestInstance() {
-        DiscoveryNode node = DiscoveryNodeUtils.create(
-            randomAlphaOfLength(20),
-            new TransportAddress(InetAddress.getLoopbackAddress(), randomIntBetween(1024, 65535))
-        );
-        return createTestInstance(node);
+        return createTestInstance(randomNode());
     }
 
     @Override
     protected CacheInfo mutateInstance(CacheInfo instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        DiscoveryNode node = instance.getNode();
+        ByteSizeValue jvmInferenceMax = instance.getJvmInferenceMax();
+        ByteSizeValue jvmInference = instance.getJvmInference();
+        // Change exactly one field, so that a field ignored by equals/hashCode is caught
+        switch (between(0, 2)) {
+            case 0 -> node = randomValueOtherThan(node, CacheInfoTests::randomNode);
+            case 1 -> jvmInferenceMax = randomValueOtherThan(jvmInferenceMax, () -> ByteSizeValue.ofMb(randomLongBetween(1000, 30000)));
+            case 2 -> jvmInference = randomValueOtherThan(jvmInference, () -> ByteSizeValue.ofMb(randomLongBetween(0, 1000)));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new CacheInfo(node, jvmInferenceMax, jvmInference);
+    }
+
+    private static DiscoveryNode randomNode() {
+        return DiscoveryNodeUtils.create(
+            randomAlphaOfLength(20),
+            new TransportAddress(InetAddress.getLoopbackAddress(), randomIntBetween(1024, 65535))
+        );
     }
 
     static CacheInfo createTestInstance(DiscoveryNode node) {

@@ -214,6 +214,23 @@ setup:
   - match: {hits.total.value: 1}
 
 ---
+"Regexp query with complement":
+  - requires:
+      cluster_features: ["mapper.wildcard.regexp_complement_fix"]
+      reason: "~ inside a concatenation failed on wildcard fields before the fix"
+  - do:
+      search:
+        body:
+          track_total_hits: true
+          query:
+            regexp:
+              my_wildcard: "hello~(x)world"
+
+
+  - match: {hits.total.value: 1}
+  - match: {hits.hits.0._id: "1"}
+
+---
 "Term query on wildcard field":
   - do:
       search:

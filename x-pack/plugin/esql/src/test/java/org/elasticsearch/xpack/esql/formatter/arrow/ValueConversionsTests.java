@@ -51,4 +51,30 @@ public class ValueConversionsTests extends ESTestCase {
         // Converted to JSON
         assertEquals("{\"foo\":42}", bytes2.utf8ToString());
     }
+
+    public void testMarkerlessYamlSourceToJson() {
+        // YAML stored without its leading "---" is still detected, via XContentHelper#xContentTypeOfSource.
+        BytesRef bytes = new BytesRef("foo: 42\n");
+
+        BytesRef scratch = new BytesRef();
+        BytesRef bytes2 = ValueConversions.sourceToJson(bytes, scratch);
+        assertEquals("{\"foo\":42}", bytes2.utf8ToString());
+    }
+
+    public void testJsonSourceStartingWithACommentIsConvertedToPlainJson() {
+        // The raw fast path above must not hand a comment on: only the source that the sniff accepts as JSON is returned as it is.
+        for (String source : new String[] {
+            "/* note */ {\"foo\": 42, \"bar\": [true, null]}",
+            "// note\n{\"foo\": 42, \"bar\": [true, null]}" }) {
+            BytesRef json = ValueConversions.sourceToJson(new BytesRef(source), new BytesRef());
+            assertEquals(source, "{\"foo\":42,\"bar\":[true,null]}", json.utf8ToString());
+        }
+    }
+
+    public void testSourceOfNoDetectableFormatIsNull() {
+        BytesRef bytes = new BytesRef(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f });
+
+        BytesRef scratch = new BytesRef();
+        assertNull(ValueConversions.sourceToJson(bytes, scratch));
+    }
 }

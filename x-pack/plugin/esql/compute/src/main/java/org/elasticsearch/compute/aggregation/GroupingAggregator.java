@@ -18,7 +18,13 @@ import java.util.function.Function;
 public record GroupingAggregator(GroupingAggregatorFunction aggregatorFunction, AggregatorMode mode) implements Releasable {
 
     public interface Factory extends Function<DriverContext, GroupingAggregator>, Describable {
-
+        /**
+         * Whether this aggregator supports {@link GroupingAggregatorFunction#selectTopN} pushdown
+         * from a following {@code SORT <agg> [, tie-breakers] | LIMIT N}.
+         */
+        default boolean supportsTopAggregation() {
+            return false;
+        }
     }
 
     /**

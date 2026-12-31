@@ -49,5 +49,9 @@ public class ElasticsearchBasePlugin implements Plugin<Project> {
         // Register the dependency-version map as a project extra property so build
         // scripts can use `versions.someLib` without hierarchy lookup.
         project.getExtensions().getExtraProperties().set("versions", VersionProperties.getVersions());
+
+        // Per-project replacements of what used to be allprojects/subprojects blocks in the root build.
+        project.getPluginManager().apply(RuntimeJdkProvisionPlugin.class);
+        project.getPluginManager().apply(ForbiddenDependenciesPlugin.class);
     }
 }

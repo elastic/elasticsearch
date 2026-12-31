@@ -198,6 +198,32 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
+    public void testConstantValueOfUnmappedFieldWithAllowUnmappedFieldsFalse() throws IOException {
+        MapperServiceTestCase mapperHelper = new MapperServiceTestCase() {};
+        MapperService mapperService = mapperHelper.createMapperService("""
+            { "doc": { "properties": { "kw": { "type": "keyword" } } } }""");
+        Directory dir = newDirectory();
+        IndexReader reader;
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            writer.addDocument(List.of(new StringField("kw", "v", Field.Store.NO)));
+            reader = writer.getReader();
+        }
+        try (reader) {
+            SearchExecutionContext ctx = mapperHelper.createSearchExecutionContext(mapperService, newSearcher(reader));
+            ctx.setAllowUnmappedFields(false);
+            SearchStats stats = SearchContextStats.from(List.of(ctx));
+            // _doc is synthetic and never mapped; with allow_unmapped_fields=false
+            // getFieldType throws, so these must check mappedness first instead.
+            var docField = new FieldAttribute.FieldName("_doc");
+            assertNull(stats.constantValue(docField));
+            assertFalse(stats.hasValueQueries(docField));
+            assertFalse(stats.canUseEqualityOnSyntheticSourceDelegate(docField, "x"));
+            assertFalse(stats.emptyStringReadsAsNull(docField));
+        } finally {
+            IOUtils.close(mapperService, dir);
+        }
+    }
+
     public void testPointValuesMinMaxDoesNotReturnSentinelValues() throws IOException {
         final MapperServiceTestCase mapperHelper = new MapperServiceTestCase() {};
         final List<SearchExecutionContext> contexts = new ArrayList<>();

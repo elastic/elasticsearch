@@ -124,7 +124,7 @@ setup:
 
   - do:
       warnings_regex:
-        - "Field \\[value\\] of type \\[date\\] in \\[lenient_date\\] cannot be converted to \\[IP\\] and will be null in those indices\\."
+        - "Field \\[value\\] of type \\[datetime\\] in \\[lenient_date\\] cannot be converted to \\[IP\\] and will be null in those indices\\."
         - "Field \\[value\\] of type \\[long\\] in \\[lenient_long\\] cannot be converted to \\[IP\\] and will be null in those indices\\."
       esql.query:
         body:

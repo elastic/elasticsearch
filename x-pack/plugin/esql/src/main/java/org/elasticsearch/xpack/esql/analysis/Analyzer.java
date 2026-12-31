@@ -1906,19 +1906,23 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (context.minimumVersion().supports(ConvertFunction.LENIENT_CAST) == false) {
                 return plan;
             }
-            Set<NameId> hiddenByDedup = hiddenByDedup(plan);
-            return plan.transformExpressionsUp(Expression.class, e -> nullifyInput(e, hiddenByDedup, context));
+            Set<NameId> hiddenByDedup = hiddenColumns(plan, Dedup.class);
+            // FORK doesn't push conversions into its branches yet, so a conversion after it can't read the values either. Failing
+            // instead of returning null keeps the support for it from changing the results of a query.
+            Set<NameId> hiddenByFork = hiddenColumns(plan, Fork.class);
+            return plan.transformExpressionsUp(Expression.class, e -> nullifyInput(e, hiddenByDedup, hiddenByFork, context));
         }
 
         /**
-         * The columns above a {@code DEDUP} that are {@code null} only because it doesn't compare them: a conversion before it can
-         * still read their values. Found by name below the {@code DEDUP}, as a union of subqueries doesn't keep the ids.
+         * The columns that a node of the given type outputs for a field that has an unsupported type in some indices only: a
+         * conversion above the node can't read the values that the field has below it. Found by name below the node, as a union of
+         * subqueries doesn't keep the ids.
          */
-        private static Set<NameId> hiddenByDedup(LogicalPlan plan) {
+        private static Set<NameId> hiddenColumns(LogicalPlan plan, Class<? extends LogicalPlan> type) {
             Set<NameId> hidden = new HashSet<>();
-            plan.forEachDown(Dedup.class, dedup -> {
+            plan.forEachDown(type, node -> {
                 Set<String> partlyUnsupported = new HashSet<>();
-                dedup.child().forEachDown(EsRelation.class, relation -> {
+                node.forEachDown(EsRelation.class, relation -> {
                     for (Attribute a : relation.output()) {
                         if (a instanceof FieldAttribute fa && fa.hasTypeConflicts() && fa.isAlwaysNull()) {
                             partlyUnsupported.add(a.name());
@@ -1926,7 +1930,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     }
                 });
                 if (partlyUnsupported.isEmpty() == false) {
-                    for (Attribute a : dedup.output()) {
+                    for (Attribute a : node.output()) {
                         if (partlyUnsupported.contains(a.name())) {
                             hidden.add(a.id());
                         }
@@ -1936,11 +1940,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return hidden;
         }
 
-        private static Expression nullifyInput(Expression e, Set<NameId> hiddenByDedup, AnalyzerContext context) {
+        private static Expression nullifyInput(Expression e, Set<NameId> hiddenByDedup, Set<NameId> hiddenByFork, AnalyzerContext context) {
             if (e instanceof ConvertFunction convert
                 && convert.lenientOnInputType()
                 && convert.field() instanceof UnsupportedAttribute unsupported
-                && unsupported.hasCustomMessage() == false) {
+                && unsupported.hasCustomMessage() == false
+                && hiddenByFork.contains(unsupported.id()) == false) {
                 String name = unsupported.sourceText().isEmpty() ? unsupported.name() : unsupported.sourceText();
                 String types = String.join(", ", unsupported.originalTypes());
                 context.deferredHeaderWarnings()

@@ -432,6 +432,24 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
+     * {@code FORK} doesn't push conversions into its branches, so a cast after it can't read the values of a field that is
+     * unsupported in some indices: it fails rather than returning {@code null} where the index has a value.
+     */
+    public void testCastAfterForkOfFieldUnsupportedInSomeIndicesFails() {
+        for (String after : List.of(
+            "EVAL y = value::keyword",
+            "KEEP value | EVAL y = value::keyword",
+            "RENAME value AS v | EVAL y = v::keyword",
+            "DEDUP | EVAL y = value::keyword"
+        )) {
+            analyzerWithUnion("keyword", "ip_range").error(
+                "FROM foo, bar | FORK (WHERE true) (WHERE true) | " + after + " | LIMIT 1",
+                containsString("with unsupported type [ip_range]")
+            );
+        }
+    }
+
+    /**
      * {@code TO_TEXT} with an analyzer isn't allowed on an index-mapped field, also when the field's union was resolved before the
      * cast comes, as a union of dates or a type that is unmapped in some index is.
      */

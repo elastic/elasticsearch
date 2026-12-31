@@ -48,8 +48,8 @@ import java.util.function.LongSupplier;
  * {@code wait_timeout}, when the client cancels, or on a failure.
  * <p>
  * The caller reads the metadata and checks the owner before the producer starts. The producer reads the metadata again only for a
- * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, when
- * everything is handed to the publisher, or earlier if the subscriber cancels, and never before the reads under way end.
+ * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, after
+ * the listener of the result stream gets its last call, and never before the reads under way end.
  * <p>
  * The reads wait for pages of a running stream until {@code wait_timeout} has passed since the start. After that, they return only the
  * pages that are already visible, and the first read that finds none ends the response. The client comes back with {@code next_offset}.
@@ -409,12 +409,7 @@ public class StoredStreamPageProducer {
     }
 
     private void notifyActionListener() {
-        Exception failure = actionFailure;
-        if (failure != null) {
-            actionListener.onFailure(failure);
-        } else {
-            actionListener.onResponse(ActionResponse.Empty.INSTANCE);
-        }
+        request.streamSubscriber().completeAction(actionFailure, actionListener);
     }
 
     private static List<ColumnInfoImpl> columns(StreamMetadata metadata) {

@@ -30,7 +30,6 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -176,17 +175,6 @@ public class EsqlStreamListenerAdapterTests extends ESTestCase {
 
         assertThat(listener.failureFooter, nullValue());
         assertThat(listener.failure, sameInstance(failure));
-    }
-
-    public void testFailureBeforeStartIsNotDelivered() {
-        RecordingListener listener = new RecordingListener();
-        EsqlStreamListenerAdapter adapter = new EsqlStreamListenerAdapter(listener);
-
-        adapter.onError(footer(42L, null), new IllegalStateException("the query failed"));
-
-        assertThat(listener.header, nullValue());
-        assertThat(listener.failure, nullValue());
-        assertThat(listener.rows, empty());
     }
 
     private static List<ColumnInfoImpl> columns() {

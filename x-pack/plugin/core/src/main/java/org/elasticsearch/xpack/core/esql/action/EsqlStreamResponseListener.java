@@ -14,12 +14,20 @@ import java.util.List;
 /**
  * Receives the result of a streamed ES|QL query, page by page. It lets plugins that cannot depend on ES|QL read a stream.
  * <p>
- * A failure before the stream starts is not sent to this listener. Only the {@code ActionListener} of
- * {@link EsqlStreamInternalQueryAction} gets it.
- * <p>
- * After {@link #onStarted}, the stream ends with exactly one call to {@link #onComplete} or {@link #onFailure}.
- * After {@link Stream#cancel()}, the stream makes no more calls to this listener.
- * <p>
+ * {@link EsqlStreamInternalQueryAction} also has an {@code ActionListener}. The stream is started when it calls {@link #onStarted}.
+ * The contract is:
+ * <ol>
+ *   <li>The {@code ActionListener} always completes after this listener got its last call.</li>
+ *   <li>{@link #onComplete} is followed by {@code ActionListener.onResponse}.</li>
+ *   <li>{@link #onFailure} is followed by {@code ActionListener.onFailure}.</li>
+ *   <li>If the action fails before the stream is started, this listener gets no call. Only {@code ActionListener.onFailure} is
+ *       called.</li>
+ *   <li>After {@link #onStarted}, exactly one of {@link #onComplete} or {@link #onFailure} is called later. This is also true after
+ *       {@link Stream#cancel} or {@link Stream#fail}: the stream then ends with {@link #onFailure}.</li>
+ *   <li>{@link #onPage} is called zero or more times, after {@link #onStarted} and before {@link #onComplete} or {@link #onFailure}.
+ *   </li>
+ *   <li>{@link #onComplete} and {@link #onFailure} must not throw an exception.</li>
+ * </ol>
  * The stream calls this listener one call at a time, but possibly on different threads.
  */
 public interface EsqlStreamResponseListener {
@@ -42,12 +50,12 @@ public interface EsqlStreamResponseListener {
     /**
      * Called one time, after the last page. This call also needs demand.
      * Thus the listener must request pages until it gets this call or {@link #onFailure}.
-     * This method must not throw an exception. The stream is complete, so {@link Stream#fail} has no effect here.
+     * The stream is complete, so {@link Stream#fail} has no effect here.
      */
     void onComplete(Footer footer);
 
     /**
-     * Called one time when the stream fails after {@link #onStarted}. This method must not throw an exception.
+     * Called one time when the stream fails after {@link #onStarted}. This call needs no demand.
      *
      * @param footer the summary of the query until the failure, or {@code null} if there is none
      */

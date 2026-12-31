@@ -12,12 +12,20 @@ import org.elasticsearch.core.Nullable;
 
 /**
  * Receives the result of an ES|QL stream query without the REST layer.
- * The stream ends with one call to {@link #onComplete} or one call to {@link #onError}.
- * If the listener cancels the subscription, the stream makes no more calls to the listener.
- * If the request fails before the action starts, for example at validation, the stream makes no calls to the listener.
- * Only the {@code ActionListener} of the action gets that failure.
- * The query releases its resources only when the {@code ActionListener} of the action completes, which is after {@link #onComplete}
- * or {@link #onError}.
+ * <p>
+ * The stream action also has an {@code ActionListener}. The stream is started when it calls {@link #onStart}. The contract is:
+ * <ol>
+ *   <li>The {@code ActionListener} always completes after this listener got its last call.</li>
+ *   <li>{@link #onComplete} is followed by {@code ActionListener.onResponse}.</li>
+ *   <li>{@link #onError} is followed by {@code ActionListener.onFailure}.</li>
+ *   <li>If the action fails before the stream is started, this listener gets no call. Only {@code ActionListener.onFailure} is
+ *       called.</li>
+ *   <li>After {@link #onStart}, exactly one of {@link #onComplete} or {@link #onError} is called later. This is also true after
+ *       {@link EsqlStreamSubscription#cancel} or {@link EsqlStreamSubscription#fail}: the stream then ends with {@link #onError}.</li>
+ *   <li>{@link #onNext} is called zero or more times, after {@link #onStart} and before {@link #onComplete} or {@link #onError}.</li>
+ *   <li>{@link #onComplete} and {@link #onError} must not throw an exception.</li>
+ * </ol>
+ * The query releases its resources only when the {@code ActionListener} completes.
  */
 public interface EsqlStreamListener {
 
@@ -45,9 +53,8 @@ public interface EsqlStreamListener {
     void onComplete(StreamFooter footer);
 
     /**
-     * If the query fails before the stream starts, the stream calls this method without a call to {@link #onStart}.
-     * The footer is null if the failure has no footer.
-     * After {@link #onStart}, {@code footer.error()} is always set if the footer is not null.
+     * The stream calls this method one time, when the stream fails after {@link #onStart}. This call needs no demand.
+     * The footer is null if the failure has no footer. Otherwise {@code footer.error()} is set.
      */
     void onError(@Nullable StreamFooter footer, Exception e);
 }

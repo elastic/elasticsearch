@@ -34,6 +34,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -80,7 +81,7 @@ public class EsqlStreamInternalQueryActionIT extends AbstractEsqlIntegTestCase {
         expectThrows(TaskCancelledException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
         assertThat(listener.values, empty());
         assertThat(listener.completed, nullValue());
-        assertThat(listener.failure, nullValue());
+        assertThat(listener.failure, instanceOf(TaskCancelledException.class));
     }
 
     public void testConsumerFailureFailsTheAction() {

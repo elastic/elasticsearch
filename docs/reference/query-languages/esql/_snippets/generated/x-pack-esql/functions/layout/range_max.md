@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/range_max.svg
-:alt: Embedded
+:alt: Syntax diagram for the RANGE_MAX function
 :class: text-center
 :::
+
+```esql
+RANGE_MAX(range)
+```
 
 
 :::{include} ../parameters/range_max.md

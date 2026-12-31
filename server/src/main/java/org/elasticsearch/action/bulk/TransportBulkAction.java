@@ -369,7 +369,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
             }
             boolean writeToFailureStore = request instanceof IndexRequest indexRequest && indexRequest.isWriteToFailureStore();
             boolean indexExists = indexExistence.computeIfAbsent(request.index(), indexExistenceComputation);
-            if (indexExists == false) {
+            if (indexExists == false && bulkRequest.autoCreateIndex()) {
                 // We should only auto-create an index if _none_ of the requests are requiring it to be an alias.
                 if (request.isRequireAlias()) {
                     // Remember that this request required this index to be an alias.

@@ -192,12 +192,14 @@ public class GetIndexResponse extends ActionResponse implements ChunkedToXConten
                 }
                 builder.endObject();
 
-                MappingMetadata indexMappings = mappings.get(index);
-                if (indexMappings == null) {
-                    builder.startObject("mappings").endObject();
-                } else {
-                    builder.field("mappings", indexMappings.sourceAsMap());
+                builder.startObject("mappings");
+                if (builder.isFilteredOut() == false) {
+                    final var indexMappings = mappings.get(index);
+                    if (indexMappings != null) {
+                        builder.mapContents(indexMappings.sourceAsMap());
+                    }
                 }
+                builder.endObject();
 
                 builder.startObject("settings");
                 Settings indexSettings = settings.get(index);

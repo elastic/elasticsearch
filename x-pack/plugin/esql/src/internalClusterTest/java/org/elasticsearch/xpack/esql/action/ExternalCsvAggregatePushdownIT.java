@@ -9,12 +9,18 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.DriverProfile;
+import org.elasticsearch.compute.operator.HashAggregationOperator;
+import org.elasticsearch.compute.operator.OperatorStatus;
+import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
@@ -22,13 +28,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 /**
  * Cold-then-warm: first run populates the cache; second run is rewritten to LocalSourceExec.
@@ -753,5 +762,125 @@ public class ExternalCsvAggregatePushdownIT extends AbstractExternalDataSourceIT
         properties.put("name", new DatasetFieldMapping("keyword", null));
         properties.put("value", new DatasetFieldMapping("integer", null));
         return properties;
+    }
+
+    /**
+     * Verifies end-to-end on an external CSV scan that coordinator-local execution emits partitioned
+     * partial aggregation blocks (when {@code single_node_optimizations} is enabled), whereas disabling
+     * the pragma or executing the split on a remote data node emits unpartitioned row pages.
+     */
+    public void testSingleNodePartitionedPartialOutput() throws Exception {
+        BiFunction<EsqlQueryResponse.Profile, String, Integer> partitionedBlocksReceived = (profile, driverDescription) -> {
+            int received = 0;
+            for (DriverProfile driver : profile.drivers()) {
+                if (driver.description().contains(driverDescription) == false) {
+                    continue;
+                }
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof HashAggregationOperator.Status status) {
+                        for (var extra : status.extraFields()) {
+                            if (extra instanceof ParallelHashAggregationOperator.PartitioningStatus partitioning) {
+                                received += partitioning.partitionedBlocksReceived();
+                            }
+                        }
+                    }
+                }
+            }
+            return received;
+        };
+        BiFunction<EsqlQueryResponse.Profile, String, Long> finalRowsReceived = (profile, driverDescription) -> {
+            long rows = 0;
+            for (DriverProfile driver : profile.drivers()) {
+                if (driver.description().contains(driverDescription) == false) {
+                    continue;
+                }
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof HashAggregationOperator.Status status) {
+                        rows += status.rowsReceived();
+                    }
+                }
+            }
+            return rows;
+        };
+
+        int dataNodeCount = 0;
+        String dataNode = null;
+        for (ClusterService cs : internalCluster().getDataNodeInstances(ClusterService.class)) {
+            if (dataNode == null) {
+                dataNode = cs.localNode().getName();
+            }
+            dataNodeCount++;
+        }
+        // Equal-sized files >= max(8, 2 * dataNodeCount) ensure weighted round-robin gives the coordinator local splits.
+        int numFiles = Math.max(8, dataNodeCount * 2);
+        int rowsPerFile = 1500;
+        Path dir = createTempDir().resolve("single_node_part_csv");
+        Files.createDirectories(dir);
+        Map<List<Object>, Long> expected = new HashMap<>();
+        for (int f = 0; f < numFiles; f++) {
+            StringBuilder sb = new StringBuilder("long_key:long,int_key:integer\n");
+            for (int i = 0; i < rowsPerFile; i++) {
+                long longKey = i;
+                int intKey = i % 100;
+                expected.merge(List.of(longKey, intKey), 1L, Long::sum);
+                sb.append(longKey).append(',').append(intKey).append('\n');
+            }
+            Files.writeString(dir.resolve("part-" + f + ".csv"), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = StoragePath.fileUri(dir) + "/*.csv";
+        String dataset = registerDataset("csv_single_node_part", glob, Map.of());
+        String query = "FROM " + dataset + " | STATS c = COUNT(*) BY long_key, int_key | LIMIT " + expected.size();
+
+        var localRequest = singleNodeAggRequest(query, true);
+        try (var resp = client(dataNode).execute(EsqlQueryAction.INSTANCE, localRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
+            assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), greaterThan(0));
+            if (dataNodeCount > 1) {
+                assertThat(finalRowsReceived.apply(resp.profile(), "final"), greaterThan(0L));
+            }
+            assertCounts(resp, expected);
+        }
+
+        var pragmaOffRequest = singleNodeAggRequest(query, false);
+        try (var resp = client(dataNode).execute(EsqlQueryAction.INSTANCE, pragmaOffRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
+            assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), equalTo(0));
+            assertCounts(resp, expected);
+        }
+
+        // Stop the temporary coordinating-only node so later tests in this SUITE-scoped cluster are unaffected.
+        String coordOnlyNode = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        try {
+            var remoteRequest = singleNodeAggRequest(query, true);
+            try (var resp = client(coordOnlyNode).execute(EsqlQueryAction.INSTANCE, remoteRequest).actionGet(TimeValue.THIRTY_SECONDS)) {
+                assertThat(partitionedBlocksReceived.apply(resp.profile(), "final"), equalTo(0));
+                assertCounts(resp, expected);
+            }
+        } finally {
+            internalCluster().stopNode(coordOnlyNode);
+        }
+    }
+
+    private static EsqlQueryRequest singleNodeAggRequest(String query, boolean singleNodeOptimizations) {
+        Settings.Builder pragmas = Settings.builder()
+            .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), 512)
+            .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 1)
+            .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
+            .put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1);
+        if (singleNodeOptimizations == false) {
+            pragmas.put(QueryPragmas.SINGLE_NODE_OPTIMIZATIONS.getKey(), false);
+        }
+        var request = syncEsqlQueryRequest(query).profile(true);
+        request.acceptedPragmaRisks(true);
+        request.pragmas(new QueryPragmas(pragmas.build()));
+        return request;
+    }
+
+    private static void assertCounts(EsqlQueryResponse resp, Map<List<Object>, Long> expected) {
+        Map<List<Object>, Long> actual = new HashMap<>();
+        for (List<Object> row : getValuesList(resp)) {
+            assertNull(
+                actual.put(List.of(((Number) row.get(1)).longValue(), ((Number) row.get(2)).intValue()), ((Number) row.get(0)).longValue())
+            );
+        }
+        assertThat(actual, equalTo(expected));
     }
 }

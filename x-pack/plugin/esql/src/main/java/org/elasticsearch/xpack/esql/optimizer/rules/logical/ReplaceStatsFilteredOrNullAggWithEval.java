@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
@@ -213,6 +214,7 @@ public class ReplaceStatsFilteredOrNullAggWithEval extends OptimizerRules.Optimi
             case CountApproximate ignored -> 0.0;
             case CountOverTime ignored -> 0L;
             case CountDistinct ignored -> 0L;
+            case CountDistinctExact ignored -> 0L;
             case CountDistinctOverTime ignored -> 0L;
             case Absent ignored -> true;
             case AbsentOverTime ignored -> true;

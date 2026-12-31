@@ -502,6 +502,18 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public void addInput(Page page) {
+        // A switch and no more: the two methods are compiled apart, and an operator that never spills runs the first.
+        if (valueStore == null || addInputWithRun(page) == false) {
+            addInputResident(page);
+        }
+    }
+
+    /**
+     * {@link #addInput} for a page that no value run takes, all of it, from the clock to the release of the page. It
+     * is the method an operator has that never spills, to the letter, and stays so: what is compiled for a query
+     * that does not spill is then what is compiled without the feature, with nothing of spilling to grow it.
+     */
+    private void addInputResident(Page page) {
         long start = System.nanoTime();
         boolean modified = false;
         /*
@@ -519,38 +531,21 @@ public class TopNOperator implements Operator, Accountable {
                 return;
             }
             RowFiller rowFiller = new RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
-            if (valueStore != null && startPage(page)) {
-                // the second regime: the rows this page adds hand their values to the lane
-                if (run.addRows(page, rowFiller, 0)) {
-                    updateMinCompetitive();
-                }
-                return;
-            }
 
             for (int i = 0; i < page.getPositionCount(); i++) {
-                try {
-                    if (spare == null) {
-                        spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
-                    } else {
-                        spare.clear();
-                    }
-                    rowFiller.writeKey(i, spare);
-                } catch (CircuitBreakingException e) {
-                    modified |= spillAfterTrip(e, page, rowFiller, i);
-                    break;
+                if (spare == null) {
+                    spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                } else {
+                    spare.clear();
                 }
+                rowFiller.writeKey(i, spare);
 
                 // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
                 // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
                 // breaker), spare is not left in both the queue and the spare field (which would double-close).
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
+                    rowFiller.writeValues(i, spare);
                     if (globalTopK != null) {
                         spare.contributed = false;
                         uncontributedGlobalKeys++;
@@ -564,12 +559,7 @@ public class TopNOperator implements Operator, Accountable {
                 } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
+                    rowFiller.writeValues(i, spare);
                     if (globalTopK != null) {
                         boolean evictedWasUncontributed = nextSpare.contributed == false;
                         spare.contributed = false;
@@ -608,6 +598,113 @@ public class TopNOperator implements Operator, Accountable {
                 maybeMergeGlobalTopK();
             } finally {
                 receiveNanos += System.nanoTime() - start;
+            }
+        }
+    }
+
+    /**
+     * {@link #addInput} for an operator whose query may spill. Returns false, the page untouched, when no value run
+     * is armed for the page, which is then {@link #addInputResident}'s: an operator far from arming pays one question
+     * here, {@link #mayArmRun}, and not the clock. Otherwise the page is this method's, to its release: the run's own
+     * loop after the switch, and before it the loop of {@link #addInputResident} with the backstop of
+     * {@link #spillAfterTrip} at the three places a row can trip the breaker before it enters the heap. The three
+     * loops change together.
+     */
+    private boolean addInputWithRun(Page page) {
+        if (inputQueue.topCount <= 0 || (run == null && mayArmRun() == false)) {
+            return false;
+        }
+        long start = System.nanoTime();
+        boolean taken = true;
+        try {
+            boolean toRun = startPage(page);
+            if (run == null) {
+                // the heap is not worth a run
+                taken = false;
+                return false;
+            }
+            RowFiller rowFiller = new RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
+            if (toRun) {
+                // the second regime: the rows this page adds hand their values to the lane
+                if (run.addRows(page, rowFiller, 0)) {
+                    updateMinCompetitive();
+                }
+                return true;
+            }
+
+            boolean modified = false;
+            for (int i = 0; i < page.getPositionCount(); i++) {
+                try {
+                    if (spare == null) {
+                        spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                    } else {
+                        spare.clear();
+                    }
+                    rowFiller.writeKey(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
+                }
+
+                // As in addInputResident, the values are written before the queue is modified.
+                if (inputQueue.size() < inputQueue.topCount) {
+                    try {
+                        rowFiller.writeValues(i, spare);
+                    } catch (CircuitBreakingException e) {
+                        modified |= spillAfterTrip(e, page, rowFiller, i);
+                        break;
+                    }
+                    if (globalTopK != null) {
+                        spare.contributed = false;
+                        uncontributedGlobalKeys++;
+                    }
+                    inputQueue.add(spare);
+                    spare = null;
+                    modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
+                    TopNRow nextSpare = inputQueue.top();
+                    try {
+                        rowFiller.writeValues(i, spare);
+                    } catch (CircuitBreakingException e) {
+                        modified |= spillAfterTrip(e, page, rowFiller, i);
+                        break;
+                    }
+                    if (globalTopK != null) {
+                        boolean evictedWasUncontributed = nextSpare.contributed == false;
+                        spare.contributed = false;
+                        if (evictedWasUncontributed == false) {
+                            uncontributedGlobalKeys++;
+                        }
+                    }
+                    inputQueue.updateTop(spare);
+                    spare = nextSpare;
+                    modified = true;
+                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                        flushPendingGlobalKeys();
+                    }
+                } else if (inputOrdering == InputOrdering.SORTED) {
+                    // see addInputResident: nothing after this row competes
+                    break;
+                }
+            }
+
+            if (modified) {
+                updateMinCompetitive();
+            }
+            return true;
+        } finally {
+            if (taken) {
+                page.releaseBlocks();
+                pagesReceived++;
+                rowsReceived += page.getPositionCount();
+                try {
+                    maybeMergeGlobalTopK();
+                } finally {
+                    receiveNanos += System.nanoTime() - start;
+                }
             }
         }
     }
@@ -722,23 +819,27 @@ public class TopNOperator implements Operator, Accountable {
     private static final int WORTHWHILE_SHARE = 3;
 
     /**
-     * The spill policy, read once per page and only by an operator whose query may spill. Without a value run it is the
-     * scope's question of whether an operator may arm: a run is armed, its headroom asked for, once the node or the
-     * query is under pressure and the heap is worth one. With a run it is the lane's housekeeping and, with the
-     * headroom in hand, the switch once the page would take the query across its budget. Returns whether the page's
-     * rows go to the run.
+     * The first question of the spill policy, at every page of an operator whose query may spill and that has no value
+     * run: whether the node or the query is under the pressure that arms one. Asked with all the query holds on this
+     * node, which the heap is a part of, in place of the heap's own bytes: those cost a sample, which a page does not
+     * pay while the query is under no pressure, nor, whatever the pressure, while the whole query is smaller than a
+     * heap has to be to arm.
+     */
+    private boolean mayArmRun() {
+        QueryScope scope = valueStore.scope;
+        return inputQueue.size() > 0 && scope.mayArm(scope.usedBytes());
+    }
+
+    /**
+     * The rest of the spill policy, read once per page by an operator that has a value run or, by {@link #mayArmRun},
+     * may arm one. Without a run, one is armed, its headroom asked for, if the heap is worth it. With a run it is the
+     * lane's housekeeping and, with the headroom in hand, the switch once the page would take the query across its
+     * budget. Returns whether the page's rows go to the run.
      */
     private boolean startPage(Page page) {
         if (run == null) {
-            QueryScope scope = valueStore.scope;
-            // asked first with all the query holds on this node, which the heap is a part of, in place of the heap's
-            // own bytes: those cost a sample, which a page does not pay while the query is under no pressure, nor,
-            // whatever the pressure, while the whole query is smaller than a heap has to be to arm
-            if (inputQueue.size() == 0 || scope.mayArm(scope.usedBytes()) == false) {
-                return false;
-            }
             long heapBytes = worthwhileHeapBytes();
-            if (heapBytes == 0 || scope.mayArm(heapBytes) == false) {
+            if (heapBytes == 0 || valueStore.scope.mayArm(heapBytes) == false) {
                 return false;
             }
             run = new ValueRun(valueStore.get());
@@ -924,7 +1025,7 @@ public class TopNOperator implements Operator, Accountable {
         }
 
         /**
-         * The row loop of the second regime, from {@code from}: {@link #addInput}'s, but for the rows, which are
+         * The row loop of the second regime, from {@code from}: {@link #addInputResident}'s, but for the rows, which are
          * {@link SpillableTopNRow}s, and for a row that is admitted, whose values go through its builder into the lane's
          * segment, the builder going to the codec and the row keeping a pointer. A row still stays resident while the
          * lane has no writer, between a seal and the next writer, has too much queued or a segment full of records,
@@ -943,7 +1044,7 @@ public class TopNOperator implements Operator, Accountable {
                     break;
                 }
 
-                // As in addInput, the values are written before the queue is modified.
+                // As in addInputResident, the values are written before the queue is modified.
                 if (inputQueue.size() < inputQueue.topCount) {
                     try {
                         admit(rowFiller, i, row);
@@ -984,7 +1085,7 @@ public class TopNOperator implements Operator, Accountable {
                         flushPendingGlobalKeys();
                     }
                 } else if (inputOrdering == InputOrdering.SORTED) {
-                    // see addInput: nothing after this row competes
+                    // see addInputResident: nothing after this row competes
                     break;
                 }
             }

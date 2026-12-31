@@ -10,30 +10,40 @@
 package org.elasticsearch.action.bulk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
@@ -50,6 +60,12 @@ import java.util.function.Supplier;
  * either trips, the writer sends every batch it holds and the producers wait for those rows to be sent. If the writer holds no
  * rows, the trip fails it. Its {@link ResponseHandler} chooses which failed items fail the writer. A failure, or {@link #close()},
  * drops the rows not sent yet.
+ * <p>
+ * Items that a bulk's response rejects with {@link RestStatus#TOO_MANY_REQUESTS} are sent again as a smaller bulk, and so is a bulk
+ * that fails as a whole with that status, with exponential backoff for up to {@link #RETRY_BUDGET_MILLIS}. A retry keeps the
+ * slot and the charge of its bulk. The handler reads the items that were not rejected as they come, and a rejection only once the
+ * budget is used up. The batch of a bulk is kept until the bulk is acknowledged for good, and only the breaker counts it after the
+ * bulk scattered it.
  * <p>
  * The bulks fail while the cluster does not support batch indexing, so callers check
  * {@link ShardBatchIndexer#isBatchIndexingSupported} before they create a writer.
@@ -424,6 +440,11 @@ public final class EscfBulkWriter implements Releasable {
     }
 
     private static final String BREAKER_LABEL = "escf_bulk_writer";
+    /** How long a bulk is sent again, from its first rejection. */
+    static final long RETRY_BUDGET_MILLIS = TimeValue.timeValueMinutes(5).millis();
+    /** The first wait, which doubles up to {@link #RETRY_MAX_DELAY_MILLIS} and is jittered. */
+    static final long RETRY_INITIAL_DELAY_MILLIS = 50;
+    static final long RETRY_MAX_DELAY_MILLIS = TimeValue.timeValueSeconds(10).millis();
 
     private final EscfBulkService service;
     private final Client client;
@@ -433,6 +454,7 @@ public final class EscfBulkWriter implements Releasable {
     private final CircuitBreaker breaker;
     private final Recycler<BytesRef> recycler;
     private final String index;
+    private final boolean autoCreateIndex;
     private final Policy policy;
     private final ResponseHandler onResponse;
     private final Runnable onCapacity;
@@ -444,6 +466,8 @@ public final class EscfBulkWriter implements Releasable {
     // the batches given by the producers, in order
     private final ArrayDeque<Chunk> chunks = new ArrayDeque<>();
     private int bulksInFlight;
+    // the bulks that wait for a retry
+    private final Set<Bulk> waiting = new HashSet<>();
     // the batches whose rows tripped the breaker or indexing pressure, given to the writer and not settled
     private int tripped;
     @Nullable
@@ -460,6 +484,7 @@ public final class EscfBulkWriter implements Releasable {
         CircuitBreaker breaker,
         Recycler<BytesRef> recycler,
         String index,
+        boolean autoCreateIndex,
         Policy policy,
         ResponseHandler onResponse,
         Runnable onCapacity
@@ -471,6 +496,7 @@ public final class EscfBulkWriter implements Releasable {
         this.breaker = breaker;
         this.recycler = recycler;
         this.index = index;
+        this.autoCreateIndex = autoCreateIndex;
         this.policy = policy;
         this.onResponse = onResponse;
         this.onCapacity = onCapacity;
@@ -681,72 +707,295 @@ public final class EscfBulkWriter implements Releasable {
         }
     }
 
+    /** A bulk from its first attempt until it is acknowledged for good. Keeps its batch, to send the rejected items again. */
+    private final class Bulk {
+        private final long bytes;
+        private final Releasable pressure;
+        private final boolean tripped;
+        private final boolean refresh;
+        // when the first attempt was rejected, in ThreadPool#relativeTimeInMillis: it has no fixed origin, only differences mean anything
+        private long firstRejectedAtMillis;
+        // how many attempts were sent again
+        private int rejections;
+        // guarded by the writer
+        @Nullable
+        private Scheduler.ScheduledCancellable timer;
+        // the rows of the current attempt and their requests
+        private EscfBatch rows;
+        private List<IndexRequest> requests;
+        // what each request held before the first attempt, which routing changes
+        @Nullable
+        private List<Original> originals;
+
+        Bulk(Chunk chunk) {
+            this.bytes = chunk.bytes();
+            this.pressure = chunk.releasePressure();
+            this.tripped = chunk.tripped;
+            this.refresh = chunk.refresh;
+            this.requests = chunk.requests;
+        }
+
+        /**
+         * Takes the items that {@code response} rejects with 429 out of it and keeps their rows to send again.
+         *
+         * @return the rest of the response and the wait, which is {@code null} once stopped; {@code null} if nothing is sent again
+         */
+        @Nullable
+        Retry retryRejected(BulkResponse response) {
+            if (response.hasFailures() == false || failure != null) {
+                return null;
+            }
+            BulkItemResponse[] items = response.getItems();
+            if (items.length != requests.size()) {
+                throw new IllegalStateException("[" + items.length + "] items answered [" + requests.size() + "] rows");
+            }
+            // the first partition holds the rows to send again, the second the others
+            int[] partitions = new int[items.length];
+            List<IndexRequest> again = new ArrayList<>();
+            List<Original> againOriginals = new ArrayList<>();
+            List<BulkItemResponse> settled = new ArrayList<>();
+            for (int i = 0; i < items.length; i++) {
+                if (items[i].isFailed() && items[i].getFailure().getStatus() == RestStatus.TOO_MANY_REQUESTS) {
+                    again.add(requests.get(i));
+                    againOriginals.add(originals.get(i));
+                } else {
+                    partitions[i] = 1;
+                    settled.add(items[i]);
+                }
+            }
+            if (again.isEmpty()) {
+                return null;
+            }
+            BulkResponse rest = new BulkResponse(settled.toArray(BulkItemResponse[]::new), response.getTookInMillis());
+            if (stopped) {
+                // dropped, like the rows not sent yet
+                return new Retry(null, rest);
+            }
+            if (budgetLeft() == false) {
+                return null;
+            }
+            if (settled.isEmpty() == false) {
+                try (EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
+                    EscfBatch[] parts = scatterer.scatter(rows, partitions, 2);
+                    parts[1].close();
+                    rows.close();
+                    rows = parts[0];
+                }
+            }
+            requests = again;
+            originals = againOriginals;
+            return new Retry(nextDelay(), rest);
+        }
+
+        /** The wait before sending all the rows again after a bulk failed as a whole with 429, or {@code null} if it is not sent. */
+        @Nullable
+        TimeValue retryAll() {
+            return abandoned() || budgetLeft() == false ? null : nextDelay();
+        }
+
+        private boolean budgetLeft() {
+            long now = client.threadPool().relativeTimeInMillis();
+            if (rejections == 0) {
+                firstRejectedAtMillis = now;
+            }
+            return now - firstRejectedAtMillis < RETRY_BUDGET_MILLIS;
+        }
+
+        /** Doubles from the initial wait up to the largest, in the upper half of the step at random. */
+        private TimeValue nextDelay() {
+            long ceiling = Math.min(RETRY_MAX_DELAY_MILLIS, RETRY_INITIAL_DELAY_MILLIS << Math.min(rejections++, 20));
+            return TimeValue.timeValueMillis(Randomness.get().nextLong(ceiling / 2, ceiling + 1));
+        }
+    }
+
+    /** The id and routing of a request before the first attempt. */
+    private record Original(@Nullable String id, @Nullable String routing) {}
+
+    /** The wait, {@code null} to drop the rows, and the response to the items that were not rejected, {@code null} for a whole bulk. */
+    private record Retry(@Nullable TimeValue delay, @Nullable BulkResponse settled) {}
+
     private void send(Chunk chunk) {
-        long bytes = chunk.bytes();
-        Releasable pressure = chunk.releasePressure();
-        boolean tripped = chunk.tripped;
+        Bulk bulk = new Bulk(chunk);
+        try (chunk) {
+            bulk.rows = chunk.builder.build();
+        } catch (Exception e) {
+            onBulkDone(bulk, null, e);
+            return;
+        }
+        // indexing pressure stops counting the batch once the bulk scattered it
+        sendAttempt(bulk, chunk::releaseBuilderPressure);
+    }
+
+    /** Sends the rows of {@code bulk}. {@code afterScatter} runs when the bulk is done with its batch. */
+    private void sendAttempt(Bulk bulk, Releasable afterScatter) {
         ActionListener<BulkResponse> listener = ActionListener.notifyOnce(new ActionListener<>() {
             @Override
             public void onResponse(BulkResponse response) {
-                onBulkDone(bytes, pressure, tripped, response, null);
+                onBulkDone(bulk, response, null);
             }
 
             @Override
             public void onFailure(Exception e) {
-                onBulkDone(bytes, pressure, tripped, null, e);
+                onBulkDone(bulk, null, e);
             }
         });
-        BulkRequest bulk = new BulkRequest();
-        if (chunk.refresh) {
-            bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        BulkRequest request = new BulkRequest().autoCreateIndex(autoCreateIndex);
+        if (bulk.refresh) {
+            request.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
         }
         // the rows are counted in indexing pressure already
-        bulk.incrementalState(new BulkRequest.IncrementalState(Map.of(), true));
-        try (chunk) {
-            EscfBatch batch = chunk.builder.build(chunk::releaseBuilderPressure);
-            // the bulk owns the batch from here on
-            bulk.setPreBuiltBatches(Map.of(index, batch));
-            for (int i = 0; i < chunk.requests.size(); i++) {
-                IndexRequest request = chunk.requests.get(i);
-                request.indexSource().setSourceRow(batch, i, XContentType.JSON);
-                bulk.add(request);
+        request.incrementalState(new BulkRequest.IncrementalState(Map.of(), true));
+        try {
+            // the bulk owns the view from here on, the writer keeps the batch
+            EscfBatch view = bulk.rows.view(afterScatter);
+            request.setPreBuiltBatches(Map.of(index, view));
+            if (bulk.originals == null) {
+                bulk.originals = new ArrayList<>(bulk.requests.size());
+                for (IndexRequest item : bulk.requests) {
+                    bulk.originals.add(new Original(item.id(), item.routing()));
+                }
+            }
+            for (int i = 0; i < bulk.requests.size(); i++) {
+                IndexRequest item = bulk.requests.get(i);
+                // back to what it was, as routing changes it
+                item.reset();
+                Original original = bulk.originals.get(i);
+                item.id(original.id());
+                item.routing(original.routing());
+                item.tsid(null);
+                item.indexSource().setSourceRow(view, i, XContentType.JSON);
+                request.add(item);
             }
         } catch (Exception e) {
-            bulk.releasePreBuiltBatches();
+            request.releasePreBuiltBatches();
             listener.onFailure(e);
             return;
         }
         try (var ignored = context.get()) {
             // the bulk action does not release the batch of a bulk it rejects before taking it
-            ActionListener.run(ActionListener.runBefore(listener, bulk::releasePreBuiltBatches), l -> client.bulk(bulk, l));
+            ActionListener.run(ActionListener.runBefore(listener, request::releasePreBuiltBatches), l -> client.bulk(request, l));
         }
     }
 
-    /**
-     * Settles a bulk on the service's executor, so that the thread that completed it never waits on a producer.
-     */
-    private void onBulkDone(long bytes, Releasable pressure, boolean wasTripped, @Nullable BulkResponse response, @Nullable Exception e) {
+    /** Handles the response of an attempt on the service's executor: the bulk settles, or its rejected rows wait for a retry. */
+    private void onBulkDone(Bulk bulk, @Nullable BulkResponse response, @Nullable Exception e) {
         service.executeOrRun(() -> {
-            boolean demandEnded;
+            Retry retry = null;
             try (var ignored = context.get()) {
-                Exception failure = e != null ? e : readResponse(response);
+                Exception failure = e;
+                if (failure != null) {
+                    if (ExceptionsHelper.status(failure) == RestStatus.TOO_MANY_REQUESTS) {
+                        // stopped: the rows are dropped
+                        TimeValue delay = bulk.retryAll();
+                        if (delay != null || (stopped && this.failure == null)) {
+                            retry = new Retry(delay, null);
+                            failure = null;
+                        } else {
+                            failure = new ElasticsearchStatusException(
+                                "writes to [{}] were rejected through the retries: {}",
+                                RestStatus.TOO_MANY_REQUESTS,
+                                failure,
+                                index,
+                                failure.getMessage()
+                            );
+                        }
+                    }
+                } else {
+                    try {
+                        retry = bulk.retryRejected(response);
+                    } catch (Exception retryFailure) {
+                        failure = retryFailure;
+                    }
+                }
+                if (failure == null) {
+                    BulkResponse handled = retry == null ? response : retry.settled();
+                    // nothing to read when the bulk failed as a whole or every item was rejected
+                    failure = handled == null || handled.getItems().length == 0 ? null : readResponse(handled);
+                }
                 if (failure != null) {
                     fail(failure);
-                }
-                release(bytes, pressure);
-            } finally {
-                // after failing and releasing, so that finish sees the failure and nothing charged
-                synchronized (this) {
-                    bulksInFlight--;
-                    if (wasTripped) {
-                        tripped--;
-                    }
-                    demandEnded = updateDemand();
+                    retry = null;
                 }
             }
-            wakeOthers(demandEnded);
-            wake();
+            if (retry == null || retry.delay() == null) {
+                finish(bulk);
+            } else {
+                sendRejectedAfter(bulk, retry.delay());
+            }
         });
+    }
+
+    /** Sends the rows of {@code bulk} again after {@code delay}, in its slot. */
+    private void sendRejectedAfter(Bulk bulk, TimeValue delay) {
+        try {
+            synchronized (this) {
+                bulk.timer = client.threadPool().schedule(() -> service.executeOrRun(() -> {
+                    synchronized (this) {
+                        if (waiting.remove(bulk) == false) {
+                            // cancelWaiting() took it, and settles it
+                            return;
+                        }
+                    }
+                    if (abandoned()) {
+                        finish(bulk);
+                        return;
+                    }
+                    try (var ignored = context.get()) {
+                        sendAttempt(bulk, () -> {});
+                    }
+                }), delay, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+                waiting.add(bulk);
+            }
+        } catch (RuntimeException e) {
+            // the thread pool is shutting down
+            fail(e);
+            finish(bulk);
+            return;
+        }
+        if (abandoned()) {
+            // abandon() may have run before this bulk waited
+            cancelWaiting();
+        }
+    }
+
+    /** Settles the bulks that wait for a retry. Whoever removes a bulk from {@link #waiting} settles it. */
+    private void cancelWaiting() {
+        List<Bulk> taken;
+        synchronized (this) {
+            if (waiting.isEmpty()) {
+                return;
+            }
+            taken = new ArrayList<>(waiting);
+            waiting.clear();
+        }
+        for (Bulk bulk : taken) {
+            bulk.timer.cancel();
+            finish(bulk);
+        }
+    }
+
+    /** Releases what a bulk holds and gives back its slot. */
+    private void finish(Bulk bulk) {
+        try (var ignored = context.get()) {
+            release(bulk.bytes, bulk.pressure);
+            Releasables.close(bulk.rows);
+        } finally {
+            settle(bulk);
+        }
+    }
+
+    /** Gives back the slot of a bulk, after it released what it held so that {@link #finish(ActionListener)} sees nothing charged. */
+    private void settle(Bulk bulk) {
+        boolean demandEnded;
+        synchronized (this) {
+            bulksInFlight--;
+            if (bulk.tripped) {
+                tripped--;
+            }
+            demandEnded = updateDemand();
+        }
+        wakeOthers(demandEnded);
+        wake();
     }
 
     /**
@@ -832,7 +1081,8 @@ public final class EscfBulkWriter implements Releasable {
     /**
      * Drops the rows not sent yet and takes no more, for a task that was asked to stop and return what it has. Unlike
      * {@link #close}, this is not a failure: the bulks already sent still index their rows, and {@link #finish} completes
-     * normally once they settle. Does nothing once the writer is done or has failed.
+     * normally once they settle. Rows rejected with 429 are dropped, not sent again. Does nothing once the writer is done or has
+     * failed.
      */
     public void stop() {
         abandon(null);
@@ -877,6 +1127,7 @@ public final class EscfBulkWriter implements Releasable {
             producer.drop();
         }
         wakeOthers(demandEnded);
+        cancelWaiting();
         service.execute(this::wake);
     }
 

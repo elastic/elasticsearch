@@ -333,7 +333,7 @@ public class StatelessBlobCacheServiceIT extends AbstractStatelessPluginIntegTes
             ) {
                 @Override
                 protected void warmCacheForShardOpen(
-                    Type type,
+                    WarmingType type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,

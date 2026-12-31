@@ -38,11 +38,25 @@ public interface AggregatorFunctionSupplier extends Describable {
         };
     }
 
+    /**
+     * Whether grouping aggregators produced by this supplier support
+     * {@link GroupingAggregatorFunction#selectTopN} pushdown from a following
+     * {@code SORT <agg> [, tie-breakers] | LIMIT N}.
+     */
+    default boolean supportsTopAggregation() {
+        return false;
+    }
+
     default GroupingAggregator.Factory groupingAggregatorFactory(AggregatorMode mode, List<Integer> channels) {
         return new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext driverContext) {
                 return new GroupingAggregator(groupingAggregator(driverContext, channels), mode);
+            }
+
+            @Override
+            public boolean supportsTopAggregation() {
+                return AggregatorFunctionSupplier.this.supportsTopAggregation();
             }
 
             @Override

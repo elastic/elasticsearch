@@ -304,7 +304,7 @@ public final class QueryPragmas implements Writeable {
      * pragma the cluster setting decides.
      * <p>
      * A query that fetches from a remote cluster reads all its indices through a snapshot, also if it runs once. Opening it takes
-     * one more round trip to each remote cluster. If a writable shard moves after that and before the query reads it, the query
+     * round trips to each remote cluster. If a writable shard moves after that and before the query reads it, the query
      * fails, or is partial if it allows partial results. Without the fetch it would read the new copy.
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
@@ -317,7 +317,7 @@ public final class QueryPragmas implements Writeable {
 
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
-    public static final List<String> VALID_PRAGMA_NAMES = Stream.of(
+    private static final List<String> BASE_PRAGMA_NAMES = Stream.of(
         EXCHANGE_BUFFER_SIZE,
         ENRICH_MAX_WORKERS,
         TASK_CONCURRENCY,
@@ -355,6 +355,10 @@ public final class QueryPragmas implements Writeable {
         TIME_SERIES_SPLIT_TARGET_MEMORY,
         TIME_SERIES_MAX_SPLITS
     ).map(Setting::getKey).toList();
+
+    public static final List<String> VALID_PRAGMA_NAMES = Build.current().isSnapshot()
+        ? Stream.concat(BASE_PRAGMA_NAMES.stream(), Stream.of(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey())).toList()
+        : BASE_PRAGMA_NAMES;
 
     private final Settings settings;
 
@@ -702,6 +706,13 @@ public final class QueryPragmas implements Writeable {
             return ByteSizeValue.parseBytesSizeValue(settings.get(key), key);
         }
         return defaultThreshold;
+    }
+
+    public boolean aggregationBlockHashRunCombineEnabled(boolean defaultValue) {
+        if (Build.current().isSnapshot() && settings.hasValue(PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getKey())) {
+            return PlannerSettings.AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.get(settings);
+        }
+        return defaultValue;
     }
 
     public int timeSeriesTargetChunkRows(int defaultChunkRows) {

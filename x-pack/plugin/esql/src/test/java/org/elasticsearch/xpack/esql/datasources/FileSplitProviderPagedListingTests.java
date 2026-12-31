@@ -12097,12 +12097,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         PlanningMemory memory = trackingPageMemory(run, Collections.synchronizedList(new ArrayList<>()), trips);
         AtomicInteger slot1Calls = new AtomicInteger();
         AtomicInteger slot2Calls = new AtomicInteger();
+        CountDownLatch allowSlot2 = new CountDownLatch(1);
         ListingWalkHarness harness = new ListingWalkHarness(files, 10);
         harness.setOnListObjectsPageExit(prefix -> {
             if (prefix.contains("part=1")) {
                 slot1Calls.incrementAndGet();
             } else if (prefix.contains("part=2")) {
                 slot2Calls.incrementAndGet();
+                awaitQuietly(allowSlot2);
             }
         });
         ExecutorService io = Executors.newFixedThreadPool(2);
@@ -12127,6 +12129,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 // Demand part=1 trips (3 + 1 prePrimed + 2 > 5), sheds slot 2's pre-primed page, and succeeds on retry.
                 FileSplitProvider.ListedPage p1 = awaitPage(coord, 1, null, ctx, io);
                 collectAndRelease(p1, got);
+                // Release part=2 only after p1's reservation is freed so speculative part=2 does not trip against p1.
+                allowSlot2.countDown();
                 assertEquals(3, slot1Calls.get());
                 assertEquals(2, trips.get());
 
@@ -12135,6 +12139,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 collectAndRelease(p2, got);
                 assertEquals(1, slot2Calls.get());
             } finally {
+                allowSlot2.countDown();
                 coord.close();
             }
             assertEquals(files.stream().map(e -> e.path().toString()).toList(), got);

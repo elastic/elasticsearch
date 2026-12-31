@@ -292,6 +292,21 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
         runSmallBranchesWithTheAutoFetchPhase(new QueryPragmas(Settings.EMPTY));
     }
 
+    /** A fetch that still loads the vector the score reads saves nothing, so the automatic mode keeps the small branches eager. */
+    public void testAutoKeepsSmallBranchesEagerWhenTheVectorIsStillFetched() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder(SCORE_AFTER_A_FUSE.replace("LIMIT 20", "LIMIT 5").replace("| KEEP long, s\n", "")).stages(
+            EnumSet.of(Stage.LOGICAL_OPTIMIZATION)
+        )
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.AUTO))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
     /** A filter after the cut only drops rows, so the score below it is computed by the fetch too. */
     public void testScoreAfterAFilterWithTheFetchPhase() {
         assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());

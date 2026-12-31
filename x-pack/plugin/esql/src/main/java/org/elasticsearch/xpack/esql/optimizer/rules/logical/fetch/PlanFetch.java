@@ -1156,9 +1156,22 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return candidate;
     }
 
-    /** Whether the nodes compute columns for the fetch. */
+    /** Whether the nodes compute a column from an input the fetch no longer loads. */
     private static boolean computesInTheFetch(LogicalPlan plan) {
-        return plan.anyMatch(node -> node instanceof Fetch fetch && fetch.computed().isEmpty() == false);
+        return plan.anyMatch(node -> {
+            if (node instanceof Fetch fetch) {
+                AttributeSet loaded = AttributeSet.of(fetch.fetchedAttributes());
+                return fetch.computed()
+                    .stream()
+                    .anyMatch(
+                        alias -> alias.child()
+                            .references()
+                            .stream()
+                            .anyMatch(read -> read instanceof FieldAttribute && loaded.contains(read) == false)
+                    );
+            }
+            return false;
+        });
     }
 
     private static boolean isLarge(Attribute fetched) {

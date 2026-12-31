@@ -935,4 +935,68 @@ public class GenerativeRestTestTests extends ESTestCase {
     private static List<Column> columns(String... namesAndTypes) {
         return List.of(namesAndTypes).stream().map(s -> s.split(":")).map(p -> new Column(p[0], p[1], List.of())).toList();
     }
+
+    private static final String UNKNOWN_LOOKUP_ERROR = "verification_exception: line 1:30: Unknown index [message_types_lookup]";
+
+    public void testEmptyParquetWildcardLookupJoinAllowed() {
+        assertTrue(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM parque* | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+        assertTrue(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM parque*, parquet_emp* | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+    }
+
+    public void testEmptyParquetWildcardLookupJoinRejectsIndexSources() {
+        // an ordinary index, and a wildcard that could match an ordinary index, must still fail the test
+        assertFalse(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM employees | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+        assertFalse(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM partial* | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+        assertFalse(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM parque*, employees | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+    }
+
+    public void testEmptyParquetWildcardLookupJoinRejectsExactDatasetName() {
+        // an exact dataset name always resolves (to the dataset), so this error would be a genuine failure
+        assertFalse(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM parquet_employees | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+        assertFalse(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                UNKNOWN_LOOKUP_ERROR,
+                "FROM parquet_employees, parq* | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+    }
+
+    public void testEmptyParquetWildcardLookupJoinRequiresUnknownLookupError() {
+        assertFalse(
+            GenerativeRestTest.isWildcardMatchesNoParquetDatasetLookupJoinBug(
+                "verification_exception: line 1:30: Unknown index [employees]",
+                "FROM parque* | LOOKUP JOIN message_types_lookup ON message"
+            )
+        );
+    }
 }

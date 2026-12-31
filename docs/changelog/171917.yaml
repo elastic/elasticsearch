@@ -1,0 +1,5 @@
+area: Network
+issues: []
+pr: 171917
+summary: Tighten malformed request handling
+type: bug

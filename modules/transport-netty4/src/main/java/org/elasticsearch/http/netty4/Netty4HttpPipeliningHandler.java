@@ -19,9 +19,12 @@ import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.ssl.SslCloseCompletionEvent;
 import io.netty.util.ReferenceCountUtil;
@@ -34,12 +37,15 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.http.HttpHeadersValidationException;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.transport.netty4.Netty4Utils;
 import org.elasticsearch.transport.netty4.Netty4WriteThrottlingHandler;
@@ -51,6 +57,7 @@ import java.util.ArrayDeque;
 import java.util.Comparator;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Implements HTTP pipelining ordering, ensuring that responses are completely served in the same order as their corresponding requests.
@@ -71,6 +78,8 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
      */
     @Nullable
     private ChunkedWrite currentChunkedWrite;
+    /** Whether a resume of the chunked write is already scheduled on the event loop. */
+    private boolean flushScheduled;
 
     /**
      * HTTP request content stream for current request, it's null if there is no current request or request is fully-aggregated
@@ -85,6 +94,10 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
      */
     private int readSequence;
     private int writeSequence;
+
+    // Unlike currentChunkedWrite, stays true while waiting for a continuation.
+    private boolean chunkedResponseStarted;
+    private boolean requestBodyFailed;
 
     /**
      * Queue of pending writes that are flushed as the channel becomes writable. Queuing operations here instead of passing them to
@@ -126,6 +139,11 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
                 final Netty4HttpRequest netty4HttpRequest;
                 if (request.decoderResult().isFailure()) {
                     final Throwable cause = request.decoderResult().cause();
+                    if (cause instanceof HttpHeadersValidationException == false) {
+                        // Only genuine decoder failures invalidate the connection. Preserve the detailed bad request response.
+                        request.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+                        request.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+                    }
                     final Exception nonError;
                     if (cause instanceof Error) {
                         ExceptionsHelper.maybeDieOnAnotherThread(cause);
@@ -144,9 +162,22 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
                 handlePipelinedRequest(ctx, netty4HttpRequest);
             } else {
                 assert msg instanceof HttpContent : "expect HttpContent got " + msg;
-                assert currentRequestStream != null : "current stream must exists before handling http content";
                 shouldRead = false;
-                currentRequestStream.handleNettyContent((HttpContent) msg);
+                final var content = (HttpContent) msg;
+                if (content.decoderResult().isFailure()) {
+                    content.release();
+                    if (writeSequence == readSequence || (writeSequence == readSequence - 1 && chunkedResponseStarted)) {
+                        // We already sent the final status for this request.
+                        ctx.close();
+                    } else {
+                        requestBodyFailed = true;
+                        doWriteQueued(ctx);
+                        ctx.flush();
+                    }
+                } else {
+                    assert currentRequestStream != null : "current stream must exist before handling http content";
+                    currentRequestStream.handleNettyContent(content);
+                }
             }
         } finally {
             if (msg instanceof LastHttpContent) {
@@ -179,7 +210,10 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) {
         assert msg instanceof Netty4HttpResponse : "Invalid message type: " + msg.getClass();
         final Netty4HttpResponse restResponse = (Netty4HttpResponse) msg;
-        if (restResponse.getSequence() != writeSequence) {
+        if (requestBodyFailed && restResponse.getSequence() == readSequence - 1) {
+            // Completing this promise may itself close the connection, so wait for the 400 to be flushed.
+            Netty4Utils.addListener(ctx.channel().closeFuture(), ignored -> promise.tryFailure(new ClosedChannelException()));
+        } else if (restResponse.getSequence() != writeSequence) {
             // response is not at the current sequence number so we add it to the outbound queue
             enqueuePipelinedResponse(ctx, restResponse, promise);
         } else {
@@ -206,7 +240,24 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     }
 
     private void doWriteQueued(ChannelHandlerContext ctx) {
-        while (outboundHoldingQueue.isEmpty() == false && outboundHoldingQueue.peek().v1().getSequence() == writeSequence) {
+        while (true) {
+            if (requestBodyFailed && writeSequence == readSequence - 1) {
+                // Supersede any queued response for the malformed request. Channel closure fails its promise.
+                final var response = new Netty4FullHttpResponse(
+                    writeSequence,
+                    HttpVersion.HTTP_1_1,
+                    RestStatus.BAD_REQUEST,
+                    BytesArray.EMPTY
+                );
+                response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0).set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+                final var promise = ctx.newPromise();
+                Netty4Utils.addListener(promise, ignored -> ctx.close());
+                doWriteFullResponse(ctx, response, promise);
+                return;
+            }
+            if (outboundHoldingQueue.isEmpty() || outboundHoldingQueue.peek().v1().getSequence() != writeSequence) {
+                return;
+            }
             final Tuple<? extends Netty4HttpResponse, ChannelPromise> top = outboundHoldingQueue.poll();
             assert top != null : "we know the outbound holding queue to not be empty at this point";
             doWrite(ctx, top.v1(), top.v2());
@@ -256,6 +307,7 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
         final PromiseCombiner combiner = new PromiseCombiner(ctx.executor());
         final ChannelPromise first = ctx.newPromise();
         combiner.add((Future<Void>) first);
+        chunkedResponseStarted = true;
         final var firstBodyPart = readyResponse.firstBodyPart();
         assert currentChunkedWrite == null;
         currentChunkedWrite = new ChunkedWrite(combiner, promise, firstBodyPart);
@@ -298,6 +350,7 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
         assert finishingWriteBodyPart.isPartComplete();
         final var endOfResponse = finishingWriteBodyPart.isLastPart();
         if (endOfResponse) {
+            chunkedResponseStarted = false;
             writeSequence++;
             finishingWrite.combiner().finish(finishingWrite.onDone());
         } else {
@@ -371,9 +424,40 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
     public void channelWritabilityChanged(ChannelHandlerContext ctx) throws IOException {
         if (ctx.channel().isWritable()) {
-            doFlush(ctx);
+            if (currentChunkedWrite != null) {
+                scheduleFlush(ctx);
+            } else {
+                doFlush(ctx);
+            }
         }
         ctx.fireChannelWritabilityChanged();
+    }
+
+    /**
+     * Resumes a chunked write on a later pass of the event loop instead of in the current one, so that a response does not keep rendering
+     * chunks while the other channels on the loop wait. A scheduled task, unlike one passed to {@code execute}, is only picked up when the
+     * loop next collects its due tasks, which is after it has gone round again.
+     */
+    private void scheduleFlush(ChannelHandlerContext ctx) {
+        if (flushScheduled == false) {
+            flushScheduled = true;
+            ctx.executor().schedule(() -> {
+                flushScheduled = false;
+                // Tracked like the writability callback of the write throttling handler, so that the watchdog sees a render that stops
+                // making
+                // progress.
+                final boolean startedActivity = activityTracker.maybeStartActivity();
+                try {
+                    doFlush(ctx);
+                } catch (IOException e) {
+                    exceptionCaught(ctx, e);
+                } finally {
+                    if (startedActivity) {
+                        activityTracker.stopActivity();
+                    }
+                }
+            }, 0, TimeUnit.NANOSECONDS);
+        }
     }
 
     @Override

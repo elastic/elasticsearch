@@ -37,6 +37,7 @@ import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnKind;
@@ -607,6 +608,127 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         );
     }
 
+    /**
+     * The columns that are keys of a field that takes its value as one object, such as a histogram, are written as that object,
+     * since a destination that reads each dotted name on its own sees them as two objects, each with a key of the one that it needs.
+     * A column that is not a key of it is written by its name.
+     */
+    public void testColumnsThatAreKeysOfAnObjectValuedFieldAreWrittenAsOneObject() throws IOException {
+        try (
+            DoubleBlock.Builder p75 = blockFactory().newDoubleBlockBuilder(1);
+            DoubleBlock.Builder values = blockFactory().newDoubleBlockBuilder(1);
+            LongBlock.Builder counts = blockFactory().newLongBlockBuilder(1);
+            BytesRefBlock.Builder id = blockFactory().newBytesRefBlockBuilder(1)
+        ) {
+            p75.appendDouble(120.5);
+            values.beginPositionEntry().appendDouble(100.0).appendDouble(200.0).appendDouble(400.0).endPositionEntry();
+            counts.beginPositionEntry().appendLong(3).appendLong(2).appendLong(1).endPositionEntry();
+            id.appendBytesRef(new BytesRef("h1"));
+            assertThat(
+                rows(
+                    List.of("load_time.p75", "load_time.histogram.values", "load_time.histogram.counts", "_id"),
+                    new String[] { null, "load_time.histogram", "load_time.histogram", null },
+                    List.of(DataType.DOUBLE, DataType.DOUBLE, DataType.LONG, DataType.KEYWORD),
+                    p75.build(),
+                    values.build(),
+                    counts.build(),
+                    id.build()
+                ),
+                equalTo(
+                    List.of(
+                        Map.of(
+                            "load_time.p75",
+                            120.5,
+                            "load_time.histogram",
+                            Map.of("values", List.of(100.0, 200.0, 400.0), "counts", List.of(3, 2, 1)),
+                            "_id",
+                            "h1"
+                        )
+                    )
+                )
+            );
+        }
+    }
+
+    /** The dots of a key after the name of its field are objects within the object of the field, as the field reads them. */
+    public void testKeyWithADottedPathIsWrittenAsObjectsWithinTheObject() throws IOException {
+        try (
+            IntBlock.Builder scale = blockFactory().newIntBlockBuilder(1);
+            LongBlock.Builder indices = blockFactory().newLongBlockBuilder(1)
+        ) {
+            scale.appendInt(0);
+            indices.appendLong(7);
+            assertThat(
+                rows(
+                    List.of("e.scale", "e.positive.indices"),
+                    new String[] { "e", "e" },
+                    List.of(DataType.INTEGER, DataType.LONG),
+                    scale.build(),
+                    indices.build()
+                ),
+                equalTo(List.of(Map.of("e", Map.of("scale", 0, "positive", Map.of("indices", 7)))))
+            );
+        }
+    }
+
+    /** A row without a value for a key has none for it in the object, and the object is still there for the others. */
+    public void testNullInAKeyOfAnObjectLeavesTheRestOfTheObject() throws IOException {
+        try (LongBlock.Builder min = blockFactory().newLongBlockBuilder(2); LongBlock.Builder max = blockFactory().newLongBlockBuilder(2)) {
+            min.appendLong(1);
+            min.appendNull();
+            max.appendLong(5);
+            max.appendLong(6);
+            assertThat(
+                rows(List.of("m.min", "m.max"), new String[] { "m", "m" }, List.of(DataType.LONG, DataType.LONG), min.build(), max.build()),
+                equalTo(List.of(Map.of("m", Map.of("min", 1, "max", 5)), Map.of("m", Map.of("max", 6))))
+            );
+        }
+    }
+
+    /** The object of a field is the same one in a later page, so that a batch of several pages writes one object for it. */
+    public void testKeysOfAnObjectInSeveralPagesShareIt() throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+            for (long page = 0; page < 2; page++) {
+                try (
+                    LongBlock.Builder values = blockFactory().newLongBlockBuilder(1);
+                    LongBlock.Builder counts = blockFactory().newLongBlockBuilder(1)
+                ) {
+                    values.appendLong(page);
+                    counts.appendLong(10 + page);
+                    appendPage(
+                        builder,
+                        List.of("h.values", "h.counts"),
+                        new String[] { "h", "h" },
+                        List.of(DataType.LONG, DataType.LONG),
+                        values.build(),
+                        counts.build()
+                    );
+                }
+            }
+            assertThat(
+                toMaps(builder),
+                equalTo(List.of(Map.of("h", Map.of("values", 0, "counts", 10)), Map.of("h", Map.of("values", 1, "counts", 11))))
+            );
+        }
+    }
+
+    /** A column with no field of its own is written by its name, one top-level key, whatever dots the name has. */
+    public void testColumnWithoutAnObjectFieldIsWrittenByItsName() throws IOException {
+        try (
+            LongBlock.Builder a = blockFactory().newLongBlockBuilder(1);
+            LongBlock.Builder ab = blockFactory().newLongBlockBuilder(1);
+            LongBlock.Builder dotted = blockFactory().newLongBlockBuilder(1)
+        ) {
+            a.appendLong(1);
+            ab.appendLong(2);
+            dotted.appendLong(3);
+            List<String> names = List.of("a", "a.b", "a..b");
+            List<DataType> types = List.of(DataType.LONG, DataType.LONG, DataType.LONG);
+            Map<String, Object> expected = Map.of("a", 1, "a.b", 2, "a..b", 3);
+            assertThat(rows(names, null, types, a.build(), ab.build(), dotted.build()), equalTo(List.of(expected)));
+        }
+    }
+
     public void testFlattenedShapes() throws IOException {
         record Shape(String json, List<String> leafs, Map<String, Object> source) {}
         List<Shape> shapes = List.of(
@@ -936,18 +1058,34 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {
+        return rows(IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList(), null, types, blocks);
+    }
+
+    /** The rows of the page, with columns named {@code names}, of which those with an entry of {@code objectFields} are keys of it. */
+    private List<Map<String, Object>> rows(List<String> names, String[] objectFields, List<DataType> types, Block... blocks)
+        throws IOException {
         try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
-            appendPage(builder, types, blocks);
+            appendPage(builder, names, objectFields, types, blocks);
             return builder.docCount() == 0 ? List.of() : toMaps(builder);
         }
     }
 
     /** Appends the page of {@code blocks}, with columns named {@code c0}, {@code c1}..., and releases it. */
     private static void appendPage(EscfColumnBatchBuilder builder, List<DataType> types, Block... blocks) {
+        appendPage(builder, IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList(), null, types, blocks);
+    }
+
+    /** Appends the page of {@code blocks}, with columns named {@code names}, and releases it. */
+    private static void appendPage(
+        EscfColumnBatchBuilder builder,
+        List<String> names,
+        @Nullable String[] objectFields,
+        List<DataType> types,
+        Block... blocks
+    ) {
         Page page = new Page(blocks);
-        List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         try {
-            PageToEscfBatch.append(builder, page, names, types);
+            PageToEscfBatch.append(builder, page, names, types, -1, null, objectFields);
         } finally {
             page.releaseBlocks();
         }

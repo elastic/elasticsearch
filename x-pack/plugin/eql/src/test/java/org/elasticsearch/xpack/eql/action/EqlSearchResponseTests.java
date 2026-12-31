@@ -10,8 +10,10 @@ import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -177,6 +179,23 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
         } finally {
             response.decRef();
         }
+    }
+
+    /**
+     * The first bytes of these sources don't show their content type, so it is found by parsing them. The comment must not be copied
+     * into the response, since that would make it invalid JSON.
+     */
+    public void testEventToXContentSourceWithUndetectedType() throws IOException {
+        for (String source : List.of("a: 1\nb:\n  - x\n", "/* note */ {\"a\":1,\"b\":[\"x\"]}")) {
+            Event event = new Event("index", "id", new BytesArray(source), null, false);
+            assertEquals("""
+                {"_index":"index","_id":"id","_source":{"a":1,"b":["x"]}}""", toXContent(event, XContentType.JSON, false).utf8ToString());
+        }
+    }
+
+    public void testEventToXContentUndetectableSource() {
+        Event event = new Event("index", "id", new BytesArray(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f }), null, false);
+        expectThrows(NotXContentException.class, () -> toXContent(event, XContentType.JSON, false));
     }
 
     /**

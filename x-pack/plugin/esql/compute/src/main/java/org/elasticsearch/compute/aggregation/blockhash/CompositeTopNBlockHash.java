@@ -45,7 +45,7 @@ import java.util.List;
  */
 final class CompositeTopNBlockHash extends BlockHash {
 
-    private final BlockHash inner;
+    final BlockHash inner;
     private final int primaryChannel;
     private final ElementType primaryType;
     private final boolean primaryAsc;
@@ -58,6 +58,16 @@ final class CompositeTopNBlockHash extends BlockHash {
     private final BytesRefTopNSet bytesRefTopValues;
 
     CompositeTopNBlockHash(List<BlockHash.GroupSpec> groups, BlockHash.TopNDef topNDef, BlockFactory blockFactory, int emitBatchSize) {
+        this(groups, topNDef, blockFactory, emitBatchSize, true);
+    }
+
+    CompositeTopNBlockHash(
+        List<BlockHash.GroupSpec> groups,
+        BlockHash.TopNDef topNDef,
+        BlockFactory blockFactory,
+        int emitBatchSize,
+        boolean runCombineEnabled
+    ) {
         super(blockFactory);
         this.limit = topNDef.limit();
         BlockHash.SortKey primary = topNDef.primaryKey();
@@ -79,7 +89,7 @@ final class CompositeTopNBlockHash extends BlockHash {
             List<BlockHash.GroupSpec> strippedGroups = groups.stream()
                 .map(g -> g.topNDef() == null ? g : new BlockHash.GroupSpec(g.channel(), g.elementType(), g.categorizeDef(), null))
                 .toList();
-            this.inner = new PackedValuesBlockHash(strippedGroups, blockFactory, emitBatchSize);
+            this.inner = new PackedValuesBlockHash(strippedGroups, blockFactory, emitBatchSize, false, runCombineEnabled);
             if (primaryType == ElementType.LONG) {
                 this.longTopValues = new LongTopNSet(blockFactory.bigArrays(), primaryAsc ? SortOrder.ASC : SortOrder.DESC, limit);
                 this.bytesRefTopValues = null;

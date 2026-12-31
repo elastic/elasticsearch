@@ -62,7 +62,7 @@ public final class RewriteUngroupedMvCountValues extends OptimizerRules.Optimize
     // DataType.DOUBLE is intentionally excluded: MultivalueDedupeDouble (used when grouping on
     // multivalue double blocks) compares values with `==` instead of Double.doubleToLongBits,
     // which collapses -0.0/+0.0 and does not deduplicate NaN, diverging from ValuesDoubleAggregator.
-    private static final Set<DataType> ALLOWED_TYPES = EnumSet.of(
+    static final Set<DataType> ALLOWED_TYPES = EnumSet.of(
         DataType.INTEGER,
         DataType.LONG,
         DataType.UNSIGNED_LONG,

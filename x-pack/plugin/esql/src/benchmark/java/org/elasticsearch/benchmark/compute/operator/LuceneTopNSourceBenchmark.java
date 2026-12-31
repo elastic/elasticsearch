@@ -138,11 +138,12 @@ public class LuceneTopNSourceBenchmark {
 
     private static final String TIMESTAMP = "@timestamp";
     private static final String HOST = "host.name";
+    private static final String STATUS = "status";
     private static final long START = 1_704_067_200_000L; // 2024-01-01T00:00:00Z
     private static final long DAY = TimeUnit.DAYS.toMillis(1);
     private static final int HOSTS = 1000;
     /** Bumped whenever the generated data changes, so stale indices are rebuilt. */
-    private static final int DATA_VERSION = 1;
+    private static final int DATA_VERSION = 11;
 
     private static final BlockFactory BLOCK_FACTORY = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
         .breaker(new NoopCircuitBreaker("none"))
@@ -188,6 +189,12 @@ public class LuceneTopNSourceBenchmark {
     @Param({ "false", "true" })
     public String dataStream;
 
+    /**
+     * The field to sort on: {@code timestamp}, or {@code status}, a long with a few values of which one covers most documents.
+     */
+    @Param({ "timestamp" })
+    public String sortField;
+
     private Directory directory;
     private DirectoryReader reader;
     private MapperService mapperService;
@@ -222,7 +229,9 @@ public class LuceneTopNSourceBenchmark {
         SearchExecutionContext ctx = searchExecutionContext(mapperService, searcher);
         shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
         luceneQuery = queryBuilder(query).toQuery(ctx);
-        FieldSortBuilder sort = new FieldSortBuilder(TIMESTAMP).unmappedType("date");
+        FieldSortBuilder sort = sortField.equals("status")
+            ? new FieldSortBuilder(STATUS).unmappedType("long")
+            : new FieldSortBuilder(TIMESTAMP).unmappedType("date");
         // ES|QL puts nulls first when sorting descending and last when ascending
         if (order.equals("desc")) {
             sort.order(SortOrder.DESC).missing("_first");
@@ -340,9 +349,10 @@ public class LuceneTopNSourceBenchmark {
             null,
             null
         );
-        String mapping = """
-            {"_doc": {%s"properties": {"@timestamp": {"type": "date"}, "host": {"properties": {"name": {"type": "keyword"}}}}}}"""
-            .formatted(dataStream ? "\"_data_stream_timestamp\": {\"enabled\": true}, " : "");
+        String mapping =
+            """
+                {"_doc": {%s"properties": {"@timestamp": {"type": "date"}, "status": {"type": "long"}, "host": {"properties": {"name": {"type": "keyword"}}}}}}"""
+                .formatted(dataStream ? "\"_data_stream_timestamp\": {\"enabled\": true}, " : "");
         try {
             mapperService.merge("_doc", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
         } catch (IOException e) {
@@ -388,6 +398,18 @@ public class LuceneTopNSourceBenchmark {
      */
     private static long timestamp(int i, int docs) {
         return START + i * (DAY / docs);
+    }
+
+    /**
+     * A few values, one of which covers most of the documents, fixed per document.
+     */
+    private static long status(int i) {
+        int h = Math.floorMod(Long.hashCode(i * 0xC2B2AE3D27D4EB4FL), 100);
+        return h < 90 ? 200 : h < 95 ? 404 : h < 98 ? 500 : 301;
+    }
+
+    private String sortFieldName() {
+        return sortField.equals("status") ? STATUS : TIMESTAMP;
     }
 
     private static String host(int i) {
@@ -458,8 +480,9 @@ public class LuceneTopNSourceBenchmark {
                 int i = order[n];
                 String source = String.format(
                     Locale.ROOT,
-                    "{\"@timestamp\": %d, \"host\": {\"name\": \"%s\"}}",
+                    "{\"@timestamp\": %d, \"status\": %d, \"host\": {\"name\": \"%s\"}}",
                     timestamp(i, docs),
+                    status(i),
                     host(i)
                 );
                 ParsedDocument parsed = mapperService.documentMapper()
@@ -503,10 +526,42 @@ public class LuceneTopNSourceBenchmark {
                                             bench.limit = limit;
                                             bench.drivers = drivers;
                                             bench.dataStream = dataStream;
+                                            bench.sortField = "timestamp";
                                             bench.check();
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The sort on a few values, over the same parameters that matter for it.
+     */
+    static void selfTestStatus() {
+        for (String mode : List.of("standard", "logsdb", "logsdb_columnar")) {
+            for (int segments : new int[] { 1, 10 }) {
+                for (String order : List.of("desc", "asc")) {
+                    for (String query : List.of("match_all", "terms")) {
+                        for (int limit : new int[] { 1, 100, 10_000 }) {
+                            for (int drivers : new int[] { 1, 4 }) {
+                                LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
+                                bench.mode = mode;
+                                bench.indexSort = "timestamp";
+                                bench.timestamps = "append";
+                                bench.segments = segments;
+                                bench.docs = 20_000;
+                                bench.order = order;
+                                bench.query = query;
+                                bench.limit = limit;
+                                bench.drivers = drivers;
+                                bench.dataStream = "false";
+                                bench.sortField = "status";
+                                bench.check();
                             }
                         }
                     }
@@ -579,7 +634,7 @@ public class LuceneTopNSourceBenchmark {
             DocVector docs = ((DocBlock) page.getBlock(0)).asVector();
             for (int p = 0; p < page.getPositionCount(); p++) {
                 LeafReaderContext leaf = leaves.get(docs.segments().getInt(p));
-                SortedNumericDocValues dv = DocValues.getSortedNumeric(leaf.reader(), TIMESTAMP);
+                SortedNumericDocValues dv = DocValues.getSortedNumeric(leaf.reader(), sortFieldName());
                 if (dv.advanceExact(docs.docs().getInt(p)) == false) {
                     throw new AssertionError("document without a timestamp");
                 }
@@ -595,7 +650,7 @@ public class LuceneTopNSourceBenchmark {
         int n = 0;
         for (int i = 0; i < docs; i++) {
             if (matches(query, i, docs)) {
-                values[n++] = timestamp(i, docs);
+                values[n++] = sortField.equals("status") ? status(i) : timestamp(i, docs);
             }
         }
         return topN(Arrays.copyOf(values, n));

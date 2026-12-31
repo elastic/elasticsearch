@@ -99,8 +99,67 @@ public record SplitDiscoveryContext(
     List<Expression> filePruningHints,
     // Whether fan-out slot listing may issue speculative look-ahead LISTs beyond the active waiter.
     // Multi-node paged reducers disable this before startup so resident + in-flight pages stay <= 3.
-    boolean allowSpeculativeLookAhead
+    boolean allowSpeculativeLookAhead,
+    // Leading Hive partition sort key for best-first first-level folder ordering and coordinator skip.
+    // Null for TopNByExec, non-partition keys, transformed keys, and non-TopN queries.
+    @Nullable PartitionSortKey partitionSortKey
 ) {
+    /**
+     * As the canonical constructor, with no best-first partition sort key.
+     */
+    public SplitDiscoveryContext(
+        SourceMetadata metadata,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        Map<String, Object> config,
+        PartitionMetadata partitionInfo,
+        List<Expression> filterHints,
+        ExternalSchema querySchema,
+        @Nullable ExternalSchema unifiedSchema,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        DeclaredReadSpec declaredReadSpec,
+        Set<String> metadataColumnNames,
+        @Nullable Set<String> retainedPartitionKeys,
+        int rowLimit,
+        @Nullable PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit,
+        @Nullable ListingResume resume,
+        boolean pagedListing,
+        boolean reducingScan,
+        List<Expression> filePruningHints,
+        boolean allowSpeculativeLookAhead
+    ) {
+        this(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing,
+            reducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead,
+            null
+        );
+    }
+
     /**
      * As the canonical constructor, with speculative look-ahead enabled.
      */
@@ -395,7 +454,8 @@ public record SplitDiscoveryContext(
             pagedListing,
             reducingScan,
             filePruningHints,
-            allowSpeculativeLookAhead
+            allowSpeculativeLookAhead,
+            partitionSortKey
         );
     }
 
@@ -424,7 +484,8 @@ public record SplitDiscoveryContext(
             pagedListing,
             reducingScan,
             filePruningHints,
-            allowSpeculativeLookAhead
+            allowSpeculativeLookAhead,
+            partitionSortKey
         );
     }
 
@@ -453,7 +514,8 @@ public record SplitDiscoveryContext(
             newPagedListing,
             reducingScan,
             filePruningHints,
-            allowSpeculativeLookAhead
+            allowSpeculativeLookAhead,
+            partitionSortKey
         );
     }
 
@@ -481,7 +543,8 @@ public record SplitDiscoveryContext(
             pagedListing,
             newReducingScan,
             filePruningHints,
-            allowSpeculativeLookAhead
+            allowSpeculativeLookAhead,
+            partitionSortKey
         );
     }
 
@@ -510,7 +573,8 @@ public record SplitDiscoveryContext(
             pagedListing,
             reducingScan,
             filePruningHints,
-            newAllowSpeculativeLookAhead
+            newAllowSpeculativeLookAhead,
+            partitionSortKey
         );
     }
 
@@ -542,7 +606,38 @@ public record SplitDiscoveryContext(
             pagedListing,
             reducingScan,
             filePruningHints,
-            allowSpeculativeLookAhead
+            allowSpeculativeLookAhead,
+            partitionSortKey
+        );
+    }
+
+    /** Returns a copy with the given leading Hive partition sort key (or {@code null} to disable best-first ordering/skip). */
+    public SplitDiscoveryContext withPartitionSortKey(@Nullable PartitionSortKey newPartitionSortKey) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing,
+            reducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead,
+            newPartitionSortKey
         );
     }
 

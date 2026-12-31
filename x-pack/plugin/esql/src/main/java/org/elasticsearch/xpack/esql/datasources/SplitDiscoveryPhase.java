@@ -20,10 +20,12 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
@@ -31,26 +33,40 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PartitionSortKey;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.plan.logical.Drop;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Streaming;
+import org.elasticsearch.xpack.esql.plan.logical.Subquery;
+import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -89,23 +105,73 @@ public final class SplitDiscoveryPhase {
     private SplitDiscoveryPhase() {}
 
     /**
+     * Leading-key sort candidate recovered from an ancestor global {@link TopN} / {@link TopNExec}.
+     */
+    /** Maximum contiguous partition sort keys carried for outer-level alignment across tunnelled folders. */
+    private static final int MAX_PARTITION_SORT_LEVELS = 8;
+
+    public record LeadingSortCandidate(
+        Attribute attribute,
+        boolean ascending,
+        boolean nullsFirst,
+        List<LeadingSortCandidate> secondary,
+        boolean holdEligible,
+        int holdLimit
+    ) {
+        public LeadingSortCandidate(Attribute attribute, boolean ascending, boolean nullsFirst) {
+            this(attribute, ascending, nullsFirst, List.of(), false, FormatReader.NO_LIMIT);
+        }
+
+        public LeadingSortCandidate(Attribute attribute, boolean ascending, boolean nullsFirst, List<LeadingSortCandidate> secondary) {
+            this(attribute, ascending, nullsFirst, secondary, false, FormatReader.NO_LIMIT);
+        }
+
+        public LeadingSortCandidate {
+            secondary = secondary == null || secondary.isEmpty() ? List.of() : List.copyOf(secondary);
+            if (holdEligible == false || holdLimit <= 0) {
+                holdEligible = false;
+                holdLimit = FormatReader.NO_LIMIT;
+            }
+        }
+
+        LeadingSortCandidate withoutHold() {
+            if (holdEligible == false) {
+                return this;
+            }
+            return new LeadingSortCandidate(attribute, ascending, nullsFirst, secondary, false, FormatReader.NO_LIMIT);
+        }
+    }
+
+    /**
      * An {@link ExternalRelation} found inside a fragment, paired with the conjuncts of the {@link Filter} ancestors
      * that guard it — the seed for its partition pruning. Empty {@code filters} means the relation is unfiltered and
      * every file must be read. {@code filteredLimit} is true when a {@link Limit} was dropped by a {@link Filter},
-     * so remaining matching rows are unknown until read.
+     * so remaining matching rows are unknown until read. {@code leadingSort} carries the leading key of an ancestor
+     * {@link TopN} across row-preserving commands so the fragment discovery path can order Hive partition folders
+     * best-first.
      */
-    public record GuardedRelation(ExternalRelation relation, List<Expression> filters, int rowLimit, boolean filteredLimit) {
+    public record GuardedRelation(
+        ExternalRelation relation,
+        List<Expression> filters,
+        int rowLimit,
+        boolean filteredLimit,
+        @Nullable LeadingSortCandidate leadingSort
+    ) {
         public GuardedRelation {
             filters = List.copyOf(filters);
         }
 
+        public GuardedRelation(ExternalRelation relation, List<Expression> filters, int rowLimit, boolean filteredLimit) {
+            this(relation, filters, rowLimit, filteredLimit, null);
+        }
+
         public GuardedRelation(ExternalRelation relation, List<Expression> filters, int rowLimit) {
-            this(relation, filters, rowLimit, false);
+            this(relation, filters, rowLimit, false, null);
         }
 
         /** A relation with no limit above it, or one the commands in between make no promise about. */
         public GuardedRelation(ExternalRelation relation, List<Expression> filters) {
-            this(relation, filters, FormatReader.NO_LIMIT, false);
+            this(relation, filters, FormatReader.NO_LIMIT, false, null);
         }
     }
 
@@ -125,7 +191,7 @@ public final class SplitDiscoveryPhase {
      */
     public static List<GuardedRelation> guardedRelations(LogicalPlan fragment) {
         List<GuardedRelation> guarded = new ArrayList<>();
-        collectGuardedRelations(fragment, List.of(), FormatReader.NO_LIMIT, false, guarded);
+        collectGuardedRelations(fragment, List.of(), FormatReader.NO_LIMIT, false, null, guarded);
         return guarded;
     }
 
@@ -134,10 +200,11 @@ public final class SplitDiscoveryPhase {
         List<Expression> ancestorFilters,
         int rowLimit,
         boolean filteredLimit,
+        @Nullable LeadingSortCandidate leadingSort,
         List<GuardedRelation> guarded
     ) {
         if (plan instanceof ExternalRelation external) {
-            guarded.add(new GuardedRelation(external, ancestorFilters, rowLimit, filteredLimit));
+            guarded.add(new GuardedRelation(external, ancestorFilters, rowLimit, filteredLimit, leadingSort));
             return;
         }
 
@@ -153,10 +220,81 @@ public final class SplitDiscoveryPhase {
             extended.addAll(splitAnd(filter.condition()));
             filtersForChildren = List.copyOf(extended);
         }
+        LeadingSortCandidate sortForChildren = leadingSortForChildren(plan, leadingSort);
 
         for (LogicalPlan child : plan.children()) {
-            collectGuardedRelations(child, filtersForChildren, limitForChildren, filteredLimitForChildren, guarded);
+            collectGuardedRelations(child, filtersForChildren, limitForChildren, filteredLimitForChildren, sortForChildren, guarded);
         }
+    }
+
+    @Nullable
+    private static LeadingSortCandidate buildLeadingSortCandidate(List<Order> orders, Expression limitExpr) {
+        if (orders.isEmpty()) {
+            return null;
+        }
+        Order first = orders.getFirst();
+        Attribute firstAttr = Expressions.attribute(first.child());
+        if (firstAttr == null) {
+            return null;
+        }
+        int holdLimit = limitExpr instanceof Literal lit && lit.value() instanceof Integer n && n > 0 ? n : FormatReader.NO_LIMIT;
+        boolean holdEligible = holdLimit > 0;
+        int cap = Math.min(orders.size(), MAX_PARTITION_SORT_LEVELS);
+        List<LeadingSortCandidate> secondary = new ArrayList<>();
+        for (int i = 1; i < cap; i++) {
+            Order order = orders.get(i);
+            Attribute attr = Expressions.attribute(order.child());
+            if (attr == null) {
+                break;
+            }
+            secondary.add(
+                new LeadingSortCandidate(
+                    attr,
+                    order.direction() == Order.OrderDirection.ASC,
+                    order.nullsPosition() == Order.NullsPosition.FIRST
+                )
+            );
+        }
+        return new LeadingSortCandidate(
+            firstAttr,
+            first.direction() == Order.OrderDirection.ASC,
+            first.nullsPosition() == Order.NullsPosition.FIRST,
+            secondary,
+            holdEligible,
+            holdLimit
+        );
+    }
+
+    /**
+     * Strict Gate A whitelist of logical plans between {@link TopN} and the source that are
+     * guaranteed not to drop rows (separate from {@link PartitionPruningRule#rowPreserving}).
+     */
+    private static boolean holdSafeLogical(LogicalPlan plan) {
+        return plan instanceof Project
+            || plan instanceof Drop
+            || plan instanceof Rename
+            || plan instanceof Eval
+            || plan instanceof OrderBy
+            || plan instanceof Subquery;
+    }
+
+    /**
+     * Strict Gate A whitelist of physical execs between {@link TopNExec} and the source that are
+     * guaranteed not to drop rows (separate from {@link PartitionPruningRule#rowPreserving}).
+     */
+    private static boolean holdSafePhysical(PhysicalPlan plan) {
+        return plan instanceof ProjectExec || plan instanceof EvalExec || plan instanceof ExchangeExec;
+    }
+
+    @Nullable
+    private static LeadingSortCandidate leadingSortForChildren(LogicalPlan plan, @Nullable LeadingSortCandidate current) {
+        if (plan instanceof TopN topN) {
+            return buildLeadingSortCandidate(topN.order(), topN.limit());
+        }
+        if (current != null && PartitionPruningRule.rowPreserving(plan)) {
+            return holdSafeLogical(plan) ? current : current.withoutHold();
+        }
+        return null;
     }
 
     /**
@@ -730,6 +868,44 @@ public final class SplitDiscoveryPhase {
         Executor executor,
         ActionListener<Result> listener
     ) {
+        resolveExternalSplitsWithStatsAsync(
+            plan,
+            sourceFactories,
+            maxRecordBytes,
+            isCancelled,
+            seedFilters,
+            seedRowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            pagedListing,
+            reducingScan,
+            allowSpeculativeLookAhead,
+            null,
+            executor,
+            listener
+        );
+    }
+
+    public static void resolveExternalSplitsWithStatsAsync(
+        PhysicalPlan plan,
+        Map<String, ExternalSourceFactory> sourceFactories,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        List<Expression> seedFilters,
+        int seedRowLimit,
+        PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit,
+        boolean pagedListing,
+        boolean reducingScan,
+        boolean allowSpeculativeLookAhead,
+        @Nullable LeadingSortCandidate seedLeadingSort,
+        Executor executor,
+        ActionListener<Result> listener
+    ) {
         ActionListener.run(listener, l -> {
             ScanStats stats = new ScanStats();
             ExternalPlanningIo planningIo = ExternalPlanningIo.current();
@@ -737,6 +913,7 @@ public final class SplitDiscoveryPhase {
                 plan,
                 seedFilters,
                 seedRowLimit,
+                seedLeadingSort,
                 new Traversal(
                     sourceFactories,
                     maxRecordBytes,
@@ -832,23 +1009,26 @@ public final class SplitDiscoveryPhase {
         PhysicalPlan plan,
         List<Expression> ancestorFilters,
         int rowLimit,
+        @Nullable LeadingSortCandidate leadingSort,
         Traversal traversal,
         Executor executor,
         ActionListener<PhysicalPlan> listener
     ) {
         if (plan instanceof ExternalSourceExec exec) {
-            resolveExternalSourceAsync(exec, ancestorFilters, rowLimit, traversal, executor, listener);
+            resolveExternalSourceAsync(exec, ancestorFilters, rowLimit, leadingSort, traversal, executor, listener);
             return;
         }
         if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
             // Eager LimitExec→source also takes this rowLimit (parquet footer budget). Not paged-only.
             int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
-            // Limit is not row-preserving: a FilterExec above it must not prune the source.
+            // Limit is not row-preserving: a FilterExec above it must not prune the source, and
+            // ordering the source best-first must not alter which rows a lower LimitExec keeps.
             List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
             resolveRecursiveAsync(
                 limit.child(),
                 filtersForChildren,
                 childLimit,
+                null,
                 traversal,
                 executor,
                 listener.map(resolved -> resolved == limit.child() ? plan : limit.replaceChild(resolved))
@@ -865,6 +1045,10 @@ public final class SplitDiscoveryPhase {
             filtersForChildren = List.copyOf(extended);
         }
 
+        // Only global TopNExec produces a leading-key sort candidate (TopNByExec is per-group and
+        // has no shared global bound). Propagate only through row-preserving nodes and ExchangeExec.
+        LeadingSortCandidate sortForChildren = leadingSortForChildren(plan, leadingSort);
+
         List<PhysicalPlan> children = plan.children();
         if (children.isEmpty()) {
             listener.onResponse(plan);
@@ -878,9 +1062,94 @@ public final class SplitDiscoveryPhase {
             new ArrayList<>(children.size()),
             filtersForChildren,
             FormatReader.NO_LIMIT,
+            sortForChildren,
             traversal,
             executor,
             listener
+        );
+    }
+
+    @Nullable
+    private static LeadingSortCandidate leadingSortForChildren(PhysicalPlan plan, @Nullable LeadingSortCandidate current) {
+        if (plan instanceof TopNExec topN) {
+            return buildLeadingSortCandidate(topN.order(), topN.limit());
+        }
+        if (current != null && (PartitionPruningRule.rowPreserving(plan) || plan instanceof ExchangeExec)) {
+            return holdSafePhysical(plan) ? current : current.withoutHold();
+        }
+        return null;
+    }
+
+    @Nullable
+    private static PartitionSortKey resolveSinglePartitionSortKey(
+        ExternalSourceExec exec,
+        LeadingSortCandidate candidate,
+        PartitionMetadata partitionInfo
+    ) {
+        Attribute sourceAttr = null;
+        for (Attribute attribute : exec.output()) {
+            if (attribute.id().equals(candidate.attribute().id())) {
+                sourceAttr = attribute;
+                break;
+            }
+        }
+        if (sourceAttr == null) {
+            return null;
+        }
+        String name = sourceAttr.name();
+        DataType partType = partitionInfo.partitionColumns().get(name);
+        if (partType == null || PartitionSortKey.supports(partType) == false) {
+            return null;
+        }
+        if (ReservedPartitionNames.surface(name).equals(name) == false) {
+            return null;
+        }
+        DeclaredReadSpec declared = exec.declaredReadSpec();
+        if (declared != null && (declared.renames().containsKey(name) || declared.renames().containsValue(name))) {
+            return null;
+        }
+        if (partType.equals(sourceAttr.dataType()) == false) {
+            return null;
+        }
+        return new PartitionSortKey(name, partType, candidate.ascending(), candidate.nullsFirst());
+    }
+
+    @Nullable
+    private static PartitionSortKey resolvePartitionSortKey(
+        ExternalSourceExec exec,
+        @Nullable LeadingSortCandidate candidate,
+        @Nullable PartitionMetadata partitionInfo
+    ) {
+        if (candidate == null || exec.pushedTopN() != null || partitionInfo == null) {
+            return null;
+        }
+        PartitionSortKey first = resolveSinglePartitionSortKey(exec, candidate, partitionInfo);
+        if (first == null) {
+            return null;
+        }
+        List<PartitionSortKey> secondary = List.of();
+        if (candidate.secondary().isEmpty() == false) {
+            Set<String> seen = new HashSet<>();
+            seen.add(first.columnName());
+            secondary = new ArrayList<>(candidate.secondary().size());
+            for (LeadingSortCandidate next : candidate.secondary()) {
+                PartitionSortKey resolved = resolveSinglePartitionSortKey(exec, next, partitionInfo);
+                if (resolved == null || seen.add(resolved.columnName()) == false) {
+                    break;
+                }
+                secondary.add(resolved);
+            }
+        }
+        boolean holdEligible = candidate.holdEligible() && candidate.holdLimit() > 0 && exec.pruningConditions().isEmpty();
+        int holdLimit = holdEligible ? candidate.holdLimit() : FormatReader.NO_LIMIT;
+        return new PartitionSortKey(
+            first.columnName(),
+            first.dataType(),
+            first.ascending(),
+            first.nullsFirst(),
+            secondary,
+            holdEligible,
+            holdLimit
         );
     }
 
@@ -891,6 +1160,7 @@ public final class SplitDiscoveryPhase {
         List<PhysicalPlan> newChildren,
         List<Expression> filtersForChildren,
         int rowLimit,
+        @Nullable LeadingSortCandidate leadingSort,
         Traversal traversal,
         Executor executor,
         ActionListener<PhysicalPlan> listener
@@ -915,15 +1185,34 @@ public final class SplitDiscoveryPhase {
             return;
         }
         try {
-            resolveRecursiveAsync(children.get(index), filtersForChildren, rowLimit, traversal, executor, ActionListener.wrap(resolved -> {
-                newChildren.add(resolved);
-                resolveChildrenAsync(plan, children, index + 1, newChildren, filtersForChildren, rowLimit, traversal, executor, listener);
-            }, e -> {
-                for (PhysicalPlan resolvedChild : newChildren) {
-                    closeContinuations(resolvedChild);
-                }
-                listener.onFailure(e);
-            }));
+            resolveRecursiveAsync(
+                children.get(index),
+                filtersForChildren,
+                rowLimit,
+                leadingSort,
+                traversal,
+                executor,
+                ActionListener.wrap(resolved -> {
+                    newChildren.add(resolved);
+                    resolveChildrenAsync(
+                        plan,
+                        children,
+                        index + 1,
+                        newChildren,
+                        filtersForChildren,
+                        rowLimit,
+                        leadingSort,
+                        traversal,
+                        executor,
+                        listener
+                    );
+                }, e -> {
+                    for (PhysicalPlan resolvedChild : newChildren) {
+                        closeContinuations(resolvedChild);
+                    }
+                    listener.onFailure(e);
+                })
+            );
         } catch (Exception e) {
             for (PhysicalPlan resolvedChild : newChildren) {
                 closeContinuations(resolvedChild);
@@ -1001,13 +1290,14 @@ public final class SplitDiscoveryPhase {
         ExternalSourceExec exec,
         List<Expression> ancestorFilters,
         int rowLimit,
+        @Nullable LeadingSortCandidate leadingSort,
         Traversal traversal,
         Executor executor,
         ActionListener<PhysicalPlan> listener
     ) {
         ExternalSourceFactory factory = traversal.sourceFactories().get(exec.sourceType());
         SplitProvider splitProvider = factory != null ? factory.splitProvider() : SplitProvider.SINGLE;
-        SplitDiscoveryContext context = discoveryContext(exec, ancestorFilters, rowLimit, traversal);
+        SplitDiscoveryContext context = discoveryContext(exec, ancestorFilters, rowLimit, leadingSort, traversal);
 
         boolean performedDiscovery = splitProvider != SplitProvider.SINGLE;
         splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
@@ -1026,8 +1316,19 @@ public final class SplitDiscoveryPhase {
         int rowLimit,
         Traversal traversal
     ) {
+        return discoveryContext(exec, ancestorFilters, rowLimit, null, traversal);
+    }
+
+    private static SplitDiscoveryContext discoveryContext(
+        ExternalSourceExec exec,
+        List<Expression> ancestorFilters,
+        int rowLimit,
+        @Nullable LeadingSortCandidate leadingSort,
+        Traversal traversal
+    ) {
         FileList fileList = exec.fileList();
         PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
+        PartitionSortKey partitionSortKey = resolvePartitionSortKey(exec, leadingSort, partitionInfo);
 
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
         ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
@@ -1072,7 +1373,8 @@ public final class SplitDiscoveryPhase {
             traversal.pagedListing(),
             traversal.reducingScan(),
             boundPruningConditions(exec.pruningConditions(), exec.output()),
-            traversal.allowSpeculativeLookAhead()
+            traversal.allowSpeculativeLookAhead(),
+            partitionSortKey
         );
     }
 

@@ -1818,6 +1818,7 @@ public class ComputeService {
                 pagedListing,
                 reducingScan,
                 allowSpeculativeLookAhead,
+                work.guarded().leadingSort(),
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {

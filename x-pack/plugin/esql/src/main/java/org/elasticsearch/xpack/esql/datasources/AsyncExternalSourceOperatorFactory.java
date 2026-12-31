@@ -1018,6 +1018,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // into skipPlan/thresholdSkip -> dynamicThreshold(), so holding both locks in opposite
         // orders would invert the lock hierarchy.
         sliceQueue.reorder(order);
+        sliceQueue.setFolderThresholdSupplier(this::dynamicThreshold);
     }
 
     /**

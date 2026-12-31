@@ -840,10 +840,12 @@ public final class ParallelHashAggregationOperator implements Operator {
 
         @Override
         public void onAfter() {
-            scheduledOrRunningWorkers.decrementAndGet();
-            if (inputWanted) {
-                // the driver waits for room in the input, maybe for this task: one that ends without a poll, a
-                // retired worker's or one that found its worker locked, leaves the driver to look again
+            int left = scheduledOrRunningWorkers.decrementAndGet();
+            if (left == 0 && inputWanted) {
+                // the driver waits for room in the input, and for the last task there was: one that ends without a
+                // poll, a retired worker's, leaves the driver to look again. A task that found its worker locked is
+                // not the last: the one that holds the lock is counted, and its poll or its end is what the driver
+                // waits for. Woken by every such task it would schedule the next one, a turn of the pool for nothing
                 signalProgress();
             }
             if (operatorClosed) {

@@ -1364,6 +1364,117 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
     }
 
+    /**
+     * A full input whose one worker is in the middle of a page: its task runs on a thread of its own and stays inside
+     * the store, in the write of the generation it has split, with the worker's lock. The driver schedules a task
+     * for the worker, which finds it locked and ends, and waits. That end is not what the driver waits for: woken by
+     * it, the driver finds the input as full as before and schedules the next such task, a turn of the pool for
+     * nothing with every turn of the driver, for as long as the worker is busy. The worker's next poll wakes it.
+     */
+    public void testATaskThatFindsItsWorkerLockedDoesNotWakeTheDriver() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(8).getBytes();
+        // the worker's thread adds to it too, when its write ends
+        List<Runnable> tasks = Collections.synchronizedList(new ArrayList<>());
+        Thread driver = Thread.currentThread();
+        CountDownLatch inTheStore = new CountDownLatch(1);
+        CountDownLatch goOn = new CountDownLatch(1);
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        // an operation of the worker's thread stays in the store until the test lets it go
+        store.setFailureInjection(operation -> {
+            if (Thread.currentThread() != driver && goOn.getCount() > 0) {
+                inTheStore.countDown();
+                safeAwait(goOn);
+            }
+            return null;
+        });
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        var config = new HashAggregationOperator.ParallelConfig(
+            tasks::add,
+            1,
+            2,
+            1024,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        int rowsPerPage = 1000;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        long rows = 0;
+        ParallelHashAggregationOperator op;
+        try {
+            // promoted on groups of its own, far from the budget: not armed, and it knows what a page takes
+            origin.addInput(source.getOutput());
+            rows += rowsPerPage;
+            op = new ParallelHashAggregationOperator(config, origin);
+        } finally {
+            origin.close();
+        }
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        long pressure = budget;
+        // the query is held past its budget: the next page arms the registry, and what a worker splits is written
+        query.addWithoutBreaking(pressure);
+        long groups = 0;
+        Thread busy = null;
+        try {
+            op.addInput(source.getOutput());
+            rows += rowsPerPage;
+            assertNotNull(op.armed());
+            assertThat("the page's task", tasks, hasSize(1));
+            // the task takes the page and splits; its write stays in the store, the worker locked
+            busy = new Thread(tasks.removeFirst(), getTestName() + "[worker]");
+            busy.start();
+            safeAwait(inTheStore);
+            for (int fed = 0; op.needsInput(); fed++) {
+                assertThat("the input fills up: its worker is busy", fed, lessThan(16));
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertThat(op.isBlocked().reason(), equalTo("waiting for the workers to take input"));
+            for (int turn = 0; turn < 10; turn++) {
+                assertThat("the driver has scheduled the worker", tasks, not(empty()));
+                // each finds the worker locked and ends
+                runAll(tasks);
+                assertFalse("the driver waits for the task that holds the worker", op.isBlocked().listener().isDone());
+                // asked again, as when it is woken for another operator's sake, it schedules a task and waits again
+                assertFalse(op.needsInput());
+            }
+            SubscribableListener<Void> wait = op.isBlocked().listener();
+            assertFalse(wait.isDone());
+            // the write goes on, and the worker takes what waits: its poll leaves room
+            goOn.countDown();
+            safeAwait(wait);
+            busy.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse(busy.isAlive());
+            query.addWithoutBreaking(-pressure);
+            pressure = 0;
+            op.finish();
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                runAll(tasks);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            assertThat(groups, equalTo(rows));
+        } finally {
+            goOn.countDown();
+            if (busy != null) {
+                busy.join(TimeUnit.SECONDS.toMillis(30));
+            }
+            query.addWithoutBreaking(-pressure);
+            op.close();
+            runAll(tasks);
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
     /** What a pool does with a task it has no room for. */
     private static void reject(Runnable command) {
         AbstractRunnable task = (AbstractRunnable) command;

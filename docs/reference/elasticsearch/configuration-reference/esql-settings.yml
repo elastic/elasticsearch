@@ -358,7 +358,7 @@ groups:
       - setting: esql.spill.disk.path
         id: esql-spill-disk-path
         description: |
-          Sets the directory the disk spill store writes to. The node writes into a subdirectory named after its node ID and deletes that subdirectory's contents when it starts. The directory must not be a data path, a directory under one, or a symbolic link. This is a static node setting.
+          Sets the directory the disk spill store writes to. The node writes into a subdirectory named after its node ID and deletes the spill files left there when it starts. The directory must not be a data path, a directory under one, or a symbolic link. This is a static node setting.
         datatype: keyword
         type: static
         default: "`esql_spill` under the first data path"

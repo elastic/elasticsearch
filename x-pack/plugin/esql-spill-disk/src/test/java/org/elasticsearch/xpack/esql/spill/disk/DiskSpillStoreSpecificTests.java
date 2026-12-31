@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.spill.disk;
 
 import org.apache.lucene.tests.mockfile.FilterFileChannel;
 import org.apache.lucene.tests.mockfile.WindowsFS;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -69,6 +70,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * entitlement policy is not exercised here: the test framework resolves neither a data directory nor the path setting
  * for it, so only a real node checks the grants.
  */
+@LuceneTestCase.SuppressFileSystems("ExtrasFS") // its extras are not the store's, so the sweep leaves them and their directory
 public class DiskSpillStoreSpecificTests extends ComputeTestCase {
 
     private static final String IO = "spill_io_test";
@@ -124,25 +126,67 @@ public class DiskSpillStoreSpecificTests extends ComputeTestCase {
         return await(writer::finish);
     }
 
+    /**
+     * The start deletes what a previous store left, under the names that store gave it, and nothing else: not a file the
+     * store would not have written, at the top or beside a run.
+     */
     public void testTheRootIsSweptAtStart() throws IOException {
-        Path spill = createTempDir();
-        Path root = spill.resolve("node-x");
-        Files.createDirectories(root.resolve("3-oldquery"));
-        Files.write(root.resolve("3-oldquery").resolve("1.run"), new byte[100]);
-        Files.write(root.resolve("stray"), new byte[10]);
-        Settings settings = Settings.builder().put(DiskSpillSettings.PATH.getKey(), spill.toString()).build();
-        SpillStoreServices services = new SpillStoreServices(
-            settings,
-            new ClusterSettings(settings, Set.of(DiskSpillSettings.PATH, DiskSpillSettings.CAP)),
-            List.of(createTempDir()),
-            "node-x",
-            io()
-        );
+        SpillStoreServices services = DiskSpillStoreTests.services(createTempDir(), createTempDir(), 1 << 20, io());
+        DiskSpillStore previous = (DiskSpillStore) new DiskSpillPlugin().create(services);
+        DiskSpillScope orphan = (DiskSpillScope) previous.newScope("n:" + between(1, 1000), breaker);
+        write(orphan, 100);
+        write(orphan, 100);
+        Path stray = previous.root().resolve("stray");
+        Path notes = Files.createDirectories(previous.root().resolve("3-oldquery")).resolve("notes");
+        Path run = notes.resolveSibling("1.run");
+        Files.write(stray, new byte[10]);
+        Files.write(notes, new byte[10]);
+        Files.write(run, new byte[100]);
         DiskSpillStore store = (DiskSpillStore) new DiskSpillPlugin().create(services);
-        try (var entries = Files.list(root)) {
-            assertThat("orphans of a previous process are gone", entries.count(), equalTo(0L));
-        }
+        assertFalse("orphans of a previous process are gone", Files.exists(orphan.directory()));
+        assertFalse("and so is a run beside a file that is not the store's", Files.exists(run));
+        assertTrue("which stays", Files.exists(notes));
+        assertTrue("as does a file at the top", Files.exists(stray));
         assertThat(store.bytesInUse(), equalTo(0L));
+        await(store::shutdown);
+        await(previous::shutdown);
+    }
+
+    /**
+     * A symbolic link above the configured path is seen neither by the look at the root and its parent nor by the
+     * comparison with the data paths, and makes the root another directory, here a data path: the sweep takes nothing
+     * from it, nor from where a link in it leads that carries a scope's name.
+     */
+    public void testTheSweepTakesNothingFromWhatALinkAboveThePathLeadsTo() throws IOException {
+        Path real = createTempDir();
+        Path data = real.resolve("spill").resolve("n");
+        Path segment = Files.createDirectories(data.resolve("indices").resolve("0-uuid")).resolve("1.si");
+        Path lock = data.resolve("node.lock");
+        Path linkedRun = data.resolve("7-linked").resolve("1.run");
+        Files.write(segment, new byte[100]);
+        Files.write(lock, new byte[0]);
+        Path link = createTempDir().resolve("link");
+        try {
+            Files.createSymbolicLink(link, real);
+            Files.createSymbolicLink(linkedRun.getParent(), createTempDir());
+        } catch (UnsupportedOperationException | IOException unsupported) {
+            assumeNoException("symbolic links are not supported here", unsupported);
+        }
+        Files.write(linkedRun, new byte[100]);
+        Settings viaLink = Settings.builder().put(DiskSpillSettings.PATH.getKey(), link.resolve("spill").toString()).build();
+        DiskSpillStore store = (DiskSpillStore) new DiskSpillPlugin().create(
+            new SpillStoreServices(
+                viaLink,
+                new ClusterSettings(viaLink, Set.of(DiskSpillSettings.PATH, DiskSpillSettings.CAP)),
+                List.of(data),
+                "n",
+                io()
+            )
+        );
+        assertTrue("the root is the data path, reached through the link", Files.isSameFile(store.root(), data));
+        assertTrue("a file of the data path is still there", Files.exists(segment));
+        assertTrue("so is the one at its top", Files.exists(lock));
+        assertTrue("and the one behind a link named like a scope", Files.exists(linkedRun));
         await(store::shutdown);
     }
 

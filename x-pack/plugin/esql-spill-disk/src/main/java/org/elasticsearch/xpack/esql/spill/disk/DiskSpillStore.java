@@ -18,7 +18,6 @@ import org.elasticsearch.compute.spill.spi.SpillLimitExceededException;
 import org.elasticsearch.compute.spill.spi.SpillScope;
 import org.elasticsearch.compute.spill.spi.SpillStore;
 import org.elasticsearch.compute.spill.spi.SpillStoreServices;
-import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.logging.LogManager;
@@ -28,6 +27,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,9 +37,10 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
- * Runs as files under {@code <path>/<node id>}, one directory per query scope, swept clean when the store starts
+ * Runs as files under {@code <path>/<node id>}, one directory per query scope, swept away when the store starts
  * since no query survives a restart. Admission is a cap on bytes held, counted from the moment an append is accepted
  * until the file it went to is gone, with a free-space margin checked on the file store every few megabytes, so a full
  * volume fails the query rather than the node. Deletion never returns quota for a file that remains: a failed delete
@@ -50,13 +51,16 @@ import java.util.function.Consumer;
  * <p>
  * Orphans: the sweep covers this node id's directory only. Under a configured path shared by several nodes, or after a
  * node id changed, the directories of other ids are left alone, since they may belong to a node that is running; an
- * operator removes them.
+ * operator removes them. In its own directory the sweep deletes what carries the store's names and warns of the rest.
  */
 public final class DiskSpillStore implements SpillStore {
 
     private static final Logger logger = LogManager.getLogger(DiskSpillStore.class);
     /** How many admitted bytes go by between two looks at the file store's usable space. */
     static final long FREE_SPACE_CHECK_INTERVAL_BYTES = ByteSizeValue.ofMb(4).getBytes();
+    /** The names the store gives a scope's directory and a run in it: all that the sweep takes for the store's. */
+    private static final Pattern SCOPE_NAME = Pattern.compile("\\d+-.*");
+    private static final Pattern RUN_NAME = Pattern.compile("\\d+\\.run");
 
     private final Path root;
     private final String capSettingName;
@@ -91,7 +95,8 @@ public final class DiskSpillStore implements SpillStore {
         try {
             Files.createDirectories(root);
             if (Files.isSymbolicLink(root) || Files.isSymbolicLink(root.getParent())) {
-                // the sweep removes everything under the root; it must never follow a link to somewhere else
+                // the root is this node's directory, not a link to another; a link further up is not seen from here, which
+                // is why the sweep deletes only what carries the store's names
                 throw new IllegalArgumentException("spill path [" + root + "] must not be a symbolic link");
             }
             sweep(root);
@@ -153,14 +158,41 @@ public final class DiskSpillStore implements SpillStore {
     }
 
     /**
-     * Deletes everything under the root: whatever a previous process left is an orphan, since no query survives a restart.
+     * Deletes what a previous process left, orphans since no query survives a restart, and nothing else: the runs in the
+     * scope directories, both by the names the store gives them, then each directory this emptied. Whatever the store
+     * would not have written stays, a link included: a symbolic link above the configured path, which nothing here can
+     * see, makes the root another directory than the one it names, and that one must lose nothing to the sweep.
      */
     static void sweep(Path root) throws IOException {
-        try (DirectoryStream<Path> entries = Files.newDirectoryStream(root)) {
-            for (Path entry : entries) {
-                IOUtils.rm(entry);
+        int foreign = 0;
+        try (DirectoryStream<Path> scopes = Files.newDirectoryStream(root)) {
+            for (Path scope : scopes) {
+                boolean own = named(scope, SCOPE_NAME) && Files.isDirectory(scope, LinkOption.NOFOLLOW_LINKS);
+                if (own) {
+                    try (DirectoryStream<Path> runs = Files.newDirectoryStream(scope)) {
+                        for (Path run : runs) {
+                            if (named(run, RUN_NAME) && Files.isRegularFile(run, LinkOption.NOFOLLOW_LINKS)) {
+                                Files.delete(run);
+                            } else {
+                                own = false;
+                            }
+                        }
+                    }
+                }
+                if (own) {
+                    Files.delete(scope);
+                } else {
+                    foreign++;
+                }
             }
         }
+        if (foreign > 0) {
+            logger.warn("spill path [{}] holds [{}] entries that are not this node's spill files; they are left in place", root, foreign);
+        }
+    }
+
+    private static boolean named(Path path, Pattern name) {
+        return name.matcher(path.getFileName().toString()).matches();
     }
 
     void setCap(long capBytes) {

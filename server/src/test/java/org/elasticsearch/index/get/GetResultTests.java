@@ -12,6 +12,8 @@ package org.elasticsearch.index.get;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.util.Maps;
@@ -253,6 +255,33 @@ public class GetResultTests extends ESTestCase {
                 "baz": [ "baz_0", "baz_1" ]
               }
             }"""), originalBytes.utf8ToString());
+    }
+
+    /**
+     * The first bytes of these sources don't show their content type, so it is found by parsing them. The comment must not be copied
+     * into the response, since that would make it invalid JSON.
+     */
+    public void testToXContentSourceWithUndetectedType() throws IOException {
+        for (String source : List.of("a: 1\nb:\n  - x\n", "/* note */ {\"a\":1,\"b\":[\"x\"]}")) {
+            GetResult getResult = new GetResult("index", "id", 0, 1, 1, true, new BytesArray(source), null, null);
+            String output = toXContentEmbedded(getResult, XContentType.JSON, false).utf8ToString();
+            assertEquals("""
+                {"_seq_no":0,"_primary_term":1,"found":true,"_source":{"a":1,"b":["x"]}}""", output);
+        }
+    }
+
+    public void testToXContentUndetectableSource() {
+        BytesReference source = new BytesArray(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f });
+        GetResult getResult = new GetResult("index", "id", 0, 1, 1, true, source, null, null);
+        expectThrows(NotXContentException.class, () -> toXContent(getResult, XContentType.JSON, false));
+    }
+
+    public void testToXContentCompressedSource() throws IOException {
+        BytesReference source = CompressorFactory.COMPRESSOR.compress(new BytesArray("{\"a\":1}"));
+        GetResult getResult = new GetResult("index", "id", 0, 1, 1, true, source, null, null);
+        String output = toXContentEmbedded(getResult, XContentType.JSON, false).utf8ToString();
+        assertEquals("""
+            {"_seq_no":0,"_primary_term":1,"found":true,"_source":{"a":1}}""", output);
     }
 
     public void testToXContentEmbeddedNotFound() throws IOException {

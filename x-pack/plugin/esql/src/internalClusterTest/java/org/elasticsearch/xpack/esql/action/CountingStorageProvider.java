@@ -102,6 +102,12 @@ public final class CountingStorageProvider implements StorageProvider {
     private static final AtomicInteger RESUME_HOLD_THRESHOLD = new AtomicInteger(1);
     /** Opt-in per-LIST planning I/O bytes reported via {@link ExternalPlanningIo#addMetadataGet(long)}; {@code -1} disables. */
     private static final AtomicLong PLANNING_BYTES_PER_LIST = new AtomicLong(-1L);
+    /** Currently open {@link StorageObject#newStream(long, long)} calls and peak concurrency since {@link #reset()}. */
+    private static final AtomicInteger IN_FLIGHT_READS = new AtomicInteger();
+    private static final AtomicInteger MAX_IN_FLIGHT_READS = new AtomicInteger();
+    /** Optional latch holding reads until {@code k} arrive concurrently (drained on timeout so serial callers stall once). */
+    private static volatile CountDownLatch READ_GATE;
+    private static volatile long READ_GATE_TIMEOUT_MILLIS;
 
     private final LocalStorageProvider delegate = new LocalStorageProvider();
 
@@ -123,6 +129,38 @@ public final class CountingStorageProvider implements StorageProvider {
         RESUME_CALLS.set(0);
         RESUME_HOLD_THRESHOLD.set(1);
         PLANNING_BYTES_PER_LIST.set(-1L);
+        IN_FLIGHT_READS.set(0);
+        MAX_IN_FLIGHT_READS.set(0);
+        READ_GATE = null;
+        READ_GATE_TIMEOUT_MILLIS = 0L;
+    }
+
+    /**
+     * Holds incoming {@link StorageObject#newStream(long, long)} calls until {@code k} reads are in
+     * flight concurrently, or until the timeout elapses (draining the latch so serial callers stall once).
+     */
+    public static void holdReadsUntil(int k) {
+        holdReadsUntil(k, TimeUnit.SECONDS.toMillis(5));
+    }
+
+    /**
+     * Holds incoming {@link StorageObject#newStream(long, long)} calls until {@code k} reads are in
+     * flight concurrently, or until {@code timeoutMillis} elapses. Drains the latch on timeout so
+     * serial callers stall only once while {@link #maxConcurrentReads()} still observes {@code 1}.
+     *
+     * @param k             minimum concurrent reads required to open the gate (clamped to at least {@code 1})
+     * @param timeoutMillis maximum wait time before releasing waiting callers and draining the gate
+     */
+    public static void holdReadsUntil(int k, long timeoutMillis) {
+        IN_FLIGHT_READS.set(0);
+        MAX_IN_FLIGHT_READS.set(0);
+        READ_GATE_TIMEOUT_MILLIS = timeoutMillis;
+        READ_GATE = new CountDownLatch(Math.max(1, k));
+    }
+
+    /** Peak number of concurrent {@link StorageObject#newStream(long, long)} calls since {@link #reset()}. */
+    public static int maxConcurrentReads() {
+        return MAX_IN_FLIGHT_READS.get();
     }
 
     /** Records {@code bytes} and 1 planning request into {@link ExternalPlanningIo} on each LIST call. */
@@ -444,35 +482,65 @@ public final class CountingStorageProvider implements StorageProvider {
                 MIN_READ_POSITION_BY_PATH.computeIfAbsent(pathStr, ignored -> new AtomicLong(Long.MAX_VALUE))
                     .accumulateAndGet(position, Math::min);
                 RANGE_REQUESTS.incrementAndGet();
-                if (length >= 0) {
-                    BYTES_READ.addAndGet(length);
-                    return object.newStream(position, length);
+                int inFlight = IN_FLIGHT_READS.incrementAndGet();
+                MAX_IN_FLIGHT_READS.accumulateAndGet(inFlight, Math::max);
+                boolean releaseOnError = true;
+                try {
+                    CountDownLatch gate = READ_GATE;
+                    if (gate != null && gate.getCount() > 0) {
+                        gate.countDown();
+                        try {
+                            if (gate.await(READ_GATE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) == false) {
+                                while (gate.getCount() > 0) {
+                                    gate.countDown();
+                                }
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted waiting for read concurrency gate", e);
+                        }
+                    }
+                    if (length >= 0) {
+                        BYTES_READ.addAndGet(length);
+                    }
+                    InputStream inner = object.newStream(position, length);
+                    AtomicBoolean closed = new AtomicBoolean();
+                    releaseOnError = false;
+                    return new InputStream() {
+                        @Override
+                        public int read() throws IOException {
+                            int b = inner.read();
+                            if (length < 0 && b >= 0) {
+                                BYTES_READ.incrementAndGet();
+                            }
+                            return b;
+                        }
+
+                        @Override
+                        public int read(byte[] b, int off, int len) throws IOException {
+                            int n = inner.read(b, off, len);
+                            if (length < 0 && n > 0) {
+                                BYTES_READ.addAndGet(n);
+                            }
+                            return n;
+                        }
+
+                        @Override
+                        public void close() throws IOException {
+                            try {
+                                inner.close();
+                            } finally {
+                                if (closed.compareAndSet(false, true)) {
+                                    IN_FLIGHT_READS.decrementAndGet();
+                                }
+                            }
+                        }
+                    };
+                } finally {
+                    if (releaseOnError) {
+                        IN_FLIGHT_READS.decrementAndGet();
+                    }
                 }
-                InputStream inner = object.newStream(position, length);
-                return new InputStream() {
-                    @Override
-                    public int read() throws IOException {
-                        int b = inner.read();
-                        if (b >= 0) {
-                            BYTES_READ.incrementAndGet();
-                        }
-                        return b;
-                    }
-
-                    @Override
-                    public int read(byte[] b, int off, int len) throws IOException {
-                        int n = inner.read(b, off, len);
-                        if (n > 0) {
-                            BYTES_READ.addAndGet(n);
-                        }
-                        return n;
-                    }
-
-                    @Override
-                    public void close() throws IOException {
-                        inner.close();
-                    }
-                };
             }
 
             // Not defaulted: the interface deliberately provides no default, so a decorator cannot silently fall

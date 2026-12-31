@@ -350,6 +350,61 @@ s:long | t:null
 1      | null
 ;
 
+sparklineWithValuesByGroup
+required_capability: fn_sparkline_release_partial_state
+FROM employees
+| WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
+| STATS s = SPARKLINE(COUNT(*), hire_date, 20, "1985-01-01T00:00:00Z", "1985-12-31T00:00:00Z"),
+        v = VALUES(first_name) BY gender
+| EVAL v = MV_SORT(v)
+| KEEP gender, s, v
+| SORT gender
+;
+
+gender:keyword | s:long                               | v:keyword
+F              | [0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0] | [Bezalel, Erez, Sreekrishna, Sumant]
+M              | [0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 3, 0] | [Florian, Otmar, Premal, Reuven, Tse, Udi]
+null           | [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0] | Eberhardt
+;
+
+sparklineWithValuesAndOtherAggsByGroup
+required_capability: fn_sparkline_release_partial_state
+FROM employees
+| WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
+| STATS s = SPARKLINE(MAX(salary), hire_date, 20, "1985-01-01T00:00:00Z", "1985-12-31T00:00:00Z"),
+        v = VALUES(salary),
+        c = COUNT(*),
+        m = MAX(salary) BY gender
+| EVAL v = MV_SORT(v)
+| KEEP gender, s, v, c, m
+| SORT gender
+;
+
+gender:keyword | s:integer                                                 | v:integer                                       | c:long | m:integer
+F              | [0, 66174, 0, 0, 44817, 0, 62405, 0, 0, 0, 56371, 0]      | [44817, 56371, 62405, 66174]                    | 4      | 66174
+M              | [0, 26436, 0, 0, 0, 0, 0, 0, 49095, 54329, 74999, 0]      | [26436, 33956, 49095, 52833, 54329, 74999]      | 6      | 74999
+null           | [0, 0, 0, 0, 0, 0, 0, 0, 0, 48735, 0, 0]                  | 48735                                           | 1      | 48735
+;
+
+sparklineWithValuesInInlineStats
+required_capability: fn_sparkline_release_partial_state
+FROM employees
+| WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
+| INLINE STATS s = SPARKLINE(COUNT(*), hire_date, 20, "1985-01-01T00:00:00Z", "1985-12-31T00:00:00Z"),
+               v = VALUES(salary) BY gender
+| EVAL v = MV_SORT(v)
+| KEEP emp_no, gender, s, v
+| SORT emp_no
+| LIMIT 4
+;
+
+emp_no:integer | gender:keyword | s:long                               | v:integer
+10002          | F              | [0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0] | [44817, 56371, 62405, 66174]
+10009          | F              | [0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0] | [44817, 56371, 62405, 66174]
+10013          | null           | [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0] | 48735
+10029          | M              | [0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 3, 0] | [26436, 33956, 49095, 52833, 54329, 74999]
+;
+
 withCompanionAggAndNullGroupKey
 required_capability: fn_sparkline_from_partial_null_keys
 FROM employees

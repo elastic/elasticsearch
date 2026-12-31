@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171942
+summary: Shed look-ahead on demand breaker trip
+type: bug

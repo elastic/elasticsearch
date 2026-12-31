@@ -38,7 +38,9 @@ public class GetRollupIndexCapsActionRequestTests extends AbstractWireSerializin
 
     @Override
     protected GetRollupIndexCapsAction.Request mutateInstance(GetRollupIndexCapsAction.Request instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String[] newIndices = Arrays.copyOf(instance.indices(), instance.indices().length + 1);
+        newIndices[newIndices.length - 1] = randomAlphaOfLength(8);
+        return new GetRollupIndexCapsAction.Request(newIndices, instance.indicesOptions());
     }
 
     @Override

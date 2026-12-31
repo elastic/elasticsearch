@@ -452,8 +452,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
             builder.startObject();
             builder.field(Fields.INDEX, index);
             builder.field(Fields.ID, id);
-            // We have to use the deprecated version since we don't know the content type of the original source
-            XContentHelper.writeRawField(Fields.SOURCE, source, builder, params);
+            XContentHelper.writeRawSourceField(Fields.SOURCE, source, builder, params);
             // ignore fields all together if they are all empty
             if (fetchFields != null
                 && fetchFields.isEmpty() == false

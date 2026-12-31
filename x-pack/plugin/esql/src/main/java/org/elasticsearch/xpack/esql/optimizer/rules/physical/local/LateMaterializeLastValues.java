@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.NonDeterministic;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
@@ -87,37 +88,42 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
             return aggregate;
         }
 
-        // Walk the aggregates the way the intermediate state lists them: an aggregate function appearing twice has its
-        // state once.
         List<Attribute> oldIntermediates = aggregate.intermediateAttributes();
         List<Attribute> newIntermediates = new ArrayList<>(oldIntermediates.subList(0, aggregate.groupings().size()));
         List<NamedExpression> newAggregates = new ArrayList<>();
         Map<NameId, PerSort> bySort = new LinkedHashMap<>();
-        Set<AggregateFunction> seen = new HashSet<>();
+        Map<AggregateFunction, List<Attribute>> keptStates = new HashMap<>();
+        List<Alias> renames = new ArrayList<>();
         int offset = aggregate.groupings().size();
         for (NamedExpression agg : aggregate.aggregates()) {
             if (Alias.unwrap(agg) instanceof AggregateFunction af) {
+                int size = AggregateMapper.intermediateStateDesc(af, true).size();
+                List<Attribute> state = oldIntermediates.subList(offset, offset + size);
+                offset += size;
                 Last late = af instanceof Last last && lateFields.contains(lateField(last)) ? last : null;
-                if (seen.add(af)) {
-                    int size = AggregateMapper.intermediateStateDesc(af, true).size();
-                    List<Attribute> state = oldIntermediates.subList(offset, offset + size);
-                    if (late != null) {
-                        PerSort perSort = bySort.computeIfAbsent(
-                            ((Attribute) late.sort()).id(),
-                            id -> new PerSort(aggregate.source(), doc, (Attribute) late.sort())
-                        );
-                        perSort.add(state, (FieldAttribute) late.field());
-                    } else {
-                        newIntermediates.addAll(state);
-                    }
-                    offset += size;
-                }
                 if (late != null) {
+                    PerSort perSort = bySort.computeIfAbsent(
+                        ((Attribute) late.sort()).id(),
+                        id -> new PerSort(aggregate.source(), doc, (Attribute) late.sort())
+                    );
+                    perSort.add(state, (FieldAttribute) late.field());
                     continue;
                 }
+                // Local optimization can collapse distinct aggregates (e.g. two missing fields) into equal functions;
+                // compute once and alias the duplicate's state to the kept one in the EvalExec below.
+                List<Attribute> existing = af.anyMatch(NonDeterministic.class::isInstance) ? null : keptStates.putIfAbsent(af, state);
+                if (existing != null) {
+                    for (int i = 0; i < size; i++) {
+                        renames.add(alias(state.get(i), existing.get(i)));
+                    }
+                    continue;
+                }
+                newIntermediates.addAll(state);
             }
             newAggregates.add(agg);
         }
+        assert offset == oldIntermediates.size()
+            : "intermediate attributes " + oldIntermediates + " do not match aggregates " + aggregate.aggregates();
         for (PerSort perSort : bySort.values()) {
             newAggregates.add(perSort.lastDocId);
             newIntermediates.addAll(perSort.state);
@@ -136,7 +142,6 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
         for (Attribute attr : newIntermediates) {
             usedNames.add(attr.name());
         }
-        List<Alias> renames = new ArrayList<>();
         for (PerSort perSort : bySort.values()) {
             List<Attribute> fieldsToExtract = perSort.bindExtractions(usedNames, renames);
             plan = new FieldExtractExec(
@@ -149,6 +154,10 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
         }
         plan = new EvalExec(aggregate.source(), plan, renames);
         return new ProjectExec(aggregate.source(), plan, oldIntermediates);
+    }
+
+    private static Alias alias(Attribute target, Attribute value) {
+        return new Alias(target.source(), target.name(), value, target.id());
     }
 
     /**
@@ -218,10 +227,6 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                 renames.add(alias(lateLast.lastState().get(3), extracted));
             }
             return List.copyOf(extractedByField.values());
-        }
-
-        private static Alias alias(Attribute target, Attribute value) {
-            return new Alias(target.source(), target.name(), value, target.id());
         }
     }
 

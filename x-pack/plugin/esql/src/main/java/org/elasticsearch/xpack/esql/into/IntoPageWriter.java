@@ -115,6 +115,12 @@ public final class IntoPageWriter {
         private final long pageBytes;
         /** Position of the {@code _id} column in {@link #columns}, or {@code -1} when the destination assigns every id. */
         private final int idColumnPosition;
+        /**
+         * For each of {@link #columns}, the field of an object-valued type of the destination that the column is a key of, see
+         * {@link IntoDestinationMapping#objectValuedFieldsOf}, or {@code null} when no column is.
+         */
+        @Nullable
+        private final String[] objectFields;
         private final DocWriteRequest.OpType opType;
         private final IntoOptions.Collisions collisions;
         private final AtomicLong total = new AtomicLong();
@@ -140,18 +146,47 @@ public final class IntoPageWriter {
             boolean writesToDataStream,
             long pageBytes
         ) {
+            return createFactory(bulks, client, breaker, destination, output, indexing, options, writesToDataStream, pageBytes, null);
+        }
+
+        /**
+         * As {@link #createFactory(EscfBulkService, Client, CircuitBreaker, String, List, Indexing, IntoOptions, boolean, long)}, for a
+         * destination with the mapping {@code destinationMapping}, which is {@code null} when it is not known, as it is for one that
+         * does not exist yet. The columns that are keys of a field of an object-valued type of the destination are written as the
+         * object of that field.
+         */
+        public static Factory createFactory(
+            EscfBulkService bulks,
+            Client client,
+            CircuitBreaker breaker,
+            String destination,
+            List<Attribute> output,
+            Indexing indexing,
+            IntoOptions options,
+            boolean writesToDataStream,
+            long pageBytes,
+            @Nullable IntoDestinationMapping destinationMapping
+        ) {
+            List<String> columns = Expressions.names(output);
             return new Factory(
                 bulks,
                 client,
                 breaker,
                 destination,
-                Expressions.names(output),
+                columns,
                 output.stream().map(Attribute::dataType).toList(),
                 indexing,
                 options,
                 writesToDataStream,
-                pageBytes
+                pageBytes,
+                destinationMapping == null ? null : objectFields(destinationMapping, columns)
             );
+        }
+
+        @Nullable
+        private static String[] objectFields(IntoDestinationMapping destinationMapping, List<String> columns) {
+            String[] fields = destinationMapping.objectValuedFieldsOf(columns);
+            return Arrays.stream(fields).anyMatch(Objects::nonNull) ? fields : null;
         }
 
         private Factory(
@@ -164,7 +199,8 @@ public final class IntoPageWriter {
             Indexing indexing,
             IntoOptions options,
             boolean writesToDataStream,
-            long pageBytes
+            long pageBytes,
+            @Nullable String[] objectFields
         ) {
             this.destination = destination;
             this.columns = columns;
@@ -172,6 +208,7 @@ public final class IntoPageWriter {
             this.options = options;
             this.writesToDataStream = writesToDataStream;
             this.idColumnPosition = columns.indexOf(IdFieldMapper.NAME);
+            this.objectFields = objectFields;
             this.collisions = options.collisions();
             this.opType = collisions.opType();
             this.pageBytes = pageBytes;
@@ -180,6 +217,7 @@ public final class IntoPageWriter {
                     client,
                     breaker,
                     destination,
+                    false,
                     bulks.defaultPolicy().alignedToPages(pageBytes),
                     this::onResponse,
                     this::onCapacity
@@ -370,9 +408,6 @@ public final class IntoPageWriter {
          */
         public static void requireBatchDestinationUnchanged(boolean batchIndexingSupported, ProjectMetadata project, String target) {
             requireBatchIndexing(batchIndexingSupported, target);
-            // TODO: this does not notice a destination that was deleted since the coordinator checked it, which the first bulk then
-            // creates again. A node cannot tell a deleted destination from a cluster state that it has not applied yet. Bulk needs an
-            // option to fail instead of creating the index, see https://github.com/elastic/elasticsearch/issues/167559
             try {
                 requireEligibleDestination(project, target);
             } catch (ElasticsearchStatusException e) {
@@ -535,7 +570,10 @@ public final class IntoPageWriter {
             if (asyncAction.compareAndSet(false, true)) {
                 driverContext.addAsyncAction();
             }
-            producer.add(new PageRows(page, sink.columns, sink.types, sink.destination, sink.idColumnPosition, sink.opType, rows), false);
+            producer.add(
+                new PageRows(page, sink.columns, sink.objectFields, sink.types, sink.destination, sink.idColumnPosition, sink.opType, rows),
+                false
+            );
             Exception failed = sink.writer.failure();
             if (failed != null) {
                 throw ExceptionsHelper.convertToRuntime(sink.recordWriterFailure(failed));
@@ -819,6 +857,7 @@ public final class IntoPageWriter {
     private record PageRows(
         Page page,
         List<String> columns,
+        @Nullable String[] objectFields,
         List<DataType> types,
         String destination,
         int idColumnPosition,
@@ -833,7 +872,7 @@ public final class IntoPageWriter {
 
         @Override
         public void append(EscfBulkWriter.Batch batch) {
-            PageToEscfBatch.append(batch.byColumn(), page, columns, types, idColumnPosition, rows);
+            PageToEscfBatch.append(batch.byColumn(), page, columns, types, idColumnPosition, rows, objectFields);
         }
 
         @Override

@@ -37,6 +37,7 @@ import org.elasticsearch.compute.data.Vector;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.mvdedupe.BatchEncoder;
 import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupe;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
@@ -1491,42 +1492,12 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                             rowKeys[i].bytes = keyBuf;
                         }
                         if (unique < chunkSize) {
-                            serializeRunHeads(unique, cursors);
-                            if (swiss.shouldPrefetch()) {
-                                for (int i = 0; i < unique; i++) {
-                                    hashes[i] = BytesRefSwissHash.hash64(rowKeys[i]);
-                                    dummy ^= swiss.prefetch(hashes[i]);
-                                }
-                                for (int i = 0; i < unique; i++) {
-                                    long id = swiss.addWithHash(rowKeys[i], hashes[i]);
-                                    runHeadGroupIds[i] = Math.toIntExact(hashOrdToGroup(id));
-                                }
-                            } else {
-                                for (int i = 0; i < unique; i++) {
-                                    long id = swiss.add(rowKeys[i]);
-                                    runHeadGroupIds[i] = Math.toIntExact(hashOrdToGroup(id));
-                                }
-                            }
-                            for (int i = 0; i < chunkSize; i++) {
-                                groupIds[batchOffset + i] = runHeadGroupIds[runHeadIdx[i]];
-                            }
+                            serializeColumns(absPos, unique, cursors, runHeadPos);
+                            dummy = addChunkKeys(unique, runHeadGroupIds, 0, dummy);
+                            expandGroupIds(runHeadGroupIds, runHeadIdx, groupIds, batchOffset, unique, chunkSize);
                         } else {
-                            serializeColumns(absPos, chunkSize, cursors);
-                            if (swiss.shouldPrefetch()) {
-                                for (int i = 0; i < chunkSize; i++) {
-                                    hashes[i] = BytesRefSwissHash.hash64(rowKeys[i]);
-                                    dummy ^= swiss.prefetch(hashes[i]);
-                                }
-                                for (int i = 0; i < chunkSize; i++) {
-                                    long id = swiss.addWithHash(rowKeys[i], hashes[i]);
-                                    groupIds[batchOffset + i] = Math.toIntExact(hashOrdToGroup(id));
-                                }
-                            } else {
-                                for (int i = 0; i < chunkSize; i++) {
-                                    long id = swiss.add(rowKeys[i]);
-                                    groupIds[batchOffset + i] = Math.toIntExact(hashOrdToGroup(id));
-                                }
-                            }
+                            serializeColumns(absPos, chunkSize, cursors, null);
+                            dummy = addChunkKeys(chunkSize, groupIds, batchOffset, dummy);
                         }
                         batchOffset += chunkSize;
                     }
@@ -1545,6 +1516,36 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             }
         }
 
+        private int addChunkKeys(int count, int[] targetIds, int targetOffset, int dummy) {
+            if (swiss.shouldPrefetch()) {
+                for (int i = 0; i < count; i++) {
+                    hashes[i] = BytesRefSwissHash.hash64(rowKeys[i]);
+                    dummy ^= swiss.prefetch(hashes[i]);
+                }
+                for (int i = 0; i < count; i++) {
+                    targetIds[targetOffset + i] = Math.toIntExact(hashOrdToGroup(swiss.addWithHash(rowKeys[i], hashes[i])));
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    targetIds[targetOffset + i] = Math.toIntExact(hashOrdToGroup(swiss.add(rowKeys[i])));
+                }
+            }
+            return dummy;
+        }
+
+        private static int countEarlyIntRepeats(IntVector vector, int absPos, int probeEnd) {
+            int prev = vector.getInt(absPos);
+            int r = 0;
+            for (int i = 1; i < probeEnd; i++) {
+                final int cur = vector.getInt(absPos + i);
+                if (cur == prev && ++r >= 4) {
+                    return r;
+                }
+                prev = cur;
+            }
+            return r;
+        }
+
         private boolean cheapColumnHasRepeats(int absPos, int requested) {
             final int probeEnd = Math.min(requested, 64);
             for (int g = 0; g < specs.size(); g++) {
@@ -1559,50 +1560,17 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         int r = 0;
                         for (int i = 1; i < probeEnd; i++) {
                             final long cur = lv.getLong(absPos + i);
-                            if (cur == prev) {
-                                r++;
-                                if (r >= 4) {
-                                    yield r;
-                                }
+                            if (cur == prev && ++r >= 4) {
+                                yield r;
                             }
                             prev = cur;
                         }
                         yield r;
                     }
-                    case INT -> {
-                        final IntVector iv = (IntVector) vector;
-                        int prev = iv.getInt(absPos);
-                        int r = 0;
-                        for (int i = 1; i < probeEnd; i++) {
-                            final int cur = iv.getInt(absPos + i);
-                            if (cur == prev) {
-                                r++;
-                                if (r >= 4) {
-                                    yield r;
-                                }
-                            }
-                            prev = cur;
-                        }
-                        yield r;
-                    }
+                    case INT -> countEarlyIntRepeats((IntVector) vector, absPos, probeEnd);
                     case BYTES_REF -> {
                         final IntVector ordVec = brOrdVectors[gToBytesRefIdx[g]];
-                        if (ordVec == null) {
-                            yield -1;
-                        }
-                        int prev = ordVec.getInt(absPos);
-                        int r = 0;
-                        for (int i = 1; i < probeEnd; i++) {
-                            final int cur = ordVec.getInt(absPos + i);
-                            if (cur == prev) {
-                                r++;
-                                if (r >= 4) {
-                                    yield r;
-                                }
-                            }
-                            prev = cur;
-                        }
-                        yield r;
+                        yield ordVec == null ? -1 : countEarlyIntRepeats(ordVec, absPos, probeEnd);
                     }
                     case DOUBLE, BOOLEAN -> -1;
                     case null -> throw new NullPointerException("element type must not be null");
@@ -1657,6 +1625,13 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             return br;
         }
 
+        private boolean bytesRefEquals(int b, int pos, int u) {
+            final BytesRef cur = readBytesRefForColumn(b, pos, u);
+            final BytesRef prev = bytesRefCache[b][u - 1];
+            return cur.length == prev.length
+                && Arrays.equals(cur.bytes, cur.offset, cur.offset + cur.length, prev.bytes, prev.offset, prev.offset + prev.length);
+        }
+
         private boolean columnEquals(int g, int pos, int prevPos, int u) {
             final Vector vector = vectors[g];
             if (vector == null) {
@@ -1670,59 +1645,23 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         ((DoubleBlock) block).getDouble(prevIdx)
                     );
                     case BOOLEAN -> ((BooleanBlock) block).getBoolean(idx) == ((BooleanBlock) block).getBoolean(prevIdx);
-                    case BYTES_REF -> {
-                        final int b = gToBytesRefIdx[g];
-                        final BytesRef cur = readBytesRefForColumn(b, pos, u);
-                        final BytesRef prev = bytesRefCache[b][u - 1];
-                        yield cur.length == prev.length
-                            && Arrays.equals(
-                                cur.bytes,
-                                cur.offset,
-                                cur.offset + cur.length,
-                                prev.bytes,
-                                prev.offset,
-                                prev.offset + prev.length
-                            );
-                    }
+                    case BYTES_REF -> bytesRefEquals(gToBytesRefIdx[g], pos, u);
                     case null -> throw new NullPointerException("element type must not be null");
                     case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
                         DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
                 };
             }
             return switch (specs.get(g).elementType()) {
-                case LONG -> {
-                    final LongVector lv = (LongVector) vector;
-                    yield lv.getLong(pos) == lv.getLong(prevPos);
-                }
-                case INT -> {
-                    final IntVector iv = (IntVector) vector;
-                    yield iv.getInt(pos) == iv.getInt(prevPos);
-                }
-                case DOUBLE -> {
-                    final DoubleVector dv = (DoubleVector) vector;
-                    yield Double.doubleToRawLongBits(dv.getDouble(pos)) == Double.doubleToRawLongBits(dv.getDouble(prevPos));
-                }
-                case BOOLEAN -> {
-                    final BooleanVector bv = (BooleanVector) vector;
-                    yield bv.getBoolean(pos) == bv.getBoolean(prevPos);
-                }
+                case LONG -> ((LongVector) vector).getLong(pos) == ((LongVector) vector).getLong(prevPos);
+                case INT -> ((IntVector) vector).getInt(pos) == ((IntVector) vector).getInt(prevPos);
+                case DOUBLE -> Double.doubleToRawLongBits(((DoubleVector) vector).getDouble(pos)) == Double.doubleToRawLongBits(
+                    ((DoubleVector) vector).getDouble(prevPos)
+                );
+                case BOOLEAN -> ((BooleanVector) vector).getBoolean(pos) == ((BooleanVector) vector).getBoolean(prevPos);
                 case BYTES_REF -> {
                     final int b = gToBytesRefIdx[g];
                     final IntVector ordVec = brOrdVectors[b];
-                    if (ordVec != null) {
-                        yield ordVec.getInt(pos) == prevOrds[b];
-                    }
-                    final BytesRef cur = readBytesRefForColumn(b, pos, u);
-                    final BytesRef prev = bytesRefCache[b][u - 1];
-                    yield cur.length == prev.length
-                        && Arrays.equals(
-                            cur.bytes,
-                            cur.offset,
-                            cur.offset + cur.length,
-                            prev.bytes,
-                            prev.offset,
-                            prev.offset + prev.length
-                        );
+                    yield ordVec != null ? ordVec.getInt(pos) == prevOrds[b] : bytesRefEquals(b, pos, u);
                 }
                 case null -> throw new NullPointerException("element type must not be null");
                 case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
@@ -1823,131 +1762,12 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             return rows;
         }
 
-        private void serializeRunHeads(int rows, int[] cursors) {
-            if (anyNullable) {
-                for (int i = 0; i < rows; i++) {
-                    final int o = rowKeys[i].offset;
-                    for (int b = 0; b < nullTrackingBytes; b++) {
-                        keyBuf[o + b] = b < Long.BYTES ? (byte) (rowNulls[i] >>> (b * Byte.SIZE)) : 0;
-                    }
-                    cursors[i] = o + nullTrackingBytes;
-                }
+        private static void expandGroupIds(int[] srcIds, byte[] runHeadIdx, int[] dstIds, int dstOffset, int unique, int chunkSize) {
+            if (unique == chunkSize) {
+                System.arraycopy(srcIds, 0, dstIds, dstOffset, chunkSize);
             } else {
-                for (int i = 0; i < rows; i++) {
-                    final int o = rowKeys[i].offset;
-                    for (int b = 0; b < nullTrackingBytes; b++) {
-                        keyBuf[o + b] = 0;
-                    }
-                    cursors[i] = o + nullTrackingBytes;
-                }
-            }
-            for (int g = 0; g < specs.size(); g++) {
-                final Vector vector = vectors[g];
-                final long bit = 1L << g;
-                if (vector == null) {
-                    final Block block = nullableBlocks[g];
-                    switch (specs.get(g).elementType()) {
-                        case LONG -> {
-                            final LongBlock lb = (LongBlock) block;
-                            for (int i = 0; i < rows; i++) {
-                                if ((rowNulls[i] & bit) != 0) {
-                                    continue;
-                                }
-                                LONG_HANDLE.set(keyBuf, cursors[i], lb.getLong(lb.getFirstValueIndex(runHeadPos[i])));
-                                cursors[i] += Long.BYTES;
-                            }
-                        }
-                        case INT -> {
-                            final IntBlock ib = (IntBlock) block;
-                            for (int i = 0; i < rows; i++) {
-                                if ((rowNulls[i] & bit) != 0) {
-                                    continue;
-                                }
-                                INT_HANDLE.set(keyBuf, cursors[i], ib.getInt(ib.getFirstValueIndex(runHeadPos[i])));
-                                cursors[i] += Integer.BYTES;
-                            }
-                        }
-                        case DOUBLE -> {
-                            final DoubleBlock db = (DoubleBlock) block;
-                            for (int i = 0; i < rows; i++) {
-                                if ((rowNulls[i] & bit) != 0) {
-                                    continue;
-                                }
-                                DOUBLE_HANDLE.set(keyBuf, cursors[i], db.getDouble(db.getFirstValueIndex(runHeadPos[i])));
-                                cursors[i] += Double.BYTES;
-                            }
-                        }
-                        case BOOLEAN -> {
-                            final BooleanBlock bb = (BooleanBlock) block;
-                            for (int i = 0; i < rows; i++) {
-                                if ((rowNulls[i] & bit) != 0) {
-                                    continue;
-                                }
-                                keyBuf[cursors[i]] = bb.getBoolean(bb.getFirstValueIndex(runHeadPos[i])) ? (byte) 1 : (byte) 0;
-                                cursors[i] += Byte.BYTES;
-                            }
-                        }
-                        case BYTES_REF -> {
-                            final BytesRef[] cacheRow = bytesRefCache[gToBytesRefIdx[g]];
-                            for (int i = 0; i < rows; i++) {
-                                if ((rowNulls[i] & bit) != 0) {
-                                    continue;
-                                }
-                                final BytesRef br = cacheRow[i];
-                                final int c = cursors[i];
-                                INT_HANDLE.set(keyBuf, c, br.length);
-                                System.arraycopy(br.bytes, br.offset, keyBuf, c + Integer.BYTES, br.length);
-                                cursors[i] = c + Integer.BYTES + br.length;
-                            }
-                        }
-                        case null -> throw new NullPointerException("element type must not be null");
-                        case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
-                            DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
-                    }
-                    continue;
-                }
-                switch (specs.get(g).elementType()) {
-                    case LONG -> {
-                        final LongVector lv = (LongVector) vector;
-                        for (int i = 0; i < rows; i++) {
-                            LONG_HANDLE.set(keyBuf, cursors[i], lv.getLong(runHeadPos[i]));
-                            cursors[i] += Long.BYTES;
-                        }
-                    }
-                    case INT -> {
-                        final IntVector iv = (IntVector) vector;
-                        for (int i = 0; i < rows; i++) {
-                            INT_HANDLE.set(keyBuf, cursors[i], iv.getInt(runHeadPos[i]));
-                            cursors[i] += Integer.BYTES;
-                        }
-                    }
-                    case DOUBLE -> {
-                        final DoubleVector dv = (DoubleVector) vector;
-                        for (int i = 0; i < rows; i++) {
-                            DOUBLE_HANDLE.set(keyBuf, cursors[i], dv.getDouble(runHeadPos[i]));
-                            cursors[i] += Double.BYTES;
-                        }
-                    }
-                    case BOOLEAN -> {
-                        final BooleanVector bv = (BooleanVector) vector;
-                        for (int i = 0; i < rows; i++) {
-                            keyBuf[cursors[i]] = bv.getBoolean(runHeadPos[i]) ? (byte) 1 : (byte) 0;
-                            cursors[i] += Byte.BYTES;
-                        }
-                    }
-                    case BYTES_REF -> {
-                        final BytesRef[] cacheRow = bytesRefCache[gToBytesRefIdx[g]];
-                        for (int i = 0; i < rows; i++) {
-                            final BytesRef br = cacheRow[i];
-                            final int c = cursors[i];
-                            INT_HANDLE.set(keyBuf, c, br.length);
-                            System.arraycopy(br.bytes, br.offset, keyBuf, c + Integer.BYTES, br.length);
-                            cursors[i] = c + Integer.BYTES + br.length;
-                        }
-                    }
-                    case null -> throw new NullPointerException("element type must not be null");
-                    case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
-                        DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
+                for (int i = 0; i < chunkSize; i++) {
+                    dstIds[dstOffset + i] = srcIds[runHeadIdx[i]];
                 }
             }
         }
@@ -2067,7 +1887,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
          * One key column of the chunk that arrived without a vector. A row holding no value there adds no bytes,
          * its bit in the null prefix having been written already.
          */
-        private void serializeNullableColumn(int g, int positionOffset, int rows, int[] cursors) {
+        private void serializeNullableColumn(int g, int positionOffset, int rows, int[] cursors, @Nullable int[] rowPositions) {
             final Block block = nullableBlocks[g];
             final long bit = 1L << g;
             switch (specs.get(g).elementType()) {
@@ -2077,7 +1897,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         if ((rowNulls[i] & bit) != 0) {
                             continue;
                         }
-                        LONG_HANDLE.set(keyBuf, cursors[i], lb.getLong(lb.getFirstValueIndex(positionOffset + i)));
+                        final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                        LONG_HANDLE.set(keyBuf, cursors[i], lb.getLong(lb.getFirstValueIndex(pos)));
                         cursors[i] += Long.BYTES;
                     }
                 }
@@ -2087,7 +1908,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         if ((rowNulls[i] & bit) != 0) {
                             continue;
                         }
-                        INT_HANDLE.set(keyBuf, cursors[i], ib.getInt(ib.getFirstValueIndex(positionOffset + i)));
+                        final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                        INT_HANDLE.set(keyBuf, cursors[i], ib.getInt(ib.getFirstValueIndex(pos)));
                         cursors[i] += Integer.BYTES;
                     }
                 }
@@ -2097,7 +1919,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         if ((rowNulls[i] & bit) != 0) {
                             continue;
                         }
-                        DOUBLE_HANDLE.set(keyBuf, cursors[i], db.getDouble(db.getFirstValueIndex(positionOffset + i)));
+                        final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                        DOUBLE_HANDLE.set(keyBuf, cursors[i], db.getDouble(db.getFirstValueIndex(pos)));
                         cursors[i] += Double.BYTES;
                     }
                 }
@@ -2107,7 +1930,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         if ((rowNulls[i] & bit) != 0) {
                             continue;
                         }
-                        keyBuf[cursors[i]] = bb.getBoolean(bb.getFirstValueIndex(positionOffset + i)) ? (byte) 1 : (byte) 0;
+                        final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                        keyBuf[cursors[i]] = bb.getBoolean(bb.getFirstValueIndex(pos)) ? (byte) 1 : (byte) 0;
                         cursors[i] += Byte.BYTES;
                     }
                 }
@@ -2131,7 +1955,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             }
         }
 
-        private void serializeColumns(int positionOffset, int rows, int[] cursors) {
+        private void serializeColumns(int positionOffset, int rows, int[] cursors, @Nullable int[] rowPositions) {
             // The prefix says which columns a row holds no value in; the bytes of the rest are overwritten below.
             if (anyNullable) {
                 for (int i = 0; i < rows; i++) {
@@ -2153,35 +1977,39 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             for (int g = 0; g < specs.size(); g++) {
                 final Vector vector = vectors[g];
                 if (vector == null) {
-                    serializeNullableColumn(g, positionOffset, rows, cursors);
+                    serializeNullableColumn(g, positionOffset, rows, cursors, rowPositions);
                     continue;
                 }
                 switch (specs.get(g).elementType()) {
                     case LONG -> {
                         LongVector lv = (LongVector) vector;
                         for (int i = 0; i < rows; i++) {
-                            LONG_HANDLE.set(keyBuf, cursors[i], lv.getLong(positionOffset + i));
+                            final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                            LONG_HANDLE.set(keyBuf, cursors[i], lv.getLong(pos));
                             cursors[i] += Long.BYTES;
                         }
                     }
                     case INT -> {
                         IntVector iv = (IntVector) vector;
                         for (int i = 0; i < rows; i++) {
-                            INT_HANDLE.set(keyBuf, cursors[i], iv.getInt(positionOffset + i));
+                            final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                            INT_HANDLE.set(keyBuf, cursors[i], iv.getInt(pos));
                             cursors[i] += Integer.BYTES;
                         }
                     }
                     case DOUBLE -> {
                         DoubleVector dv = (DoubleVector) vector;
                         for (int i = 0; i < rows; i++) {
-                            DOUBLE_HANDLE.set(keyBuf, cursors[i], dv.getDouble(positionOffset + i));
+                            final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                            DOUBLE_HANDLE.set(keyBuf, cursors[i], dv.getDouble(pos));
                             cursors[i] += Double.BYTES;
                         }
                     }
                     case BOOLEAN -> {
                         BooleanVector bv = (BooleanVector) vector;
                         for (int i = 0; i < rows; i++) {
-                            keyBuf[cursors[i]] = bv.getBoolean(positionOffset + i) ? (byte) 1 : (byte) 0;
+                            final int pos = rowPositions != null ? rowPositions[i] : positionOffset + i;
+                            keyBuf[cursors[i]] = bv.getBoolean(pos) ? (byte) 1 : (byte) 0;
                             cursors[i] += Byte.BYTES;
                         }
                     }
@@ -2446,36 +2274,14 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         final int absPos = positionOffset + batchOffset;
                         if (anyNullable == false && wordCount == 2) {
                             fillWordPair(absPos, chunkSize);
-                            if (runCombineEnabled && chunkSize > 1) {
-                                final int unique = compactWordPairRuns(chunkSize);
-                                hash.bulkAdd2(w0s, w1s, chunkIds, unique);
-                                if (unique == chunkSize) {
-                                    System.arraycopy(chunkIds, 0, groupIds, batchOffset, chunkSize);
-                                } else {
-                                    for (int i = 0; i < chunkSize; i++) {
-                                        groupIds[batchOffset + i] = chunkIds[runHeadIdx[i]];
-                                    }
-                                }
-                            } else {
-                                hash.bulkAdd2(w0s, w1s, chunkIds, chunkSize);
-                                System.arraycopy(chunkIds, 0, groupIds, batchOffset, chunkSize);
-                            }
+                            final int unique = runCombineEnabled && chunkSize > 1 ? compactWordPairRuns(chunkSize) : chunkSize;
+                            hash.bulkAdd2(w0s, w1s, chunkIds, unique);
+                            VariableWidthBatchWork.expandGroupIds(chunkIds, runHeadIdx, groupIds, batchOffset, unique, chunkSize);
                         } else {
                             final boolean anyNull = fillGeneral(absPos, chunkSize, anyNullable);
-                            if (runCombineEnabled && chunkSize > 1) {
-                                final int unique = compactGeneralRuns(chunkSize, anyNull);
-                                hash.bulkAdd(batchKeys, anyNull ? batchNulls : null, chunkIds, unique);
-                                if (unique == chunkSize) {
-                                    System.arraycopy(chunkIds, 0, groupIds, batchOffset, chunkSize);
-                                } else {
-                                    for (int i = 0; i < chunkSize; i++) {
-                                        groupIds[batchOffset + i] = chunkIds[runHeadIdx[i]];
-                                    }
-                                }
-                            } else {
-                                hash.bulkAdd(batchKeys, anyNull ? batchNulls : null, chunkIds, chunkSize);
-                                System.arraycopy(chunkIds, 0, groupIds, batchOffset, chunkSize);
-                            }
+                            final int unique = runCombineEnabled && chunkSize > 1 ? compactGeneralRuns(chunkSize, anyNull) : chunkSize;
+                            hash.bulkAdd(batchKeys, anyNull ? batchNulls : null, chunkIds, unique);
+                            VariableWidthBatchWork.expandGroupIds(chunkIds, runHeadIdx, groupIds, batchOffset, unique, chunkSize);
                         }
                         batchOffset += chunkSize;
                     }

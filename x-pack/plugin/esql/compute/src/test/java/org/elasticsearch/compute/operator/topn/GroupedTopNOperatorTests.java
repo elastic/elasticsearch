@@ -50,6 +50,7 @@ import static org.elasticsearch.compute.operator.topn.TopNEncoder.DEFAULT_UNSORT
 import static org.elasticsearch.compute.test.BlockTestUtils.readInto;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -114,6 +115,29 @@ public class GroupedTopNOperatorTests extends TopNOperatorTests {
             assertThat(groupedStatus.pagesEmitted(), equalTo(0));
             assertThat(groupedStatus.rowsReceived(), equalTo(10L));
             assertThat(groupedStatus.rowsEmitted(), equalTo(0L));
+        }
+    }
+
+    /**
+     * The operator reports what it holds on the breaker: the key hash and the queued rows.
+     */
+    public void testRamBytesUsed() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+        try (Operator op = simple(SimpleOptions.DEFAULT).get(ctx)) {
+            int pages = between(1, 10);
+            for (int p = 0; p < pages; p++) {
+                long[] values = LongStream.range(0, 1000).map(i -> randomLong()).toArray();
+                long[] groups = LongStream.range(p * 1000L, (p + 1) * 1000L).toArray();
+                op.addInput(
+                    new Page(
+                        blockFactory.newLongArrayVector(values, values.length).asBlock(),
+                        blockFactory.newLongArrayVector(groups, groups.length).asBlock()
+                    )
+                );
+                long reported = ((GroupedTopNOperatorStatus) op.status()).ramBytesUsed();
+                assertThat(reported, greaterThanOrEqualTo(blockFactory.breaker().getUsed()));
+            }
         }
     }
 

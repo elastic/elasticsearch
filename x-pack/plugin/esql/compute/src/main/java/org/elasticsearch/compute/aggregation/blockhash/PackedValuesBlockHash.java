@@ -956,6 +956,13 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
     }
 
+    /**
+     * The bytes this holds on the breaker: the table, the key being built and the batch scratch. Doesn't walk the table.
+     */
+    long ramBytesUsed() {
+        return bytesRefHash.ramBytesUsed() + bytes.ramBytesUsed() + (batchWork == null ? 0 : batchWork.usedBytes());
+    }
+
     @Override
     public void close() {
         Releasables.close(fixedLongsHash, fixedWork, bytesRefHash, bytes, batchWork);
@@ -1032,6 +1039,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
         /** Fixed encoded key length in bytes, or {@code -1} if rows have variable length. */
         int fixedKeyLength();
+
+        /** The bytes of scratch this holds on the breaker. */
+        long usedBytes();
     }
 
     private static final class FixedWidthBatchWork implements BatchWork {
@@ -1220,6 +1230,11 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             } finally {
                 Releasables.closeExpectNoException(builders);
             }
+        }
+
+        @Override
+        public long usedBytes() {
+            return usedBytes;
         }
 
         @Override
@@ -1784,6 +1799,11 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             } finally {
                 Releasables.closeExpectNoException(builders);
             }
+        }
+
+        @Override
+        public long usedBytes() {
+            return usedBytes;
         }
 
         @Override

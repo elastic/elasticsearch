@@ -7,6 +7,8 @@
 
 package org.elasticsearch.compute.aggregation.blockhash;
 
+import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.util.IntArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -32,7 +34,9 @@ import java.util.List;
  *     created on the first one. The ids of both are mapped to one range. Otherwise the packed hash takes every row.
  * </p>
  */
-public final class RowKeyHash implements Releasable {
+public final class RowKeyHash implements Releasable, Accountable {
+    private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RowKeyHash.class);
+
     /**
      * The number of group ids a hash hands back at once, as for {@code STATS ... BY}.
      */
@@ -209,6 +213,38 @@ public final class RowKeyHash implements Releasable {
      */
     public int numKeys() {
         return groupCount;
+    }
+
+    /**
+     * The bytes the hashes and group maps hold on the breaker. Doesn't walk the tables, so it's cheap enough for a status.
+     */
+    @Override
+    public long ramBytesUsed() {
+        long size = SHALLOW_SIZE;
+        if (singleValues != null) {
+            size += tableBytes(singleValues) + singleValueGroups.groups.ramBytesUsed();
+        }
+        if (multivalues != null) {
+            size += multivalues.ramBytesUsed();
+        }
+        if (multivalueGroups != null) {
+            size += multivalueGroups.groups.ramBytesUsed();
+        }
+        return size;
+    }
+
+    /**
+     * The table of a hash {@link BlockHash#build} picks for a single key with a specialized hash.
+     */
+    private static long tableBytes(BlockHash hash) {
+        return switch (hash) {
+            case LongBlockHash h -> h.hash.ramBytesUsed();
+            case IntBlockHash h -> h.hash.ramBytesUsed();
+            case BytesRefBlockHash h -> h.hash.ramBytesUsed();
+            // Its three ids need no table.
+            case BooleanBlockHash h -> 0;
+            default -> throw new IllegalStateException("unexpected hash [" + hash + "]");
+        };
     }
 
     @Override

@@ -147,9 +147,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
      * longValue, null      -> longValue, INT_NULL_MASK
      * null, null           -> 0, LONG_NULL_MASK | INT_NULL_MASK
      */
-    static final long LONG_NULL_MASK = 0x00F0_0000_0000_0000L;
-    static final long INT_NULL_MASK = 0x000F_0000_0000_0000L;
-    static final long WIDEN = 0xFFFFFFFFL;
+    public static final long LONG_NULL_MASK = 0x00F0_0000_0000_0000L;
+    public static final long INT_NULL_MASK = 0x000F_0000_0000_0000L;
+    public static final long WIDEN = 0xFFFFFFFFL;
 
     private class AddBlockWork extends AddPage {
         final LongBlock longBlock;
@@ -613,6 +613,39 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             return swiss.combinePartition(withSeenBlocks.delegate, partitionIndex, resultIds);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
+    }
+
+    @Override
+    public boolean supportsRawPartitionedKeys() {
+        return hash instanceof LongLongSwissHash;
+    }
+
+    @Override
+    public RawKeyLayout rawKeyLayout() {
+        return new RawKeyLayout(
+            RawKeyKind.LONG_INT,
+            new int[] { longChannel, intChannel },
+            new org.elasticsearch.compute.data.ElementType[] {
+                org.elasticsearch.compute.data.ElementType.LONG,
+                org.elasticsearch.compute.data.ElementType.INT },
+            2,
+            null,
+            null,
+            false
+        );
+    }
+
+    @Override
+    public void combineRawPartition(long[][] words, boolean[] nullFlags, long[] nullMasks, int rowCount, int[] outGroupIds) {
+        final long[] col0 = words[0];
+        final long[] col1 = words[1];
+        for (int i = 0; i < rowCount; i++) {
+            final long k1 = col1[i];
+            if ((k1 & (LONG_NULL_MASK | INT_NULL_MASK)) != 0L) {
+                seenBlocks = true;
+            }
+            outGroupIds[i] = Math.toIntExact(hashOrdToGroup(hash.add(col0[i], k1)));
+        }
     }
 
     @Override

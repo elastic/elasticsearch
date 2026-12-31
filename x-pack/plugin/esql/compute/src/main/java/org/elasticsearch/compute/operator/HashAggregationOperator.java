@@ -27,6 +27,8 @@ import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
+import org.elasticsearch.compute.data.PartitionedRawAggregationBlock;
+import org.elasticsearch.compute.data.RawPartitionedBuffer;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
@@ -203,6 +205,7 @@ public class HashAggregationOperator implements Operator {
         private AnalysisRegistry analysisRegistry;
         private TopAggregation topAggregation;
         private boolean allowPartitionedOutput;
+        private boolean allowRawPartitionedOutput;
         private ParallelConfig parallelConfig;
 
         public Builder groups(List<BlockHash.GroupSpec> groups) {
@@ -256,6 +259,11 @@ public class HashAggregationOperator implements Operator {
             return this;
         }
 
+        public Builder allowRawPartitionedOutput(boolean allowRawPartitionedOutput) {
+            this.allowRawPartitionedOutput = allowRawPartitionedOutput;
+            return this;
+        }
+
         public Factory build() {
             return new Factory(this);
         }
@@ -273,6 +281,7 @@ public class HashAggregationOperator implements Operator {
         private final TopAggregation topAggregation;
         private final ParallelConfig parallelConfig;
         private final boolean allowPartitionedOutput;
+        private final boolean allowRawPartitionedOutput;
 
         protected Factory(Builder builder) {
             this.groups = requireNonNull(builder.groups, "groups");
@@ -286,6 +295,7 @@ public class HashAggregationOperator implements Operator {
             this.topAggregation = builder.topAggregation;
             this.parallelConfig = builder.parallelConfig;
             this.allowPartitionedOutput = builder.allowPartitionedOutput;
+            this.allowRawPartitionedOutput = builder.allowRawPartitionedOutput;
         }
 
         public TopAggregation topAggregation() {
@@ -321,7 +331,8 @@ public class HashAggregationOperator implements Operator {
                 topAggregation,
                 driverContext,
                 parallelConfig,
-                allowPartitionedOutput
+                allowPartitionedOutput,
+                allowRawPartitionedOutput
             );
         }
 
@@ -393,8 +404,11 @@ public class HashAggregationOperator implements Operator {
 
     private final TopAggregation topAggregation;
     private final boolean partitionedPartialOutput;
+    private final boolean rawPartitionedEligible;
+    private boolean rawBailedOut;
+    private RawPartitionedBuffer rawBuffer;
     private boolean emittedPartitionedOutput;
-    final List<PartitionedAggregationBlock> partitionedAggregationBlocks = new ArrayList<>();
+    final List<Block> partitionedAggregationBlocks = new ArrayList<>();
 
     protected long rowsAddedInCurrentBatch;
 
@@ -414,6 +428,35 @@ public class HashAggregationOperator implements Operator {
         DriverContext driverContext,
         ParallelConfig parallelConfig,
         boolean allowPartitionedOutput
+    ) {
+        this(
+            aggregatorMode,
+            aggregatorFactories,
+            blockHashSupplier,
+            partialEmitKeysThreshold,
+            partialEmitUniquenessThreshold,
+            maxPageSize,
+            topAggregation,
+            driverContext,
+            parallelConfig,
+            allowPartitionedOutput,
+            false
+        );
+    }
+
+    @SuppressWarnings("this-escape")
+    public HashAggregationOperator(
+        AggregatorMode aggregatorMode,
+        List<GroupingAggregator.Factory> aggregatorFactories,
+        Function<DriverContext, BlockHash> blockHashSupplier,
+        int partialEmitKeysThreshold,
+        double partialEmitUniquenessThreshold,
+        int maxPageSize,
+        TopAggregation topAggregation,
+        DriverContext driverContext,
+        ParallelConfig parallelConfig,
+        boolean allowPartitionedOutput,
+        boolean allowRawPartitionedOutput
     ) {
         if (partialEmitKeysThreshold <= 0) {
             throw new IllegalArgumentException("partialEmitKeysThreshold must be greater than 0; got " + partialEmitKeysThreshold);
@@ -443,6 +486,11 @@ public class HashAggregationOperator implements Operator {
                 && PartitionedBlockHash.supportPartitioning()
                 && aggregators.stream().allMatch(a -> a.aggregatorFunction().supportPartitioning(a.mode()));
             this.partitionedPartialOutput = this.supportPartitioning && allowPartitionedOutput && aggregatorMode.isOutputPartial();
+            this.rawPartitionedEligible = this.partitionedPartialOutput
+                && allowRawPartitionedOutput
+                && blockHash instanceof PartitionedBlockHash pbh
+                && pbh.supportsRawPartitionedKeys()
+                && aggregators.stream().allMatch(a -> a.aggregatorFunction().supportsRawPartitionedCombine());
             success = true;
         } finally {
             if (success == false) {
@@ -512,7 +560,9 @@ public class HashAggregationOperator implements Operator {
     @Override
     public void addInput(Page page) {
         // will be promoted to the parallel operator
-        if (page.getBlockCount() == 1 && page.getBlock(0) instanceof PartitionedAggregationBlock pb) {
+        if (page.getBlockCount() == 1
+            && (page.getBlock(0) instanceof PartitionedAggregationBlock || page.getBlock(0) instanceof PartitionedRawAggregationBlock)) {
+            Block pb = page.getBlock(0);
             pb.mustIncRef();
             partitionedAggregationBlocks.add(pb);
             page.close();
@@ -520,6 +570,43 @@ public class HashAggregationOperator implements Operator {
         }
         checkState(needsInput(), "Operator is already finishing");
         requireNonNull(page, "page is null");
+        if (rawPartitionedEligible && rawBailedOut == false) {
+            boolean ownershipTransferred = false;
+            try {
+                if (rawBuffer == null) {
+                    var descs = new GroupingAggregatorFunction.RawInputDesc[aggregators.size()];
+                    for (int i = 0; i < aggregators.size(); i++) {
+                        descs[i] = aggregators.get(i).aggregatorFunction().rawInputDesc();
+                    }
+                    rawBuffer = new RawPartitionedBuffer(driverContext.breaker(), ((PartitionedBlockHash) blockHash).rawKeyLayout(), descs);
+                }
+                if (rawBuffer.scatter(page)) {
+                    rowsAddedInCurrentBatch += page.getPositionCount();
+                    pagesProcessed++;
+                    rowsReceived += page.getPositionCount();
+                    if (canEmitCurrentBatchPeriodically() && rawBufferThresholdReached()) {
+                        emit();
+                    }
+                    return;
+                }
+                // MV bailout on key or agg-input block: flush buffered raw rows and stay on partial path.
+                rawBailedOut = true;
+                if (rawBuffer.isEmpty() == false) {
+                    var rawBlock = rawBuffer.takeToRawBlock(driverContext.blockFactory());
+                    output = ReleasableIterator.single(new Page(rawBlock));
+                    emittedPartitionedOutput = true;
+                    rowsAddedInCurrentBatch = 0;
+                    pendingInputPage = page;
+                    ownershipTransferred = true;
+                    return;
+                }
+                ownershipTransferred = true;
+            } finally {
+                if (ownershipTransferred == false) {
+                    page.releaseBlocks();
+                }
+            }
+        }
         final boolean toEmit;
         boolean success = false;
         try {
@@ -697,7 +784,11 @@ public class HashAggregationOperator implements Operator {
         long startInNanos = System.nanoTime();
         PreparedForEvaluation prepared = null;
         try {
-            if (shouldEmitPartitionedPartialOutput()) {
+            if (rawBuffer != null && rawBuffer.isEmpty() == false) {
+                var rawBlock = rawBuffer.takeToRawBlock(driverContext.blockFactory());
+                output = ReleasableIterator.single(new Page(rawBlock));
+                emittedPartitionedOutput = true;
+            } else if (shouldEmitPartitionedPartialOutput()) {
                 var partitionedBlock = PartitionedHashAggregations.splitToPartitionedBlock(driverContext.breaker(), this);
                 output = ReleasableIterator.single(new Page(partitionedBlock));
                 emittedPartitionedOutput = true;
@@ -821,6 +912,14 @@ public class HashAggregationOperator implements Operator {
         return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
     }
 
+    private boolean rawBufferThresholdReached() {
+        return rawBuffer.totalRows() >= partitioningRowThreshold || rawBuffer.reservedBytes() >= partitioningMemoryThreshold;
+    }
+
+    long rawBufferReservedBytesForTest() {
+        return rawBuffer == null ? 0L : rawBuffer.reservedBytes();
+    }
+
     private long estimatedBytesForPartitioning() {
         if (blockHash instanceof PartitionedBlockHash partitioned) {
             return partitioned.estimatedBytesForPartitioning() + estimatedAggregatorStateBytesForPartitioning();
@@ -855,7 +954,12 @@ public class HashAggregationOperator implements Operator {
             () -> Releasables.close(aggregators),
             output,
             pendingInputPage,
-            Releasables.wrap(partitionedAggregationBlocks)
+            Releasables.wrap(partitionedAggregationBlocks),
+            () -> {
+                if (rawBuffer != null) {
+                    rawBuffer.close();
+                }
+            }
         );
     }
 

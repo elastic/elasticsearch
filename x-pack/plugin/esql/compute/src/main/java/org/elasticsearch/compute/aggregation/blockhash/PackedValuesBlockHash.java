@@ -957,6 +957,40 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
     }
 
     @Override
+    public boolean supportsRawPartitionedKeys() {
+        return fixedLongsHash != null && wholeMultivalues == false;
+    }
+
+    @Override
+    public RawKeyLayout rawKeyLayout() {
+        int[] channels = new int[specs.size()];
+        ElementType[] types = new ElementType[specs.size()];
+        for (int i = 0; i < specs.size(); i++) {
+            channels[i] = specs.get(i).channel();
+            types[i] = specs.get(i).elementType();
+        }
+        return new RawKeyLayout(RawKeyKind.FIXED_LONGS, channels, types, fixedWordCount, fixedWordIdx, fixedBitShift, true);
+    }
+
+    @Override
+    public void combineRawPartition(long[][] words, boolean[] nullFlags, long[] nullMasks, int rowCount, int[] outGroupIds) {
+        if (fixedLongsHash == null) {
+            throw new UnsupportedOperationException(getClass().getSimpleName() + " without fixedLongsHash doesn't support raw keys");
+        }
+        final long[] keyScratch = new long[fixedWordCount];
+        for (int i = 0; i < rowCount; i++) {
+            for (int w = 0; w < fixedWordCount; w++) {
+                keyScratch[w] = words[w][i];
+            }
+            final long nullMask = nullMasks != null ? nullMasks[i] : 0L;
+            if (nullMask != 0L) {
+                seenNull = true;
+            }
+            outGroupIds[i] = Math.toIntExact(hashOrdToGroup(fixedLongsHash.add(keyScratch, 0, nullMask)));
+        }
+    }
+
+    @Override
     public void close() {
         Releasables.close(fixedLongsHash, fixedWork, bytesRefHash, bytes, batchWork);
     }

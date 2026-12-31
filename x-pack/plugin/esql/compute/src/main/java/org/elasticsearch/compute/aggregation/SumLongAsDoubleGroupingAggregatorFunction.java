@@ -24,6 +24,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Nullable;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -59,7 +60,30 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
 
     @Override
     public AddInput prepareProcessRawInputPage(SeenGroupIds seenGroupIds, Page page) {
-        LongBlock block = page.getBlock(channels.get(0));
+        return prepareLongBlock(seenGroupIds, page.getBlock(channels.get(0)));
+    }
+
+    @Override
+    public boolean supportsRawPartitionedCombine() {
+        return true;
+    }
+
+    @Override
+    public RawInputDesc rawInputDesc() {
+        return new RawInputDesc(false, channels.get(0), ElementType.LONG);
+    }
+
+    @Override
+    public AddInput prepareProcessRawPartitioned(SeenGroupIds seenGroupIds, @Nullable Block rawInput, int rowCount) {
+        if (rawInput == null) {
+            throw new IllegalArgumentException("rawInput must not be null for " + getClass().getSimpleName());
+        }
+        LongBlock block = (LongBlock) rawInput;
+        assert block.getPositionCount() == rowCount;
+        return prepareLongBlock(seenGroupIds, block);
+    }
+
+    private AddInput prepareLongBlock(SeenGroupIds seenGroupIds, LongBlock block) {
         if (block.areAllValuesNull()) {
             /*
              * All values are null so we can skip processing this block. But we

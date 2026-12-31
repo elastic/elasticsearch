@@ -14,9 +14,14 @@ import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
+import org.elasticsearch.compute.data.PartitionedRawAggregationBlock;
+import org.elasticsearch.compute.data.RawPartitionedBuffer;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -121,14 +126,20 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * Receive partitioned output blocks from initial operators
+     * Receive partitioned output blocks (partial or raw) from initial operators.
      */
-    void addPartitionedBlocks(List<PartitionedAggregationBlock> blocks) {
+    void addPartitionedBlocks(List<Block> blocks) {
         // blocking but should be fast
         synchronized (generations) {
-            for (PartitionedAggregationBlock block : blocks) {
-                var keys = block.takeKeys();
-                generations.add(new PartitionedKeyAndAggs(keys, new MultiAggsPartitionedState(block.takeAggs())));
+            for (Block block : blocks) {
+                if (block instanceof PartitionedAggregationBlock pb) {
+                    var keys = pb.takeKeys();
+                    generations.add(new PartitionedKeyAndAggs(keys, new MultiAggsPartitionedState(pb.takeAggs()), null));
+                } else if (block instanceof PartitionedRawAggregationBlock rb) {
+                    generations.add(new PartitionedKeyAndAggs(null, null, rb.takeData()));
+                } else {
+                    throw new IllegalStateException("unexpected partitioned block type: " + block.getClass());
+                }
             }
         }
     }
@@ -157,37 +168,90 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             if (appendOnly == null) {
                 appendOnly = new boolean[numGens];
             }
-            // Combine keys from every generation first, then combine each aggregation across all generations.
-            // This keeps accesses to the hash table and aggregation state cache-friendly.
-            for (int g = 0; g < numGens; g++) {
-                PartitionedKeyAndAggs partitioned = generations.get(g);
-                var partitionedKeys = partitioned.keys;
-                int numKeys = partitionedKeys.keysInPartition(p);
-                ensureGenIds(g, numKeys);
-                appendOnly[g] = blockHash.combinePartition(partitionedKeys, p, allGenIds[g]);
-                op.rowsAddedInCurrentBatch += numKeys;
-                partitionedKeys.releasePartition(breaker, p);
-            }
-            // now combine aggregations
-            List<GroupingAggregator> aggregators = op.aggregators;
-            for (int i = 0; i < aggregators.size(); i++) {
-                final var aggregator = aggregators.get(i).aggregatorFunction();
-                // If some group in any generation is missing a value we need to track groupIds
+            try {
+                // Combine keys from every generation first, then combine each aggregation across all generations.
+                // This keeps accesses to the hash table and aggregation state cache-friendly.
                 for (int g = 0; g < numGens; g++) {
-                    if (generations.get(g).aggs.states[i].hasAllValues(p) == false) {
-                        aggregator.selectedMayContainUnseenGroups(new SeenGroupIds.Empty());
-                        break;
+                    PartitionedKeyAndAggs partitioned = generations.get(g);
+                    if (partitioned.raw != null) {
+                        int rows = partitioned.raw.rowsInPartition(p);
+                        if (rows > 0) {
+                            ensureGenIds(g, rows);
+                            blockHash.combineRawPartition(
+                                partitioned.raw.keyWordsForPartition(p),
+                                partitioned.raw.keyNullFlagsForPartition(p),
+                                partitioned.raw.keyNullMasksForPartition(p),
+                                rows,
+                                allGenIds[g]
+                            );
+                            op.rowsAddedInCurrentBatch += rows;
+                        }
+                        appendOnly[g] = false;
+                    } else {
+                        var partitionedKeys = partitioned.keys;
+                        int numKeys = partitionedKeys.keysInPartition(p);
+                        ensureGenIds(g, numKeys);
+                        appendOnly[g] = blockHash.combinePartition(partitionedKeys, p, allGenIds[g]);
+                        op.rowsAddedInCurrentBatch += numKeys;
+                        partitionedKeys.releasePartition(breaker, p);
                     }
                 }
-                aggregator.maybeEnsureCapacity(blockHash.numKeys() + 1);
+                // now combine aggregations
+                List<GroupingAggregator> aggregators = op.aggregators;
+                for (int i = 0; i < aggregators.size(); i++) {
+                    final var aggregator = aggregators.get(i).aggregatorFunction();
+                    // If some group in any generation is missing a value (or a raw input may contain nulls) we need to track groupIds from
+                    // empty.
+                    for (int g = 0; g < numGens; g++) {
+                        PartitionedKeyAndAggs gen = generations.get(g);
+                        if (gen.raw != null) {
+                            if (gen.raw.mayHaveNulls(i, p)) {
+                                aggregator.selectedMayContainUnseenGroups(new SeenGroupIds.Empty());
+                                break;
+                            }
+                        } else if (gen.aggs.states[i].hasAllValues(p) == false) {
+                            aggregator.selectedMayContainUnseenGroups(new SeenGroupIds.Empty());
+                            break;
+                        }
+                    }
+                    aggregator.maybeEnsureCapacity(blockHash.numKeys() + 1);
+                    for (int g = 0; g < numGens; g++) {
+                        PartitionedKeyAndAggs keysAndAggs = generations.get(g);
+                        if (keysAndAggs.raw != null) {
+                            int rows = keysAndAggs.raw.rowsInPartition(p);
+                            if (rows == 0) {
+                                continue;
+                            }
+                            Block rawInput = null;
+                            IntVector groupIdsVec = null;
+                            GroupingAggregatorFunction.AddInput addInput = null;
+                            try {
+                                rawInput = keysAndAggs.raw.takeRawInputBlock(op.driverContext.blockFactory(), breaker, i, p, rows);
+                                addInput = aggregator.prepareProcessRawPartitioned(new SeenGroupIds.Empty(), rawInput, rows);
+                                if (addInput != null) {
+                                    groupIdsVec = op.driverContext.blockFactory().newIntArrayVector(allGenIds[g], rows);
+                                    addInput.add(0, groupIdsVec);
+                                }
+                            } finally {
+                                Releasables.closeExpectNoException(addInput, groupIdsVec, rawInput);
+                            }
+                        } else {
+                            GroupingAggregatorFunction.PartitionedState agg = keysAndAggs.aggs.states[i];
+                            aggregator.combinePartition(agg, p, appendOnly[g], allGenIds[g], keysAndAggs.keys.keysInPartition(p));
+                            agg.releasePartition(breaker, p);
+                        }
+                    }
+                }
+                return true;
+            } finally {
+                // Always release raw partition arrays even if a CircuitBreakingException fires inside addInput.add.
                 for (int g = 0; g < numGens; g++) {
-                    PartitionedKeyAndAggs keysAndAggs = generations.get(g);
-                    GroupingAggregatorFunction.PartitionedState agg = keysAndAggs.aggs.states[i];
-                    aggregator.combinePartition(agg, p, appendOnly[g], allGenIds[g], keysAndAggs.keys.keysInPartition(p));
-                    agg.releasePartition(breaker, p);
+                    PartitionedKeyAndAggs gen = generations.get(g);
+                    if (gen.raw != null) {
+                        gen.raw.releasePartition(breaker, p);
+                    }
                 }
             }
-            return true;
         }
 
         private void ensureGenIds(int g, int numKeys) {
@@ -214,10 +278,25 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
     }
 
-    private record PartitionedKeyAndAggs(PartitionedHashTable.PartitionedHashKeys keys, MultiAggsPartitionedState aggs) {
+    private record PartitionedKeyAndAggs(
+        PartitionedHashTable.PartitionedHashKeys keys,
+        MultiAggsPartitionedState aggs,
+        RawPartitionedBuffer.PartitionedRawData raw
+    ) {
+        PartitionedKeyAndAggs(PartitionedHashTable.PartitionedHashKeys keys, MultiAggsPartitionedState aggs) {
+            this(keys, aggs, null);
+        }
+
         void releaseAll(CircuitBreaker breaker) {
-            keys.releaseAll(breaker);
-            aggs.releaseAll(breaker);
+            if (keys != null) {
+                keys.releaseAll(breaker);
+            }
+            if (aggs != null) {
+                aggs.releaseAll(breaker);
+            }
+            if (raw != null) {
+                raw.releaseAll(breaker);
+            }
         }
     }
 

@@ -425,6 +425,37 @@ final class LongBlockHash extends PartitionedBlockHash {
     }
 
     @Override
+    public boolean supportsRawPartitionedKeys() {
+        return hash instanceof LongSwissHash;
+    }
+
+    @Override
+    public RawKeyLayout rawKeyLayout() {
+        return new RawKeyLayout(
+            RawKeyKind.LONG,
+            new int[] { channel },
+            new org.elasticsearch.compute.data.ElementType[] { org.elasticsearch.compute.data.ElementType.LONG },
+            1,
+            null,
+            null,
+            false
+        );
+    }
+
+    @Override
+    public void combineRawPartition(long[][] words, boolean[] nullFlags, long[] nullMasks, int rowCount, int[] outGroupIds) {
+        final long[] col = words[0];
+        for (int i = 0; i < rowCount; i++) {
+            if (nullFlags != null && nullFlags[i]) {
+                seenNull = true;
+                outGroupIds[i] = 0;
+            } else {
+                outGroupIds[i] = Math.toIntExact(hashOrdToGroupNullReserved(hash.add(col[i])));
+            }
+        }
+    }
+
+    @Override
     public void close() {
         prefetchBarrier.flush();
         hash.close();

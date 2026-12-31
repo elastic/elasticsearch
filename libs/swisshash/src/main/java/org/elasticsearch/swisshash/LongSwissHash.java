@@ -291,11 +291,18 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
     }
 
     /**
+     * Returns a well-mixed 64-bit hash used for partition routing and HLL cardinality estimation.
+     */
+    public static long routingHash(long key) {
+        return BitMixer.mix64(key);
+    }
+
+    /**
      * Returns the partition index using a 64-bit mix of the key, which is independent of the 32-bit hash
      * used for the control byte and slot index.
      */
-    private static int partition(long key) {
-        return (int) (BitMixer.mix64(key) & PARTITION_MASK);
+    public static int partition(long key) {
+        return (int) (routingHash(key) & PARTITION_MASK);
     }
 
     @Override

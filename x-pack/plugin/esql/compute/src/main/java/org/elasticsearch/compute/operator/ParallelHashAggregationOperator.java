@@ -17,8 +17,10 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
+import org.elasticsearch.compute.data.PartitionedRawAggregationBlock;
 import org.elasticsearch.compute.operator.exchange.ExchangeBuffer;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -82,7 +84,7 @@ public final class ParallelHashAggregationOperator implements Operator {
     private final ExchangeBuffer in;
     private int lastPendingPages = 0;
     private boolean finishCalled = false;
-    private final List<PartitionedAggregationBlock> partitionedAggregationBlocks;
+    private final List<Block> partitionedAggregationBlocks;
 
     private final AtomicInteger pendingSplits;
     private final SubscribableListener<Void> splitsDone = new SubscribableListener<>();
@@ -158,7 +160,9 @@ public final class ParallelHashAggregationOperator implements Operator {
             page.close();
             throw ExceptionsHelper.convertToRuntime(failureCollector.getFailure());
         }
-        if (page.getBlockCount() == 1 && page.getBlock(0) instanceof PartitionedAggregationBlock pb) {
+        if (page.getBlockCount() == 1
+            && (page.getBlock(0) instanceof PartitionedAggregationBlock || page.getBlock(0) instanceof PartitionedRawAggregationBlock)) {
+            Block pb = page.getBlock(0);
             partitionedBlocksReceived++;
             pb.mustIncRef();
             partitionedAggregationBlocks.add(pb);

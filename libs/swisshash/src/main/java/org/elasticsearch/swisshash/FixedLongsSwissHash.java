@@ -195,7 +195,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
     /**
      * Returns the partition index using bits that do not overlap with the lower 32 hash-slot bits or the top 7 control bits.
      */
-    static int partition(long hash64) {
+    public static int partition(long hash64) {
         return (int) (hash64 >>> Integer.SIZE) & PARTITION_MASK;
     }
 

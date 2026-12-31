@@ -24,6 +24,7 @@ import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.Vector;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -82,8 +83,27 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
 
     @Override
     public AddInput prepareProcessRawInputPage(SeenGroupIds seenGroupIds, Page page) {
-        Block valuesBlock = page.getBlock(blockIndex());
-        if (countAll == false) {
+        return prepareProcessRawBlock(countAll ? null : page.getBlock(blockIndex()));
+    }
+
+    @Override
+    public boolean supportsRawPartitionedCombine() {
+        return true;
+    }
+
+    @Override
+    public RawInputDesc rawInputDesc() {
+        return new RawInputDesc(countAll, countAll ? -1 : channels.get(0), null);
+    }
+
+    @Override
+    public AddInput prepareProcessRawPartitioned(SeenGroupIds seenGroupIds, @Nullable Block rawInput, int rowCount) {
+        assert rawInput == null || rawInput.getPositionCount() == rowCount;
+        return prepareProcessRawBlock(rawInput);
+    }
+
+    private AddInput prepareProcessRawBlock(@Nullable Block valuesBlock) {
+        if (valuesBlock != null) {
             if (valuesBlock.areAllValuesNull()) {
                 return null;
             }

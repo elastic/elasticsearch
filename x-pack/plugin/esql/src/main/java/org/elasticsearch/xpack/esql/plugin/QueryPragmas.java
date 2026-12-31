@@ -162,6 +162,11 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", true);
 
     /**
+     * Enables the pragma-only raw partitioned aggregation bridge (PR1). Default {@code false}.
+     */
+    public static final Setting<Boolean> RAW_PARTITIONED_AGGREGATION = Setting.boolSetting("raw_partitioned_aggregation", false);
+
+    /**
      * Query-level override for the IN subquery hash join threshold.
      * Defaults to {@code -1}, meaning the cluster-level setting {@link PlannerSettings#IN_SUBQUERY_HASH_JOIN_THRESHOLD} is used.
      * When set to a value {@code >= 0}, it overrides the cluster-level threshold for this query only.
@@ -317,43 +322,46 @@ public final class QueryPragmas implements Writeable {
 
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
-    public static final List<String> VALID_PRAGMA_NAMES = Stream.of(
-        EXCHANGE_BUFFER_SIZE,
-        ENRICH_MAX_WORKERS,
-        TASK_CONCURRENCY,
-        DATA_PARTITIONING,
-        PAGE_SIZE,
-        STATUS_INTERVAL,
-        MAX_CONCURRENT_NODES_PER_CLUSTER,
-        MAX_CONCURRENT_SHARDS_PER_NODE,
-        UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
-        NODE_LEVEL_REDUCTION,
-        OPTIMIZE_LAST_AGGREGATIONS,
-        FOLD_LIMIT,
-        FIELD_EXTRACT_PREFERENCE,
-        ROUNDTO_PUSHDOWN_THRESHOLD,
-        MAX_KEYWORD_SORT_FIELDS,
-        EXTERNAL_DISTRIBUTION,
-        EXTERNAL_PAGED_REDUCERS,
-        IN_SUBQUERY_HASH_JOIN_THRESHOLD,
-        BRANCH_PARALLEL_DEGREE,
-        MAX_BRANCH_COUNT,
-        MAX_COMMAND_COUNT,
-        MAX_BRANCH_COUNT_PER_MERGE,
-        MAX_BRANCH_LEVEL,
-        PARSING_PARALLELISM,
-        MAX_CONCURRENT_OPEN_SEGMENTS,
-        MAX_RECORD_SIZE,
-        FORCE_DOC_SEQUENCE,
-        PlannerSettings.TIME_SERIES_TARGET_CHUNK_ROWS,
-        PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD,
-        SINGLE_NODE_OPTIMIZATIONS,
-        TIME_SERIES_SINGLE_PASS,
-        TIME_SERIES_REDUCE_PER_INDEX,
-        FETCH_PHASE,
-        EVALUATE_ON_DATA_NODES,
-        TIME_SERIES_SPLIT_TARGET_MEMORY,
-        TIME_SERIES_MAX_SPLITS
+    public static final List<String> VALID_PRAGMA_NAMES = Stream.concat(
+        Stream.of(
+            EXCHANGE_BUFFER_SIZE,
+            ENRICH_MAX_WORKERS,
+            TASK_CONCURRENCY,
+            DATA_PARTITIONING,
+            PAGE_SIZE,
+            STATUS_INTERVAL,
+            MAX_CONCURRENT_NODES_PER_CLUSTER,
+            MAX_CONCURRENT_SHARDS_PER_NODE,
+            UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
+            NODE_LEVEL_REDUCTION,
+            OPTIMIZE_LAST_AGGREGATIONS,
+            FOLD_LIMIT,
+            FIELD_EXTRACT_PREFERENCE,
+            ROUNDTO_PUSHDOWN_THRESHOLD,
+            MAX_KEYWORD_SORT_FIELDS,
+            EXTERNAL_DISTRIBUTION,
+            EXTERNAL_PAGED_REDUCERS,
+            IN_SUBQUERY_HASH_JOIN_THRESHOLD,
+            BRANCH_PARALLEL_DEGREE,
+            MAX_BRANCH_COUNT,
+            MAX_COMMAND_COUNT,
+            MAX_BRANCH_COUNT_PER_MERGE,
+            MAX_BRANCH_LEVEL,
+            PARSING_PARALLELISM,
+            MAX_CONCURRENT_OPEN_SEGMENTS,
+            MAX_RECORD_SIZE,
+            FORCE_DOC_SEQUENCE,
+            PlannerSettings.TIME_SERIES_TARGET_CHUNK_ROWS,
+            PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD,
+            SINGLE_NODE_OPTIMIZATIONS,
+            TIME_SERIES_SINGLE_PASS,
+            TIME_SERIES_REDUCE_PER_INDEX,
+            FETCH_PHASE,
+            EVALUATE_ON_DATA_NODES,
+            TIME_SERIES_SPLIT_TARGET_MEMORY,
+            TIME_SERIES_MAX_SPLITS
+        ),
+        Build.current().isSnapshot() ? Stream.of(RAW_PARTITIONED_AGGREGATION) : Stream.empty()
     ).map(Setting::getKey).toList();
 
     private final Settings settings;
@@ -560,6 +568,14 @@ public final class QueryPragmas implements Writeable {
      */
     public boolean externalPagedReducers() {
         return EXTERNAL_PAGED_REDUCERS.get(settings);
+    }
+
+    /**
+     * Whether the raw partitioned aggregation bridge pragma is enabled for this query.
+     * Snapshot-only until the PR2 switch decision ships.
+     */
+    public boolean rawPartitionedAggregation() {
+        return Build.current().isSnapshot() && RAW_PARTITIONED_AGGREGATION.get(settings);
     }
 
     /**

@@ -300,6 +300,11 @@ public class GroupingAggregatorImplementer {
         builder.addMethod(intermediateStateDesc());
         builder.addMethod(intermediateBlockCount());
         builder.addMethod(prepareProcessRawInputPage());
+        if (canCombineRawPartitioned()) {
+            builder.addMethod(supportsRawPartitionedCombine());
+            builder.addMethod(rawInputDesc());
+            builder.addMethod(prepareProcessRawPartitioned());
+        }
         for (ClassName groupIdClass : GROUP_IDS_CLASSES) {
             builder.addMethod(addRawInputLoop(groupIdClass, false));
             if (anyArgumentSupportsVectors) {
@@ -411,18 +416,74 @@ public class GroupingAggregatorImplementer {
         return builder.build();
     }
 
-    /**
-     * Prepare to process a single raw input page.
-     */
-    private MethodSpec prepareProcessRawInputPage() {
-        MethodSpec.Builder builder = MethodSpec.methodBuilder("prepareProcessRawInputPage");
-        builder.addAnnotation(Override.class).addModifiers(Modifier.PUBLIC).returns(GROUPING_AGGREGATOR_FUNCTION_ADD_INPUT);
-        builder.addParameter(SEEN_GROUP_IDS, "seenGroupIds").addParameter(PAGE, "page");
+    private boolean canCombineRawPartitioned() {
+        // Restrict the generated raw bridge to partitioned aggregators, plus fallible primitive
+        // aggregators (SumLong) so overflow/warning parity stays directly testable.
+        return (supportsPartitioning || warnExceptions.isEmpty() == false)
+            && positionParamIndex == -1
+            && aggParams.size() == 1
+            && aggParams.get(0) instanceof StandardArgument sa
+            && sa.type().isPrimitive();
+    }
 
-        for (int i = 0; i < aggParams.size(); i++) {
-            Argument a = aggParams.get(i);
-            builder.addStatement("$T $L = page.getBlock(channels.get($L))", a.dataType(true), a.blockName(), i);
-        }
+    private MethodSpec supportsRawPartitionedCombine() {
+        return MethodSpec.methodBuilder("supportsRawPartitionedCombine")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.BOOLEAN)
+            .addStatement("return true")
+            .build();
+    }
+
+    private MethodSpec rawInputDesc() {
+        TypeName type = aggParams.get(0).elementType();
+        String elementTypeName = switch (type.toString()) {
+            case "boolean" -> "BOOLEAN";
+            case "int" -> "INT";
+            case "long" -> "LONG";
+            case "float" -> "FLOAT";
+            case "double" -> "DOUBLE";
+            default -> throw new IllegalStateException("unexpected primitive type for raw partitioned combine: " + type);
+        };
+        return MethodSpec.methodBuilder("rawInputDesc")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(GROUPING_AGGREGATOR_FUNCTION.nestedClass("RawInputDesc"))
+            .addStatement(
+                "return new $T(false, channels.get(0), $T.$L)",
+                GROUPING_AGGREGATOR_FUNCTION.nestedClass("RawInputDesc"),
+                ELEMENT_TYPE,
+                elementTypeName
+            )
+            .build();
+    }
+
+    private MethodSpec prepareProcessRawPartitioned() {
+        Argument a = aggParams.get(0);
+        MethodSpec.Builder builder = MethodSpec.methodBuilder("prepareProcessRawPartitioned")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(GROUPING_AGGREGATOR_FUNCTION_ADD_INPUT)
+            .addParameter(SEEN_GROUP_IDS, "seenGroupIds")
+            .addParameter(
+                BLOCK.annotated(com.squareup.javapoet.AnnotationSpec.builder(ClassName.get("org.elasticsearch.core", "Nullable")).build()),
+                "rawInput"
+            )
+            .addParameter(TypeName.INT, "rowCount");
+        builder.beginControlFlow("if (rawInput == null)");
+        builder.addStatement(
+            "throw new $T($S)",
+            IllegalArgumentException.class,
+            "rawInput must not be null for " + implementation.simpleName()
+        );
+        builder.endControlFlow();
+        builder.addStatement("$T $L = ($T) rawInput", a.dataType(true), a.blockName(), a.dataType(true));
+        builder.addStatement("assert $L.getPositionCount() == rowCount", a.blockName());
+        emitPrepareRawInputBody(builder);
+        return builder.build();
+    }
+
+    private void emitPrepareRawInputBody(MethodSpec.Builder builder) {
         for (Argument a : aggParams) {
             // Standard arguments never accept nulls, so we can always skip if they are all-null
             if (processNulls == false || a instanceof StandardArgument) {
@@ -462,6 +523,21 @@ public class GroupingAggregatorImplementer {
             builder.addStatement(groupIdTrackingStatement);
             returnAddInput(builder, false);
         }
+    }
+
+    /**
+     * Prepare to process a single raw input page.
+     */
+    private MethodSpec prepareProcessRawInputPage() {
+        MethodSpec.Builder builder = MethodSpec.methodBuilder("prepareProcessRawInputPage");
+        builder.addAnnotation(Override.class).addModifiers(Modifier.PUBLIC).returns(GROUPING_AGGREGATOR_FUNCTION_ADD_INPUT);
+        builder.addParameter(SEEN_GROUP_IDS, "seenGroupIds").addParameter(PAGE, "page");
+
+        for (int i = 0; i < aggParams.size(); i++) {
+            Argument a = aggParams.get(i);
+            builder.addStatement("$T $L = page.getBlock(channels.get($L))", a.dataType(true), a.blockName(), i);
+        }
+        emitPrepareRawInputBody(builder);
         return builder.build();
     }
 

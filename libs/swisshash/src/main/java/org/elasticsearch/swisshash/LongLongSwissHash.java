@@ -226,7 +226,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     /**
      * Returns the partition index using bits that do not overlap with the lower 32 hash-slot bits or the top 7 control bits.
      */
-    private static int partition(long hash64) {
+    public static int partition(long hash64) {
         return (int) (hash64 >>> Integer.SIZE) & PARTITION_MASK;
     }
 
@@ -835,7 +835,10 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         return (long) id * KEY_SIZE;
     }
 
-    private static long hash(long key1, long key2) {
+    /**
+     * Computes a 64-bit hash for a two-word key, shared by partial hashing and raw partitioned routing.
+     */
+    public static long hash(long key1, long key2) {
         long h = key1 * 0x9E3779B97F4A7C15L ^ key2;
         h = (h ^ (h >>> 32)) * 0x4cd6944c5cc20b6dL;
         h = (h ^ (h >>> 29)) * 0xfc12c5b19d3259e9L;

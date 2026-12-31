@@ -5,6 +5,7 @@
 package org.elasticsearch.compute.aggregation;
 
 import java.lang.ArithmeticException;
+import java.lang.IllegalArgumentException;
 import java.lang.Integer;
 import java.lang.Override;
 import java.lang.String;
@@ -22,6 +23,7 @@ import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Warnings;
+import org.elasticsearch.core.Nullable;
 
 /**
  * {@link GroupingAggregatorFunction} implementation for {@link SumLongAggregator}.
@@ -62,6 +64,80 @@ public final class SumLongGroupingAggregatorFunction implements GroupingAggregat
   public GroupingAggregatorFunction.AddInput prepareProcessRawInputPage(SeenGroupIds seenGroupIds,
       Page page) {
     LongBlock vBlock = page.getBlock(channels.get(0));
+    if (vBlock.areAllValuesNull()) {
+      /*
+       * All values are null so we can skip processing this block. But we
+       * still need to track that some groups may not have been seen
+       * so that they are initialized to null when we read their values.
+       */
+      state.enableGroupIdTracking(seenGroupIds);
+      return null;
+    }
+    LongVector vVector = vBlock.asVector();
+    if (vVector == null) {
+      maybeEnableGroupIdTracking(seenGroupIds, vBlock);
+      return new GroupingAggregatorFunction.AddInput() {
+        @Override
+        public void add(int positionOffset, IntArrayBlock groupIds) {
+          addRawInput(positionOffset, groupIds, vBlock);
+        }
+
+        @Override
+        public void add(int positionOffset, IntBigArrayBlock groupIds) {
+          addRawInput(positionOffset, groupIds, vBlock);
+        }
+
+        @Override
+        public void add(int positionOffset, IntVector groupIds) {
+          addRawInput(positionOffset, groupIds, vBlock);
+        }
+
+        @Override
+        public void close() {
+        }
+      };
+    }
+    var addInput = new GroupingAggregatorFunction.AddInput() {
+      @Override
+      public void add(int positionOffset, IntArrayBlock groupIds) {
+        addRawInput(positionOffset, groupIds, vVector);
+      }
+
+      @Override
+      public void add(int positionOffset, IntBigArrayBlock groupIds) {
+        addRawInput(positionOffset, groupIds, vVector);
+      }
+
+      @Override
+      public void add(int positionOffset, IntVector groupIds) {
+        addRawInput(positionOffset, groupIds, vVector);
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+    return SumLongAggregator.wrapAddInput(addInput, state, vVector);
+  }
+
+  @Override
+  public boolean supportsRawPartitionedCombine() {
+    return true;
+  }
+
+  @Override
+  public GroupingAggregatorFunction.RawInputDesc rawInputDesc() {
+    return new GroupingAggregatorFunction.RawInputDesc(false, channels.get(0), ElementType.LONG);
+  }
+
+  @Override
+  public GroupingAggregatorFunction.AddInput prepareProcessRawPartitioned(SeenGroupIds seenGroupIds,
+      @Nullable Block rawInput, int rowCount) {
+    if (rawInput == null) {
+      throw new IllegalArgumentException("rawInput must not be null for SumLongGroupingAggregatorFunction");
+    }
+    LongBlock vBlock = (LongBlock) rawInput;
+    assert vBlock.getPositionCount() == rowCount;
     if (vBlock.areAllValuesNull()) {
       /*
        * All values are null so we can skip processing this block. But we

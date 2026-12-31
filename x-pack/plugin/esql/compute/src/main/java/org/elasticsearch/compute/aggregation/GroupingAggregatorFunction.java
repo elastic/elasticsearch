@@ -11,6 +11,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.ConstantNullBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntBlock;
@@ -18,6 +19,7 @@ import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.IntVectorBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.Vector;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 
 /**
@@ -331,6 +333,37 @@ public interface GroupingAggregatorFunction extends Releasable {
      */
     default void combinePartition(PartitionedState source, int partition, boolean appendOnly, int[] dstIds, int length) {
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
+    }
+
+    /**
+     * Descriptor recorded by {@code INITIAL} for each raw partitioned aggregator input.
+     *
+     * @param isCountAll  {@code true} for {@code COUNT(*)}, which stores no per-row raw input column
+     * @param channel     input column channel in {@code INITIAL}, or {@code -1} when {@code isCountAll} is {@code true}
+     * @param elementType primitive element type for typed single-input aggs, or {@code null} for {@code COUNT}
+     */
+    record RawInputDesc(boolean isCountAll, int channel, @Nullable ElementType elementType) {}
+
+    /**
+     * Whether this grouping aggregator can ingest raw single-valued partitioned inputs directly in {@code FINAL}.
+     */
+    default boolean supportsRawPartitionedCombine() {
+        return false;
+    }
+
+    /**
+     * Descriptor describing the raw input column expected by {@link #prepareProcessRawPartitioned}.
+     */
+    default @Nullable RawInputDesc rawInputDesc() {
+        return null;
+    }
+
+    /**
+     * Prepares to ingest one raw partitioned column directly into {@code FINAL} aggregation state, ignoring {@code channels}.
+     * For {@code COUNT(*)}, {@code rawInput} is {@code null} and every row {@code 0..rowCount-1} is counted.
+     */
+    default AddInput prepareProcessRawPartitioned(SeenGroupIds seenGroupIds, @Nullable Block rawInput, int rowCount) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support raw partitioned combine");
     }
 
 }

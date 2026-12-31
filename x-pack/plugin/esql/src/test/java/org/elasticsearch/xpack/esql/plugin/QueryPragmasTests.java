@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.operator.Driver;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
@@ -98,6 +100,19 @@ public class QueryPragmasTests extends ESTestCase {
         assertThat(
             new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build()).externalPagedReducers(),
             equalTo(true)
+        );
+    }
+
+    public void testRawPartitionedAggregationPragmaIsSnapshotOnly() {
+        boolean isSnapshot = Build.current().isSnapshot();
+        var enabled = Settings.builder().put(QueryPragmas.RAW_PARTITIONED_AGGREGATION.getKey(), true).build();
+        assertThat(new QueryPragmas(Settings.EMPTY).rawPartitionedAggregation(), equalTo(false));
+        assertThat(new QueryPragmas(enabled).rawPartitionedAggregation(), equalTo(isSnapshot));
+        assertThat(
+            QueryPragmas.VALID_PRAGMA_NAMES,
+            isSnapshot
+                ? hasItem(QueryPragmas.RAW_PARTITIONED_AGGREGATION.getKey())
+                : not(hasItem(QueryPragmas.RAW_PARTITIONED_AGGREGATION.getKey()))
         );
     }
 

@@ -652,7 +652,16 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
         String partiallyMountedIndexName = SearchableSnapshotAction.PARTIAL_RESTORED_INDEX_PREFIX + fullMountedIndexName;
         logger.info("--> waiting for [{}] to exist...", partiallyMountedIndexName);
         awaitIndexExists(partiallyMountedIndexName, TimeValue.timeValueSeconds(20));
-        TimeSeriesRestDriver.awaitStepKey(client(), partiallyMountedIndexName, "frozen", null, PhaseCompleteStep.NAME);
+        // The partially mounted index exists as soon as the mount starts, but only gets ILM state once it is green and ILM copies the
+        // execution state over, which can exceed the default 10s on slow CI hosts.
+        TimeSeriesRestDriver.awaitStepKey(
+            client(),
+            partiallyMountedIndexName,
+            "frozen",
+            null,
+            PhaseCompleteStep.NAME,
+            TimeValue.timeValueSeconds(30)
+        );
 
         // Ensure the searchable snapshot is not deleted when the index was deleted because it was not created by this
         // policy. We add the delete phase now to ensure that the index will not be deleted before we verify the above
@@ -728,7 +737,16 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
         final String partialMountedIndexName = SearchableSnapshotAction.PARTIAL_RESTORED_INDEX_PREFIX + fullMountedIndexName;
         logger.info("--> waiting for [{}] to exist...", partialMountedIndexName);
         awaitIndexExists(partialMountedIndexName, TimeValue.timeValueSeconds(20));
-        TimeSeriesRestDriver.awaitStepKey(client(), partialMountedIndexName, "frozen", null, PhaseCompleteStep.NAME);
+        // The partially mounted index exists as soon as the mount starts, but only gets ILM state once it is green and ILM copies the
+        // execution state over, which can exceed the default 10s on slow CI hosts.
+        TimeSeriesRestDriver.awaitStepKey(
+            client(),
+            partialMountedIndexName,
+            "frozen",
+            null,
+            PhaseCompleteStep.NAME,
+            TimeValue.timeValueSeconds(30)
+        );
         // Wait for the original index to be deleted, to ensure ILM has finished
         awaitIndexDoesNotExist(index);
 
@@ -744,7 +762,16 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
         String restoredPartiallyMountedIndexName = SearchableSnapshotAction.FULL_RESTORED_INDEX_PREFIX + partialMountedIndexName;
         logger.info("--> waiting for [{}] to exist...", restoredPartiallyMountedIndexName);
         awaitIndexExists(restoredPartiallyMountedIndexName, TimeValue.timeValueSeconds(20));
-        TimeSeriesRestDriver.awaitStepKey(client(), restoredPartiallyMountedIndexName, "cold", null, PhaseCompleteStep.NAME);
+        // The fully mounted index exists as soon as the mount starts, but only gets ILM state once it is green and ILM copies the
+        // execution state over, which can exceed the default 10s on slow CI hosts.
+        TimeSeriesRestDriver.awaitStepKey(
+            client(),
+            restoredPartiallyMountedIndexName,
+            "cold",
+            null,
+            PhaseCompleteStep.NAME,
+            TimeValue.timeValueSeconds(30)
+        );
 
         // Ensure the searchable snapshot is not deleted when the index was deleted because it was not created by this
         // policy. We add the delete phase now to ensure that the index will not be deleted before we verify the above

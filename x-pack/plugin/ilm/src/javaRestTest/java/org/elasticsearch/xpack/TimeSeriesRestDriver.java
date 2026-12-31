@@ -112,6 +112,15 @@ public final class TimeSeriesRestDriver {
      * Waits until the specified index is at the specified ILM step. If any of phase, action, or step is null, that part is ignored.
      */
     public static void awaitStepKey(RestClient client, String indexName, String phase, String action, String step) throws Exception {
+        awaitStepKey(client, indexName, phase, action, step, TimeValue.timeValueSeconds(10));
+    }
+
+    /**
+     * Waits up to {@code timeout} until the specified index is at the specified ILM step. If any of phase, action, or step is null,
+     * that part is ignored.
+     */
+    public static void awaitStepKey(RestClient client, String indexName, String phase, String action, String step, TimeValue timeout)
+        throws Exception {
         ESRestTestCase.assertBusy(() -> {
             final Step.StepKey stepKey = getStepKeyForIndex(client, indexName);
             if (phase != null) {
@@ -123,7 +132,7 @@ public final class TimeSeriesRestDriver {
             if (step != null) {
                 assertThat(stepKey.name(), equalTo(step));
             }
-        });
+        }, timeout.millis(), TimeUnit.MILLISECONDS);
     }
 
     public static void indexDocument(RestClient client, String indexAbstractionName) throws IOException {

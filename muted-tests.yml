@@ -504,11 +504,6 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testCloseDoesNotWaitWhenFlushNeverEnabled
   issue: https://github.com/elastic/elasticsearch/issues/170931
-- class: org.elasticsearch.xpack.ilm.actions.SearchableSnapshotActionIT
-  tasks:
-  - :x-pack:plugin:ilm:javaRestTest
-  method: testResumingSearchableSnapshotFromPartialToFull
-  issue: https://github.com/elastic/elasticsearch/issues/171853
 - class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlFetchRcs2IT
   tasks:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest

@@ -349,10 +349,11 @@ public class LuceneTopNSourceBenchmark {
             null,
             null
         );
-        String mapping =
-            """
-                {"_doc": {%s"properties": {"@timestamp": {"type": "date"}, "status": {"type": "long"}, "host": {"properties": {"name": {"type": "keyword"}}}}}}"""
-                .formatted(dataStream ? "\"_data_stream_timestamp\": {\"enabled\": true}, " : "");
+        String mapping = """
+            {"_doc": {%s"properties": {"@timestamp": {"type": "date"}, "status": {"type": "long"}, \
+            "host": {"properties": {"name": {"type": "keyword"}}}}}}""".formatted(
+            dataStream ? "\"_data_stream_timestamp\": {\"enabled\": true}, " : ""
+        );
         try {
             mapperService.merge("_doc", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
         } catch (IOException e) {

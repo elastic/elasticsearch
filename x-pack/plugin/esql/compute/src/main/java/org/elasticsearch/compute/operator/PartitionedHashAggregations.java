@@ -400,10 +400,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * Completes when the next write finishes, success or failure; what a parked driver waits on.
+     * What a driver waits on when a generation waits for a write slot, null when none does: the listener that
+     * completes when the next write finishes, success or failure. It is taken with the look, under the lock a write
+     * finishes under, so that the write whose end clears the backlog is the one that completes it. A listener taken
+     * after the look may be one no write is left to complete, when every write in flight ended between the two.
      */
-    SubscribableListener<Void> nextWriteDone() {
-        return spill == null ? SubscribableListener.nullSuccess() : spill.nextWriteDone();
+    @Nullable
+    SubscribableListener<Void> backloggedWriteDone() {
+        return spilling() ? spill.backloggedWriteDone() : null;
     }
 
     /**
@@ -1177,8 +1181,9 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             return queued.isEmpty() == false;
         }
 
-        synchronized SubscribableListener<Void> nextWriteDone() {
-            return writeDone;
+        synchronized SubscribableListener<Void> backloggedWriteDone() {
+            // queued behind a write in flight, whose end completes this very listener
+            return queued.isEmpty() ? null : writeDone;
         }
 
         /**

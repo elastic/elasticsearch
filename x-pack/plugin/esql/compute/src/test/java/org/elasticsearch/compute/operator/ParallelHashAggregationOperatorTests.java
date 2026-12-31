@@ -12,6 +12,7 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -791,6 +792,111 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, 400 * rowsPerPage, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         } finally {
             ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A full input whose workers are parked on a backlogged write: the driver waits for the next write to end, and the
+     * first that ends wakes it, with the others still on their way. The pool and the codec hold their tasks until this
+     * thread runs them, so the driver hashes and splits by itself and the writes go no further than the codec's queue.
+     */
+    public void testAFullInputWaitsForABackloggedWriteAndWakesWhenOneEnds() throws Exception {
+        backloggedWriteWakesTheDriver(false);
+    }
+
+    /**
+     * The same wait at the end of the input, which the driver takes while it helps phase one: the first write that
+     * ends wakes it.
+     */
+    public void testTheEndOfTheInputWaitsForABackloggedWriteAndWakesWhenOneEnds() throws Exception {
+        backloggedWriteWakesTheDriver(true);
+    }
+
+    private void backloggedWriteWakesTheDriver(boolean atTheEndOfTheInput) throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        List<Runnable> workerTasks = new ArrayList<>();
+        List<Runnable> codecTasks = new ArrayList<>();
+        long budget = ByteSizeValue.ofMb(2).getBytes();
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, newStore(), codecTasks::add);
+        var config = new HashAggregationOperator.ParallelConfig(
+            workerTasks::add,
+            1,
+            1,
+            1 << 20,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, 4);
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        // the query is held past its budget: every generation is written out, and none gets past the codec
+        CircuitBreaker query = driverContext.queryScope().rootView();
+        long pressure = budget;
+        query.addWithoutBreaking(pressure);
+        int rowsPerPage = 64;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        long rows = 0;
+        long groups = 0;
+        try {
+            for (int fed = 0; op.needsInput(); fed++) {
+                assertThat("the writes back up after a few generations", fed, lessThan(5000));
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertThat(op.isBlocked().reason(), equalTo("waiting for a spilled generation's write"));
+            assertFalse(op.isBlocked().listener().isDone());
+            if (atTheEndOfTheInput) {
+                op.finish();
+            } else {
+                // the driver asks again, as it does when it is woken for another operator's sake, and goes back to wait
+                assertFalse(op.needsInput());
+            }
+            assertThat(op.isBlocked().reason(), equalTo("waiting for a spilled generation's write"));
+            SubscribableListener<Void> wait = op.isBlocked().listener();
+            assertFalse("no write has ended", wait.isDone());
+            while (wait.isDone() == false) {
+                assertFalse("a write ends before the codec has run everything", codecTasks.isEmpty());
+                codecTasks.removeFirst().run();
+            }
+            assertFalse("the other writes are still on their way", codecTasks.isEmpty());
+            query.addWithoutBreaking(-pressure);
+            pressure = 0;
+            if (atTheEndOfTheInput == false) {
+                runAll(workerTasks, codecTasks);
+                assertTrue("every write has ended and the worker has taken what was queued", op.needsInput());
+                op.finish();
+            }
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(1_000_000));
+                runAll(workerTasks, codecTasks);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+            assertThat(groups, equalTo(rows));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            op.close();
+            runAll(workerTasks, codecTasks);
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /** Runs the tasks two executors of a test hold, and those they add, until neither holds any. */
+    private static void runAll(List<Runnable> first, List<Runnable> second) {
+        while (first.isEmpty() == false || second.isEmpty() == false) {
+            if (first.isEmpty() == false) {
+                first.removeFirst().run();
+            }
+            if (second.isEmpty() == false) {
+                second.removeFirst().run();
+            }
         }
     }
 

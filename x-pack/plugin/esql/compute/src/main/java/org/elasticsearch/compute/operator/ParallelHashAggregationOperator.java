@@ -352,12 +352,10 @@ public final class ParallelHashAggregationOperator implements Operator {
             if (in.size() >= inputCapacity) {
                 // a task rejected or a worker failing from here on signals progress, and the driver comes back
                 SubscribableListener<Void> progressBefore = progress;
-                if (partitions.writesBacklogged()) {
+                IsBlockedResult backloggedWrite = backloggedWrite();
+                if (backloggedWrite != null) {
                     // the workers are parked on a backlogged write and the input is full: wait for the write
-                    blocked = anyOf(
-                        new IsBlockedResult(partitions.nextWriteDone(), "waiting for a spilled generation's write"),
-                        progressBefore
-                    );
+                    blocked = anyOf(backloggedWrite, progressBefore);
                     return false;
                 }
                 // the workers are behind the source: what waits for them stays the count the budget was sized for, where
@@ -504,9 +502,20 @@ public final class ParallelHashAggregationOperator implements Operator {
             return;
         }
         // either way the driver also wakes on progress: a worker's task the pool rejected is for this thread to finish
-        blocked = partitions.writesBacklogged()
-            ? anyOf(new IsBlockedResult(partitions.nextWriteDone(), "waiting for a spilled generation's write"), progressBefore)
-            : anyOf(new IsBlockedResult(splitsDone, "Waiting for splits"), progressBefore);
+        IsBlockedResult backloggedWrite = backloggedWrite();
+        blocked = anyOf(backloggedWrite != null ? backloggedWrite : new IsBlockedResult(splitsDone, "Waiting for splits"), progressBefore);
+    }
+
+    /**
+     * The wait of a driver that finds a generation waiting for a write slot, null when none does. The registry hands
+     * the listener out with its look at the backlog: one asked for after the look could be the listener of a write
+     * that never comes, when the writes in flight all ended in between, and the driver would sleep on it with its
+     * workers idle and its input empty.
+     */
+    @Nullable
+    private IsBlockedResult backloggedWrite() {
+        SubscribableListener<Void> nextWrite = partitions.backloggedWriteDone();
+        return nextWrite == null ? null : new IsBlockedResult(nextWrite, "waiting for a spilled generation's write");
     }
 
     @Override

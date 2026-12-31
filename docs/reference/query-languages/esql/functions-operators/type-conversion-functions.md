@@ -39,10 +39,11 @@ Every node that takes part in the query has to support this, including the nodes
 
 The other arguments of the function are still checked. For example, `TO_IP(first_name, {"unknown": "x"})` fails because `unknown` is not a valid option.
 
-These functions don't have a `null` result of the right type for an input they can't convert, so they fail the query instead:
+These functions fail the query instead:
 
 * [`TO_GAUGE`](type-conversion-functions/to_gauge.md) and [`TO_COUNTER`](type-conversion-functions/to_counter.md): the type of their result is the type of their input.
 * [`TO_DATEPERIOD`](type-conversion-functions/to_dateperiod.md) and [`TO_TIMEDURATION`](type-conversion-functions/to_timeduration.md): they need a constant.
 * [`TO_LONG`](type-conversion-functions/to_long.md) and [`TO_INTEGER`](type-conversion-functions/to_integer.md) with a `base`: they only parse strings.
+* [`TO_DEGREES`](type-conversion-functions/to_degrees.md) and [`TO_RADIANS`](type-conversion-functions/to_radians.md): they calculate with a number, so they aren't casts.
 
 Fields mapped to more than one type, and fields of an unsupported type, are not converted to `null` either: they fail the query, as they always did.

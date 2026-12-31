@@ -112,6 +112,12 @@ public class ToRadians extends AbstractConvertFunction implements EvaluatorMappe
     }
 
     @Override
+    public boolean lenientOnInputType() {
+        // A computation on a number, not a cast: an input that isn't one is a mistake.
+        return false;
+    }
+
+    @Override
     public boolean isNoop() {
         // Computes even when the input is already double, so it's never a no-op.
         return false;

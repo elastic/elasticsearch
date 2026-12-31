@@ -88,6 +88,17 @@ public class LenientCastAnalyzerTests extends AnalyzerTestCase {
         assertLenientCast("ROW x = true::ip | LIMIT 1", IP, "true::ip", "true", DataType.BOOLEAN);
     }
 
+    /**
+     * A number that a vector can't be made of isn't cast to one implicitly: the query fails, rather than the hidden cast making
+     * it {@code null}.
+     */
+    public void testVectorFunctionDoesNotImplicitlyCastTypeTheCastDoesNotAccept() {
+        defaultAnalyzer().error(
+            "ROW v = TO_DENSE_VECTOR([1.0, 2.0]), u = TO_UNSIGNED_LONG(1) | EVAL s = V_COSINE(v, u) | LIMIT 1",
+            invalidInput("V_COSINE(v, u)", "u", "unsigned_long")
+        );
+    }
+
     public void testConversionFunctionsOfTypeTheyDoNotAccept() {
         assertLenientCast(
             "FROM test | EVAL x = TO_DATETIME(still_hired) | KEEP x | LIMIT 1",

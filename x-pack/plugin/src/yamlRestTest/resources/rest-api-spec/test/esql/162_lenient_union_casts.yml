@@ -95,6 +95,43 @@ setup:
   - match: { values: [ [ "lenient_ip", null ], [ "lenient_keyword", "7" ] ] }
 
 ---
+# Counting a field can be answered by the index, which would count the documents that have it rather than the converted values.
+"count of a cast that is null in every index":
+  - do:
+      indices.create:
+        index: lenient_long
+        body:
+          mappings:
+            properties:
+              value:
+                type: long
+  - do:
+      indices.create:
+        index: lenient_date
+        body:
+          mappings:
+            properties:
+              value:
+                type: date
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "lenient_long" } }
+          - { "value": 7 }
+          - { "index": { "_index": "lenient_date" } }
+          - { "value": "2024-01-01" }
+
+  - do:
+      warnings_regex:
+        - "Field \\[value\\] of type \\[date\\] in \\[lenient_date\\] cannot be converted to \\[IP\\] and will be null in those indices\\."
+        - "Field \\[value\\] of type \\[long\\] in \\[lenient_long\\] cannot be converted to \\[IP\\] and will be null in those indices\\."
+      esql.query:
+        body:
+          query: 'FROM lenient_long, lenient_date | STATS c = COUNT(value::ip) | LIMIT 10'
+  - match: { values: [ [ 0 ] ] }
+
+---
 "conversions that need the type of their input stay an error":
   - do:
       catch: bad_request

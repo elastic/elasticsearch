@@ -5130,8 +5130,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             }
                         }
                     } else if (dataType.isNumeric()) {
-                        newArgs.add(new ToDenseVector(vectorFunction.source(), arg));
-                        continue;
+                        // Only the types it accepts: it's null for any other, which would hide the error of the vector function
+                        var cast = new ToDenseVector(vectorFunction.source(), arg);
+                        if (cast.supportedTypes().contains(dataType)) {
+                            newArgs.add(cast);
+                            continue;
+                        }
                     }
                 }
                 newArgs.add(arg);

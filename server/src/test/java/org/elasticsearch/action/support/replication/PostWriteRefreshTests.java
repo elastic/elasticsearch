@@ -173,12 +173,10 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
             } else {
                 releasable = () -> {};
             }
-            final var unpromotableRequest = f.actionGet().unpromotableRequest();
+            final var pendingRefresh = f.actionGet().pendingRefresh();
             if (policy == WriteRequest.RefreshPolicy.IMMEDIATE) {
-                // the search shards are left to the caller, to be refreshed once the primary permit is released
-                PlainActionFuture<Void> searchShardsRefreshed = new PlainActionFuture<>();
-                postWriteRefresh.sendUnpromotableRequests(unpromotableRequest, searchShardsRefreshed);
-                searchShardsRefreshed.actionGet();
+                // we wait for the search shards to refresh once the primary permit is released
+                safeAwait(pendingRefresh);
             }
             assertTrue(unpromotableRefreshRequestReceived.get());
             assertEngineContainsIdNoRefresh(primary, id);

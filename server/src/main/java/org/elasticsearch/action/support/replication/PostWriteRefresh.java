@@ -15,6 +15,7 @@ import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShardRefreshAction;
 import org.elasticsearch.action.admin.indices.refresh.UnpromotableShardRefreshRequest;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
@@ -41,8 +42,8 @@ public class PostWriteRefresh {
     }
 
     // `forced` is set if the write caused a refresh
-    // `unpromotableRequest` is not null for a `refresh=true` write and contains the request to send to the search shards
-    record RefreshShardResult(boolean forced, @Nullable UnpromotableShardRefreshRequest unpromotableRequest) {}
+    // `pendingRefresh` is not null for a `refresh=true` write that refreshes search shards and completes once they are refreshed
+    record RefreshShardResult(boolean forced, @Nullable SubscribableListener<Void> pendingRefresh) {}
 
     public void refreshShard(
         WriteRequest.RefreshPolicy policy,
@@ -73,17 +74,10 @@ public class PostWriteRefresh {
             }
             case IMMEDIATE -> immediate(indexShard, listener.map(refreshResult -> {
                 if (indexShard.getReplicationGroup().getRoutingTable().unpromotableShards().size() > 0) {
-                    // built while we hold the primary permit because `getReplicationGroup` requires primary mode
-                    return new RefreshShardResult(
-                        true,
-                        new UnpromotableShardRefreshRequest(
-                            indexShard.getReplicationGroup().getRoutingTable(),
-                            refreshResult.primaryTerm(),
-                            refreshResult.generation(),
-                            true,
-                            postWriteRefreshTimeout
-                        )
-                    );
+                    // sent while we hold the primary permit because `getReplicationGroup` requires primary mode
+                    final var pendingRefresh = new SubscribableListener<Void>();
+                    sendUnpromotableRequests(indexShard, refreshResult.generation(), pendingRefresh, postWriteRefreshTimeout);
+                    return new RefreshShardResult(true, pendingRefresh);
                 } else {
                     return new RefreshShardResult(true, null);
                 }
@@ -137,29 +131,32 @@ public class PostWriteRefresh {
                     .getThreadContext()
                     .stashWithOrigin(POST_WRITE_REFRESH_ORIGIN)
             ) {
-                sendUnpromotableRequests(
-                    new UnpromotableShardRefreshRequest(
-                        indexShard.getReplicationGroup().getRoutingTable(),
-                        indexShard.getOperationPrimaryTerm(),
-                        generation,
-                        true,
-                        postWriteRefreshTimeout
-                    ),
-                    l.map(ignored -> forced)
-                );
+                sendUnpromotableRequests(indexShard, generation, l.map(ignored -> forced), postWriteRefreshTimeout);
             }
         }));
     }
 
-    void sendUnpromotableRequests(UnpromotableShardRefreshRequest request, ActionListener<Void> listener) {
+    private void sendUnpromotableRequests(
+        IndexShard indexShard,
+        long generation,
+        ActionListener<Void> listener,
+        @Nullable TimeValue postWriteRefreshTimeout
+    ) {
+        UnpromotableShardRefreshRequest unpromotableReplicaRequest = new UnpromotableShardRefreshRequest(
+            indexShard.getReplicationGroup().getRoutingTable(),
+            indexShard.getOperationPrimaryTerm(),
+            generation,
+            true,
+            postWriteRefreshTimeout
+        );
         transportService.sendRequest(
             transportService.getLocalNode(),
             TransportUnpromotableShardRefreshAction.NAME,
-            request,
+            unpromotableReplicaRequest,
             TransportRequestOptions.EMPTY,
             new ActionListenerResponseHandler<>(
                 ActionListener.addTimeout(
-                    request.getTimeout(),
+                    postWriteRefreshTimeout,
                     transportService.getThreadPool(),
                     refreshExecutor,
                     listener.safeMap(r -> null)

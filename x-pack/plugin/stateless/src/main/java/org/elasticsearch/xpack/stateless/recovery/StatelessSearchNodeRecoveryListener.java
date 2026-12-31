@@ -216,7 +216,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                             warmingTargets::setBlobSize,
                             l2.map(aVoid -> {
                                 assert warmingTargets.allBlobSizesKnown();
-                                var timestampByCacheKey = Maps.<FileCacheKey, Long>newHashMapWithExpectedSize(warmingTargets.size());
+                                final var timestampByCacheKey = Maps.<FileCacheKey, Long>newHashMapWithExpectedSize(warmingTargets.size());
                                 warmingTargets.forEach(
                                     (blob, target) -> timestampByCacheKey.put(
                                         new FileCacheKey(searchDirectory.getShardId(), blob),

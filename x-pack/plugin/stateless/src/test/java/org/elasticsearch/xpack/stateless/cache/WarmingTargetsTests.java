@@ -39,7 +39,8 @@ public class WarmingTargetsTests extends ESTestCase {
         final var endOffset = randomLongBetween(1, 1_000);
         final var timestampMillis = randomKnownTimestamp();
         final var blobSize = randomLongBetween(1_000, 2_000);
-        final var warmingTargets = WarmingTargets.of(blob, WarmingTarget.withUnknownBlobSize(endOffset, timestampMillis));
+        final var warmingTargets = new WarmingTargets();
+        warmingTargets.add(blob, WarmingTarget.withUnknownBlobSize(endOffset, timestampMillis));
 
         warmingTargets.setBlobSize(blob, blobSize);
 
@@ -52,7 +53,8 @@ public class WarmingTargetsTests extends ESTestCase {
         // a blob is always at least as large as the part of it that is warmed
         final var blobSize = randomLongBetween(2_000, 3_000);
         final var timestampMillis = randomKnownTimestamp();
-        final var warmingTargets = WarmingTargets.of(blob, new WarmingTarget(endOffset, blobSize, timestampMillis));
+        final var warmingTargets = new WarmingTargets();
+        warmingTargets.add(blob, new WarmingTarget(endOffset, blobSize, timestampMillis));
 
         // a commit that ends further in the blob moves the end offset, and only the end offset
         final var furtherEndOffset = endOffset + randomLongBetween(1, 1_000);

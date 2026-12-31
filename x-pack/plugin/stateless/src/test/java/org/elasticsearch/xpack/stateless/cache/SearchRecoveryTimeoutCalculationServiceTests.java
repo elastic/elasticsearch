@@ -938,7 +938,8 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             // advance 2000ms into the 10s grace → remaining = 8000ms
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
-            final var warmingTargets = WarmingTargets.of(
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmingTarget.withUnknownTimestamp(400L, randomLongBetween(400L, 4_000L))
             );
@@ -1565,7 +1566,8 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
             // totalBytesToWarm=20 → dataVolume = (20/500.0) × 8000 = 320 < equalShare 4000
-            final var warmingTargets = WarmingTargets.of(
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmingTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
             );
@@ -1842,7 +1844,8 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
                 .getTargetRelocatingShard();
 
             // totalBytesToWarm=20 → dataVolume = (20/500) × remaining, always well below the equal share
-            final var warmingTargets = WarmingTargets.of(
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmingTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
             );
@@ -2563,7 +2566,8 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             // advance 2000ms into the 10s grace, remaining = 8000ms
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
-            final var warmingTargets = WarmingTargets.of(
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
                 new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmingTarget.withUnknownTimestamp(100L, randomLongBetween(100L, 1_000L))
             );

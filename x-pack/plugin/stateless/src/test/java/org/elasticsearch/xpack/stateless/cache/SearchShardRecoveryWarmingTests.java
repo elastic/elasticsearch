@@ -267,16 +267,18 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             ClusterState state = clusterStateInitializingSearchReplicaWithActivePeer("idx");
             ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
             ShardRouting self = initializingSearchReplica(state, shardId);
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                WarmingTarget.withUnknownTimestamp(1L, 1L)
+            );
             service.warmCacheForSearchShardRecovery(
                 () -> state,
                 mockIndexShard(self),
                 null,
                 mockDirectory(ByteSizeValue.ofGb(20).getBytes(), 0L, 0L),
                 mock(WarmingRatioProvider.class),
-                WarmingTargets.of(
-                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmingTarget.withUnknownTimestamp(1L, 1L)
-                ),
+                warmingTargets,
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
                 resume
@@ -339,16 +341,18 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             ClusterState state = clusterStateOneSearchReplica("idx", INITIALIZING);
             ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
             ShardRouting self = state.routingTable(DEFAULT_PROJECT_ID).shardRoutingTable(shardId).replicaShards().getFirst();
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                WarmingTarget.withUnknownTimestamp(1L, 1L)
+            );
             service.warmCacheForSearchShardRecovery(
                 () -> state,
                 mockIndexShard(self),
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                WarmingTargets.of(
-                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmingTarget.withUnknownTimestamp(1L, 1L)
-                ),
+                warmingTargets,
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
                 resume
@@ -404,16 +408,18 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
             ShardRouting self = initializingSearchReplica(state, shardId);
             PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                new WarmingTarget(1L, 1L, 1L)
+            );
             service.warmCacheForSearchShardRecovery(
                 () -> state,
                 mockIndexShard(self),
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                WarmingTargets.of(
-                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    new WarmingTarget(1L, 1L, 1L)
-                ),
+                warmingTargets,
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
                 resume
@@ -533,16 +539,18 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             ClusterState state = clusterStateInitializingSearchReplicaWithActivePeer("idx");
             ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
             PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                new WarmingTarget(1L, 1L, 1L)
+            );
             service.warmCacheForSearchShardRecovery(
                 () -> state,
                 mockIndexShard(initializingSearchReplica(state, shardId)),
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                WarmingTargets.of(
-                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    new WarmingTarget(1L, 1L, 1L)
-                ),
+                warmingTargets,
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 ActionListener.noop(),
                 resume
@@ -1048,16 +1056,18 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         void start() {
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                WarmingTarget.withUnknownTimestamp(1L, 1L)
+            );
             service.warmCacheForSearchShardRecovery(
                 () -> state,
                 indexShard,
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                WarmingTargets.of(
-                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmingTarget.withUnknownTimestamp(1L, 1L)
-                ),
+                warmingTargets,
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 shardOpenReady,
                 fullWarming
@@ -1065,16 +1075,18 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         void startWithEarlyEngineOpen() {
+            final var warmingTargets = new WarmingTargets();
+            warmingTargets.add(
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                WarmingTarget.withUnknownTimestamp(1L, 1L)
+            );
             service.startSearchRecoveryWarmingWithEarlyEngineOpen(
                 () -> state,
                 indexShard,
                 null,
                 mockDirectory(),
                 mock(WarmingRatioProvider.class),
-                WarmingTargets.of(
-                    new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
-                    WarmingTarget.withUnknownTimestamp(1L, 1L)
-                ),
+                warmingTargets,
                 SourceShardWarmingInfo.NOT_REQUESTED,
                 shardOpenReady
             );

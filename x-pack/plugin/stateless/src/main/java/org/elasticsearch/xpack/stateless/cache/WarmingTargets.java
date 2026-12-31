@@ -55,13 +55,6 @@ public final class WarmingTargets {
     // concurrent, because the callbacks that read the commits of a shard run on several threads
     private final ConcurrentMap<BccBlob, WarmingTarget> targets = ConcurrentCollections.newConcurrentMap();
 
-    /// The targets of a single blob.
-    public static WarmingTargets of(BccBlob blob, WarmingTarget target) {
-        final var warmingTargets = new WarmingTargets();
-        warmingTargets.add(blob, target);
-        return warmingTargets;
-    }
-
     /// Adds the target of a blob. If the blob already has a target, the two are merged.
     public void add(BccBlob blob, WarmingTarget target) {
         targets.merge(blob, target, WarmingTarget::merge);

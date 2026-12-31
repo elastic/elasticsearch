@@ -66,8 +66,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * two-phase flow above, when the driver's query has a {@link QueryScope} that spills and every key
  * and state family of the aggregation has a partition codec. Such an operator is shaped as it is
  * without a scope, with the same workers, queues and thresholds, until its registry is armed: the
- * driver asks the scope once with every page, and under the scope's own-state minimum that is a few
- * reads without a lock and a comparison. Armed, it takes the bounds of
+ * driver asks the scope once with every page, and under the scope's own-state minimum that is the
+ * bytes of the page's blocks summed, a few reads without a lock and a comparison, with a word from
+ * each worker about its batch, one addition a page. Armed, it takes the bounds of
  * {@link PartitionedHashAggregations.Armed}: fewer workers hash and fewer pages wait for them and
  * for the driver when the budget is small for the pages, and a worker splits at a share of the
  * budget. In the first phase, once the armed registry
@@ -477,6 +478,9 @@ public final class ParallelHashAggregationOperator implements Operator {
         }
         finishCalled = true;
         in.finish(false);
+        // no page is offered from here on: left set by a driver that found the input full, it would have the last
+        // task of every round signal a driver that waits for the splits, or for output in phase two
+        inputWanted = false;
         for (Worker worker : workers) {
             scheduleWorker(worker);
         }

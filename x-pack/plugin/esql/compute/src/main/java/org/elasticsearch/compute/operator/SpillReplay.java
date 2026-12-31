@@ -287,9 +287,11 @@ final class SpillReplay implements Releasable {
      * Queues one partition's part of a page; the caller releases {@code part} afterwards, since the writer serializes
      * from its own copy. A filtered page is one the host produced, so its memory is reclaimed in full once serialized.
      * <p>
-     * A part is one record of the run, so a run holds up to {@link #PARTITIONS} records for every page routed. Its
-     * index is counted without a check up to the writer's allowance,
-     * {@link FramedRunWriter.Options#UNCHECKED_INDEX_ENTRIES}, which 16,384 pages reach; past it the index is a
+     * A part is one record of the run. A host that sent a part for every page and partition would make up to
+     * {@link #PARTITIONS} records a page; the hosts gather a partition's rows from the pages they hold first, so a
+     * run holds up to {@link #PARTITIONS} records for every flush of theirs. Its index grows with them all the same,
+     * and is counted without a check up to the writer's allowance,
+     * {@link FramedRunWriter.Options#UNCHECKED_INDEX_ENTRIES}, which 16,384 flushes reach; past it the index is a
      * charge the breaker may refuse, and the refusal fails the query as any other does, see {@link #rethrow}.
      */
     void append(int partition, Page part) {

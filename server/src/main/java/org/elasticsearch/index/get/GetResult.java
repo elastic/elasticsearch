@@ -249,7 +249,7 @@ public class GetResult implements Writeable, Iterable<DocumentField>, ToXContent
         builder.field(FOUND, exists);
 
         if (source != null) {
-            XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+            XContentHelper.writeRawSourceField(SourceFieldMapper.NAME, source, builder, params);
         }
 
         if (documentFields.isEmpty() == false) {

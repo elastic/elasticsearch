@@ -1,0 +1,7 @@
+area: Search
+issues:
+ - 171381
+ - 171205
+pr: 171904
+summary: "Read `_source` with an undetected content type in GET, update and EQL"
+type: bug

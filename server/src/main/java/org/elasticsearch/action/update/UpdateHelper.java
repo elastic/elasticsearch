@@ -442,7 +442,7 @@ public class UpdateHelper {
     ) {
         final IndexRequest currentRequest = request.doc();
         final String routing = calculateRouting(getResult, currentRequest, request.routing());
-        final Tuple<XContentType, Map<String, Object>> sourceAndContent = XContentHelper.convertToMap(getResult.internalSourceRef(), true);
+        final Tuple<XContentType, Map<String, Object>> sourceAndContent = parseSource(getResult);
         final XContentType updateSourceContentType = sourceAndContent.v1();
         final Map<String, Object> updatedSourceAsMap = sourceAndContent.v2();
 
@@ -669,7 +669,7 @@ public class UpdateHelper {
     ) {
         final IndexRequest currentRequest = request.doc();
         final String routing = calculateRouting(getResult, currentRequest, request.routing());
-        final Tuple<XContentType, Map<String, Object>> sourceAndContent = XContentHelper.convertToMap(getResult.internalSourceRef(), true);
+        final Tuple<XContentType, Map<String, Object>> sourceAndContent = parseSource(getResult);
         final XContentType updateSourceContentType = sourceAndContent.v1();
 
         UpdateCtxMap ctxMap = executeScript(
@@ -740,6 +740,12 @@ public class UpdateHelper {
                 return new Result(update, DocWriteResponse.Result.NOOP, updatedSourceAsMap, updateSourceContentType);
             }
         }
+    }
+
+    private static Tuple<XContentType, Map<String, Object>> parseSource(GetResult getResult) {
+        final BytesReference source = getResult.internalSourceRef();
+        // the type is null for a compressed source, which convertToMap decompresses before it detects the type
+        return XContentHelper.convertToMap(source, true, XContentHelper.xContentTypeOfSource(source));
     }
 
     private <T extends UpdateCtxMap> T executeScript(Script script, T ctxMap) {

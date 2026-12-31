@@ -156,8 +156,18 @@ public class TimeSeriesDataStreamsIT extends IlmESRestTestCase {
 
         String shrunkenIndex = waitAndGetShrinkIndexName(client(), backingIndexName);
         awaitIndexExists(shrunkenIndex, TimeValue.timeValueSeconds(30));
-        assertBusy(() -> assertThat(getStepKeyForIndex(client(), shrunkenIndex), equalTo(PhaseCompleteStep.finalStep("warm").getKey())));
-        assertBusy(() -> assertThat("the original index must've been deleted", indexExists(backingIndexName), is(false)));
+        // The shrunken index still has to go through the remaining shrink steps (wait for green, swap aliases, delete the original),
+        // which can exceed the default 10s on slow CI hosts.
+        assertBusy(
+            () -> assertThat(getStepKeyForIndex(client(), shrunkenIndex), equalTo(PhaseCompleteStep.finalStep("warm").getKey())),
+            30,
+            TimeUnit.SECONDS
+        );
+        assertBusy(
+            () -> assertThat("the original index must've been deleted", indexExists(backingIndexName), is(false)),
+            30,
+            TimeUnit.SECONDS
+        );
     }
 
     public void testSearchableSnapshotAction() throws Exception {

@@ -570,7 +570,16 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
 
         logger.info("--> waiting for [{}] to exist...", searchableSnapMountedIndexName);
         awaitIndexExists(searchableSnapMountedIndexName, TimeValue.timeValueSeconds(20));
-        TimeSeriesRestDriver.awaitStepKey(client(), searchableSnapMountedIndexName, "frozen", null, PhaseCompleteStep.NAME);
+        // The partially mounted index exists as soon as the mount starts, but only gets ILM state once it is green and ILM copies the
+        // execution state over, which can exceed the default 10s on slow CI hosts.
+        TimeSeriesRestDriver.awaitStepKey(
+            client(),
+            searchableSnapMountedIndexName,
+            "frozen",
+            null,
+            PhaseCompleteStep.NAME,
+            TimeValue.timeValueSeconds(30)
+        );
         // Wait for the original index to be deleted, to ensure ILM has finished
         awaitIndexDoesNotExist(index);
 
@@ -959,7 +968,16 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
             + SearchableSnapshotAction.FULL_RESTORED_INDEX_PREFIX + index;
         logger.info("--> waiting for [{}] to exist...", searchableSnapMountedIndexName);
         awaitIndexExists(searchableSnapMountedIndexName, TimeValue.timeValueSeconds(20));
-        TimeSeriesRestDriver.awaitStepKey(client(), searchableSnapMountedIndexName, "frozen", null, PhaseCompleteStep.NAME);
+        // The partially mounted index exists as soon as the mount starts, but only gets ILM state once it is green and ILM copies the
+        // execution state over, which can exceed the default 10s on slow CI hosts.
+        TimeSeriesRestDriver.awaitStepKey(
+            client(),
+            searchableSnapMountedIndexName,
+            "frozen",
+            null,
+            PhaseCompleteStep.NAME,
+            TimeValue.timeValueSeconds(30)
+        );
         // Wait for the original index to be deleted, to ensure ILM has finished
         awaitIndexDoesNotExist(index);
 
@@ -1157,6 +1175,8 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
      */
     private static void assertForceMergeCloneIndexSettings(String backingIndexName, int numberOfPrimaries) throws Exception {
         final String forceMergeIndexPattern = FORCE_MERGE_CLONE_INDEX_PREFIX + "*" + backingIndexName;
+        // ILM runs through several steps (including creating a snapshot-ready clone) before the clone index exists, which can exceed
+        // the default 10s on slow CI hosts.
         assertBusy(() -> {
             // The force-merged index is hidden, so we need to expand wildcards.
             Request request = new Request("GET", "/" + forceMergeIndexPattern + "/_settings?expand_wildcards=all&flat_settings=true");
@@ -1176,7 +1196,7 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
             final Map<String, Object> forceMergeIndexSettings = (Map<String, Object>) forceMergeIndexResponse.get("settings");
             assertThat(forceMergeIndexSettings.get("index.number_of_shards"), equalTo(String.valueOf(numberOfPrimaries)));
             assertThat(forceMergeIndexSettings.get("index.number_of_replicas"), equalTo("0"));
-        });
+        }, 30, TimeUnit.SECONDS);
     }
 
     /**
@@ -1196,7 +1216,13 @@ public class SearchableSnapshotActionIT extends IlmESRestTestCase {
         final String restoredIndexName = prefix + backingIndexName;
         awaitIndexExists(restoredIndexName, TimeValue.timeValueSeconds(20));
 
-        assertBusy(() -> assertThat(explainIndex(client(), restoredIndexName).get("step"), is(PhaseCompleteStep.NAME)));
+        // The mounted index exists as soon as the mount starts, but only gets ILM state once it is green and ILM copies the execution
+        // state over. Partial mounts in particular can take longer than the default 10s to go green on slow CI hosts.
+        assertBusy(
+            () -> assertThat(explainIndex(client(), restoredIndexName).get("step"), is(PhaseCompleteStep.NAME)),
+            30,
+            TimeUnit.SECONDS
+        );
         // Wait for the original index to be deleted, to ensure ILM has finished
         awaitIndexDoesNotExist(backingIndexName);
         // Regardless of whether we force merged the backing index or a clone, the cloned index should not exist (anymore).

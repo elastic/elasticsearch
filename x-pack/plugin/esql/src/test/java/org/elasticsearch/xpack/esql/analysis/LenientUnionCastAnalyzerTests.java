@@ -31,6 +31,7 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldCapabilitiesIndexResponse;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldResponseMap;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.mergedResolution;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -371,6 +372,27 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
         List<Filter> filters = analyzer.query(query).collect(Filter.class);
         assertThat(filters, hasSize(1));
         return as(filters.getFirst().condition(), IsNotNull.class).translatable(LucenePushdownPredicates.DEFAULT);
+    }
+
+    /**
+     * {@code TO_TEXT} with an analyzer isn't allowed on an index-mapped field, also when the field's union was resolved before the
+     * cast comes, as a union of dates or a type that is unmapped in some index is.
+     */
+    public void testAnalyzerIsStillRejectedOfAUnionResolvedBeforeTheCast() {
+        assumeTrue("the cast is lenient", lenient());
+        String cast = " | EVAL x = TO_TEXT(value, {\"analyzer\": \"whitespace\"}) | LIMIT 1";
+        Matcher<String> rejected = containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [value]");
+        analyzerWithUnion("date", "date_nanos").error("FROM foo, bar" + cast, rejected);
+
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("value", "ip")),
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword"))
+            ),
+            List.of()
+        );
+        analyzer().addIndex("foo,bar", mergedResolution("foo,bar", caps, true))
+            .statementError("SET unmapped_fields=\"load\"; FROM foo, bar" + cast, rejected);
     }
 
     /**

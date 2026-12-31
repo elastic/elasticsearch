@@ -482,6 +482,11 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
             analyzer.statementError(load + " | EVAL x = value::keyword | LIMIT 1", containsString("with unsupported type [rank_feature]"));
             return;
         }
+        // FORK doesn't push casts into its branches, so returning null would lose the values of the indices that don't map it
+        analyzer.statementError(
+            load + " | FORK (WHERE true) (WHERE true) | EVAL x = value::keyword | LIMIT 1",
+            containsString("with unsupported type [rank_feature]")
+        );
         LogicalPlan plan = analyzer.statement(load + " | EVAL x = value::keyword | KEEP x | LIMIT 1");
         assertThat(plan.output().getLast().dataType(), equalTo(DataType.KEYWORD));
         List<FieldAttribute> loaded = new ArrayList<>();

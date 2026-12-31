@@ -10,14 +10,21 @@
 package org.elasticsearch.node;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.action.bulk.BulkItemRequest;
+import org.elasticsearch.action.bulk.BulkShardRequest;
+import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.action.support.replication.ReplicationTask;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchTask;
 import org.elasticsearch.index.reindex.ResumeInfo;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.node.ShutdownPrepareService.PluginDrain;
 import org.elasticsearch.node.ShutdownPrepareService.TaskScope;
 import org.elasticsearch.node.internal.TerminationHandler;
@@ -484,6 +491,34 @@ public class ShutdownPrepareServiceTests extends ESTestCase {
 
     public void testPrepareForShutdown_awaitsFieldCapsNodeTaskWithoutHandler() throws Exception {
         assertAwaitsServerDeclaredAction(TransportFieldCapabilitiesAction.ACTION_NODE_NAME, null);
+    }
+
+    public void testPrimaryBulkTaskAwaitsOnlyWhilePostPrimaryPermitWorkPending() throws Exception {
+        final var task = (ReplicationTask) taskManager.register(
+            "transport",
+            TransportShardBulkAction.ACTION_NAME + "[p]",
+            new BulkShardRequest(
+                new ShardId("index", "_na_", 0),
+                SplitShardCountSummary.UNSET,
+                WriteRequest.RefreshPolicy.NONE,
+                new BulkItemRequest[0]
+            )
+        );
+        task.setPostPrimaryPermitWorkPending(true);
+        final TerminationHandler handler = randomBoolean() ? null : () -> randomFrom(TerminationHandler.Outcome.values());
+        final Thread shutdown = startShutdown(newService(TimeValue.ZERO, handler, List.of(), List.of()));
+        try {
+            assertBusy(() -> assertThat(fakeTime.sleeps(), greaterThanOrEqualTo(1)));
+
+            /// we wait for the primary bulk because it has the work-pending flag set
+            assertStillWaiting(shutdown);
+
+            // after we disable the work-pending flag, we can shutdown
+            task.setPostPrimaryPermitWorkPending(false);
+            safeJoin(shutdown);
+        } finally {
+            taskManager.unregister(task);
+        }
     }
 
     private void assertAwaitsServerDeclaredAction(String action, @Nullable TerminationHandler handler) throws Exception {

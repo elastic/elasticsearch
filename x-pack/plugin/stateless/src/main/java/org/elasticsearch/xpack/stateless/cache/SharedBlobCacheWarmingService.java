@@ -1157,16 +1157,18 @@ public class SharedBlobCacheWarmingService {
         }
     }
 
-    public WarmingTarget computeWarmingTarget(
+    /// Works out how far to warm a referenced compound commit and adds it to the targets of its blob. The blob size is not known yet, so
+    /// it is filled in later with [WarmingTargets#setBlobSize].
+    public void addWarmingTarget(
+        WarmingTargets warmingTargets,
         WarmingRatioProvider warmingRatioProvider,
         ObjectStoreService.StatelessCompoundCommitReferenceWithInternalFiles referencedCC,
         BlobStoreCacheDirectory directory
     ) {
-        long ccTimestamp = directory.resolveRegionTimestampMillis(
-            referencedCC.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
-        );
-        long endOffset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, ccTimestamp).end();
-        return WarmingTarget.withUnknownBlobSize(endOffset, ccTimestamp);
+        final var ccReference = referencedCC.statelessCompoundCommitReference();
+        final var ccTimestamp = directory.resolveRegionTimestampMillis(ccReference.compoundCommit().getTimestampFieldValueRange());
+        final var endOffset = byteRangeToWarmForCC(warmingRatioProvider, referencedCC, ccTimestamp).end();
+        warmingTargets.add(ccReference.bccBlob(), WarmingTarget.withUnknownBlobSize(endOffset, ccTimestamp));
     }
 
     // protected for tests

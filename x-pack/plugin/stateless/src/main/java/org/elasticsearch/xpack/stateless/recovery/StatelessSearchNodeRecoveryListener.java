@@ -199,24 +199,20 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                             metadataReadDirectory,
                             IOContext.DEFAULT,
                             bccHeaderReadExecutor,
-                            referencedCompoundCommit -> {
+                            referencedCc -> {
                                 blobFileRanges.putAll(
                                     computeBlobFileRanges(
                                         true,
-                                        referencedCompoundCommit.statelessCompoundCommitReference().compoundCommit(),
-                                        referencedCompoundCommit.statelessCompoundCommitReference().headerOffsetInTheBccBlobFile(),
-                                        referencedCompoundCommit.referencedInternalFiles()
+                                        referencedCc.statelessCompoundCommitReference().compoundCommit(),
+                                        referencedCc.statelessCompoundCommitReference().headerOffsetInTheBccBlobFile(),
+                                        referencedCc.referencedInternalFiles()
                                     )
                                 );
-                                var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlob();
                                 // Aggregate a single warming target per BCC blob: the furthest offset to warm, stamped with the most recent
                                 // representative timestamp among the referenced CCs sharing that blob.
-                                // blobSize is 0 as a sentinel until the bccBlobSizeConsumer fills it in.
-                                warmingTargets.add(
-                                    bccBlobFile,
-                                    warmingService.computeWarmingTarget(warmingRatioProvider, referencedCompoundCommit, searchDirectory)
-                                );
+                                warmingService.addWarmingTarget(warmingTargets, warmingRatioProvider, referencedCc, searchDirectory);
                             },
+                            // blobSize is 0 as a sentinel until this bccBlobSizeConsumer fills it in.
                             warmingTargets::setBlobSize,
                             l2.map(aVoid -> {
                                 assert warmingTargets.allBlobSizesKnown();

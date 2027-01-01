@@ -322,7 +322,7 @@ public final class SortedRunMerger implements Releasable {
         creating = DriverSpillOperation.issue(
             driverContext,
             "sorted run writer",
-            l -> SortedRunWriter.create(scope.spillScope(), runName, scope.rootView(), scope.codecExecutor(), options.writer(), l)
+            l -> SortedRunWriter.create(scope.spillScope(), runName, scope.breaker(), scope.codecExecutor(), options.writer(), l)
         );
     }
 
@@ -671,7 +671,7 @@ public final class SortedRunMerger implements Releasable {
                 l -> FramedRunReader.open(
                     framed.name(),
                     framed.object(),
-                    scope.rootView(),
+                    scope.breaker(),
                     FramedRunMaxima.DEFAULT,
                     options.windowBytes(),
                     l

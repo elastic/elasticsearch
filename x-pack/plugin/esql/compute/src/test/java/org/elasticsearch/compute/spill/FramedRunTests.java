@@ -871,10 +871,10 @@ public class FramedRunTests extends ComputeTestCase {
         QueryScope.Lease lease = queryScope.tryAcquire();
         QueryScope.DriverAllocation allocation = queryScope.newDriverAllocation(new LocalCircuitBreaker.SizeSettings(1024, 4096));
         MemorySpillStore deferred = replaceStore(MemorySpillStore.Completion.DEFERRED);
-        SpillScope scope = deferred.newScope("q", queryScope.rootView());
+        SpillScope scope = deferred.newScope("q", queryScope.breaker());
         PageRunWriter writer = new PageRunWriter(
             this.<FramedRunWriter>await(
-                l -> FramedRunWriter.create(scope, "run", queryScope.rootView(), codec(), options(FramedRunMaxima.DEFAULT), l)
+                l -> FramedRunWriter.create(scope, "run", queryScope.breaker(), codec(), options(FramedRunMaxima.DEFAULT), l)
             )
         );
         Page page;

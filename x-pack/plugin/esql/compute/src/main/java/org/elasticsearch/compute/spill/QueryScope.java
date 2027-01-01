@@ -179,17 +179,10 @@ public final class QueryScope {
 
     /**
      * The query's breaker on this node: thread-safe, and with no lifetime of its own, so a release may arrive from any
-     * thread and after the scope has closed.
+     * thread and after the scope has closed. It is what the query's own operations charge: codec tasks, restores,
+     * writers and indexes, anything that may complete on another thread or after a driver has closed.
      */
     public CircuitBreaker breaker() {
-        return blockFactory.breaker();
-    }
-
-    /**
-     * What the query's own operations charge: codec tasks, restores, writers and indexes, anything that may complete on
-     * another thread or after a driver has closed. It is {@link #breaker()}, under the name of the role.
-     */
-    public CircuitBreaker rootView() {
         return blockFactory.breaker();
     }
 

@@ -934,7 +934,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
         hash.close();
         // the query is held past its budget: every generation is written out, and none gets past the codec
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         long pressure = budget;
         query.addWithoutBreaking(pressure);
         int rowsPerPage = 64;
@@ -1365,7 +1365,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             newStore(),
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         int rowsPerPage = 64;
         WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
         // promoted on groups of its own, so that the registry knows what a page takes and bounds the input
@@ -1478,7 +1478,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         } finally {
             origin.close();
         }
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         long pressure = budget;
         // the query is held past its budget: the next page arms the registry, and what a worker splits is written
         query.addWithoutBreaking(pressure);
@@ -1593,7 +1593,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             origin.close();
         }
         built.set(op);
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         long pressure = budget;
         // the query is held past its budget: the next page arms the registry, and under a megabyte a worker of the
         // budget one worker hashes and one page waits
@@ -1673,7 +1673,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
         hash.close();
         // the query is held past its budget: every generation is written out
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         long pressure = budget;
         query.addWithoutBreaking(pressure);
         int rowsPerPage = 64;
@@ -1795,7 +1795,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
         DriverContext scoped = spillingDriverContext(budget, minimum, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         // the query is half way to its budget throughout, so that the minimum alone keeps the operators from arming
-        CircuitBreaker query = scoped.queryScope().rootView();
+        CircuitBreaker query = scoped.queryScope().breaker();
         long pressure = budget.getBytes() / 2;
         query.addWithoutBreaking(pressure);
         try {
@@ -1902,7 +1902,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
         DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         // what the rest of the query holds: charged, the query is past its budget
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         int rowsPerPage = 64;
         WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
         HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
@@ -2006,7 +2006,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         );
         MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
         DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         int rowsPerPage = 64;
         // half a megabyte of keys: with half the budget charged for the rest of the query the operator is armed, and
         // the query stays under its budget, so that nothing is written and no partition waits for a restore
@@ -2078,7 +2078,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext first = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         DriverContext second = spillingDriverContext(first);
         // what the rest of the query holds: charged, the query is past its budget and the registry arms with the block
-        CircuitBreaker query = second.queryScope().rootView();
+        CircuitBreaker query = second.queryScope().breaker();
         long pressure = 0;
         Operator promoted = sumByWideKeysOperator(second, config, 4, AggregatorMode.FINAL, false);
         try {
@@ -2351,7 +2351,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator op = sumByLongOperator(driverContext);
         List<Exception> failures = new ArrayList<>();
         PartitionedHashAggregations registry = spillingRegistry(driverContext, op::spawnWorker, 1, failures::add);
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         PartitionedHashAggregations.Combiner combiner = null;
         try {
             query.addWithoutBreaking(budget);
@@ -2491,7 +2491,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         HashAggregationOperator op = sumByLongOperator(driverContext);
         PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 1);
         // what the rest of the query holds: charged, the query is past its budget
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         long pressure = 0;
         try {
             int batch = 0;
@@ -2543,7 +2543,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             }
             return op.spawnWorker();
         }, 1);
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         try {
             // far from the budget: the first generation is admitted without a question to the breaker
             splitBatch(driverContext, registry, op, 0);
@@ -2748,7 +2748,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 op.addInput(source.getOutput());
             }
             assertThat(op.estimatedBytesForPartitioning(), lessThan(configured / 2));
-            CircuitBreaker query = scope.rootView();
+            CircuitBreaker query = scope.breaker();
             long pressure = budget / 2;
             query.addWithoutBreaking(pressure);
             try {
@@ -2927,7 +2927,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         HashAggregationOperator op = sumByLongOperator(driverContext);
         PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 1);
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         long configured = op.partitioningMemoryThreshold();
         long share = PartitionedHashAggregations.spillSplitThreshold(budget, 1);
         assertThat("the share is under the configured threshold", share, lessThan(configured));
@@ -2974,7 +2974,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext driverContext = spillingDriverContext(budget, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         HashAggregationOperator op = sumByLongOperator(driverContext);
         PartitionedHashAggregations registry = spillingRegistry(driverContext, op, 16);
-        CircuitBreaker query = driverContext.queryScope().rootView();
+        CircuitBreaker query = driverContext.queryScope().breaker();
         int combiners = 0;
         try {
             long pressure = spilled ? budget.getBytes() : 0;

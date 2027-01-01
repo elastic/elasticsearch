@@ -144,7 +144,7 @@ public class SortedRunMergerTests extends ComputeTestCase {
     private SortedRun writeRun(DriverContext ctx, String name, List<Row> rows, SortedRunWriter.Options options, RefCounted... pins) {
         QueryScope scope = ctx.queryScope();
         PlainActionFuture<SortedRunWriter> created = new PlainActionFuture<>();
-        SortedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), options, created);
+        SortedRunWriter.create(scope.spillScope(), name, scope.breaker(), scope.codecExecutor(), options, created);
         SortedRunWriter writer = await(created);
         boolean finished = false;
         try {
@@ -242,7 +242,7 @@ public class SortedRunMergerTests extends ComputeTestCase {
             store.releaseAll();
             assertThat("the store has nothing in flight", store.pendingOperations(), equalTo(0));
             assertThat("the runs are deleted", store.bytesInUse(), equalTo(0L));
-            assertThat("the windows, frames and buffers are returned", ctx.queryScope().rootView().getUsed(), equalTo(0L));
+            assertThat("the windows, frames and buffers are returned", ctx.queryScope().breaker().getUsed(), equalTo(0L));
         });
     }
 

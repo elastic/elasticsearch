@@ -1138,7 +1138,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
                     creating = DriverSpillOperation.issue(
                         driverContext,
                         "sorted run writer",
-                        l -> SortedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), WRITER_OPTIONS, l)
+                        l -> SortedRunWriter.create(scope.spillScope(), name, scope.breaker(), scope.codecExecutor(), WRITER_OPTIONS, l)
                     );
                 }
                 if (writer == null) {

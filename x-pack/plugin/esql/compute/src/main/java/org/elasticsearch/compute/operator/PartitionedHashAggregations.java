@@ -486,10 +486,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             // fixed size is a word or two for each key
             long written = estimate + (long) keys * Long.BYTES * op.aggregators.size();
             // charged to the root view, so that the codec pool may release the arrays as it serializes them
-            PartitionedKeyAndAggs partitioned = splitKeysAndAggs(spill.scope.rootView(), op);
+            PartitionedKeyAndAggs partitioned = splitKeysAndAggs(spill.scope.breaker(), op);
             // handed over before the batch is cleared, as the resident path registers first: the replacement aggregators
             // the clear builds may trip the breaker, and a generation nobody owns by then would keep its charge for good
-            spill.write(partitioned, spill.scope.rootView(), false, written);
+            spill.write(partitioned, spill.scope.breaker(), false, written);
             op.clearCurrentBatch();
             // generations grow with the budget once they go to disk, which bounds their count and metadata: whoever
             // split this one learns of it here, at its own split, rather than by asking before every page
@@ -826,7 +826,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
 
         void discard() {
-            completion.addListener(ActionListener.wrap(slice -> slice.release(spill.scope.rootView()), e -> {}));
+            completion.addListener(ActionListener.wrap(slice -> slice.release(spill.scope.breaker()), e -> {}));
         }
     }
 
@@ -1249,7 +1249,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             // set once the run has a writer: until then the generation is whole
             AtomicBoolean created = new AtomicBoolean();
             SubscribableListener.<FramedRunWriter>newForked(
-                l -> FramedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), options, l)
+                l -> FramedRunWriter.create(scope.spillScope(), name, scope.breaker(), scope.codecExecutor(), options, l)
             ).<SliceRunWriter.SliceRun>andThen((l, writer) -> {
                 created.set(true);
                 appendAll(writer, pending, l);
@@ -1421,7 +1421,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         private void open(SliceRunWriter.SliceRun run, int chunkBytes, ActionListener<Spilled> listener) {
             long metadataBytes = Spilled.metadataBytes(run);
             try {
-                scope.rootView().addEstimateBytesAndMaybeBreak(metadataBytes, "spilled generation");
+                scope.breaker().addEstimateBytesAndMaybeBreak(metadataBytes, "spilled generation");
             } catch (CircuitBreakingException e) {
                 deleteQuietly(run.run());
                 listener.onFailure(e);
@@ -1430,15 +1430,15 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             FramedRunReader.open(
                 run.run().name(),
                 run.run().object(),
-                scope.rootView(),
+                scope.breaker(),
                 FramedRunMaxima.DEFAULT,
                 sliceWindowBytes(chunkBytes),
                 ActionListener.wrap(
                     reader -> listener.onResponse(
-                        new Spilled(run, new SliceRunReader(reader, codec.hash, codec.functions, scope.rootView()))
+                        new Spilled(run, new SliceRunReader(reader, codec.hash, codec.functions, scope.breaker()))
                     ),
                     e -> {
-                        scope.rootView().addWithoutBreaking(-metadataBytes);
+                        scope.breaker().addWithoutBreaking(-metadataBytes);
                         deleteQuietly(run.run());
                         listener.onFailure(e);
                     }

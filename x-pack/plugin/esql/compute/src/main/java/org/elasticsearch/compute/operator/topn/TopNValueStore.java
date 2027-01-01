@@ -201,7 +201,7 @@ final class TopNValueStore implements Releasable {
             FramedRunReader.open(
                 name,
                 sealed.object(),
-                scope.rootView(),
+                scope.breaker(),
                 FramedRunMaxima.DEFAULT,
                 2 * CHUNK_BYTES,
                 listener.delegateFailureAndWrap((l, opened) -> {
@@ -304,7 +304,7 @@ final class TopNValueStore implements Releasable {
                 l -> FramedRunWriter.create(
                     scope.spillScope(),
                     next.name,
-                    scope.rootView(),
+                    scope.breaker(),
                     scope.codecExecutor(),
                     runOptions,
                     ActionListener.runBefore(l, () -> spillNanos.addAndGet(System.nanoTime() - started))
@@ -398,7 +398,7 @@ final class TopNValueStore implements Releasable {
             synchronized (queueLock) {
                 queuedBytes += length;
             }
-            source.handOver(scope.rootView());
+            source.handOver(scope.breaker());
             row.values = null;
             row.valueSegment = segment.id;
             row.valueOffset = -1;
@@ -408,7 +408,7 @@ final class TopNValueStore implements Releasable {
             writer.append(
                 0,
                 out -> out.writeBytes(bytes.bytes, bytes.offset, bytes.length),
-                () -> scope.rootView().addWithoutBreaking(-charge),
+                () -> scope.breaker().addWithoutBreaking(-charge),
                 new ActionListener<>() {
                     @Override
                     public void onResponse(Long written) {
@@ -799,7 +799,7 @@ final class TopNValueStore implements Releasable {
             FramedRunWriter.create(
                 scope.spillScope(),
                 target.name,
-                scope.rootView(),
+                scope.breaker(),
                 scope.codecExecutor(),
                 runOptions,
                 ActionListener.wrap(writer -> {

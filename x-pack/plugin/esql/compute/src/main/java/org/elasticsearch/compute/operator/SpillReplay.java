@@ -229,7 +229,7 @@ final class SpillReplay implements Releasable {
         headroom = DriverSpillOperation.issue(
             driverContext,
             "spill run writer",
-            l -> FramedRunWriter.create(scope.spillScope(), name, scope.rootView(), scope.codecExecutor(), RUN_OPTIONS, l)
+            l -> FramedRunWriter.create(scope.spillScope(), name, scope.breaker(), scope.codecExecutor(), RUN_OPTIONS, l)
         );
     }
 
@@ -534,7 +534,7 @@ final class SpillReplay implements Releasable {
             opening = DriverSpillOperation.issue(
                 driverContext,
                 "spill run open",
-                l -> FramedRunReader.open(name, published.object(), scope.rootView(), FramedRunMaxima.DEFAULT, CHUNK_BYTES, l)
+                l -> FramedRunReader.open(name, published.object(), scope.breaker(), FramedRunMaxima.DEFAULT, CHUNK_BYTES, l)
             );
         }
         if (runReader == null) {
@@ -618,7 +618,7 @@ final class SpillReplay implements Releasable {
                     runReader,
                     replayPartition,
                     scope.blockFactory(),
-                    scope.rootView(),
+                    scope.breaker(),
                     docRefs.isEmpty() ? null : docRefsView
                 );
                 readerBytesSeen = 0;

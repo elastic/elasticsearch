@@ -1870,7 +1870,7 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
             // the smallest of which is 64 kb. The breakers are checked to be empty once the test's scopes close
             assertThat(
                 "the windows, frames and buffers are back",
-                ctx.queryScope().rootView().getUsed(),
+                ctx.queryScope().breaker().getUsed(),
                 lessThan(ByteSizeValue.ofKb(64).getBytes())
             );
         });

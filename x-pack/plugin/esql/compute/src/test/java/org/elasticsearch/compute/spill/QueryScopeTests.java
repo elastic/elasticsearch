@@ -426,7 +426,6 @@ public class QueryScopeTests extends ComputeTestCase {
         assertThat("the request holds what the query does and what the other does", request.getUsed(), equalTo(scope.usedBytes() + others));
         assertThat("the scope's breaker is the query's", scope.breaker(), sameInstance(query.part().breaker()));
         assertThat("and its factory", scope.blockFactory(), sameInstance(query.factory()));
-        assertThat(scope.rootView(), sameInstance(scope.breaker()));
 
         // the block is handed on: it now releases against the query's factory, from any thread, after the driver closed
         block.allowPassingToDifferentDriver();

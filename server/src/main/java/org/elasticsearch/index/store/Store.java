@@ -161,6 +161,16 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         INSTANCE
     }
 
+    /// A hint that the file is read sequentially once, and can be closed by a different thread than the one that opened it.
+    /// The hint ends up using NIO instead of memory mapping (mmap-ing) when reading to avoid the expensive `close`s of mmap-ed
+    /// files where in a shared arena to `close` a file, we need a costly JVM-wide handshake that involves all live threads.
+    /// This hint should only be used for files that are read once and NOT for files that we need to random access multiple times.
+    /// In contrast to [org.apache.lucene.store.ReadOnceHint] that mmaps a file in a confined arena and so
+    /// requires the file to be closed by the thread that opened it, this hint allows the input to be closed from any thread.
+    public enum ReadOnceAnyThread implements IOContext.FileOpenHint {
+        INSTANCE
+    }
+
     /**
      * Specific {@link IOContext} indicating that we will read only the Lucene file footer (containing the file checksum)
      * See {@link MetadataSnapshot#checksumFromLuceneFile}.

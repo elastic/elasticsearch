@@ -20,6 +20,7 @@ import org.apache.lucene.index.NoDeletionPolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Version;
@@ -351,7 +352,7 @@ public class FakeStatelessNode implements Closeable {
             clusterService.addListener(snapshotsCommitService);
             indexingDirectory = localCloseables.add(
                 new IndexDirectory(
-                    new FsDirectoryFactory().newDirectory(indexSettings, indexingShardPath),
+                    createIndexingLocalDirectory(indexSettings, indexingShardPath),
                     new IndexBlobStoreCacheDirectory(sharedCacheService, shardId),
                     commitService::onGenerationalFileDeletion,
                     true
@@ -471,6 +472,11 @@ public class FakeStatelessNode implements Closeable {
 
     public StatelessCommitCleaner getCommitCleaner() {
         return commitCleaner;
+    }
+
+    // allow tests to observe local file accesses
+    protected Directory createIndexingLocalDirectory(IndexSettings indexSettings, ShardPath shardPath) throws IOException {
+        return new FsDirectoryFactory().newDirectory(indexSettings, shardPath);
     }
 
     protected SearchDirectory createSearchDirectory(

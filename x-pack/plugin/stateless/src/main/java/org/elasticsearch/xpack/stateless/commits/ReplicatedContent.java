@@ -16,6 +16,7 @@ import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.common.lucene.store.InputStreamIndexInput;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.xpack.stateless.cache.Lucene90CompoundEntriesReader;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges.InternalFileReplicatedRange;
 
@@ -299,7 +300,9 @@ class ReplicatedContent {
 
         @Override
         public InputStream getInputStream(long offset, long length) throws IOException {
-            var ioContext = filename.startsWith(IndexFileNames.SEGMENTS) ? IOContext.READONCE : IOContext.DEFAULT;
+            var ioContext = filename.startsWith(IndexFileNames.SEGMENTS)
+                ? IOContext.READONCE
+                : IOContext.DEFAULT.withHints(Store.ReadOnceAnyThread.INSTANCE);
             return createInputStream(offset, length, ioContext);
         }
 

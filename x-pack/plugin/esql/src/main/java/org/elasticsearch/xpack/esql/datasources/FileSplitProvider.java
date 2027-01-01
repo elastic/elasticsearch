@@ -3092,40 +3092,34 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
-        ShedResult tryShedSpeculativeForDemand(@Nullable Runnable onDrained) {
-            List<Releasable> toClose = new ArrayList<>();
+        private boolean collectShedReservationsLocked(List<Releasable> toClose) {
             boolean shedAnyBuffered = false;
-            synchronized (lock) {
-                if (closed || fatalFailure != null || demandDrainWaiter != null || sheddingForDemand) {
-                    return ShedResult.NONE;
-                }
-                for (int i = nextEmitSlot; i < slotStates.length; i++) {
-                    SlotState s = slotStates[i];
-                    if (s.readyPage != null) {
-                        shedAnyBuffered = true;
-                        Releasable reservation = s.readyPage.listingReservation();
-                        if (reservation != null) {
-                            toClose.add(reservation);
-                        }
-                        s.readyPage.releaseFiles();
-                        s.readyPage = null;
-                        s.readyToken = null;
-                        s.breakerPaused = true;
+            for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                SlotState s = slotStates[i];
+                if (s.readyPage != null) {
+                    shedAnyBuffered = true;
+                    Releasable reservation = s.readyPage.listingReservation();
+                    if (reservation != null) {
+                        toClose.add(reservation);
                     }
-                    if (i > nextEmitSlot && s.prePrimedPage != null) {
-                        shedAnyBuffered = true;
-                        s.prePrimedPage = null;
-                        if (s.prePrimedReservation != null) {
-                            toClose.add(s.prePrimedReservation);
-                            s.prePrimedReservation = null;
-                        }
+                    s.readyPage.releaseFiles();
+                    s.readyPage = null;
+                    s.readyToken = null;
+                    s.breakerPaused = true;
+                }
+                if (i > nextEmitSlot && s.prePrimedPage != null) {
+                    shedAnyBuffered = true;
+                    s.prePrimedPage = null;
+                    if (s.prePrimedReservation != null) {
+                        toClose.add(s.prePrimedReservation);
+                        s.prePrimedReservation = null;
                     }
                 }
-                if (shedAnyBuffered == false && (onDrained == null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0))) {
-                    return ShedResult.NONE;
-                }
-                sheddingForDemand = true;
             }
+            return shedAnyBuffered;
+        }
+
+        private ShedResult finishShedSpeculativeForDemand(boolean shedAnyBuffered, List<Releasable> toClose, @Nullable Runnable onDrained) {
             boolean threw = true;
             try {
                 closeAll(toClose);
@@ -3153,6 +3147,22 @@ public class FileSplitProvider implements SplitProvider {
                 demandDrainWaiter = onDrained;
                 return ShedResult.AWAITING_DRAIN;
             }
+        }
+
+        ShedResult tryShedSpeculativeForDemand(@Nullable Runnable onDrained) {
+            List<Releasable> toClose = new ArrayList<>();
+            boolean shedAnyBuffered;
+            synchronized (lock) {
+                if (closed || fatalFailure != null || demandDrainWaiter != null || sheddingForDemand) {
+                    return ShedResult.NONE;
+                }
+                shedAnyBuffered = collectShedReservationsLocked(toClose);
+                if (shedAnyBuffered == false && (onDrained == null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0))) {
+                    return ShedResult.NONE;
+                }
+                sheddingForDemand = true;
+            }
+            return finishShedSpeculativeForDemand(shedAnyBuffered, toClose, onDrained);
         }
 
         boolean shedBufferedSpeculativePages() {
@@ -3490,9 +3500,115 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
+        private boolean hasSpeculativeToShedLocked(int demandSlotIndex) {
+            if (demandDrainWaiter != null || sheddingForDemand) {
+                return false;
+            }
+            if (speculativeInFlightCount > 0 || pendingSpeculativeRefunds > 0) {
+                return true;
+            }
+            for (int i = demandSlotIndex + 1; i < slotStates.length; i++) {
+                if (slotStates[i].readyPage != null || slotStates[i].prePrimedPage != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void releaseDemandRecoveryClaimLocked(int slotIndex) {
+            SlotState slot = slotStates[slotIndex];
+            assert slot.inFlight && slot.inFlightSpeculative == false;
+            slot.inFlight = false;
+            inFlightCount--;
+        }
+
+        private void shedAndRetryDemandSlot(
+            Waiter waiter,
+            int slotIndex,
+            @Nullable String token,
+            Exception failErr,
+            boolean shedAnyBuffered,
+            List<Releasable> toClose
+        ) {
+            Runnable retry = () -> {
+                DispatchTask reserved = null;
+                Waiter toFail = null;
+                synchronized (lock) {
+                    if (closed || fatalFailure != null) {
+                        releaseDemandRecoveryClaimLocked(slotIndex);
+                        if (activeWaiter == waiter) {
+                            toFail = activeWaiter;
+                            activeWaiter = null;
+                        }
+                    } else if (activeWaiter == waiter) {
+                        SlotState slot = slotStates[slotIndex];
+                        if (slot.readyPage == null && slot.exhausted == false) {
+                            // Slot stays claimed from onSlotFailure until this retry task finishes or is unreserved.
+                            reserved = new DispatchTask(slotIndex, token, false);
+                        } else {
+                            releaseDemandRecoveryClaimLocked(slotIndex);
+                        }
+                    } else {
+                        releaseDemandRecoveryClaimLocked(slotIndex);
+                    }
+                }
+                if (toFail != null) {
+                    toFail.listener().onFailure(failErr);
+                } else if (reserved != null) {
+                    submitDispatches(List.of(reserved));
+                }
+            };
+            final ShedResult shed;
+            try {
+                shed = finishShedSpeculativeForDemand(shedAnyBuffered, toClose, retry);
+            } catch (Throwable t) {
+                Waiter toFail = null;
+                synchronized (lock) {
+                    releaseDemandRecoveryClaimLocked(slotIndex);
+                    if (activeWaiter == waiter) {
+                        slotStates[slotIndex].breakerPaused = true;
+                        toFail = activeWaiter;
+                        activeWaiter = null;
+                    }
+                }
+                if (t instanceof Error err) {
+                    if (toFail != null) {
+                        toFail.listener().onFailure(failErr);
+                    }
+                    throw err;
+                }
+                if (toFail != null) {
+                    if (t != failErr) {
+                        t.addSuppressed(failErr);
+                    }
+                    toFail.listener().onFailure(t instanceof Exception ex ? ex : failErr);
+                }
+                return;
+            }
+            if (shed == ShedResult.SHED_NOW) {
+                retry.run();
+            } else if (shed == ShedResult.NONE) {
+                Waiter toFail = null;
+                synchronized (lock) {
+                    releaseDemandRecoveryClaimLocked(slotIndex);
+                    if (activeWaiter == waiter) {
+                        slotStates[slotIndex].breakerPaused = true;
+                        toFail = activeWaiter;
+                        activeWaiter = null;
+                    }
+                }
+                if (toFail != null) {
+                    toFail.listener().onFailure(failErr);
+                }
+            }
+        }
+
         private void onSlotFailure(int slotIndex, @Nullable String token, boolean speculative, Exception e) {
             if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
                 DispatchTask retryTask = null;
+                Waiter shedAndRetryWaiter = null;
+                boolean shedAnyBuffered = false;
+                List<Releasable> shedToClose = List.of();
                 Waiter waiterToFail = null;
                 Runnable drainToRun;
                 List<DispatchTask> dispatches = List.of();
@@ -3510,6 +3626,15 @@ public class FileSplitProvider implements SplitProvider {
                                 s.inFlight = true;
                                 inFlightCount++;
                                 retryTask = new DispatchTask(slotIndex, token, false);
+                            } else if (hasSpeculativeToShedLocked(slotIndex)) {
+                                // Claim the slot for demand recovery and start shedding under this lock so
+                                // collectDispatchesLocked cannot redispatch it as speculative before the drain finishes.
+                                s.inFlight = true;
+                                inFlightCount++;
+                                sheddingForDemand = true;
+                                shedToClose = new ArrayList<>();
+                                shedAnyBuffered = collectShedReservationsLocked(shedToClose);
+                                shedAndRetryWaiter = activeWaiter;
                             } else {
                                 s.breakerPaused = true;
                                 waiterToFail = activeWaiter;
@@ -3524,7 +3649,9 @@ public class FileSplitProvider implements SplitProvider {
                     drainToRun = takeDrainWaiterIfReadyLocked();
                 }
                 try {
-                    if (retryTask != null) {
+                    if (shedAndRetryWaiter != null) {
+                        shedAndRetryDemandSlot(shedAndRetryWaiter, slotIndex, token, e, shedAnyBuffered, shedToClose);
+                    } else if (retryTask != null) {
                         submitDispatches(List.of(retryTask));
                     } else {
                         if (dispatches.isEmpty() == false) {

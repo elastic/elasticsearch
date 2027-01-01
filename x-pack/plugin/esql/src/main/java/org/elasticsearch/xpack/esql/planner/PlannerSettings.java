@@ -220,6 +220,17 @@ public class PlannerSettings {
     );
 
     /**
+     * Enables adjacent-row run combining inside {@code BlockHash} batch paths to avoid hashing and
+     * probing consecutive duplicate grouping keys.
+     */
+    public static final Setting<Boolean> AGG_BLOCK_HASH_RUN_COMBINE_ENABLED = Setting.boolSetting(
+        "esql.agg.block_hash_run_combine_enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * Maximum number of keyword sort fields allowed when pushing TopN to Lucene.
      * Sorting on many keyword fields in Lucene can be expensive. When exceeded,
      * the sort falls back to the compute engine.
@@ -468,7 +479,8 @@ public class PlannerSettings {
             TS_INFO_SAMPLE_MIN_ROWS,
             TS_INFO_SAMPLE_LIMIT_MULTIPLIER,
             TS_INFO_PARTIAL_EMIT_THRESHOLD,
-            WIDE_ROW_PAGE_SIZE
+            WIDE_ROW_PAGE_SIZE,
+            AGG_BLOCK_HASH_RUN_COMBINE_ENABLED
         );
     }
 
@@ -567,6 +579,10 @@ public class PlannerSettings {
                 v -> settings.updateAndGet(s -> s.tsInfoPartialEmitThreshold(v))
             );
             clusterSettings.initializeAndWatch(WIDE_ROW_PAGE_SIZE, v -> settings.updateAndGet(s -> s.wideRowPageSize(v)));
+            clusterSettings.initializeAndWatch(
+                AGG_BLOCK_HASH_RUN_COMBINE_ENABLED,
+                v -> settings.updateAndGet(s -> s.aggregationBlockHashRunCombineEnabled(v))
+            );
         }
 
         public PlannerSettings get() {
@@ -604,6 +620,7 @@ public class PlannerSettings {
     private final int tsInfoSampleLimitMultiplier;
     private final ByteSizeValue tsInfoPartialEmitThreshold;
     private final int wideRowPageSize;
+    private final boolean aggregationBlockHashRunCombineEnabled;
 
     /**
      * Defaults.
@@ -638,7 +655,8 @@ public class PlannerSettings {
         TS_INFO_SAMPLE_MIN_ROWS.getDefault(Settings.EMPTY),
         TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getDefault(Settings.EMPTY),
         TS_INFO_PARTIAL_EMIT_THRESHOLD.getDefault(Settings.EMPTY),
-        WIDE_ROW_PAGE_SIZE.getDefault(Settings.EMPTY)
+        WIDE_ROW_PAGE_SIZE.getDefault(Settings.EMPTY),
+        AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getDefault(Settings.EMPTY)
     );
 
     /**
@@ -674,7 +692,8 @@ public class PlannerSettings {
         int tsInfoSampleMinRows,
         int tsInfoSampleLimitMultiplier,
         ByteSizeValue tsInfoPartialEmitThreshold,
-        int wideRowPageSize
+        int wideRowPageSize,
+        boolean aggregationBlockHashRunCombineEnabled
     ) {
         this.defaultDataPartitioning = defaultDataPartitioning;
         this.docsThresholdForAutoPartitioning = docsThresholdForAutoPartitioning;
@@ -706,6 +725,7 @@ public class PlannerSettings {
         this.tsInfoSampleLimitMultiplier = tsInfoSampleLimitMultiplier;
         this.tsInfoPartialEmitThreshold = tsInfoPartialEmitThreshold;
         this.wideRowPageSize = wideRowPageSize;
+        this.aggregationBlockHashRunCombineEnabled = aggregationBlockHashRunCombineEnabled;
     }
 
     public PlannerSettings defaultDataPartitioning(DataPartitioning defaultDataPartitioning) {
@@ -739,7 +759,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -778,7 +799,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -817,7 +839,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -870,7 +893,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -909,7 +933,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -948,7 +973,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -987,7 +1013,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1026,7 +1053,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1072,7 +1100,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1114,7 +1143,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1156,7 +1186,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1195,7 +1226,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1234,7 +1266,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1273,7 +1306,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1312,7 +1346,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1351,7 +1386,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1390,7 +1426,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1429,7 +1466,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1468,7 +1506,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1507,7 +1546,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1546,7 +1586,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1585,7 +1626,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1624,7 +1666,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1663,7 +1706,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1702,7 +1746,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1745,7 +1790,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1788,7 +1834,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1827,7 +1874,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1866,7 +1914,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1905,7 +1954,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1914,5 +1964,48 @@ public class PlannerSettings {
      */
     public int wideRowPageSize() {
         return wideRowPageSize;
+    }
+
+    public PlannerSettings aggregationBlockHashRunCombineEnabled(boolean aggregationBlockHashRunCombineEnabled) {
+        return new PlannerSettings(
+            defaultDataPartitioning,
+            docsThresholdForAutoPartitioning,
+            valuesLoadingJumboSize,
+            luceneTopNLimit,
+            intermediateLocalRelationMaxSize,
+            partialEmitKeysThreshold,
+            partialEmitUniquenessThreshold,
+            timeSeriesTargetChunkRows,
+            reuseColumnLoadersThreshold,
+            blockLoaderSizeOrdinals,
+            blockLoaderSizeScript,
+            maxKeywordSortFields,
+            sourceReservationFactor,
+            bytesRefRamOverestimateThreshold,
+            bytesRefRamOverestimateFactor,
+            docSequenceBytesRefFieldThreshold,
+            parallelTopNPromotionThresholdRows,
+            parallelTopNMaxWorkers,
+            inSubqueryHashJoinThreshold,
+            minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
+            minCompetitiveGlobalMergeBatchPages,
+            minCompetitiveGlobalMergeMaxPendingKeys,
+            aggregationPartitioningCountThreshold,
+            aggregationPartitioningMemoryThreshold,
+            tsInfoSampleMinRows,
+            tsInfoSampleLimitMultiplier,
+            tsInfoPartialEmitThreshold,
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
+        );
+    }
+
+    /**
+     * See {@link #AGG_BLOCK_HASH_RUN_COMBINE_ENABLED}.
+     */
+    public boolean aggregationBlockHashRunCombineEnabled() {
+        return aggregationBlockHashRunCombineEnabled;
     }
 }

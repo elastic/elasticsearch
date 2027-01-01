@@ -509,8 +509,16 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testResumingSearchableSnapshotFromPartialToFull
   issue: https://github.com/elastic/elasticsearch/issues/171853
-- class: org.elasticsearch.xpack.esql.action.IntoExternalSourceIT
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlFetchRcs2IT
   tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testWorkerLostAfterTheWriteWasSentFailsInto
-  issue: https://github.com/elastic/elasticsearch/issues/171921
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  issue: https://github.com/elastic/elasticsearch/issues/171951
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlFetchRcs1IT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  issue: https://github.com/elastic/elasticsearch/issues/171953
+- class: org.elasticsearch.xpack.esql.datasources.ExternalListingBoundsTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testPhase2FanOutPagedBoundsAndEarlyStopRefund
+  issue: https://github.com/elastic/elasticsearch/issues/171981

@@ -66,10 +66,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * two-phase flow above, when the driver's query has a {@link QueryScope} that spills and every key
  * and state family of the aggregation has a partition codec. Such an operator is shaped as it is
  * without a scope, with the same workers, queues and thresholds, until its registry is armed: the
- * driver asks the scope once with every page: the bytes of the page's blocks summed, one count read
- * without a lock and the scope's question, and a word read from each worker about its batch while the
- * rest is under the scope's own-state minimum. A worker keeps that word in a field of its own, one
- * write a page that no other worker shares. Armed, it takes the bounds of
+ * driver hands a page over as it does without a scope and then asks the scope, once a page: one
+ * count read without a lock and the scope's question. While the generations alone are under the
+ * scope's own-state minimum it also sums the bytes of the page's blocks, for what waits, and reads a
+ * word from each worker about its batch, which the worker keeps in a field of its own, one write a
+ * page that no other worker shares. Armed, it takes the bounds of
  * {@link PartitionedHashAggregations.Armed}: fewer workers hash and fewer pages wait for them and
  * for the driver when the budget is small for the pages, and a worker splits at a share of the
  * budget. In the first phase, once the armed registry
@@ -104,6 +105,8 @@ public final class ParallelHashAggregationOperator implements Operator {
     private int inputCapacity;
     /** The driver's: whether it asks, with a page, if the registry is to be armed. False without a scope that spills. */
     private boolean askToArm;
+    /** The driver's: the bytes of the last page it sized, see {@link PartitionedHashAggregations#sizePages}. */
+    private long pageBytes;
     /** The driver's: the bounds of the armed registry, null until then and without a scope that spills. */
     @Nullable
     private PartitionedHashAggregations.Armed armed;
@@ -433,16 +436,37 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             return;
         }
-        // read while the page is this thread's: the pages that wait are taken to be as large as this one. Summed in a
-        // loop that allocates nothing: this is every page of an operator that is never armed
-        final long pageBytes = askToArm ? SpillReplay.blockBytes(page) : 0;
+        if (askToArm && (pageBytes == 0 || partitions.sizePages())) {
+            // read while the page is this thread's: the pages that wait are taken to be as large as the last one sized,
+            // and one is sized only while what waits decides something, the first always. Summed in a loop that
+            // allocates nothing
+            pageBytes = SpillReplay.blockBytes(page);
+        }
+        handOver(page);
+        if (askToArm) {
+            // after the page is queued: a failure while the workers take the bounds leaves it to the close. And after
+            // the workers are scheduled for it: until the answer is yes the page goes to them as it does without a
+            // scope, with nothing between its queueing and their tasks
+            armIfDue(0, 0, in.size() * pageBytes);
+            if (armed != null) {
+                // the bounds hold from this page on: the workers are scheduled for it once more, by them
+                schedule(in.size());
+            }
+        }
+        addInputNanos += (System.nanoTime() - startNanos);
+    }
+
+    /**
+     * Queues the page for the workers and schedules them, as an operator without a query scope does: the whole of what
+     * happens to a page of one, and of one whose registry is not armed but for the question that follows.
+     */
+    private void handOver(Page page) {
         page.allowPassingToDifferentDriver();
         in.addPage(page);
-        final int pendingPages = in.size();
-        if (askToArm) {
-            // after the page is queued: a failure while the workers take the bounds leaves it to the close
-            armIfDue(0, 0, pendingPages * pageBytes);
-        }
+        schedule(in.size());
+    }
+
+    private void schedule(int pendingPages) {
         // Avoid scheduling too many workers in quick succession to process only a few pages:
         // scale up when the backlog grows by half the pages-per-worker target, and reset the
         // baseline when it shrinks by a full target so scaling can resume.
@@ -466,7 +490,6 @@ public final class ParallelHashAggregationOperator implements Operator {
             // Reset after the pending-page decreases by pages-per-worker, allowing to scale up again.
             lastPendingPages = pendingPages;
         }
-        addInputNanos += (System.nanoTime() - startNanos);
     }
 
     private void processInputPagesWithMainThread() {
@@ -518,7 +541,9 @@ public final class ParallelHashAggregationOperator implements Operator {
      * again from {@link #getOutput()} while phase two has not started, so that a rejecting pool does not stall it.
      */
     private void helpPhaseOne() {
-        SubscribableListener<Void> progressBefore = progressSnapshot();
+        // the input has ended, and a registry is armed with a page or not at all: one that is not writes and restores
+        // nothing, and the driver waits as it does without a query scope
+        SubscribableListener<Void> progressBefore = armed == null ? null : progressSnapshot();
         for (Worker worker : workers) {
             if (worker.tryLock()) {
                 try {

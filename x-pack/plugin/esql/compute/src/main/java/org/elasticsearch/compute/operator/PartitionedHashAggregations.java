@@ -412,8 +412,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     @Nullable
     Armed armIfDue(long unsplitBytes, long unsplitKeys, long waitingBytes) {
-        long own = spill.residentBytes.get() + unsplitBytes + waitingBytes;
-        boolean whole = own < spill.scope.minSpillBytes() || spill.askAgainAtBytes != 0;
+        long resident = spill.residentBytes.get();
+        long minimum = spill.scope.minSpillBytes();
+        spill.sizePages = resident < minimum || spill.askAgainAtBytes != 0;
+        long own = resident + unsplitBytes + waitingBytes;
+        boolean whole = own < minimum || spill.askAgainAtBytes != 0;
         if (whole) {
             own += spill.batches.getAsLong();
         }
@@ -422,6 +425,18 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
         // a refusal is asked again by all the operator held
         return spill.arm(whole ? own : own + spill.batches.getAsLong(), unsplitBytes, unsplitKeys);
+    }
+
+    /**
+     * Whether the driver is to size the page it is about to hand over, for what waits in the input: while the
+     * generations alone are under the scope's own-state minimum, and again once a decoder was refused, as the point
+     * to ask again at is measured by all the operator holds. Past that the pages that wait decide nothing, and are
+     * taken to be as large as the last one sized: the driver of an operator that is not armed then does with a page
+     * what it does without a scope, and asks. The generations only grow while the registry is not armed, so the
+     * answer changes once, and once more at a refusal. The driver's, as the question is; false without a spill.
+     */
+    boolean sizePages() {
+        return spill != null && spill.sizePages;
     }
 
     /**
@@ -959,6 +974,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * question is.
          */
         private long askAgainAtBytes;
+        /** See {@link #sizePages}; the driver's, as the question is. */
+        private boolean sizePages = true;
         /** False once {@link #relieve} found no resident generation left to send out. */
         private volatile boolean residentLeft = true;
         /** How many workers combine at once in phase two, see {@link #boundCombiners}; read after {@link #combined}. */
@@ -1091,6 +1108,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 logger.debug("no room for the decoder of a spilling aggregation; it is not armed", e);
                 // past what it held, whatever the budget: an eighth of a budget of a few bytes is nothing
                 askAgainAtBytes = Math.max(own + 1, Math.min(2 * own, own + scope.budgetBytes() / 8));
+                sizePages = true;
                 return null;
             }
             codec = new Codec(

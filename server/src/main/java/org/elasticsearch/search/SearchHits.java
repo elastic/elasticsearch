@@ -12,6 +12,8 @@ package org.elasticsearch.search;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.TotalHits.Relation;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -115,6 +117,16 @@ public final class SearchHits implements Writeable, ChunkedToXContent, RefCounte
     }
 
     public static SearchHits readFrom(StreamInput in) throws IOException {
+        return readFrom(in, false);
+    }
+
+    /**
+     * @param chargeDecoded whether to charge the heap of the hits to {@code in}, see {@link StreamInput#chargeDecodedBytes}. Each hit is
+     *                      charged once it is read, together with its inner hits, so until then it is on the heap uncharged. Its source is
+     *                      not charged, since it is a slice of the bytes it is read from where the stream supports that. A trip releases
+     *                      the hits read so far.
+     */
+    public static SearchHits readFrom(StreamInput in, boolean chargeDecoded) throws IOException {
         final TotalHits totalHits;
         if (in.readBoolean()) {
             totalHits = Lucene.readTotalHits(in);
@@ -129,11 +141,33 @@ public final class SearchHits implements Writeable, ChunkedToXContent, RefCounte
         if (size == 0) {
             hits = EMPTY;
         } else {
+            // Most streams don't charge, in which case the hits aren't worth estimating.
+            final boolean charge = chargeDecoded
+                && in.chargeDecodedBytes(
+                    RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) size * RamUsageEstimator.NUM_BYTES_OBJECT_REF,
+                    ChildMemoryCircuitBreaker.CATEGORY_FETCH
+                ) != null;
             hits = new SearchHit[size];
-            for (int i = 0; i < hits.length; i++) {
-                var hit = SearchHit.readFrom(in);
-                hits[i] = hit;
-                isPooled = isPooled || hit.isPooled();
+            boolean success = false;
+            try {
+                for (int i = 0; i < hits.length; i++) {
+                    var hit = SearchHit.readFrom(in);
+                    hits[i] = hit;
+                    isPooled = isPooled || hit.isPooled();
+                    if (charge) {
+                        in.chargeDecodedBytes(SearchHitRamUsageEstimator.estimateRead(hit), ChildMemoryCircuitBreaker.CATEGORY_FETCH);
+                    }
+                }
+                success = true;
+            } finally {
+                if (success == false) {
+                    for (SearchHit hit : hits) {
+                        if (hit == null) {
+                            break;
+                        }
+                        hit.decRef();
+                    }
+                }
             }
         }
         var sortFields = in.readOptional(Lucene::readSortFieldArray);

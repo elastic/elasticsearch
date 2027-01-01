@@ -1205,8 +1205,8 @@ public abstract class StreamInput extends InputStream {
     }
 
     /**
-     * Charges memory that objects read from this stream keep beyond the bytes they were read from. A stream that charges holds the charge
-     * for as long as the message it reads is handled, such as until the transport request read from it responds. Most streams charge
+     * Charges memory that objects read from this stream keep beyond the bytes they were read from. The stream decides how long it
+     * holds the charge, such as until the transport request read from it responds, or only until a response is read. Most streams charge
      * nothing. A wrapper must pass this to the stream it wraps, as {@link FilterStreamInput} does, or the charge is silently left to the
      * caller.
      *

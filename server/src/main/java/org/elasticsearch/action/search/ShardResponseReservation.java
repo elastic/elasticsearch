@@ -13,6 +13,9 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -21,6 +24,7 @@ import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportResponseHandler;
 
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -29,6 +33,8 @@ import java.util.function.Consumer;
  * that the shard failed, so it is reported to the search, which fails as a whole instead of retrying the shard on another copy. A trip on
  * this node while the request is written is reported the same way, see {@link #reportTrip}. A remote cluster's response in a CCS search
  * and a relayed get async search response work the same way.
+ * <p>
+ * A handler can also charge the hits read from the response, see {@link #chargeDecoded}.
  * <p>
  * Holds the state of one response, so each request needs its own.
  */
@@ -40,10 +46,13 @@ public final class ShardResponseReservation {
     /** Label for the responses of the other phases. */
     public static final String BREAKER_LABEL = "<shard_response>";
 
+    static final long DECODED_CHUNK_BYTES = ByteSizeUnit.MB.toBytes(1);
+
     private final CircuitBreaker circuitBreaker;
     private final String label;
     private final Consumer<Exception> onTrip;
     private final AtomicLong reservedTotal = new AtomicLong();
+    private final AtomicLong decodedBytes = new AtomicLong();
     private volatile CircuitBreakingException trip;
 
     /**
@@ -59,14 +68,61 @@ public final class ShardResponseReservation {
      * Implements {@link TransportResponseHandler#reserveResponseBytes}.
      */
     public Releasable reserve(int bytes) {
+        addAndRecordTrip(bytes);
+        reservedTotal.addAndGet(bytes);
+        return Releasables.assertOnce(() -> circuitBreaker.addWithoutBreaking(-bytes, label));
+    }
+
+    /**
+     * A stream to read the response from, which charges the hits its reader reports with {@link StreamInput#chargeDecodedBytes} until
+     * {@link #releaseDecoded}. They are on the heap together with the bytes they are read from, which {@link #reserve} charges. They are
+     * charged under the label of this reservation and don't count towards {@link #reservedTotal()}.
+     * <p>
+     * The breaker is checked each time {@link #DECODED_CHUNK_BYTES} are charged, so that many small objects don't check the parent
+     * breaker's real memory for each. A trip is reported by {@link #reportTrip} like one in {@link #reserve}.
+     */
+    StreamInput chargeDecoded(StreamInput in) {
+        return new NamedWriteableAwareStreamInput(in, in.namedWriteableRegistry()) {
+            private long uncheckedBytes;
+
+            @Override
+            public BooleanSupplier chargeDecodedBytes(long bytes, String category) {
+                assert bytes >= 0 : bytes;
+                if (ChildMemoryCircuitBreaker.CATEGORY_FETCH.equals(category) == false) {
+                    // Only hits are charged. A trip after they are read, such as for the query in a profile, would leak them.
+                    return null;
+                }
+                if (uncheckedBytes + bytes >= DECODED_CHUNK_BYTES) {
+                    // Also checks what was charged without a check before, since the breaker checks its whole use
+                    addAndRecordTrip(bytes);
+                    uncheckedBytes = 0;
+                } else {
+                    circuitBreaker.addWithoutBreaking(bytes, label);
+                    uncheckedBytes += bytes;
+                }
+                decodedBytes.addAndGet(bytes);
+                return () -> decodedBytes.get() > 0;
+            }
+        };
+    }
+
+    /**
+     * Releases what {@link #chargeDecoded} charged. Does nothing if it is already released or nothing was charged.
+     */
+    void releaseDecoded() {
+        long bytes = decodedBytes.getAndSet(0L);
+        if (bytes > 0L) {
+            circuitBreaker.addWithoutBreaking(-bytes, label);
+        }
+    }
+
+    private void addAndRecordTrip(long bytes) {
         try {
             circuitBreaker.addEstimateBytesAndMaybeBreak(bytes, label);
         } catch (CircuitBreakingException e) {
             trip = e;
             throw e;
         }
-        reservedTotal.addAndGet(bytes);
-        return Releasables.assertOnce(() -> circuitBreaker.addWithoutBreaking(-bytes, label));
     }
 
     /**
@@ -77,7 +133,7 @@ public final class ShardResponseReservation {
     }
 
     /**
-     * Reports a trip on this node to the search: one in {@link #reserve}, which {@code e} carries wrapped in a
+     * Reports a trip on this node to the search: one in {@link #reserve} or {@link #chargeDecoded}, which {@code e} carries wrapped in a
      * {@code RemoteTransportException}, or one while the request was written, such as for the copies of lookup values it carries, which
      * {@code e} carries as a {@link SendRequestTransportException}. To be called first thing in
      * {@link TransportResponseHandler#handleException}.

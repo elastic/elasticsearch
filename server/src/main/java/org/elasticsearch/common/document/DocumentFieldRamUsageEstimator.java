@@ -53,18 +53,44 @@ public final class DocumentFieldRamUsageEstimator {
      * Returns a conservative upper bound on the retained heap of {@code field}.
      */
     public static long estimate(DocumentField field) {
-        return DOCUMENT_FIELD_SHALLOW_SIZE + RamUsageEstimator.sizeOf(field.getName()) + estimateContainer(field.getValues())
-            + estimateContainer(field.getIgnoredValues()) + estimateContainer(field.getLookupFields());
+        return estimate(field, false);
     }
 
-    private static long estimateContainer(Collection<?> collection) {
+    /**
+     * Like {@link #estimate}, but counts a string value at one byte per character if it is stored that way, at any depth. Use it when the
+     * serialized bytes of the field are charged at the same time, since counting two bytes would reject what fits.
+     */
+    public static long estimateWithExactStrings(DocumentField field) {
+        return estimate(field, true);
+    }
+
+    private static long estimate(DocumentField field, boolean exactStrings) {
+        return DOCUMENT_FIELD_SHALLOW_SIZE + RamUsageEstimator.sizeOf(field.getName()) + estimateContainer(field.getValues(), exactStrings)
+            + estimateContainer(field.getIgnoredValues(), exactStrings) + estimateContainer(field.getLookupFields(), exactStrings);
+    }
+
+    private static long estimateLeaf(Object value, boolean exactStrings) {
+        long size = RamUsageEstimator.sizeOfObject(value);
+        return exactStrings && value instanceof String s && isLatin1(s) ? size - s.length() : size;
+    }
+
+    private static boolean isLatin1(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 0xFF) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long estimateContainer(Collection<?> collection, boolean exactStrings) {
         if (collection == null) {
             return 0L;
         }
-        return estimateCollection(collection, 0);
+        return estimateCollection(collection, 0, exactStrings);
     }
 
-    private static long estimateValue(Object value, int depth) {
+    private static long estimateValue(Object value, int depth, boolean exactStrings) {
         if (value == null) {
             return 0L;
         }
@@ -72,21 +98,21 @@ public final class DocumentFieldRamUsageEstimator {
             if (value instanceof Map<?, ?> || value instanceof Collection<?> || value instanceof Object[]) {
                 return DEPTH_CAP_PENALTY_BYTES;
             }
-            return RamUsageEstimator.sizeOfObject(value);
+            return estimateLeaf(value, exactStrings);
         }
         if (value instanceof Map<?, ?> map) {
-            return estimateMap(map, depth);
+            return estimateMap(map, depth, exactStrings);
         }
         if (value instanceof Collection<?> collection) {
-            return estimateCollection(collection, depth);
+            return estimateCollection(collection, depth, exactStrings);
         }
         if (value instanceof Object[] array) {
-            return estimateObjectArray(array, depth);
+            return estimateObjectArray(array, depth, exactStrings);
         }
-        return RamUsageEstimator.sizeOfObject(value);
+        return estimateLeaf(value, exactStrings);
     }
 
-    private static long estimateMap(Map<?, ?> map, int depth) {
+    private static long estimateMap(Map<?, ?> map, int depth, boolean exactStrings) {
         long size = RamUsageEstimates.shallowSizeOf(map);
         int entries = map.size();
         if (entries == 0) {
@@ -100,8 +126,8 @@ public final class DocumentFieldRamUsageEstimator {
         size += entries * perEntryBytesFor(map);
 
         for (Map.Entry<?, ?> entry : map.entrySet()) {
-            size += estimateValue(entry.getKey(), depth + 1);
-            size += estimateValue(entry.getValue(), depth + 1);
+            size += estimateValue(entry.getKey(), depth + 1, exactStrings);
+            size += estimateValue(entry.getValue(), depth + 1, exactStrings);
         }
         return size;
     }
@@ -123,7 +149,7 @@ public final class DocumentFieldRamUsageEstimator {
         return Math.max(16L, RamUsageEstimates.hashTableSlots(size));
     }
 
-    private static long estimateCollection(Collection<?> collection, int depth) {
+    private static long estimateCollection(Collection<?> collection, int depth, boolean exactStrings) {
         long size = RamUsageEstimates.shallowSizeOf(collection);
         int n = collection.size();
 
@@ -151,15 +177,15 @@ public final class DocumentFieldRamUsageEstimator {
         }
 
         for (Object o : collection) {
-            size += estimateValue(o, depth + 1);
+            size += estimateValue(o, depth + 1, exactStrings);
         }
         return size;
     }
 
-    private static long estimateObjectArray(Object[] array, int depth) {
+    private static long estimateObjectArray(Object[] array, int depth, boolean exactStrings) {
         long size = RamUsageEstimator.alignObjectSize(ARRAY_HEADER_BYTES + (long) array.length * REF_BYTES);
         for (Object o : array) {
-            size += estimateValue(o, depth + 1);
+            size += estimateValue(o, depth + 1, exactStrings);
         }
         return size;
     }

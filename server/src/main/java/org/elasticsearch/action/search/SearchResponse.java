@@ -134,7 +134,14 @@ public class SearchResponse extends ActionResponse implements ChunkedToXContentO
     private final RefCounted refCounted = LeakTracker.wrap(new SimpleRefCounted());
 
     public SearchResponse(StreamInput in) throws IOException {
-        this.hits = SearchHits.readFrom(in);
+        try {
+            // Only these hits are charged as they are read, not those in aggregations and suggestions, which a trip part-way would leak.
+            this.hits = SearchHits.readFrom(in, true);
+        } catch (Exception e) {
+            // Nothing was read that this response would release
+            refCounted.decRef();
+            throw e;
+        }
         if (in.readBoolean()) {
             // Only a stream backed by bytes knows exactly how many are left.
             final int availableBefore = in.supportReadAllToReleasableBytesReference() ? in.available() : -1;

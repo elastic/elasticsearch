@@ -11,7 +11,9 @@ package org.elasticsearch.action.search;
 
 import com.carrotsearch.randomizedtesting.generators.RandomPicks;
 
+import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
@@ -29,6 +31,7 @@ import org.elasticsearch.action.admin.cluster.shards.ClusterSearchShardsResponse
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
+import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
@@ -62,7 +65,14 @@ import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.document.DocumentField;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.DelayableWriteable;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
 import org.elasticsearch.common.logging.activity.QueryMetrics;
@@ -75,6 +85,7 @@ import org.elasticsearch.common.util.concurrent.CountDown;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
@@ -96,10 +107,13 @@ import org.elasticsearch.search.AbstractSearchTestCase;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.DummyQueryBuilder;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchHitRamUsageEstimator;
 import org.elasticsearch.search.SearchHits;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.SearchSortValues;
 import org.elasticsearch.search.aggregations.InternalAggregations;
 import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
@@ -107,6 +121,7 @@ import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.collapse.CollapseBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.fetch.subphase.highlight.HighlightField;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
@@ -140,6 +155,7 @@ import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
+import org.elasticsearch.xcontent.Text;
 import org.junit.After;
 
 import java.io.IOException;
@@ -157,10 +173,12 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.action.search.SearchRequest.DEFAULT_PRE_FILTER_SHARD_SIZE;
 import static org.elasticsearch.test.InternalAggregationTestCase.emptyReduceContextBuilder;
@@ -171,6 +189,7 @@ import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
@@ -1229,6 +1248,236 @@ public class TransportSearchActionTests extends ESTestCase {
         var handler = new TransportSearchAction.RemoteResponseHandler(ActionListener.noop(), EsExecutors.DIRECT_EXECUTOR_SERVICE, breaker);
         handler.reserveResponseBytes(100).close();
         assertThat(breaker.charged, contains(SearchResponseMerger.BREAKER_LABEL));
+    }
+
+    /**
+     * While a remote response is read, both its bytes and the values copied out of them are charged. The charge for the values is released
+     * before the listener runs, which charges the hits itself.
+     */
+    public void testRemoteResponseHitsAreChargedWhileRead() throws IOException {
+        int length = between(100_000, 1_000_000);
+        long overhead = 4096;
+        // A slice of the response, already charged with its bytes
+        assertThat(
+            chargedForReading(hit(0, new BytesArray(new byte[length]), "x")),
+            both(greaterThan(SearchHitRamUsageEstimator.BASE_BYTES)).and(lessThan(overhead))
+        );
+        String latin1 = "x".repeat(length);
+        assertThat(chargedForReading(hit(0, null, latin1)), both(greaterThan((long) length)).and(lessThan(length + overhead)));
+        // One character outside Latin-1 makes the whole string take 2 bytes per character
+        String utf16 = latin1 + "\u20ac";
+        assertThat(chargedForReading(hit(0, null, utf16)), both(greaterThan(2L * length)).and(lessThan(2L * length + overhead)));
+        // A small value takes a few bytes in the response, and a few hundred on the heap with the objects around it
+        int fields = between(100, 1000);
+        SearchHit manyFields = hit(0, null, "x");
+        for (int i = 0; i < fields; i++) {
+            manyFields.setDocumentField(new DocumentField("f" + i, List.of("x")));
+        }
+        assertThat(chargedForReading(manyFields), greaterThan(200L * fields));
+    }
+
+    /** Every part of a hit that is copied out of the response is charged, not only its document fields. */
+    public void testRemoteResponseHitPartsAreChargedWhileRead() throws IOException {
+        String text = "x".repeat(10_000);
+        long withoutPart = chargedForReading(hit(0, null, "x"));
+        Map<String, Consumer<SearchHit>> parts = Map.of(
+            "metadata field",
+            hit -> hit.addDocumentFields(Map.of(), Map.of("_meta", new DocumentField("_meta", List.of(text)))),
+            "highlight",
+            hit -> hit.highlightFields(Map.of("field", new HighlightField("field", new Text[] { new Text(text) }))),
+            "explanation",
+            hit -> hit.explanation(Explanation.match(1F, text)),
+            "sort values",
+            hit -> hit.sortValues(SearchSortValues.fromFormattedAndRaw(new Object[] { text }, new Object[] { 1L })),
+            "raw sort values",
+            hit -> hit.sortValues(SearchSortValues.fromFormattedAndRaw(new Object[] { 1L }, new Object[] { new BytesRef(text) })),
+            "matched queries",
+            hit -> hit.matchedQueries(Map.of(text, 1F))
+        );
+        for (Map.Entry<String, Consumer<SearchHit>> part : parts.entrySet()) {
+            SearchHit hit = hit(0, null, "x");
+            part.getValue().accept(hit);
+            assertThat(part.getKey(), chargedForReading(hit), greaterThan(withoutPart + text.length()));
+        }
+    }
+
+    /** Reads a response of one hit like {@code InboundHandler} does, and returns what was charged on top of its serialized bytes. */
+    private static long chargedForReading(SearchHit hit) throws IOException {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(10));
+        AtomicLong usedInListener = new AtomicLong(-1);
+        var handler = remoteResponseHandler(ActionListener.wrap(r -> usedInListener.set(breaker.getUsed()), ESTestCase::fail), breaker);
+        final SearchResponse response;
+        final long charged;
+        try (ReleasableBytesReference bytes = serializeAndRelease(responseOf(hit))) {
+            try (Releasable arrived = handler.reserveResponseBytes(bytes.length()); StreamInput in = bytes.streamInput()) {
+                response = handler.read(in);
+                charged = breaker.getUsed() - bytes.length();
+            }
+        }
+        try {
+            handler.handleResponse(response);
+        } finally {
+            response.decRef();
+        }
+        assertThat(usedInListener.get(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+        return charged;
+    }
+
+    /**
+     * A trip part-way through reading a remote response releases what was read so far, inner hits included, and reaches the listener as
+     * the trip itself, so it counts as this node's failure and the cluster isn't skipped.
+     */
+    public void testRemoteResponseTripWhileReadReleasesHits() throws IOException {
+        String value = "x".repeat((int) ShardResponseReservation.DECODED_CHUNK_BYTES / 2);
+        SearchHit[] hits = new SearchHit[3];
+        for (int i = 0; i < hits.length; i++) {
+            hits[i] = hit(i, new BytesArray("{}"), "x");
+            SearchHit innerHit = hit(i, new BytesArray("{}"), value);
+            hits[i].setInnerHits(
+                Map.of("inner", new SearchHits(new SearchHit[] { innerHit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1F))
+            );
+        }
+        ReleasableBytesReference bytes = serializeAndRelease(responseOf(hits));
+        // The breaker is checked once a chunk is charged, which is after the second hit is read. Both hits then hold their source and their
+        // inner hit.
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(bytes.length() + value.length()));
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        var handler = remoteResponseHandler(ActionListener.wrap(r -> fail("unexpected response"), failure::set), breaker);
+
+        final CircuitBreakingException trip;
+        try (Releasable arrived = handler.reserveResponseBytes(bytes.length()); StreamInput in = bytes.streamInput()) {
+            trip = expectThrows(CircuitBreakingException.class, () -> handler.read(in));
+            assertThat("the third hit was not read", in.available(), both(greaterThan(value.length())).and(lessThan(2 * value.length())));
+        }
+        bytes.close();
+        assertFalse("a hit still holds the bytes of the response", bytes.hasReferences());
+        handler.handleException(new RemoteTransportException("Failed to deserialize response", trip));
+        assertSame(trip, failure.get());
+        assertTrue(TransportSearchAction.isTripOnThisNode(failure.get()));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The profile of a remote response carries the search source, whose terms values are charged when they are read from a request. They
+     * are not charged here, since a trip after the hits are read would leak them.
+     */
+    public void testRemoteResponseProfileIsNotChargedWhileRead() throws IOException {
+        SearchProfileResults profile = new SearchProfileResults(Map.of());
+        List<String> terms = IntStream.range(0, 50_000).mapToObj(i -> "term" + i).toList();
+        profile.setOriginalSource(new SearchSourceBuilder().query(new TermsQueryBuilder("field", terms)));
+        SearchHits hits = new SearchHits(
+            new SearchHit[] { hit(0, new BytesArray("{}"), "x") },
+            new TotalHits(1, TotalHits.Relation.EQUAL_TO),
+            1F
+        );
+        final ReleasableBytesReference bytes;
+        try {
+            bytes = serializeAndRelease(SearchResponseUtils.response(hits).profileResults(profile).build());
+        } finally {
+            hits.decRef();
+        }
+        // The terms values take more than a chunk, so charging them would check the breaker and trip it.
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(bytes.length() + ShardResponseReservation.DECODED_CHUNK_BYTES));
+        var handler = remoteResponseHandler(ActionListener.wrap(r -> {}, ESTestCase::fail), breaker);
+        var registry = new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables());
+        try (
+            Releasable arrived = handler.reserveResponseBytes(bytes.length());
+            StreamInput in = new NamedWriteableAwareStreamInput(bytes.streamInput(), registry)
+        ) {
+            SearchResponse response = handler.read(in);
+            try {
+                assertThat(breaker.getUsed() - bytes.length(), both(greaterThan(0L)).and(lessThan(4096L)));
+                handler.handleResponse(response);
+            } finally {
+                response.decRef();
+            }
+        }
+        bytes.close();
+        assertFalse("a hit still holds the bytes of the response", bytes.hasReferences());
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** The charge for reading a remote response is released when the response is rejected after the read. */
+    public void testRemoteResponseReadChargeIsReleasedOnFailure() throws IOException {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(10));
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        var handler = remoteResponseHandler(ActionListener.wrap(r -> fail("unexpected response"), failure::set), breaker);
+        try (ReleasableBytesReference bytes = serializeAndRelease(oneHitResponse()); StreamInput in = bytes.streamInput()) {
+            handler.read(in).decRef();
+        }
+        assertThat(breaker.getUsed(), greaterThan(0L));
+        TransportException serializationFailure = new TransportException("Failed to deserialize response");
+        handler.handleException(serializationFailure);
+        assertSame(serializationFailure, failure.get());
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A remote response fits as it arrives, and its hits fit once its bytes are released, but not both together while it is read. The
+     * search fails although the cluster can be skipped.
+     */
+    public void testCCSRemoteReduceFailsWhenAResponseTripsWhileRead() throws Exception {
+        String value = "x".repeat((int) ShardResponseReservation.DECODED_CHUNK_BYTES / 2);
+        final int responseBytes;
+        try (
+            ReleasableBytesReference bytes = serializeAndRelease(responseOf(hit(0, null, value), hit(1, null, value), hit(2, null, value)))
+        ) {
+            responseBytes = bytes.length();
+        }
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(responseBytes + value.length()));
+        Tuple<SearchResponse, Exception> result = ccsRemoteReduce(
+            1,
+            breaker,
+            newSearchTask(),
+            new SearchRequest(),
+            remote -> remote.addRequestHandlingBehavior(
+                TransportSearchAction.NAME,
+                (requestHandler, request, channel, task) -> ActionListener.respondAndRelease(
+                    new ChannelActionListener<>(channel),
+                    responseOf(hit(0, null, value), hit(1, null, value), hit(2, null, value))
+                )
+            )
+        );
+        assertNull(result.v1());
+        assertThat(result.v2(), instanceOf(CircuitBreakingException.class));
+        assertThat(breaker.getTrippedCount(), equalTo(1L));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
+    }
+
+    private static TransportSearchAction.RemoteResponseHandler remoteResponseHandler(
+        ActionListener<SearchResponse> listener,
+        CircuitBreaker breaker
+    ) {
+        return new TransportSearchAction.RemoteResponseHandler(listener, EsExecutors.DIRECT_EXECUTOR_SERVICE, breaker);
+    }
+
+    private static SearchHit hit(int docId, @Nullable BytesReference source, String fieldValue) {
+        SearchHit hit = new SearchHit(docId, Integer.toString(docId));
+        if (source != null) {
+            hit.sourceRef(source);
+        }
+        hit.setDocumentField(new DocumentField("field", List.of(fieldValue)));
+        return hit;
+    }
+
+    private static SearchResponse responseOf(SearchHit... hits) {
+        SearchHits searchHits = new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 1F);
+        try {
+            return SearchResponseUtils.successfulResponse(searchHits);
+        } finally {
+            searchHits.decRef();
+        }
+    }
+
+    /** The serialized response in a buffer whose slices retain it, like a transport message. */
+    private static ReleasableBytesReference serializeAndRelease(SearchResponse response) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            response.writeTo(out);
+            return new ReleasableBytesReference(new BytesArray(BytesReference.toBytes(out.bytes())), () -> {});
+        } finally {
+            response.decRef();
+        }
     }
 
     /**

@@ -59,6 +59,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
@@ -1285,13 +1286,38 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     }
 
     /**
-     * Charges a remote cluster's response while it arrives. The listener charges what it keeps once it has the response. A trip while
-     * reading would arrive wrapped and count as the cluster's failure, see {@link #isTripOnThisNode}, but no {@link SearchResponse} reader
-     * charges a breaker today.
+     * Charges a remote cluster's response while it arrives, and the hits read from it while its bytes are still on the heap. The listener
+     * charges what it keeps once it has the response.
+     * <p>
+     * Each hit is charged once it is read, together with its inner hits. Until then it is on the heap uncharged, which matters most for a
+     * hit with many large inner hits. A {@code _source} is a slice of the response and isn't charged again. Hits in aggregations and
+     * suggestions are not charged while they are read.
+     * <p>
+     * Only a trip charged through the reservation reaches the listener as itself. Any other trip raised while reading arrives wrapped and
+     * counts as the cluster's failure, see {@link #isTripOnThisNode}.
      */
     static final class RemoteResponseHandler extends ReservingResponseHandler<SearchResponse> {
         RemoteResponseHandler(ActionListener<? super SearchResponse> listener, Executor executor, CircuitBreaker circuitBreaker) {
             super(listener, SearchResponse::new, executor, circuitBreaker, SearchResponseMerger.BREAKER_LABEL);
+        }
+
+        @Override
+        public SearchResponse read(StreamInput in) throws IOException {
+            return super.read(reservation.chargeDecoded(in));
+        }
+
+        @Override
+        public void handleResponse(SearchResponse response) {
+            // Released first, since the listener charges the same hits and would otherwise have to fit them twice.
+            reservation.releaseDecoded();
+            super.handleResponse(response);
+        }
+
+        @Override
+        public void handleException(TransportException e) {
+            // Also called when reading the response fails, which releases what was read.
+            reservation.releaseDecoded();
+            super.handleException(e);
         }
     }
 

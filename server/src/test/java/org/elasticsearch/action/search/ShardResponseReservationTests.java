@@ -11,8 +11,10 @@ package org.elasticsearch.action.search;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -21,8 +23,10 @@ import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportResponseHandler;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -121,5 +125,53 @@ public class ShardResponseReservationTests extends ESTestCase {
         // Released pieces still count, since the total is the size the response arrived with
         first.close();
         assertThat(reservation.reservedTotal(), equalTo(60L));
+    }
+
+    /**
+     * Objects read from the response stay charged until they are released, and don't count towards the size it arrived with. The breaker is
+     * checked once per chunk, and a trip there is reported like one on arrival.
+     */
+    public void testChargesDecodedBytesUntilReleased() throws IOException {
+        long chunk = ShardResponseReservation.DECODED_CHUNK_BYTES;
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(chunk));
+        List<Exception> trips = new ArrayList<>();
+        ShardResponseReservation reservation = new ShardResponseReservation(breaker, ShardResponseReservation.BREAKER_LABEL, trips::add);
+        try (Releasable arrived = reservation.reserve(60); StreamInput in = reservation.chargeDecoded(StreamInput.wrap(new byte[0]))) {
+            assertNotNull(in.chargeDecodedBytes(chunk - 1, ChildMemoryCircuitBreaker.CATEGORY_FETCH));
+            assertThat("over the limit, but not checked yet", breaker.getUsed(), equalTo(60 + chunk - 1));
+            CircuitBreakingException trip = expectThrows(
+                CircuitBreakingException.class,
+                () -> in.chargeDecodedBytes(1, ChildMemoryCircuitBreaker.CATEGORY_FETCH)
+            );
+            assertThat("the charge that tripped is not held", breaker.getUsed(), equalTo(60 + chunk - 1));
+            assertThat(reservation.reservedTotal(), equalTo(60L));
+
+            reservation.releaseDecoded();
+            assertThat(breaker.getUsed(), equalTo(60L));
+            reservation.releaseDecoded();
+            assertThat(breaker.getUsed(), equalTo(60L));
+            assertTrue(reservation.reportTrip(new RemoteTransportException("rejected", trip)));
+            assertThat(trips, contains(sameInstance(trip)));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testChargesDecodedBytesUnderItsOwnLabel() throws IOException {
+        var breaker = new SearchResponseMergerTests.LabelRecordingBreaker();
+        ShardResponseReservation reservation = new ShardResponseReservation(breaker, "label", e -> {});
+        try (StreamInput in = reservation.chargeDecoded(StreamInput.wrap(new byte[0]))) {
+            in.chargeDecodedBytes(ShardResponseReservation.DECODED_CHUNK_BYTES - 1, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
+            // Reaches a chunk, so it is checked
+            in.chargeDecodedBytes(1, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
+            // Not checked, since the count restarted
+            BooleanSupplier held = in.chargeDecodedBytes(1, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
+            assertThat(breaker.charged, contains("label"));
+
+            assertTrue(held.getAsBoolean());
+            reservation.releaseDecoded();
+            assertFalse(held.getAsBoolean());
+            // The two charges that were not checked, then the release
+            assertThat(breaker.released, contains("label", "label", "label"));
+        }
     }
 }

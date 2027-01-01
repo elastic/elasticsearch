@@ -425,6 +425,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         if (whole) {
             own += spill.batches.getAsLong();
         }
+        if (spill.measureAfterRefusal) {
+            // the first question after a refusal, with a page sized for it: what the operator holds is measured here
+            spill.measureAfterRefusal = false;
+            spill.askAgainAtBytes = spill.askAgainAt(own);
+            return null;
+        }
         if (own < spill.askAgainAtBytes || spill.scope.mayArm(own) == false) {
             return null;
         }
@@ -442,6 +448,17 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     boolean sizePages() {
         return spill != null && spill.sizePages;
+    }
+
+    /**
+     * Whether the driver is to size the very next page it hands over: a decoder was just refused, and the point it is
+     * asked for again at is taken from the question that follows, with that page. The question that was refused may
+     * have come with a size many pages old, see {@link #sizePages}: a point taken from it is passed at once when the
+     * pages have grown since, with nothing more held, and is far off when they have shrunk. The driver's; false
+     * without a spill.
+     */
+    boolean sizeNextPage() {
+        return spill != null && spill.measureAfterRefusal;
     }
 
     /**
@@ -981,6 +998,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         private long askAgainAtBytes;
         /** See {@link #sizePages}; the driver's, as the question is. */
         private boolean sizePages = true;
+        /** See {@link #sizeNextPage}; the driver's, as the question is. */
+        private boolean measureAfterRefusal;
         /** False once {@link #relieve} found no resident generation left to send out. */
         private volatile boolean residentLeft = true;
         /** How many workers combine at once in phase two, see {@link #boundCombiners}; read after {@link #combined}. */
@@ -1101,6 +1120,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
          * their keys, which is a split's copy and so no less than a hash's own estimate, and an input page is taken
          * to have an output page's rows.
          */
+        /**
+         * Where a decoder refused with {@code own} bytes held is asked for again: past what was held, whatever the
+         * budget, as an eighth of a budget of a few bytes is nothing.
+         */
+        private long askAgainAt(long own) {
+            return Math.max(own + 1, Math.min(2 * own, own + scope.budgetBytes() / 8));
+        }
+
         @Nullable
         synchronized Armed arm(long own, long unsplitBytes, long unsplitKeys) {
             if (armed != null || closed) {
@@ -1111,8 +1138,9 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 op = decoder.get();
             } catch (CircuitBreakingException e) {
                 logger.debug("no room for the decoder of a spilling aggregation; it is not armed", e);
-                // past what it held, whatever the budget: an eighth of a budget of a few bytes is nothing
-                askAgainAtBytes = Math.max(own + 1, Math.min(2 * own, own + scope.budgetBytes() / 8));
+                // not before the next question has measured what the operator holds, see #sizeNextPage
+                askAgainAtBytes = askAgainAt(own);
+                measureAfterRefusal = true;
                 sizePages = true;
                 return null;
             }

@@ -462,13 +462,14 @@ public final class ParallelHashAggregationOperator implements Operator {
     /**
      * About what the blocks of {@code page} hold: its rows, at the bytes a row took in the last page sized. A page is
      * sized, the bytes of its blocks summed, once in {@link #PAGES_PER_SIZING} while what waits decides something, see
-     * {@link PartitionedHashAggregations#sizePages}, and the first always. Not every page: the sum reads each block,
+     * {@link PartitionedHashAggregations#sizePages}, the first always, and the one that follows a refused decoder, see
+     * {@link PartitionedHashAggregations#sizeNextPage}. Not every page: the sum reads each block,
      * vector and array of a page another thread built, and that alone has the driver later at its workers with every
      * page than one without a scope is. The scaling of {@link #schedule} then hands out more tasks that find their
      * worker taken, and where the driver hashes beside few workers the run is longer. The rows are the page's own.
      */
     private long pageBytes(Page page) {
-        if (rowBytes == 0 || (pagesSinceSized >= PAGES_PER_SIZING - 1 && partitions.sizePages())) {
+        if (rowBytes == 0 || partitions.sizeNextPage() || (pagesSinceSized >= PAGES_PER_SIZING - 1 && partitions.sizePages())) {
             rowBytes = Math.max(1, Math.ceilDiv(SpillReplay.blockBytes(page), Math.max(1, page.getPositionCount())));
             pagesSinceSized = 0;
             pagesSized++;

@@ -2936,6 +2936,49 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * The point a refused decoder is asked for again at is measured by the question that follows the refusal, whose
+     * page the driver sizes: the refused question may have come with a size many pages old. Here the pages have
+     * grown twentyfold since the last one sized, and nothing else has: the next question does not ask for the
+     * decoder again, as one measured by the stale size would at once, and the point lies an eighth of the budget
+     * past what that question found.
+     */
+    public void testARefusalIsMeasuredByTheQuestionThatFollows() throws Exception {
+        ByteSizeValue budget = ByteSizeValue.ofMb(64);
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(budget, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        AtomicInteger decoders = new AtomicInteger();
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, () -> {
+            decoders.incrementAndGet();
+            throw new CircuitBreakingException("no room for the decoder", CircuitBreaker.Durability.TRANSIENT);
+        }, 1);
+        // half way to its budget throughout: every question past the point asks for the decoder
+        CircuitBreaker query = driverContext.queryScope().breaker();
+        long pressure = budget.getBytes() / 2;
+        query.addWithoutBreaking(pressure);
+        try {
+            long stale = ByteSizeValue.ofMb(1).getBytes();
+            assertFalse(registry.sizeNextPage());
+            assertNull("refused its decoder", registry.armIfDue(0, 0, stale));
+            assertThat(decoders.get(), equalTo(1));
+            assertTrue("the next page is sized", registry.sizeNextPage());
+            long sized = 20 * stale;
+            assertNull(registry.armIfDue(0, 0, sized));
+            assertThat("measured, not asked again", decoders.get(), equalTo(1));
+            assertFalse(registry.sizeNextPage());
+            assertNull(registry.armIfDue(0, 0, sized + budget.getBytes() / 8 - 1));
+            assertThat("under an eighth of the budget more", decoders.get(), equalTo(1));
+            assertNull(registry.armIfDue(0, 0, sized + budget.getBytes() / 8));
+            assertThat("an eighth of the budget past what it was measured at", decoders.get(), equalTo(2));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+            registry.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
      * The data drivers of a query each run an aggregation that partitions its output, and each asks the scope with
      * every page whether its batch is to be a share of the budget from then on. Twenty-five of them, as sixteen
      * processors run, on a node with room for half of them at the configured minimum, were never told yes: each held

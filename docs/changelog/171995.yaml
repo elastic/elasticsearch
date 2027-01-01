@@ -1,0 +1,6 @@
+pr: 171995
+summary: "ESQL: Fill missing steps with NaN for top-level PromQL scalar() over an empty range"
+area: ES|QL
+type: bug
+issues:
+  - 171993

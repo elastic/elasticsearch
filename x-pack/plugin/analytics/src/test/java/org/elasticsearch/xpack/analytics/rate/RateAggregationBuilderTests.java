@@ -69,7 +69,50 @@ public class RateAggregationBuilderTests extends AbstractXContentSerializingTest
 
     @Override
     protected RateAggregationBuilder mutateInstance(RateAggregationBuilder instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        // Mutate one of the class-specific fields: rateUnit or rateMode
+        RateAggregationBuilder mutant = new RateAggregationBuilder(instance.getName());
+
+        // Copy field/script from the original instance
+        if (instance.field() != null) {
+            mutant.field(instance.field());
+        } else if (instance.script() != null) {
+            mutant.script(instance.script());
+        }
+
+        // Copy metadata if present
+        if (instance.getMetadata() != null) {
+            mutant.setMetadata(instance.getMetadata());
+        }
+
+        if (randomBoolean()) {
+            // Mutate rateUnit - use a different date time unit
+            Rounding.DateTimeUnit currentRateUnit = instance.rateUnit();
+            if (currentRateUnit == null) {
+                // Set it to a value
+                mutant.rateUnit(randomFrom(Rounding.DateTimeUnit.values()));
+            } else {
+                mutant.rateUnit(randomValueOtherThan(currentRateUnit, () -> randomFrom(Rounding.DateTimeUnit.values())));
+            }
+            // Keep rateMode the same
+            if (instance.rateMode() != null) {
+                mutant.rateMode(instance.rateMode());
+            }
+        } else {
+            // Mutate rateMode - use a different mode
+            RateMode currentRateMode = instance.rateMode();
+            if (currentRateMode == null) {
+                // Set it to a value
+                mutant.rateMode(randomFrom(RateMode.values()));
+            } else {
+                mutant.rateMode(randomValueOtherThan(currentRateMode, () -> randomFrom(RateMode.values())));
+            }
+            // Keep rateUnit the same
+            if (instance.rateUnit() != null) {
+                mutant.rateUnit(instance.rateUnit());
+            }
+        }
+
+        return mutant;
     }
 
     @Override

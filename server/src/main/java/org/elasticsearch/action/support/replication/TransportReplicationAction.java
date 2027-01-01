@@ -610,7 +610,8 @@ public abstract class TransportReplicationAction<
             Request request,
             final ActionListener<Response> listener
         ) throws Exception {
-            final ActionListener<Response> responseListener = ActionListener.wrap(response -> {
+            final ActionListener<PrimaryResult<ReplicaRequest, Response>> responseListener = ActionListener.wrap(result -> {
+                final Response response = result.replicationResponse;
                 adaptResponse(response, primaryShardReference.indexShard);
 
                 if (syncGlobalCheckpointAfterOperation) {
@@ -633,7 +634,7 @@ public abstract class TransportReplicationAction<
 
                 assert primaryShardReference.indexShard.isPrimaryMode();
                 primaryShardReference.close(); // release shard operation lock before responding to caller
-                listener.onResponse(response);
+                result.runAfterPrimaryPermitReleased(listener.delegateFailure((l, ignored) -> l.onResponse(response)));
             }, e -> {
                 Releasables.closeWhileHandlingException(primaryShardReference);
                 listener.onFailure(e);
@@ -642,7 +643,7 @@ public abstract class TransportReplicationAction<
             new ReplicationOperation<>(
                 request,
                 primaryShardReference,
-                responseListener.map(result -> result.replicationResponse),
+                responseListener,
                 newReplicasProxy(),
                 logger,
                 threadPool,
@@ -695,6 +696,13 @@ public abstract class TransportReplicationAction<
 
         @Override
         public void runPostReplicationActions(ActionListener<Void> listener) {
+            listener.onResponse(null);
+        }
+
+        /// Runs after the primary permit is released and before the response is sent. Waiting on other nodes belongs here, as holding
+        /// the permit blocks a primary relocation. The shard may no longer be primary by now, so use only what was captured under the
+        /// permit. Completing the listener with an exception fails the whole request.
+        public void runAfterPrimaryPermitReleased(ActionListener<Void> listener) {
             listener.onResponse(null);
         }
     }

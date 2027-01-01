@@ -1121,9 +1121,12 @@ public class LuceneSourceOperatorTests extends SourceOperatorTestCase {
             return "test";
         }
 
+        /**
+         * Maps no field, so a top N on one of its fields collects with Lucene's collectors.
+         */
         @Override
         public MappedFieldType fieldType(String name) {
-            throw new UnsupportedOperationException();
+            return null;
         }
 
         @Override

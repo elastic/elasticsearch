@@ -48,6 +48,7 @@ import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.Page;
@@ -63,9 +64,13 @@ import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.TestResultPageSinkOperator;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.Warnings;
+import org.elasticsearch.index.mapper.blockloader.docvalues.LongsBlockLoader;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
@@ -99,12 +104,14 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests how the drivers of a {@link LuceneTopNSourceOperator} that sorts on a date field share the bottom of their full
- * queues through a {@link SharedSortBound}, and skip the segments that can't beat it.
+ * queues through a {@link SharedSortBound}, and skip the segments that can't beat it. A sort on the field alone collects with
+ * {@code BatchedTopNCollector}, a sort on the field and another key with Lucene's collectors. The tests that watch the skipping
+ * run both.
  */
 public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
     private static final String FIELD = "t";
     /**
-     * The second sort key of the tests that sort on two keys. The bound only holds the first one.
+     * The second sort key. The bound only holds the first one.
      */
     private static final String SECOND_FIELD = "u";
 
@@ -121,7 +128,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
             Sort sort = sort(descending, secondKey);
             ShardContext ctx = shard.context(0, sort);
             var provider = new LuceneTopNSourceOperator.PerShardCollectorProvider(limit, false, sorts(descending, secondKey));
-            var collector = provider.newPerShardCollector(ctx, true);
+            var collector = provider.newPerShardCollector(ctx, true, false);
             assertThat(collector.bottomValue(), nullValue());
 
             int docs = 0;
@@ -177,7 +184,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         try (Shard shard = new Shard(List.of(new Segment(0, 999, between(limit, 500))), false, sort, 0)) {
             ShardContext ctx = shard.context(0, sort);
             var provider = new LuceneTopNSourceOperator.PerShardCollectorProvider(limit, false, sorts(descending, false));
-            var collector = provider.newPerShardCollector(ctx, true);
+            var collector = provider.newPerShardCollector(ctx, true, false);
             LeafCollector leafCollector = collector.getLeafCollector(shard.reader.leaves().getFirst());
             leafCollector.setScorer(new Scorable() {
                 @Override
@@ -192,12 +199,20 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         }
     }
 
+    public void testSegmentsThatCannotBeatTheBoundAreSkipped() throws IOException {
+        testSegmentsThatCannotBeatTheBoundAreSkipped(true);
+    }
+
+    public void testSegmentsThatCannotBeatTheBoundAreSkippedSingleKey() throws IOException {
+        testSegmentsThatCannotBeatTheBoundAreSkipped(false);
+    }
+
     /**
      * A driver that starts after another one has offered a bound collects nothing from the segments whose values can't beat
      * it, even before its own queue is full. It may skip more once its own full queue raises the bound, but never the
      * segment with the best values, and it still emits the top N.
      */
-    public void testSegmentsThatCannotBeatTheBoundAreSkipped() throws IOException {
+    private void testSegmentsThatCannotBeatTheBoundAreSkipped(boolean secondKey) throws IOException {
         boolean descending = randomBoolean();
         int limit = between(1, 20);
         // Disjoint ranges, so the bound falls between segments
@@ -209,7 +224,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         int boundSegment = between(1, numSegments - 2);
         long bound = descending ? segments.get(boundSegment).min : segments.get(boundSegment).max;
         try (Shard shard = new Shard(segments, randomBoolean())) {
-            SharedSortBound sortBound = new SharedSortBound(1);
+            SharedSortBound sortBound = new SharedSortBound(secondKey ? 2 : 1);
             sortBound.offer(FIELD, descending == false, DateFieldMapper.Resolution.MILLISECONDS, bound);
             Map<Long, AtomicInteger> scoredByMin = new ConcurrentHashMap<>();
             Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, scored) -> {
@@ -217,12 +232,12 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                 scoredByMin.put(min, scored);
             });
             var factory = factory(
-                List.of(shard.context(0, sort(descending, false))),
+                List.of(shard.context(0, sort(descending, secondKey))),
                 query,
                 DataPartitioning.SHARD,
                 1,
                 limit,
-                sorts(descending, false),
+                sorts(descending, secondKey),
                 sortBound
             );
             List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
@@ -239,7 +254,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                 assertTrue("emitted " + value + " beyond " + bound, descending ? value >= bound : value <= bound);
             }
             List<Long> expected = values(
-                new IndexSearcher(shard.reader).search(Queries.ALL_DOCS_INSTANCE, limit, sort(descending, false)).scoreDocs
+                new IndexSearcher(shard.reader).search(Queries.ALL_DOCS_INSTANCE, limit, sort(descending, secondKey)).scoreDocs
             );
             emitted.sort(descending ? Comparator.reverseOrder() : Comparator.naturalOrder());
             assertThat(emitted, equalTo(expected));
@@ -247,6 +262,14 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
     }
 
     public void testSkipBlocks() throws IOException {
+        testSkipBlocks(true);
+    }
+
+    public void testSkipBlocksSingleKey() throws IOException {
+        testSkipBlocks(false);
+    }
+
+    private void testSkipBlocks(boolean secondKey) throws IOException {
         boolean descending = randomBoolean();
         int limit = between(1, 20);
         int interval = between(2, 64);
@@ -258,17 +281,17 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         int boundDoc = randomBoolean() ? between(interval, count - limit) : between(2, (count - limit + 1) / interval) * interval - 1;
         long bound = descending ? boundDoc : count - 1 - boundDoc;
         try (Shard shard = new Shard(List.of(segment), false, null, interval)) {
-            SharedSortBound sortBound = new SharedSortBound(1);
+            SharedSortBound sortBound = new SharedSortBound(secondKey ? 2 : 1);
             sortBound.offer(FIELD, descending == false, DateFieldMapper.Resolution.MILLISECONDS, bound);
             List<AtomicInteger> scored = new CopyOnWriteArrayList<>();
             Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, s) -> scored.add(s));
             var factory = factory(
-                List.of(shard.context(0, sort(descending, false))),
+                List.of(shard.context(0, sort(descending, secondKey))),
                 query,
                 DataPartitioning.SHARD,
                 1,
                 limit,
-                sorts(descending, false),
+                sorts(descending, secondKey),
                 sortBound
             );
             List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
@@ -286,14 +309,86 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
             assertThat(reached, greaterThanOrEqualTo(canBeatBound));
             assertThat(reached, lessThan(canBeatBound + scored.size()));
             List<Long> expected = values(
-                new IndexSearcher(shard.reader).search(Queries.ALL_DOCS_INSTANCE, limit, sort(descending, false)).scoreDocs
+                new IndexSearcher(shard.reader).search(Queries.ALL_DOCS_INSTANCE, limit, sort(descending, secondKey)).scoreDocs
             );
             emitted.sort(descending ? Comparator.reverseOrder() : Comparator.naturalOrder());
             assertThat(emitted, equalTo(expected));
         }
     }
 
+    /**
+     * Segments whose values all tie with a full queue of an earlier segment can't beat it, because the earlier documents win the
+     * ties, so a driver collects nothing from them. A driver that shares the bound with others keeps the ties with it.
+     */
+    public void testSegmentsThatTieWithTheFullQueueAreSkipped() throws IOException {
+        boolean descending = randomBoolean();
+        int limit = between(1, 20);
+        long value = randomLongBetween(0, 1000);
+        List<Segment> segments = new ArrayList<>();
+        for (int s = between(2, 5); s > 0; s--) {
+            segments.add(new Segment(value, value, between(limit, 300)));
+        }
+        try (Shard shard = new Shard(segments, false, null, randomBoolean() ? between(2, 64) : 0)) {
+            Map<Integer, AtomicInteger> scoredByDocBase = new ConcurrentHashMap<>();
+            Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, scored) -> scoredByDocBase.put(leaf.docBase, scored));
+            var factory = factory(
+                List.of(shard.context(0, sort(descending, false))),
+                query,
+                DataPartitioning.SHARD,
+                1,
+                limit,
+                sorts(descending, false),
+                randomBoolean() ? new SharedSortBound(1) : null
+            );
+            List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
+
+            assertThat(emitted, equalTo(Collections.nCopies(limit, value)));
+            int first = shard.reader.leaves().getFirst().docBase;
+            assertThat(scoredByDocBase.get(first).get(), greaterThan(0));
+            for (LeafReaderContext leaf : shard.reader.leaves().subList(1, segments.size())) {
+                assertThat("segment at " + leaf.docBase, scoredByDocBase.get(leaf.docBase).get(), equalTo(0));
+            }
+        }
+    }
+
+    /**
+     * Once the queue is full of one value, the rest of the segment ties with it and comes after its documents, so the scorer doesn't
+     * reach it.
+     */
+    public void testRestOfSegmentThatTiesWithTheFullQueueIsSkipped() throws IOException {
+        boolean descending = randomBoolean();
+        int limit = between(1, 20);
+        int count = between(4 * 4096, 8 * 4096);
+        long value = randomLongBetween(0, 1000);
+        try (Shard shard = new Shard(List.of(new Segment(value, value, count)), false, null, between(2, 64))) {
+            List<AtomicInteger> scored = new CopyOnWriteArrayList<>();
+            Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, s) -> scored.add(s));
+            var factory = factory(
+                List.of(shard.context(0, sort(descending, false))),
+                query,
+                DataPartitioning.SHARD,
+                1,
+                limit,
+                sorts(descending, false),
+                randomBoolean() ? new SharedSortBound(1) : null
+            );
+            List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
+
+            assertThat(emitted, equalTo(Collections.nCopies(limit, value)));
+            // The first range fills the queue. Nothing after it is reached.
+            assertThat(scored.stream().mapToInt(AtomicInteger::get).sum(), lessThanOrEqualTo(2 * 4096));
+        }
+    }
+
     public void testSkipSegmentWithoutValuesWhenMissingValuesSortLast() throws IOException {
+        testSkipSegmentWithoutValuesWhenMissingValuesSortLast(true);
+    }
+
+    public void testSkipSegmentWithoutValuesWhenMissingValuesSortLastSingleKey() throws IOException {
+        testSkipSegmentWithoutValuesWhenMissingValuesSortLast(false);
+    }
+
+    private void testSkipSegmentWithoutValuesWhenMissingValuesSortLast(boolean secondKey) throws IOException {
         IndexWriterConfig config = new IndexWriterConfig(new MockAnalyzer(random())).setCodec(TestUtil.getDefaultCodec())
             .setMergePolicy(NoMergePolicy.INSTANCE);
         try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, config)) {
@@ -301,7 +396,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
             writer.flush();
             writer.addDocument(List.of(SortedNumericDocValuesField.indexedField(FIELD, 10)));
             try (IndexReader reader = DirectoryReader.open(writer)) {
-                SharedSortBound sortBound = new SharedSortBound(1);
+                SharedSortBound sortBound = new SharedSortBound(secondKey ? 2 : 1);
                 sortBound.offer(FIELD, false, DateFieldMapper.Resolution.MILLISECONDS, 10);
                 List<AtomicInteger> missingSegmentScorers = new CopyOnWriteArrayList<>();
                 Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, scored) -> {
@@ -310,12 +405,12 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                     }
                 });
                 var factory = factory(
-                    List.of(shardContext(reader, 0, sort(true, false), true)),
+                    List.of(shardContext(reader, 0, sort(true, secondKey), true)),
                     query,
                     DataPartitioning.SHARD,
                     1,
                     1,
-                    sorts(true, false),
+                    sorts(true, secondKey),
                     sortBound
                 );
                 assertThat(emittedValues(runDrivers(factory, 1), List.of(reader)), equalTo(List.of(10L)));
@@ -325,6 +420,14 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
     }
 
     public void testNotSkipBlockWhenMissingValuesSortFirst() throws IOException {
+        testNotSkipBlockWhenMissingValuesSortFirst(true);
+    }
+
+    public void testNotSkipBlockWhenMissingValuesSortFirstSingleKey() throws IOException {
+        testNotSkipBlockWhenMissingValuesSortFirst(false);
+    }
+
+    private void testNotSkipBlockWhenMissingValuesSortFirst(boolean secondKey) throws IOException {
         boolean descending = randomBoolean();
         int interval = between(2, 64);
         int count = between(4 * interval, 40 * interval);
@@ -339,19 +442,18 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                 writer.addDocument(d == missingDoc ? List.of() : List.of(SortedNumericDocValuesField.indexedField(FIELD, value)));
             }
             try (IndexReader reader = DirectoryReader.open(writer)) {
-                Sort sort = new Sort(
-                    new SortedNumericSortField(
-                        FIELD,
-                        SortField.Type.LONG,
-                        descending,
-                        SortedNumericSelector.Type.MIN,
-                        descending ? Long.MAX_VALUE : Long.MIN_VALUE
-                    )
+                SortField first = new SortedNumericSortField(
+                    FIELD,
+                    SortField.Type.LONG,
+                    descending,
+                    SortedNumericSelector.Type.MIN,
+                    descending ? Long.MAX_VALUE : Long.MIN_VALUE
                 );
-                List<SortBuilder<?>> sorts = List.of(
-                    new FieldSortBuilder(FIELD).order(descending ? SortOrder.DESC : SortOrder.ASC).missing("_first")
-                );
-                SharedSortBound sortBound = new SharedSortBound(1);
+                FieldSortBuilder firstBuilder = new FieldSortBuilder(FIELD).order(descending ? SortOrder.DESC : SortOrder.ASC)
+                    .missing("_first");
+                Sort sort = secondKey ? new Sort(first, new SortedNumericSortField(SECOND_FIELD, SortField.Type.LONG)) : new Sort(first);
+                List<SortBuilder<?>> sorts = secondKey ? List.of(firstBuilder, new FieldSortBuilder(SECOND_FIELD)) : List.of(firstBuilder);
+                SharedSortBound sortBound = new SharedSortBound(secondKey ? 2 : 1);
                 sortBound.offer(FIELD, descending == false, DateFieldMapper.Resolution.MILLISECONDS, bound);
                 var factory = factory(
                     List.of(shardContext(reader, 0, sort, true)),
@@ -375,16 +477,24 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         }
     }
 
+    public void testBottomIsOfferedWhileCollecting() throws IOException {
+        testBottomIsOfferedWhileCollecting(true);
+    }
+
+    public void testBottomIsOfferedWhileCollectingSingleKey() throws IOException {
+        testBottomIsOfferedWhileCollecting(false);
+    }
+
     /**
      * A driver offers the bottom of its queue as soon as it is full, not only once it emits its top N. Here the segment it
      * reads first fills its queue, so the bound already skips the second segment when the driver gets its scorer.
      */
-    public void testBottomIsOfferedWhileCollecting() throws IOException {
+    private void testBottomIsOfferedWhileCollecting(boolean secondKey) throws IOException {
         int limit = between(1, 100);
         // Newest first, the order of a data stream
         List<Segment> segments = List.of(new Segment(1000, 1999, between(limit, 2000)), new Segment(0, 999, between(1, 2000)));
         try (Shard shard = new Shard(segments, true)) {
-            SharedSortBound sortBound = new SharedSortBound(1);
+            SharedSortBound sortBound = new SharedSortBound(secondKey ? 2 : 1);
             List<Boolean> skippableWhenScored = new CopyOnWriteArrayList<>();
             Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, scored) -> {
                 if (leaf.ord == 1) {
@@ -394,12 +504,12 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                 }
             });
             var factory = factory(
-                List.of(shard.context(0, sort(true, false))),
+                List.of(shard.context(0, sort(true, secondKey))),
                 query,
                 DataPartitioning.SHARD,
                 1,
                 limit,
-                sorts(true, false),
+                sorts(true, secondKey),
                 sortBound
             );
             runDrivers(factory, 1);
@@ -417,9 +527,8 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
      */
     public void testDriversSharingABoundEmitTopN() throws IOException {
         boolean descending = randomBoolean();
-        boolean secondKey = randomBoolean();
-        Sort sort = sort(descending, secondKey);
-        List<SortBuilder<?>> sorts = sorts(descending, secondKey);
+        Sort sort = sort(descending, true);
+        List<SortBuilder<?>> sorts = sorts(descending, true);
         int limit = between(1, 100);
         int numShards = between(1, 3);
         List<Shard> shards = new ArrayList<>();
@@ -566,6 +675,19 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
             @Override
             public MappedFieldType fieldType(String name) {
                 return FIELD.equals(name) ? fieldType : null;
+            }
+
+            @Override
+            public BlockLoader blockLoader(
+                String name,
+                boolean asUnsupportedSource,
+                MappedFieldType.FieldExtractPreference fieldExtractPreference,
+                BlockLoaderFunctionConfig blockLoaderFunctionConfig,
+                Warnings warnings,
+                ByteSizeValue blockLoaderSizeOrdinals,
+                ByteSizeValue blockLoaderSizeScript
+            ) {
+                return new LongsBlockLoader(name);
             }
         };
     }

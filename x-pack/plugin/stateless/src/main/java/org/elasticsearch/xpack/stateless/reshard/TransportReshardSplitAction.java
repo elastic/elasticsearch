@@ -150,6 +150,7 @@ public class TransportReshardSplitAction extends TransportAction<TransportReshar
                 handoffPreparation.historyUuid(),
                 shouldRetry,
                 handoffPreparation.permits(),
+                handoffPreparation.onHandoffSucceeded(),
                 l
             );
 

@@ -817,14 +817,14 @@ public abstract class AbstractTSDBDocValuesConsumer extends XDocValuesConsumer {
         int maxLength = 0, maxBlockLength = 0;
         TermsEnum iterator = values.termsEnum();
 
-        LZ4.FastCompressionHashTable ht = new LZ4.FastCompressionHashTable();
+        final TermsDictBlockCompressor blockCompressor = newTermsDictBlockCompressor();
         ByteArrayDataOutput bufferedOutput = new ByteArrayDataOutput(termsDictBuffer);
         int dictLength = 0;
 
         for (BytesRef term = iterator.next(); term != null; term = iterator.next()) {
             if ((ord & blockMask) == 0) {
                 if (ord != 0) {
-                    final int uncompressedLength = compressAndGetTermsDictBlockLength(bufferedOutput, dictLength, ht);
+                    final int uncompressedLength = compressAndGetTermsDictBlockLength(bufferedOutput, dictLength, blockCompressor);
                     maxBlockLength = Math.max(maxBlockLength, uncompressedLength);
                     bufferedOutput.reset(termsDictBuffer);
                 }
@@ -855,7 +855,7 @@ public abstract class AbstractTSDBDocValuesConsumer extends XDocValuesConsumer {
             ++ord;
         }
         if (bufferedOutput.getPosition() > dictLength) {
-            final int uncompressedLength = compressAndGetTermsDictBlockLength(bufferedOutput, dictLength, ht);
+            final int uncompressedLength = compressAndGetTermsDictBlockLength(bufferedOutput, dictLength, blockCompressor);
             maxBlockLength = Math.max(maxBlockLength, uncompressedLength);
         }
 
@@ -875,12 +875,36 @@ public abstract class AbstractTSDBDocValuesConsumer extends XDocValuesConsumer {
     private int compressAndGetTermsDictBlockLength(
         final ByteArrayDataOutput bufferedOutput,
         int dictLength,
-        final LZ4.FastCompressionHashTable ht
+        final TermsDictBlockCompressor blockCompressor
     ) throws IOException {
         int uncompressedLength = bufferedOutput.getPosition() - dictLength;
         data.writeVInt(uncompressedLength);
-        LZ4.compressWithDictionary(termsDictBuffer, 0, dictLength, uncompressedLength, data, ht);
+        blockCompressor.compress(termsDictBuffer, dictLength, uncompressedLength, data);
         return uncompressedLength;
+    }
+
+    /**
+     * Compresses one terms dictionary block. The output must be an LZ4 stream that uses the block's first term as its
+     * dictionary, because that is what the reader decodes. Implementations only choose how hard to search for matches.
+     */
+    @FunctionalInterface
+    protected interface TermsDictBlockCompressor {
+        /**
+         * @param bytes      buffer holding the dictionary at {@code [0, dictLength)} followed by the block
+         * @param dictLength length of the dictionary
+         * @param length     length of the block that follows the dictionary
+         * @param out        where the compressed block goes
+         */
+        void compress(byte[] bytes, int dictLength, int length, DataOutput out) throws IOException;
+    }
+
+    /**
+     * Returns the compressor for the terms dictionary blocks of one field. The default favours write speed. A format
+     * may override it to spend more write CPU on a smaller dictionary, at no cost to readers.
+     */
+    protected TermsDictBlockCompressor newTermsDictBlockCompressor() {
+        final LZ4.FastCompressionHashTable hashTable = new LZ4.FastCompressionHashTable();
+        return (bytes, dictLength, length, out) -> LZ4.compressWithDictionary(bytes, 0, dictLength, length, out, hashTable);
     }
 
     private ByteArrayDataOutput maybeGrowBuffer(ByteArrayDataOutput bufferedOutput, int termLength) {

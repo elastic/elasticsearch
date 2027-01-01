@@ -47,6 +47,7 @@ import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 
 public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
 
@@ -263,6 +264,36 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                     SingletonOrdinalsBuilder.branchlessSearch(sorted, size, key),
                     equalTo(Arrays.binarySearch(sorted, 0, size, key))
                 );
+            }
+        }
+    }
+
+    public void testDictionarySizingWithVariableLengthTerms() throws IOException {
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (int i = 0; i <= 100; i++) {
+                // One shorter term forces an offsets array alongside the string bytes.
+                byte[] term = new byte[i == 1 ? 19 : 20];
+                term[0] = (byte) i;
+                writer.addDocument(List.of(new SortedDocValuesField("f", new BytesRef(term))));
+            }
+            try (IndexReader reader = DirectoryReader.open(writer)) {
+                SortedDocValues terms = reader.leaves().getFirst().reader().getSortedDocValues("f");
+                // The gap pushes the range over the density threshold, exercising the runs path.
+                for (int lastOrd : new int[] { 99, 100 }) {
+                    try (var builder = new SingletonOrdinalsBuilder(blockFactory(), terms, 200, true)) {
+                        for (int ord = 0; ord < 99; ord++) {
+                            builder.appendOrds(ord, 2);
+                        }
+                        builder.appendOrds(lastOrd, 2);
+                        assertThat(builder.shouldUseRangeOrdinals(), equalTo(lastOrd == 99));
+                        try (BytesRefBlock block = builder.build()) {
+                            BytesRefVector dictionary = block.asOrdinals().getDictionaryVector();
+                            assertThat(dictionary.getPositionCount(), equalTo(100));
+                            // 2,000 bytes of capacity and 101 integer offsets leave room for headers under 4 KiB.
+                            assertThat(dictionary.ramBytesUsed(), lessThan(ByteSizeValue.ofKb(4).getBytes()));
+                        }
+                    }
+                }
             }
         }
     }

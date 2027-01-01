@@ -39,7 +39,8 @@ public class GetRollupCapsActionRequestTests extends AbstractWireSerializingTest
 
     @Override
     protected GetRollupCapsAction.Request mutateInstance(GetRollupCapsAction.Request instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String newPattern = randomValueOtherThan(instance.getIndexPattern(), () -> randomAlphaOfLength(8));
+        return new GetRollupCapsAction.Request(newPattern);
     }
 
     @Override

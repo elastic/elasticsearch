@@ -11,7 +11,6 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
@@ -25,7 +24,6 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 
-import java.util.Map;
 import java.util.Objects;
 
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
@@ -53,7 +51,6 @@ public class DeleteStreamResultsService {
 
     private final CancelStreamTaskService cancelService;
     private final StreamSearchSecurity security;
-    private final SystemIndexStreamReader reader;
     private final SystemIndexStreamDeleter deleter;
     private final ThreadPool threadPool;
     private final TimeValue writerTimeout;
@@ -83,7 +80,6 @@ public class DeleteStreamResultsService {
     ) {
         this.cancelService = Objects.requireNonNull(cancelService);
         this.security = Objects.requireNonNull(security);
-        this.reader = new SystemIndexStreamReader(new OriginSettingClient(client, ESQL_ORIGIN));
         this.deleter = new SystemIndexStreamDeleter(new OriginSettingClient(client, ESQL_ORIGIN));
         this.threadPool = Objects.requireNonNull(threadPool);
         this.writerTimeout = writerTimeout;
@@ -109,52 +105,11 @@ public class DeleteStreamResultsService {
             logFailure(id, e);
             l.onFailure(e);
         });
-        // The lookup runs this callback again, with "no privilege", if it throws: a failure is passed to the listener here instead, which
-        // completes it once.
-        security.currentUserHasCancelTaskPrivilege(hasCancelTaskPrivilege -> ActionListener.run(answer, l -> {
-            final EsqlStreamQueryRequestTask task = cancelService.findStreamTask(streamId);
-            if (hasCancelTaskPrivilege) {
-                deleteStream(streamId, task, forceDelete, l);
-            } else {
-                checkOwner(id, task, l.delegateFailureAndWrap((l2, ignored) -> deleteStream(streamId, task, forceDelete, l2)));
-            }
-        }));
-    }
-
-    /**
-     * Completes if the current user started the stream, and otherwise fails with a {@link ResourceNotFoundException}. A caller who is not
-     * the owner, a stream that is not stored and a failed check all give that same failure, as in the async delete.
-     * <p>
-     * The owner is read from the stream task if it runs here, which works before the writer has stored the stream, and from the stored
-     * metadata otherwise.
-     */
-    private void checkOwner(String id, @Nullable EsqlStreamQueryRequestTask task, ActionListener<Void> listener) {
-        if (task != null) {
-            boolean isOwner;
-            try {
-                final Map<String, String> originHeaders = task.originHeaders();
-                isOwner = originHeaders != null && security.currentUserHasAccessToStreamWithHeaders(originHeaders);
-            } catch (Exception e) {
-                logger.warn(() -> Strings.format("failed to check the owner of the stream task of stream [%s]", id), e);
-                isOwner = false;
-            }
-            if (isOwner) {
-                listener.onResponse(null);
-            } else {
-                listener.onFailure(new ResourceNotFoundException(id));
-            }
-            return;
-        }
-        reader.getStreamMetadata(id, ActionListener.wrap(metadata -> {
-            // no expiry check: the check only decides who may ask. The deleter reads the stream too, and finds an expired one not stored.
-            security.getStreamForDeleteAndCheckAuthentication(id, metadata);
-            listener.onResponse(null);
-        }, e -> {
-            if ((ExceptionsHelper.unwrapCause(e) instanceof ResourceNotFoundException) == false) {
-                logger.warn(() -> Strings.format("failed to check the owner of the stored stream [%s]", id), e);
-            }
-            listener.onFailure(new ResourceNotFoundException(id));
-        }));
+        cancelService.authorize(
+            streamId,
+            security,
+            answer.delegateFailureAndWrap((l, authorized) -> deleteStream(streamId, authorized.task(), forceDelete, l))
+        );
     }
 
     private void deleteStream(
@@ -170,7 +125,7 @@ public class DeleteStreamResultsService {
             return;
         }
         // The writer is waited for even if the cancel did nothing: a stream task that just ended may still be storing its final status.
-        SubscribableListener.<Boolean>newForked(l -> cancelService.cancel(task, l))
+        SubscribableListener.<Boolean>newForked(l -> cancelService.cancelTask(task, l))
             // Stopped: the stream task was cancelled and its writer is done, so nothing more is stored for the stream.
             .<Boolean>andThen((l, cancelled) -> waitForWriter(id, task, forceDelete, l.map(writerDone -> cancelled && writerDone)))
             // With force: nothing writes the stream once its writer is done, so one that a failed writer left RUNNING is tombstoned. So
@@ -186,37 +141,24 @@ public class DeleteStreamResultsService {
      *                    waiting.
      */
     private void waitForWriter(String id, EsqlStreamQueryRequestTask task, boolean forceDelete, ActionListener<Boolean> listener) {
-        // null: no writer was started, and none will be, see EsqlStreamQueryRequestTask#writerCompletion
-        final SubscribableListener<Void> writerCompletion = task.writerCompletion();
-        if (writerCompletion == null) {
-            listener.onResponse(true);
-            return;
-        }
         // Only the final status has the number of pages: a delete before it could only tombstone the stream and leave its pages.
         final SubscribableListener<Void> finished = new SubscribableListener<>();
-        writerCompletion.addListener(finished);
+        cancelService.waitForWriter(task, finished);
         finished.addTimeout(writerTimeout, threadPool, threadPool.generic());
-        // The writer completes this in the context of the POST. The delete goes on in the context of its caller, without the response
-        // headers of the POST, such as its warnings. Only the timeout fails it.
-        finished.addListener(
-            new ContextPreservingActionListener<>(
-                threadPool.getThreadContext().newRestorableContext(false),
-                listener.delegateResponse((l, e) -> {
-                    if (forceDelete) {
-                        l.onResponse(false);
-                    } else {
-                        l.onFailure(
-                            new ElasticsearchStatusException(
-                                "stream [{}] is still being stored [{}] after its stream task ended, try again",
-                                RestStatus.REQUEST_TIMEOUT,
-                                id,
-                                writerTimeout
-                            )
-                        );
-                    }
-                }).<Void>map(ignored -> true)
-            )
-        );
+        finished.addListener(listener.delegateResponse((l, e) -> {
+            if (forceDelete) {
+                l.onResponse(false);
+            } else {
+                l.onFailure(
+                    new ElasticsearchStatusException(
+                        "stream [{}] is still being stored [{}] after its stream task ended, try again",
+                        RestStatus.REQUEST_TIMEOUT,
+                        id,
+                        writerTimeout
+                    )
+                );
+            }
+        }).<Void>map(ignored -> true));
     }
 
     /**

@@ -47,6 +47,9 @@ public class MockInternalClusterInfoService extends InternalClusterInfoService {
     @Nullable // if no fakery should take place
     private volatile UnaryOperator<CacheSizesAndCommitmentStats> cacheSizesAndCommitmentStatsFunction;
 
+    @Nullable // if no fakery should take place
+    private volatile UnaryOperator<SearchLoadMetrics> searchLoadMetricsFunction;
+
     public MockInternalClusterInfoService(
         Settings settings,
         WriteLoadConstraintSettings writeLoadConstraintSettings,
@@ -89,6 +92,15 @@ public class MockInternalClusterInfoService extends InternalClusterInfoService {
         UnaryOperator<CacheSizesAndCommitmentStats> cacheSizesAndCommitmentStatsFn
     ) {
         this.cacheSizesAndCommitmentStatsFunction = cacheSizesAndCommitmentStatsFn;
+        ClusterInfoServiceUtils.refresh(this);
+    }
+
+    /**
+     * Replaces the collected {@link SearchLoadMetrics} (always {@link SearchLoadMetrics#EMPTY} here, because this mock has no
+     * {@link SearchLoadMetricsCollector}) and refreshes cluster info so an allocation decider sees the replacement.
+     */
+    public void setSearchLoadMetricsFunctionAndRefresh(UnaryOperator<SearchLoadMetrics> searchLoadMetricsFn) {
+        this.searchLoadMetricsFunction = searchLoadMetricsFn;
         ClusterInfoServiceUtils.refresh(this);
     }
 
@@ -172,6 +184,15 @@ public class MockInternalClusterInfoService extends InternalClusterInfoService {
             return cacheSizesAndCommitmentStats;
         }
         return function.apply(cacheSizesAndCommitmentStats);
+    }
+
+    @Override
+    SearchLoadMetrics adjustSearchLoadMetrics(SearchLoadMetrics searchLoadMetrics) {
+        var function = this.searchLoadMetricsFunction;
+        if (function == null) {
+            return searchLoadMetrics;
+        }
+        return function.apply(searchLoadMetrics);
     }
 
     @Override

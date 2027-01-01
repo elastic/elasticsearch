@@ -61,12 +61,9 @@ public final class NodeSearchLoadCalculator {
     }
 
     /**
-     * An incremental calculator used to store the running search demands of all search copies.
-     * It is seeded once from the routing table, and then every time a shard start is simulated,
-     * the calculator is updated and the search demands incremented.
-     * The cost of reading the result is proportional to the number of nodes rather than over the shards.
+     * The search load of the active search copies. A node with no active search copy has no entry.
      */
-    static final class IncrementalRoutingNodeSearchLoadCalculation {
+    public static final class IncrementalRoutingNodeSearchLoadCalculation {
 
         private final SearchCopyDemandResolver demandResolver;
         private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
@@ -75,7 +72,11 @@ public final class NodeSearchLoadCalculator {
         // cache and force the caller to recompute the new node loads
         private Map<String, NodeLoad> calculation;
 
-        IncrementalRoutingNodeSearchLoadCalculation(
+        /**
+         * Sums the active search copies on {@code routingNodes}. {@code demandResolver} supplies each copy's charge, and
+         * {@code nodeSearchCapacities} supplies the utilization denominators.
+         */
+        public IncrementalRoutingNodeSearchLoadCalculation(
             RoutingNodes routingNodes,
             Map<String, NodeSearchCapacity> nodeSearchCapacities,
             SearchCopyDemandResolver demandResolver
@@ -107,11 +108,11 @@ public final class NodeSearchLoadCalculator {
         }
 
         /**
-         * A shard start is being simulated. The routing table may not yet reflect it.
+         * A shard start is being applied. The routing table may not yet reflect it.
          * <p>
          * Copies that are not search copies are ignored. A relocation removes the copy from the source and places it on the target.
          */
-        void onShardStarted(ShardRouting initializingShard) {
+        public void onShardStarted(ShardRouting initializingShard) {
             if (initializingShard.role() != ShardRouting.Role.SEARCH_ONLY) {
                 return;
             }
@@ -133,6 +134,14 @@ public final class NodeSearchLoadCalculator {
 
             // The search loads have changed so clear the cached copy
             calculation = null;
+        }
+
+        /**
+         * The load already charged to this node, or {@code null} when the node has no active search copy.
+         */
+        @Nullable
+        public NodeLoad nodeLoad(String nodeId) {
+            return calculation().get(nodeId);
         }
 
         Map<String, NodeLoad> calculation() {

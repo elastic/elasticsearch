@@ -19,8 +19,11 @@ import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.ESAllocationTestCase;
+import org.elasticsearch.cluster.NodeSearchCapacity;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator;
 import org.elasticsearch.cluster.NodeUsageStatsForThreadPools;
 import org.elasticsearch.cluster.RestoreInProgress;
+import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -674,6 +677,91 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
             for (var assignment : desiredBalance.assignments().values()) {
                 assertThat(assignment.unassigned(), equalTo(0));
                 assertThat(assignment.nodeIds().contains("node-0"), equalTo(false));
+            }
+        }
+    }
+
+    /**
+     * With shards started inline, each relocation of a search copy installs a new cluster info. The cached search load stays equal to a
+     * fresh calculation.
+     */
+    public void testSearchLoadWithShardsStartedInline() {
+        final int startedCopies = randomIntBetween(2, 5);
+        final int replicas = randomIntBetween(1, 3);
+        final IndexMetadata index = IndexMetadata.builder(randomIdentifier())
+            .settings(indexSettings(IndexVersion.current(), startedCopies, replicas))
+            .build();
+        final DiscoveryNodes nodes = DiscoveryNodes.builder()
+            .add(newNode("index-0", Set.of(DiscoveryNodeRole.INDEX_ROLE)))
+            .add(newNode("search-0", Set.of(DiscoveryNodeRole.SEARCH_ROLE)))
+            .add(newNode("search-1", Set.of(DiscoveryNodeRole.SEARCH_ROLE)))
+            .build();
+        final var perShardDemands = new HashMap<ShardId, SearchCopyDemand>();
+        final var routing = IndexRoutingTable.builder(index.getIndex());
+        for (int shard = 0; shard < startedCopies; shard++) {
+            final ShardId shardId = new ShardId(index.getIndex(), shard);
+            perShardDemands.put(shardId, new SearchCopyDemand(randomDoubleBetween(0.1d, 3d, true), randomDoubleBetween(0.05d, 1d, true)));
+            routing.addShard(shardRoutingBuilder(shardId, "index-0", true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY).build());
+            routing.addShard(shardRoutingBuilder(shardId, "search-0", false, STARTED).withRole(ShardRouting.Role.SEARCH_ONLY).build());
+        }
+        final var capacities = Map.of(
+            "search-0",
+            new NodeSearchCapacity(randomDoubleBetween(1d, 16d, true), randomDoubleBetween(1d, 16d, true)),
+            "search-1",
+            new NodeSearchCapacity(randomDoubleBetween(1d, 16d, true), randomDoubleBetween(1d, 16d, true))
+        );
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(nodes)
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().add(routing))
+            .build();
+        final var input = DesiredBalanceInput.create(
+            randomInt(),
+            TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+                @Override
+                public Decision canRemain(
+                    IndexMetadata indexMetadata,
+                    ShardRouting shardRouting,
+                    RoutingNode node,
+                    RoutingAllocation allocation
+                ) {
+                    assertSearchLoadMatchesFreshCalculation(allocation);
+                    return node.nodeId().equals("search-0") ? Decision.NO : Decision.YES;
+                }
+
+                @Override
+                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                    assertSearchLoadMatchesFreshCalculation(allocation);
+                    return node.nodeId().equals("search-1") ? Decision.YES : Decision.NO;
+                }
+            }).clusterInfo(ClusterInfo.builder().nodeSearchCapacities(capacities).perShardDemands(perShardDemands).build()).build()
+        );
+
+        final var desiredBalance = computeWithShardsStartedInline(input, true, new AtomicInteger());
+        for (var assignment : desiredBalance.assignments().values()) {
+            assertThat(assignment.unassigned(), equalTo(0));
+            assertThat(assignment.nodeIds().contains("search-0"), equalTo(false));
+            assertThat(assignment.nodeIds().contains("search-1"), equalTo(true));
+        }
+    }
+
+    private static void assertSearchLoadMatchesFreshCalculation(RoutingAllocation allocation) {
+        final var fresh = new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+            allocation.routingNodes(),
+            allocation.clusterInfo().getNodeSearchCapacities(),
+            allocation.searchCopyDemandResolver()
+        );
+        for (RoutingNode node : allocation.routingNodes()) {
+            final var expected = fresh.nodeLoad(node.nodeId());
+            final var actual = allocation.searchNodeLoad(node.nodeId());
+            if (expected == null) {
+                assertNull(actual);
+            } else {
+                assertNotNull(actual);
+                assertEquals(expected.cpuCharge(), actual.cpuCharge(), 1.0e-9d);
+                assertEquals(expected.threadCharge(), actual.threadCharge(), 1.0e-9d);
+                assertEquals(expected.utilCpu(), actual.utilCpu(), 1.0e-9d);
+                assertEquals(expected.utilThreads(), actual.utilThreads(), 1.0e-9d);
             }
         }
     }

@@ -19,6 +19,7 @@ import org.elasticsearch.script.TemplateScript;
 import org.elasticsearch.test.ESTestCase;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -30,6 +31,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
@@ -221,10 +223,13 @@ public class DateProcessorTests extends ESTestCase {
         Map<String, Object> document = new HashMap<>();
         document.put("date_as_string", "12/06");
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        // The parser takes the default year from UTC. Execution can straddle midnight UTC on New Year's Day.
+        int yearBefore = LocalDate.now(ZoneOffset.UTC).getYear();
         dateProcessor.execute(ingestDocument);
+        int yearAfter = LocalDate.now(ZoneOffset.UTC).getYear();
         assertThat(
             ingestDocument.getFieldValue("date_as_date", String.class),
-            equalTo(ZonedDateTime.now().getYear() + "-06-12T00:00:00.000+02:00")
+            anyOf(equalTo(yearBefore + "-06-12T00:00:00.000+02:00"), equalTo(yearAfter + "-06-12T00:00:00.000+02:00"))
         );
     }
 

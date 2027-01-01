@@ -495,8 +495,17 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             return size == preSize + len;
         }
 
+        /**
+         * A body of its own, not a call of {@link #transitionToBigCore(int)}: this is what the add path calls where
+         * it rarely goes, and a method that only delegates is small enough for the JIT to inline even there, which
+         * changes the code of every add. With a body the add path has one call there, as it had before the restore.
+         */
         void transitionToBigCore() {
-            transitionToBigCore(0);
+            // the small core is released only once the big core exists, so a failure leaves the table as it was
+            bigCore = newBigCore(0);
+            rehash(slots.length);
+            close();
+            smallCore = null;
         }
 
         void transitionToBigCore(int minSize) {
@@ -784,8 +793,13 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             }
         }
 
+        /** A body of its own, for the reason given at {@link SmallCore#transitionToBigCore()}. */
         private void grow() {
-            grow(0);
+            // this core is released only once the new one exists, so a failure leaves the table as it was
+            BigCore newBigCore = newBigCore(0);
+            rehash(controlData.length - BYTE_VECTOR_LANES, newBigCore);
+            bigCore = newBigCore;
+            close();
         }
 
         void grow(int minSize) {

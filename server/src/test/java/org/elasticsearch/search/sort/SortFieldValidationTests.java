@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.sort;
 
+import org.apache.lucene.search.FieldComparatorSource;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
@@ -245,6 +246,79 @@ public class SortFieldValidationTests extends ESTestCase {
         assertFalse(SortFieldValidation.isPlaceholderMissingValue(new SortField(FIELD, SortField.Type.STRING), Long.MAX_VALUE));
     }
 
+    public void testCustomSortFieldDoesNotDisableMixedNumericRewrite() {
+        for (boolean customFirst : new boolean[] { true, false }) {
+            for (boolean inGivenOrder : new boolean[] { true, false }) {
+                SortField custom = customSortField();
+                SortField longSort = numeric(SortField.Type.LONG, true);
+                SortField intSort = numeric(SortField.Type.INT, true);
+                TopFieldDocs longShard = shard(
+                    customFirst ? new SortField[] { custom, longSort } : new SortField[] { longSort, custom },
+                    0,
+                    customFirst ? new Object[] { 1.0, 12345L } : new Object[] { 12345L, 1.0 }
+                );
+                TopFieldDocs intShard = shard(
+                    customFirst ? new SortField[] { custom, intSort } : new SortField[] { intSort, custom },
+                    1,
+                    customFirst ? new Object[] { 2.0, 777 } : new Object[] { 777, 2.0 }
+                );
+
+                Sort sort = validate(inGivenOrder, longShard, intShard);
+
+                int numericPosition = customFirst ? 1 : 0;
+                int customPosition = customFirst ? 0 : 1;
+                assertThat(sort.getSort()[numericPosition].getType(), equalTo(SortField.Type.LONG));
+                assertThat(sort.getSort()[customPosition].getType(), equalTo(SortField.Type.CUSTOM));
+                assertThat(((FieldDoc) intShard.scoreDocs[0]).fields[numericPosition], equalTo(777L));
+            }
+        }
+    }
+
+    public void testCustomSortFieldDoesNotDisableIncompatibleSortTypeValidation() {
+        for (boolean customFirst : new boolean[] { true, false }) {
+            SortField longSort = numeric(SortField.Type.LONG, false);
+            SortField stringSort = mappedString(false, SortField.STRING_LAST);
+            SortField custom = customSortField();
+            TopFieldDocs longShard = shard(
+                customFirst ? new SortField[] { custom, longSort } : new SortField[] { longSort, custom },
+                0,
+                customFirst ? new Object[] { 1.0, 12345L } : new Object[] { 12345L, 1.0 }
+            );
+            TopFieldDocs stringShard = shard(
+                customFirst ? new SortField[] { custom, stringSort } : new SortField[] { stringSort, custom },
+                1,
+                customFirst ? new Object[] { 2.0, new BytesRef("777") } : new Object[] { new BytesRef("777"), 2.0 }
+            );
+
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validate(true, longShard, stringShard));
+            assertThat(e.getMessage(), containsString("incompatible sort types"));
+        }
+    }
+
+    public void testCustomSortFieldCanCoexistWithRewrittenDoubleSortField() {
+        TopFieldDocs localShard = shard(new SortField[] { customSortField(), numeric(SortField.Type.LONG, false) }, 0, 1.0, 12345L);
+        TopFieldDocs remoteShard = shard(
+            new SortField[] { numeric(SortField.Type.DOUBLE, false), numeric(SortField.Type.INT, false) },
+            1,
+            2.0,
+            777
+        );
+
+        Sort sort = validate(true, localShard, remoteShard);
+
+        assertThat(sort.getSort()[0].getType(), equalTo(SortField.Type.DOUBLE));
+        assertThat(sort.getSort()[1].getType(), equalTo(SortField.Type.LONG));
+    }
+
+    public void testOnlyCustomSortFieldsAreKept() {
+        TopFieldDocs first = shard(new SortField[] { customSortField() }, 0, 1.0);
+        TopFieldDocs second = shard(new SortField[] { customSortField() }, 1, 2.0);
+
+        Sort sort = validate(true, first, second);
+
+        assertThat(sort.getSort()[0].getType(), equalTo(SortField.Type.CUSTOM));
+    }
+
     private static Sort validate(boolean inGivenOrder, TopFieldDocs... shards) {
         List<TopFieldDocs> results = new ArrayList<>(List.of(shards));
         if (inGivenOrder == false) {
@@ -261,6 +335,11 @@ public class SortFieldValidationTests extends ESTestCase {
             docIds.add(scoreDoc.doc);
         }
         return docIds;
+    }
+
+    /** A sort field whose type cannot be resolved, as produced for instance by a geo distance sort. */
+    private static SortField customSortField() {
+        return new SortField("location", (FieldComparatorSource) null);
     }
 
     private static SortField numeric(SortField.Type type, boolean reverse) {
@@ -283,5 +362,10 @@ public class SortFieldValidationTests extends ESTestCase {
             docs[i] = new FieldDoc(firstDocId + i, Float.NaN, new Object[] { sortValues[i] });
         }
         return new TopFieldDocs(new TotalHits(docs.length, TotalHits.Relation.EQUAL_TO), docs, new SortField[] { sortField });
+    }
+
+    private static TopFieldDocs shard(SortField[] sortFields, int docId, Object... sortValues) {
+        FieldDoc[] docs = new FieldDoc[] { new FieldDoc(docId, Float.NaN, sortValues) };
+        return new TopFieldDocs(new TotalHits(1, TotalHits.Relation.EQUAL_TO), docs, sortFields);
     }
 }

@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 171668
+pr: 171669
+summary: Fix cross-shard sort validation when a custom sort field is present
+type: bug

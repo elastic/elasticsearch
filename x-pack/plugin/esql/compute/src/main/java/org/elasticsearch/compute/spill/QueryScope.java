@@ -292,7 +292,7 @@ public final class QueryScope {
      * The own-state minimum of {@link #shouldSpill} and {@link #mayArm}: what an operator holds before it may prepare
      * to spill, and before a crossing is its to spill. It is the configured minimum, or the operator's even share of
      * half the budget where that is less: the budget over twice the operators of this scope that may spill, see
-     * {@link #countSpiller}, rounded up.
+     * {@link #countSpiller}, rounded up and at least a byte.
      * <p>
      * The configured minimum alone fails a query whose state is spread over many operators that are each small: one
      * operator a data driver, say, twenty-five of them on sixteen processors, on a node whose request breaker has
@@ -321,8 +321,9 @@ public final class QueryScope {
     public synchronized void countSpiller() {
         spillers++;
         // two shares of the budget an operator: it is to prepare at half the budget, not at the whole of it. Rounded
-        // up, so that an operator holding nothing has no share of a budget of a few bytes.
-        minSpillBytes = Math.min(configuredMinSpillBytes, Math.ceilDiv(budgetBytes, 2L * spillers));
+        // up and never less than a byte, so that an operator holding nothing has no share of a budget of a few bytes
+        // or of none.
+        minSpillBytes = Math.min(configuredMinSpillBytes, Math.max(1L, Math.ceilDiv(budgetBytes, 2L * spillers)));
     }
 
     /**

@@ -242,6 +242,17 @@ public class QueryScopeTests extends ComputeTestCase {
         }
         lease.close();
 
+        // no budget at all: the share is a byte, not nothing, so an operator that holds nothing is left alone
+        QueryScope broke = QueryScope.create("q", blockFactory(), 0, MIN, inlineStore(), s -> {});
+        lease = broke.tryAcquire();
+        for (int operators = 0; operators < 10; operators++) {
+            broke.countSpiller();
+            assertThat(broke.minSpillBytes(), equalTo(1L));
+            assertFalse(broke.mayArm(0));
+            assertFalse(broke.shouldSpill(0, 1));
+        }
+        lease.close();
+
         QueryScope roomy = QueryScope.create("q", blockFactory(), Long.MAX_VALUE / 4, MIN, inlineStore(), s -> {});
         lease = roomy.tryAcquire();
         for (int operators = 0; operators < 1000; operators++) {

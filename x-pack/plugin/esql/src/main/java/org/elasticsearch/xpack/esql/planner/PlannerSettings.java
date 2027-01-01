@@ -220,6 +220,17 @@ public class PlannerSettings {
     );
 
     /**
+     * Enables adjacent-row run combining inside {@code BlockHash} batch paths to avoid hashing and
+     * probing consecutive duplicate grouping keys.
+     */
+    public static final Setting<Boolean> AGG_BLOCK_HASH_RUN_COMBINE_ENABLED = Setting.boolSetting(
+        "esql.agg.block_hash_run_combine_enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * Maximum number of keyword sort fields allowed when pushing TopN to Lucene.
      * Sorting on many keyword fields in Lucene can be expensive. When exceeded,
      * the sort falls back to the compute engine.
@@ -355,6 +366,17 @@ public class PlannerSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Enables relaying leading-key TopN competitive bounds across external workers over the
+     * split broker pull RPC when {@code allow_partial_results} is {@code false}.
+     */
+    public static final Setting<Boolean> CROSS_NODE_TOPK_BOUND_ENABLED = Setting.boolSetting(
+        "esql.query.cross_node_topk_bound.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final Setting<Integer> MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES = Setting.intSetting(
         "esql.min_competitive.global_merge.batch_pages",
         1,
@@ -444,6 +466,7 @@ public class PlannerSettings {
             IN_SUBQUERY_HASH_JOIN_THRESHOLD,
             MIN_COMPETITIVE_TIMESTAMP_OPTIMIZATION_ENABLED,
             MIN_COMPETITIVE_GLOBAL_MERGE_ENABLED,
+            CROSS_NODE_TOPK_BOUND_ENABLED,
             MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES,
             MIN_COMPETITIVE_GLOBAL_MERGE_MAX_PENDING_KEYS,
             AGG_PARTITIONING_COUNT_THRESHOLD,
@@ -451,7 +474,8 @@ public class PlannerSettings {
             TS_INFO_SAMPLE_MIN_ROWS,
             TS_INFO_SAMPLE_LIMIT_MULTIPLIER,
             TS_INFO_PARTIAL_EMIT_THRESHOLD,
-            WIDE_ROW_PAGE_SIZE
+            WIDE_ROW_PAGE_SIZE,
+            AGG_BLOCK_HASH_RUN_COMBINE_ENABLED
         );
     }
 
@@ -521,6 +545,10 @@ public class PlannerSettings {
                 v -> settings.updateAndGet(s -> s.minCompetitiveGlobalMergeEnabled(v))
             );
             clusterSettings.initializeAndWatch(
+                CROSS_NODE_TOPK_BOUND_ENABLED,
+                v -> settings.updateAndGet(s -> s.crossNodeTopKBoundEnabled(v))
+            );
+            clusterSettings.initializeAndWatch(
                 MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES,
                 v -> settings.updateAndGet(s -> s.minCompetitiveGlobalMergeBatchPages(v))
             );
@@ -546,6 +574,10 @@ public class PlannerSettings {
                 v -> settings.updateAndGet(s -> s.tsInfoPartialEmitThreshold(v))
             );
             clusterSettings.initializeAndWatch(WIDE_ROW_PAGE_SIZE, v -> settings.updateAndGet(s -> s.wideRowPageSize(v)));
+            clusterSettings.initializeAndWatch(
+                AGG_BLOCK_HASH_RUN_COMBINE_ENABLED,
+                v -> settings.updateAndGet(s -> s.aggregationBlockHashRunCombineEnabled(v))
+            );
         }
 
         public PlannerSettings get() {
@@ -574,6 +606,7 @@ public class PlannerSettings {
     private final int inSubqueryHashJoinThreshold;
     private final boolean minCompetitiveTimestampOptimizationEnabled;
     private final boolean minCompetitiveGlobalMergeEnabled;
+    private final boolean crossNodeTopKBoundEnabled;
     private final int minCompetitiveGlobalMergeBatchPages;
     private final int minCompetitiveGlobalMergeMaxPendingKeys;
     private final int aggregationPartitioningCountThreshold;
@@ -582,6 +615,7 @@ public class PlannerSettings {
     private final int tsInfoSampleLimitMultiplier;
     private final ByteSizeValue tsInfoPartialEmitThreshold;
     private final int wideRowPageSize;
+    private final boolean aggregationBlockHashRunCombineEnabled;
 
     /**
      * Defaults.
@@ -608,6 +642,7 @@ public class PlannerSettings {
         IN_SUBQUERY_HASH_JOIN_THRESHOLD.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_TIMESTAMP_OPTIMIZATION_ENABLED.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_GLOBAL_MERGE_ENABLED.getDefault(Settings.EMPTY),
+        CROSS_NODE_TOPK_BOUND_ENABLED.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES.getDefault(Settings.EMPTY),
         MIN_COMPETITIVE_GLOBAL_MERGE_MAX_PENDING_KEYS.getDefault(Settings.EMPTY),
         AGG_PARTITIONING_COUNT_THRESHOLD.getDefault(Settings.EMPTY),
@@ -615,7 +650,8 @@ public class PlannerSettings {
         TS_INFO_SAMPLE_MIN_ROWS.getDefault(Settings.EMPTY),
         TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getDefault(Settings.EMPTY),
         TS_INFO_PARTIAL_EMIT_THRESHOLD.getDefault(Settings.EMPTY),
-        WIDE_ROW_PAGE_SIZE.getDefault(Settings.EMPTY)
+        WIDE_ROW_PAGE_SIZE.getDefault(Settings.EMPTY),
+        AGG_BLOCK_HASH_RUN_COMBINE_ENABLED.getDefault(Settings.EMPTY)
     );
 
     /**
@@ -643,6 +679,7 @@ public class PlannerSettings {
         int inSubqueryHashJoinThreshold,
         boolean minCompetitiveTimestampOptimizationEnabled,
         boolean minCompetitiveGlobalMergeEnabled,
+        boolean crossNodeTopKBoundEnabled,
         int minCompetitiveGlobalMergeBatchPages,
         int minCompetitiveGlobalMergeMaxPendingKeys,
         int aggregationPartitioningCountThreshold,
@@ -650,7 +687,8 @@ public class PlannerSettings {
         int tsInfoSampleMinRows,
         int tsInfoSampleLimitMultiplier,
         ByteSizeValue tsInfoPartialEmitThreshold,
-        int wideRowPageSize
+        int wideRowPageSize,
+        boolean aggregationBlockHashRunCombineEnabled
     ) {
         this.defaultDataPartitioning = defaultDataPartitioning;
         this.docsThresholdForAutoPartitioning = docsThresholdForAutoPartitioning;
@@ -673,6 +711,7 @@ public class PlannerSettings {
         this.inSubqueryHashJoinThreshold = inSubqueryHashJoinThreshold;
         this.minCompetitiveTimestampOptimizationEnabled = minCompetitiveTimestampOptimizationEnabled;
         this.minCompetitiveGlobalMergeEnabled = minCompetitiveGlobalMergeEnabled;
+        this.crossNodeTopKBoundEnabled = crossNodeTopKBoundEnabled;
         this.minCompetitiveGlobalMergeBatchPages = minCompetitiveGlobalMergeBatchPages;
         this.minCompetitiveGlobalMergeMaxPendingKeys = minCompetitiveGlobalMergeMaxPendingKeys;
         this.aggregationPartitioningCountThreshold = aggregationPartitioningCountThreshold;
@@ -681,6 +720,7 @@ public class PlannerSettings {
         this.tsInfoSampleLimitMultiplier = tsInfoSampleLimitMultiplier;
         this.tsInfoPartialEmitThreshold = tsInfoPartialEmitThreshold;
         this.wideRowPageSize = wideRowPageSize;
+        this.aggregationBlockHashRunCombineEnabled = aggregationBlockHashRunCombineEnabled;
     }
 
     public PlannerSettings defaultDataPartitioning(DataPartitioning defaultDataPartitioning) {
@@ -706,6 +746,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -713,7 +754,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -744,6 +786,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -751,7 +794,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -782,6 +826,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -789,7 +834,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -834,6 +880,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -841,7 +888,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -872,6 +920,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -879,7 +928,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -910,6 +960,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -917,7 +968,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -948,6 +1000,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -955,7 +1008,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -986,6 +1040,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -993,7 +1048,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1031,6 +1087,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1038,7 +1095,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1072,6 +1130,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1079,7 +1138,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1113,6 +1173,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1120,7 +1181,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1151,6 +1213,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1158,7 +1221,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1189,6 +1253,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1196,7 +1261,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1227,6 +1293,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1234,7 +1301,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1265,6 +1333,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1272,7 +1341,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1303,6 +1373,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1310,7 +1381,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1341,6 +1413,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1348,7 +1421,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1379,6 +1453,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1386,7 +1461,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1417,6 +1493,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1424,7 +1501,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1455,6 +1533,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1462,7 +1541,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1493,6 +1573,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1500,12 +1581,53 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
     public boolean minCompetitiveGlobalMergeEnabled() {
         return minCompetitiveGlobalMergeEnabled;
+    }
+
+    public PlannerSettings crossNodeTopKBoundEnabled(boolean crossNodeTopKBoundEnabled) {
+        return new PlannerSettings(
+            defaultDataPartitioning,
+            docsThresholdForAutoPartitioning,
+            valuesLoadingJumboSize,
+            luceneTopNLimit,
+            intermediateLocalRelationMaxSize,
+            partialEmitKeysThreshold,
+            partialEmitUniquenessThreshold,
+            timeSeriesTargetChunkRows,
+            reuseColumnLoadersThreshold,
+            blockLoaderSizeOrdinals,
+            blockLoaderSizeScript,
+            maxKeywordSortFields,
+            sourceReservationFactor,
+            bytesRefRamOverestimateThreshold,
+            bytesRefRamOverestimateFactor,
+            docSequenceBytesRefFieldThreshold,
+            parallelTopNPromotionThresholdRows,
+            parallelTopNMaxWorkers,
+            inSubqueryHashJoinThreshold,
+            minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
+            minCompetitiveGlobalMergeBatchPages,
+            minCompetitiveGlobalMergeMaxPendingKeys,
+            aggregationPartitioningCountThreshold,
+            aggregationPartitioningMemoryThreshold,
+            tsInfoSampleMinRows,
+            tsInfoSampleLimitMultiplier,
+            tsInfoPartialEmitThreshold,
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
+        );
+    }
+
+    public boolean crossNodeTopKBoundEnabled() {
+        return crossNodeTopKBoundEnabled;
     }
 
     public PlannerSettings minCompetitiveGlobalMergeBatchPages(int minCompetitiveGlobalMergeBatchPages) {
@@ -1531,6 +1653,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1538,7 +1661,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1569,6 +1693,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1576,7 +1701,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1607,6 +1733,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1614,7 +1741,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1649,6 +1777,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1656,7 +1785,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1691,6 +1821,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1698,7 +1829,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1729,6 +1861,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1736,7 +1869,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1767,6 +1901,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1774,7 +1909,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1805,6 +1941,7 @@ public class PlannerSettings {
             inSubqueryHashJoinThreshold,
             minCompetitiveTimestampOptimizationEnabled,
             minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
             minCompetitiveGlobalMergeBatchPages,
             minCompetitiveGlobalMergeMaxPendingKeys,
             aggregationPartitioningCountThreshold,
@@ -1812,7 +1949,8 @@ public class PlannerSettings {
             tsInfoSampleMinRows,
             tsInfoSampleLimitMultiplier,
             tsInfoPartialEmitThreshold,
-            wideRowPageSize
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
         );
     }
 
@@ -1821,5 +1959,48 @@ public class PlannerSettings {
      */
     public int wideRowPageSize() {
         return wideRowPageSize;
+    }
+
+    public PlannerSettings aggregationBlockHashRunCombineEnabled(boolean aggregationBlockHashRunCombineEnabled) {
+        return new PlannerSettings(
+            defaultDataPartitioning,
+            docsThresholdForAutoPartitioning,
+            valuesLoadingJumboSize,
+            luceneTopNLimit,
+            intermediateLocalRelationMaxSize,
+            partialEmitKeysThreshold,
+            partialEmitUniquenessThreshold,
+            timeSeriesTargetChunkRows,
+            reuseColumnLoadersThreshold,
+            blockLoaderSizeOrdinals,
+            blockLoaderSizeScript,
+            maxKeywordSortFields,
+            sourceReservationFactor,
+            bytesRefRamOverestimateThreshold,
+            bytesRefRamOverestimateFactor,
+            docSequenceBytesRefFieldThreshold,
+            parallelTopNPromotionThresholdRows,
+            parallelTopNMaxWorkers,
+            inSubqueryHashJoinThreshold,
+            minCompetitiveTimestampOptimizationEnabled,
+            minCompetitiveGlobalMergeEnabled,
+            crossNodeTopKBoundEnabled,
+            minCompetitiveGlobalMergeBatchPages,
+            minCompetitiveGlobalMergeMaxPendingKeys,
+            aggregationPartitioningCountThreshold,
+            aggregationPartitioningMemoryThreshold,
+            tsInfoSampleMinRows,
+            tsInfoSampleLimitMultiplier,
+            tsInfoPartialEmitThreshold,
+            wideRowPageSize,
+            aggregationBlockHashRunCombineEnabled
+        );
+    }
+
+    /**
+     * See {@link #AGG_BLOCK_HASH_RUN_COMBINE_ENABLED}.
+     */
+    public boolean aggregationBlockHashRunCombineEnabled() {
+        return aggregationBlockHashRunCombineEnabled;
     }
 }

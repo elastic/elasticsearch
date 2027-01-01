@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171890
+summary: Fix regexp queries with ~ on wildcard fields
+type: bug

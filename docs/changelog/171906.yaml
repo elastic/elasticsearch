@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171903
+pr: 171906
+summary: Keep 1:1 intermediate layout for duplicate local aggregates
+type: bug

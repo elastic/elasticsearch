@@ -9,6 +9,7 @@ package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.aggregation.blockhash.PackedValuesBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -163,6 +164,36 @@ public class TimeSeriesCollapseOperatorTests extends ComputeTestCase {
                 () -> operator.addInput(page(List.of(List.of("h1", 30L, 1.0))))
             );
             assertThat(e.getMessage(), equalTo("time series collapse timestamp [30] is outside range [10, 20]"));
+        }
+    }
+
+    public void testKillSwitchReachesTimeSeriesCollapse() {
+        List<BlockHash.GroupSpec> groups = List.of(
+            new BlockHash.GroupSpec(0, ElementType.BYTES_REF),
+            new BlockHash.GroupSpec(1, ElementType.INT),
+            new BlockHash.GroupSpec(2, ElementType.LONG)
+        );
+        for (boolean enabled : new boolean[] { false, true }) {
+            TimeSeriesCollapseOperator.Factory factory = new TimeSeriesCollapseOperator.Factory(
+                groups,
+                3,
+                4,
+                10,
+                20,
+                10,
+                10,
+                10_000,
+                enabled
+            );
+            assertThat("TimeSeriesCollapseOperator.Factory enabled=" + enabled, factory.runCombineEnabled(), equalTo(enabled));
+            try (TimeSeriesCollapseOperator operator = (TimeSeriesCollapseOperator) factory.get(driverContext())) {
+                assertThat(operator.blockHash, instanceOf(PackedValuesBlockHash.class));
+                assertThat(
+                    "TimeSeriesCollapseOperator PackedValuesBlockHash enabled=" + enabled,
+                    ((PackedValuesBlockHash) operator.blockHash).isRunCombineEnabled(),
+                    equalTo(enabled)
+                );
+            }
         }
     }
 

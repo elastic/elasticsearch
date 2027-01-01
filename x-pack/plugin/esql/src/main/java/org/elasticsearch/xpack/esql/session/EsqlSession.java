@@ -36,6 +36,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -49,6 +50,7 @@ import org.elasticsearch.compute.operator.FailureCollector;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
@@ -3964,8 +3966,10 @@ public class EsqlSession {
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
-            if (usedFilter == false) {
-                // if the initial request didn't have a filter, then just pass the exception back to the user
+            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it.
+            if (usedFilter == false || ve.failures().stream().anyMatch(DestinationIsReadFailure.class::isInstance)) {
+                // if the initial request didn't have a filter, or retrying cannot fix the failure, then just pass the exception back to
+                // the user
                 verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
@@ -4077,7 +4081,7 @@ public class EsqlSession {
         }
         // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
         if (crossProjectModeDecider.crossProjectEnabled()
-            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration)) {
             preAnalysis = preAnalysis.withGrantedNames();
         }
         return preAnalysis;
@@ -4235,12 +4239,32 @@ public class EsqlSession {
         if (destination == null || destination.getWriteIndex() == null) {
             return;
         }
-        String writeIndex = destination.getWriteIndex().getName();
+        // Documents that fail to index are redirected to the failure store, so reading it is reading what the query writes
+        Index writeFailureIndex = destination.getWriteFailureIndex(projectMetadata);
+        Set<String> writtenIndices = new HashSet<>();
+        writtenIndices.add(destination.getWriteIndex().getName());
+        if (writeFailureIndex != null) {
+            writtenIndices.add(writeFailureIndex.getName());
+        }
         for (EsRelation source : into.child().collect(EsRelation.class)) {
-            if (source.concreteQualifiedIndices().contains(writeIndex)) {
+            // The indices this relation reads on this cluster, listed whether or not they have mappings
+            List<String> read = source.concreteIndices().getOrDefault(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, List.of());
+            if (read.stream().anyMatch(writtenIndices::contains)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
-                throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
+                throw new VerificationException(
+                    List.of(new DestinationIsReadFailure(into, message, into.destination(), source.indexPattern()))
+                );
             }
+        }
+    }
+
+    /**
+     * Marks the {@link VerificationException} of an {@code INTO} whose destination is also read by its query as one that analyzing the
+     * query again cannot fix: a retry with less index filtering only adds indices, so the query still reads its destination.
+     */
+    private static final class DestinationIsReadFailure extends Failure {
+        DestinationIsReadFailure(Node<?> node, String message, Object... args) {
+            super(node, LoggerMessageFormat.format(message, args));
         }
     }
 

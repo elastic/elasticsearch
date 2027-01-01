@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171815
+summary: Use the batched top N collector on plain sorts
+type: enhancement

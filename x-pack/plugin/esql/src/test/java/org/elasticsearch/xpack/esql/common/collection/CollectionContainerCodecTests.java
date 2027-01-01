@@ -20,6 +20,7 @@ import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.RandomBlock;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.common.collection.CollectionSchema.Child;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
@@ -36,9 +37,8 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         BlockFactory factory = blockFactory();
         try (CollectionContainer collection = collection(factory)) {
             BytesRef bytes = encode(factory, collection);
-            try (CollectionContainer decodedCollection = CollectionContainerCodec.decode(factory, bytes)) {
-                assertThat(decodedCollection.names(), equalTo(FIELD_NAMES));
-                assertThat(decodedCollection.types(), equalTo(FIELD_TYPES));
+            try (CollectionContainer decodedCollection = CollectionContainerCodec.decode(factory, bytes, SCHEMA)) {
+                assertThat(decodedCollection.schema(), equalTo(SCHEMA));
                 Page decoded = decodedCollection.page();
                 assertThat(decoded.getPositionCount(), equalTo(3));
                 assertThat(decoded.getBlockCount(), equalTo(2));
@@ -55,13 +55,13 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         }
     }
 
-    private static final List<String> FIELD_NAMES = List.of("qty", "sku");
-    private static final List<DataType> FIELD_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
+    private static final CollectionSchema SCHEMA = CollectionSchema.of(Child.of("qty", DataType.LONG), Child.of("sku", DataType.KEYWORD));
 
-    private static final List<String> GOLDEN_NAMES = List.of("n", "t");
-    private static final List<DataType> GOLDEN_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
+    private static final CollectionSchema GOLDEN_SCHEMA = CollectionSchema.of(
+        Child.of("n", DataType.LONG),
+        Child.of("t", DataType.KEYWORD)
+    );
     private static final String GOLDEN_FORMAT = "01";
-    private static final String GOLDEN_SCHEMA = "02016e017402046c6f6e67076b6579776f7264";
     private static final String GOLDEN_PAGE = "02020201020200000000000000010000000000000002060102020200010202616200";
 
     public void testEncodingMatchesTheGoldenBytes() {
@@ -70,16 +70,15 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
             BytesRef bytes = encode(factory, collection);
             byte[] encoded = new byte[bytes.length];
             System.arraycopy(bytes.bytes, bytes.offset, encoded, 0, bytes.length);
-            assertThat(HexFormat.of().formatHex(encoded), equalTo(GOLDEN_FORMAT + GOLDEN_SCHEMA + GOLDEN_PAGE));
+            assertThat(HexFormat.of().formatHex(encoded), equalTo(GOLDEN_FORMAT + GOLDEN_PAGE));
         }
     }
 
     public void testGoldenBytesDecode() throws IOException {
         BlockFactory factory = blockFactory();
-        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_SCHEMA + GOLDEN_PAGE));
-        try (CollectionContainer collection = CollectionContainerCodec.decode(factory, golden)) {
-            assertThat(collection.names(), equalTo(GOLDEN_NAMES));
-            assertThat(collection.types(), equalTo(GOLDEN_TYPES));
+        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE));
+        try (CollectionContainer collection = CollectionContainerCodec.decode(factory, golden, GOLDEN_SCHEMA)) {
+            assertThat(collection.schema(), equalTo(GOLDEN_SCHEMA));
             Page decoded = collection.page();
             assertThat(decoded.getPositionCount(), equalTo(2));
             LongBlock longs = decoded.getBlock(0);
@@ -94,66 +93,119 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
 
     public void testAnUnknownFormatIsRejected() {
         BlockFactory factory = blockFactory();
-        BytesRef unknown = new BytesRef(HexFormat.of().parseHex("63" + GOLDEN_SCHEMA + GOLDEN_PAGE));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> CollectionContainerCodec.decode(factory, unknown));
+        BytesRef unknown = new BytesRef(HexFormat.of().parseHex("63" + GOLDEN_PAGE));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> CollectionContainerCodec.decode(factory, unknown, GOLDEN_SCHEMA)
+        );
         assertThat(e.getMessage(), containsString("format [99]"));
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testFewerNamesThanBlocksIsRejectedAndReleasesThePage() {
+    public void testASchemaWithFewerChildrenThanBlocksIsRejectedAndReleasesThePage() {
+        assertGoldenRejected(CollectionSchema.of(Child.of("n", DataType.LONG)), "a collection schema of [1] children for [2] blocks");
+    }
+
+    public void testASchemaWithMoreChildrenThanBlocksIsRejectedAndReleasesThePage() {
+        assertGoldenRejected(
+            CollectionSchema.of(Child.of("n", DataType.LONG), Child.of("t", DataType.KEYWORD), Child.of("u", DataType.LONG)),
+            "a collection schema of [3] children for [2] blocks"
+        );
+    }
+
+    private void assertGoldenRejected(CollectionSchema schema, String message) {
         BlockFactory factory = blockFactory();
-        String oneNameTwoTypes = "01016e" + "02046c6f6e67076b6579776f7264";
-        BytesRef mismatched = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + oneNameTwoTypes + GOLDEN_PAGE));
+        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE));
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> CollectionContainerCodec.decode(factory, mismatched)
+            () -> CollectionContainerCodec.decode(factory, golden, schema)
         );
-        assertThat(e.getMessage(), containsString("names [1] fields of [2] types for [2] blocks"));
+        assertThat(e.getMessage(), containsString(message));
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
     public void testATruncatedValueIsRejectedAndReleasesThePage() {
         BlockFactory factory = blockFactory();
-        byte[] golden = HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_SCHEMA + GOLDEN_PAGE);
+        byte[] golden = HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE);
         for (int length = 0; length < golden.length; length++) {
             BytesRef truncated = new BytesRef(golden, 0, length);
-            expectThrows(IOException.class, () -> CollectionContainerCodec.decode(factory, truncated));
+            expectThrows(IOException.class, () -> CollectionContainerCodec.decode(factory, truncated, GOLDEN_SCHEMA));
             assertThat("[" + length + "] bytes", factory.breaker().getUsed(), equalTo(0L));
         }
     }
 
-    public void testAValueWhoseBlocksAreNotOfItsTypesIsRejectedAndReleasesThePage() {
+    public void testAValueWhoseBlocksAreNotOfTheSchemaTypesIsRejectedAndReleasesThePage() {
+        assertGoldenRejected(
+            CollectionSchema.of(Child.of("n", DataType.KEYWORD), Child.of("t", DataType.LONG)),
+            "child [n] of type [keyword] can't be held in a block of [LONG]"
+        );
+    }
+
+    /**
+     * The value holds no types, so a schema whose types share the written element types decodes it: the caller must pass the exact
+     * schema the value was written with.
+     */
+    public void testASchemaOfOtherTypesWithTheSameElementTypesIsNotDetected() throws IOException {
         BlockFactory factory = blockFactory();
-        String keywordThenLong = "02016e0174" + "02076b6579776f7264046c6f6e67";
-        BytesRef swapped = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + keywordThenLong + GOLDEN_PAGE));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> CollectionContainerCodec.decode(factory, swapped));
-        assertThat(e.getMessage(), containsString("field [n] of type [keyword] can't be held in a block of [LONG]"));
+        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE));
+        CollectionSchema sameElementTypes = CollectionSchema.of(
+            Child.of("n", randomFrom(DataType.DATETIME, DataType.UNSIGNED_LONG)),
+            randomFrom(Child.of("t", randomFrom(DataType.IP, DataType.VERSION)), Child.nested("t", INNER_SCHEMA))
+        );
+        try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, golden, sameElementTypes)) {
+            assertThat(decoded.schema(), equalTo(sameElementTypes));
+        }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testACollectionNeedsANameAndATypeForEachBlock() {
-        assertInvalid(List.of("qty"), FIELD_TYPES, "names [1] fields of [2] types for [2] blocks");
-        assertInvalid(FIELD_NAMES, List.of(DataType.LONG), "names [2] fields of [1] types for [2] blocks");
-        assertInvalid(List.of("a", "b", "c"), List.of(DataType.LONG, DataType.KEYWORD, DataType.LONG), "of [3] types for [2] blocks");
+    public void testTwoChildrenOfTheSameTypeInSwappedOrderAreNotDetected() throws IOException {
+        BlockFactory factory = blockFactory();
+        CollectionSchema written = CollectionSchema.of(Child.of("a", DataType.KEYWORD), Child.of("b", DataType.KEYWORD));
+        CollectionSchema swapped = CollectionSchema.of(Child.of("b", DataType.KEYWORD), Child.of("a", DataType.KEYWORD));
+        BytesRef bytes;
+        try (BytesRefBlock.Builder a = factory.newBytesRefBlockBuilder(1); BytesRefBlock.Builder b = factory.newBytesRefBlockBuilder(1)) {
+            a.appendBytesRef(new BytesRef("x"));
+            b.appendBytesRef(new BytesRef("y"));
+            try (CollectionContainer collection = new CollectionContainer(written, new Page(a.build(), b.build()))) {
+                bytes = encode(factory, collection);
+            }
+        }
+        try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes, swapped)) {
+            BytesRefBlock first = decoded.page().getBlock(0);
+            assertThat(decoded.schema().children().getFirst().name(), equalTo("b"));
+            assertThat(first.getBytesRef(0, new BytesRef()), equalTo(new BytesRef("x")));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testACollectionNamesEachFieldOnce() {
-        assertInvalid(List.of("qty", "qty"), FIELD_TYPES, "more than one field [qty]");
+    public void testACollectionNeedsAChildForEachBlock() {
+        assertInvalid(CollectionSchema.of(Child.of("qty", DataType.LONG)), "a collection schema of [1] children for [2] blocks");
+        assertInvalid(
+            CollectionSchema.of(Child.of("a", DataType.LONG), Child.of("b", DataType.KEYWORD), Child.of("c", DataType.LONG)),
+            "a collection schema of [3] children for [2] blocks"
+        );
     }
 
     public void testACollectionHoldsBlocksOfItsTypes() {
-        assertInvalid(FIELD_NAMES, List.of(DataType.LONG, DataType.INTEGER), "field [sku] of type [integer] can't be held in a block of");
+        assertInvalid(
+            CollectionSchema.of(Child.of("qty", DataType.LONG), Child.of("sku", DataType.INTEGER)),
+            "child [sku] of type [integer] can't be held in a block of"
+        );
+    }
+
+    public void testANestedChildIsNotHeldInABlockOfOtherValues() {
+        assertInvalid(
+            CollectionSchema.of(Child.nested("qty", INNER_SCHEMA), Child.of("sku", DataType.KEYWORD)),
+            "child [qty] of type [nested] can't be held in a block of [LONG]"
+        );
     }
 
     /** A collection that can't be created leaves its page to the caller. */
-    private void assertInvalid(List<String> names, List<DataType> types, String message) {
+    private void assertInvalid(CollectionSchema schema, String message) {
         BlockFactory factory = blockFactory();
         try (CollectionContainer valid = collection(factory)) {
             long used = factory.breaker().getUsed();
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> new CollectionContainer(names, types, valid.page())
-            );
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new CollectionContainer(schema, valid.page()));
             assertThat(e.getMessage(), containsString(message));
             assertThat(factory.breaker().getUsed(), equalTo(used));
         }
@@ -163,33 +215,18 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testACollectionHoldsNullsForAnyType() {
         BlockFactory factory = blockFactory();
         Page nulls = new Page(factory.newConstantNullBlock(3), factory.newConstantNullBlock(3));
-        try (CollectionContainer collection = new CollectionContainer(FIELD_NAMES, FIELD_TYPES, nulls)) {
+        try (CollectionContainer collection = new CollectionContainer(SCHEMA, nulls)) {
             assertThat(collection.page().getPositionCount(), equalTo(3));
         }
     }
 
-    public void testACollectionKeepsItsOwnNamesAndTypes() {
+    public void testANestedChildHoldsNulls() {
         BlockFactory factory = blockFactory();
-        List<String> names = new ArrayList<>(FIELD_NAMES);
-        List<DataType> types = new ArrayList<>(FIELD_TYPES);
-        try (
-            CollectionContainer valid = collection(factory);
-            CollectionContainer collection = new CollectionContainer(names, types, valid.page().shallowCopy())
-        ) {
-            names.clear();
-            types.clear();
-            assertThat(collection.names(), equalTo(FIELD_NAMES));
-            assertThat(collection.types(), equalTo(FIELD_TYPES));
+        Page nulls = new Page(factory.newConstantNullBlock(3), factory.newConstantNullBlock(3));
+        CollectionSchema schema = CollectionSchema.of(Child.of("qty", DataType.LONG), Child.nested("parts", INNER_SCHEMA));
+        try (CollectionContainer collection = new CollectionContainer(schema, nulls)) {
+            assertThat(collection.page().getPositionCount(), equalTo(3));
         }
-    }
-
-    public void testAnUnknownTypeIsRejected() {
-        BlockFactory factory = blockFactory();
-        String unknownType = "02016e0174" + "02046c6f6e6703666f6f";
-        BytesRef unknown = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + unknownType + GOLDEN_PAGE));
-        IOException e = expectThrows(IOException.class, () -> CollectionContainerCodec.decode(factory, unknown));
-        assertThat(e.getMessage(), containsString("foo"));
-        assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
     /**
@@ -199,8 +236,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testEveryLoadableTypeRoundTrips() throws IOException {
         BlockFactory factory = blockFactory();
         int positions = between(1, 20);
-        List<String> names = new ArrayList<>();
-        List<DataType> types = new ArrayList<>();
+        List<Child> children = new ArrayList<>();
         List<Block> blocks = new ArrayList<>();
         try {
             for (DataType type : DataType.types()) {
@@ -227,19 +263,18 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
                     default -> RandomBlock.randomBlock(factory, elementType, positions, true, 1, 3, 0, 0).block();
                 };
                 if (block != null) {
-                    names.add(type.typeName());
-                    types.add(type);
+                    children.add(type == DataType.NESTED ? Child.nested(type.typeName(), INNER_SCHEMA) : Child.of(type.typeName(), type));
                     blocks.add(block);
                 }
             }
-            try (CollectionContainer collection = new CollectionContainer(names, types, new Page(blocks.toArray(Block[]::new)))) {
+            CollectionSchema schema = new CollectionSchema(children);
+            try (CollectionContainer collection = new CollectionContainer(schema, new Page(blocks.toArray(Block[]::new)))) {
                 blocks.clear();
                 BytesRef bytes = encode(factory, collection);
-                try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes)) {
-                    assertThat(decoded.names(), equalTo(names));
-                    assertThat(decoded.types(), equalTo(types));
-                    for (int b = 0; b < types.size(); b++) {
-                        assertThat(types.get(b).typeName(), decoded.page().getBlock(b), equalTo(collection.page().getBlock(b)));
+                try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes, schema)) {
+                    assertThat(decoded.schema(), equalTo(schema));
+                    for (int b = 0; b < children.size(); b++) {
+                        assertThat(children.get(b).name(), decoded.page().getBlock(b), equalTo(collection.page().getBlock(b)));
                     }
                 }
             }
@@ -253,7 +288,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
             longs.appendLong(1).appendLong(2);
             texts.appendBytesRef(new BytesRef("a"));
             texts.appendBytesRef(new BytesRef("b"));
-            return new CollectionContainer(GOLDEN_NAMES, GOLDEN_TYPES, new Page(2, longs.build(), texts.build()));
+            return new CollectionContainer(GOLDEN_SCHEMA, new Page(2, longs.build(), texts.build()));
         }
     }
 
@@ -264,7 +299,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
             bytes = encode(encoding, collection);
         }
         testWithCrankyBlockFactory(factory -> {
-            try (CollectionContainer ignored = CollectionContainerCodec.decode(factory, bytes)) {
+            try (CollectionContainer ignored = CollectionContainerCodec.decode(factory, bytes, SCHEMA)) {
                 // the cranky breaker may or may not trip; ComputeTestCase checks that nothing is left allocated
             } catch (IOException e) {
                 throw new AssertionError(e);
@@ -277,7 +312,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         int valueLength = between(2 << 20, 9 << 20);
         try (CollectionContainer collection = oneKeyword(factory, valueLength)) {
             BytesRef bytes = encode(factory, collection);
-            try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes)) {
+            try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes, ONE_KEYWORD)) {
                 BytesRefBlock sku = decoded.page().getBlock(0);
                 assertThat(sku.getBytesRef(0, new BytesRef()).length, equalTo(valueLength));
             }
@@ -289,9 +324,11 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
     private static CollectionContainer oneKeyword(BlockFactory factory, int length) {
         try (BytesRefBlock.Builder sku = factory.newBytesRefBlockBuilder(1)) {
             sku.appendBytesRef(new BytesRef(new byte[length]));
-            return new CollectionContainer(List.of("sku"), List.of(DataType.KEYWORD), new Page(sku.build()));
+            return new CollectionContainer(ONE_KEYWORD, new Page(sku.build()));
         }
     }
+
+    private static final CollectionSchema ONE_KEYWORD = CollectionSchema.of(Child.of("sku", DataType.KEYWORD));
 
     public void testEncodingChargesTheBreakerForItsOutputAndReleasesIt() {
         BlockFactory factory = blockFactory(ByteSizeValue.ofBytes(700));
@@ -340,7 +377,128 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         sku.appendBytesRef(new BytesRef("c"));
         Page page = new Page(qty.build(), sku.build());
         assertThat(page.getPositionCount(), equalTo(3));
-        return new CollectionContainer(FIELD_NAMES, FIELD_TYPES, page);
+        return new CollectionContainer(SCHEMA, page);
     }
 
+    private static final CollectionSchema INNER_SCHEMA = CollectionSchema.of(Child.of("sku", DataType.KEYWORD));
+    private static final CollectionSchema TWO_LEVEL_SCHEMA = CollectionSchema.of(
+        Child.of("qty", DataType.LONG),
+        Child.nested("parts", INNER_SCHEMA)
+    );
+
+    public void testTwoLevelRoundTripKeepsTheInnerCollections() throws IOException {
+        BlockFactory factory = blockFactory();
+        BytesRef bytes = twoLevel(factory, INNER_SCHEMA, CollectionContainerCodecTests::innerSkus);
+        try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
+            assertThat(decoded.schema(), equalTo(TWO_LEVEL_SCHEMA));
+            Page outer = decoded.page();
+            assertThat(outer.getPositionCount(), equalTo(3));
+            LongBlock qty = outer.getBlock(0);
+            assertThat(qty.getLong(0), equalTo(1L));
+            assertThat(qty.getLong(2), equalTo(3L));
+            BytesRefBlock parts = outer.getBlock(1);
+            assertThat(innerValues(factory, parts, 0), equalTo(List.of("a", "b")));
+            assertTrue(parts.isNull(1));
+            assertThat(innerValues(factory, parts, 2), equalTo(List.of("c")));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testAnInnerCollectionOfOtherTypesIsRejectedWhenItIsDecoded() throws IOException {
+        BlockFactory factory = blockFactory();
+        CollectionSchema longs = CollectionSchema.of(Child.of("sku", DataType.LONG));
+        BytesRef bytes = twoLevel(factory, longs, CollectionContainerCodecTests::innerLongs);
+        try (CollectionContainer outer = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
+            BytesRefBlock parts = outer.page().getBlock(1);
+            BytesRef inner = parts.getBytesRef(parts.getFirstValueIndex(0), new BytesRef());
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> CollectionContainerCodec.decode(factory, inner, INNER_SCHEMA)
+            );
+            assertThat(e.getMessage(), containsString("child [sku] of type [keyword] can't be held in a block of [LONG]"));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testDecodingDoesNotReadTheInnerCollections() throws IOException {
+        BlockFactory factory = blockFactory();
+        BytesRef notAContainer = new BytesRef(new byte[] { 1, 7 });
+        BytesRef bytes;
+        try (LongBlock.Builder qty = factory.newLongBlockBuilder(1); BytesRefBlock.Builder parts = factory.newBytesRefBlockBuilder(1)) {
+            qty.appendLong(1);
+            parts.appendBytesRef(notAContainer);
+            try (CollectionContainer outer = new CollectionContainer(TWO_LEVEL_SCHEMA, new Page(qty.build(), parts.build()))) {
+                bytes = encode(factory, outer);
+            }
+        }
+        try (CollectionContainer outer = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
+            BytesRefBlock parts = outer.page().getBlock(1);
+            assertThat(parts.getBytesRef(0, new BytesRef()), equalTo(notAContainer));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testTwoLevelDecodeBreaksTheBreakerWithoutLeaking() {
+        BytesRef bytes = twoLevel(blockFactory(), INNER_SCHEMA, CollectionContainerCodecTests::innerSkus);
+        testWithCrankyBlockFactory(factory -> {
+            try (CollectionContainer ignored = CollectionContainerCodec.decode(factory, bytes, TWO_LEVEL_SCHEMA)) {
+                // the cranky breaker may or may not trip; ComputeTestCase checks that nothing is left allocated
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        });
+    }
+
+    /** Builds the page of one inner collection from {@code values}. */
+    @FunctionalInterface
+    private interface InnerPage {
+        Page build(BlockFactory factory, List<String> values);
+    }
+
+    /**
+     * Three objects of {@link #TWO_LEVEL_SCHEMA}: qty 1 with parts a and b, qty 2 without parts, qty 3 with part c. Each inner
+     * collection is written with {@code innerSchema} and the page {@code inner} builds, so a test can write one that does not
+     * match {@link #INNER_SCHEMA}.
+     */
+    private static BytesRef twoLevel(BlockFactory factory, CollectionSchema innerSchema, InnerPage inner) {
+        try (LongBlock.Builder qty = factory.newLongBlockBuilder(3); BytesRefBlock.Builder parts = factory.newBytesRefBlockBuilder(3)) {
+            qty.appendLong(1).appendLong(2).appendLong(3);
+            try (CollectionContainer first = new CollectionContainer(innerSchema, inner.build(factory, List.of("a", "b")))) {
+                CollectionContainerCodec.append(parts, first, factory);
+            }
+            parts.appendNull();
+            try (CollectionContainer third = new CollectionContainer(innerSchema, inner.build(factory, List.of("c")))) {
+                CollectionContainerCodec.append(parts, third, factory);
+            }
+            try (CollectionContainer outer = new CollectionContainer(TWO_LEVEL_SCHEMA, new Page(qty.build(), parts.build()))) {
+                return encode(factory, outer);
+            }
+        }
+    }
+
+    private static Page innerSkus(BlockFactory factory, List<String> values) {
+        try (BytesRefBlock.Builder sku = factory.newBytesRefBlockBuilder(values.size())) {
+            values.forEach(v -> sku.appendBytesRef(new BytesRef(v)));
+            return new Page(sku.build());
+        }
+    }
+
+    private static Page innerLongs(BlockFactory factory, List<String> values) {
+        try (LongBlock.Builder sku = factory.newLongBlockBuilder(values.size())) {
+            values.forEach(v -> sku.appendLong(v.charAt(0)));
+            return new Page(sku.build());
+        }
+    }
+
+    private static List<String> innerValues(BlockFactory factory, BytesRefBlock parts, int position) throws IOException {
+        BytesRef value = parts.getBytesRef(parts.getFirstValueIndex(position), new BytesRef());
+        try (CollectionContainer inner = CollectionContainerCodec.decode(factory, value, INNER_SCHEMA)) {
+            BytesRefBlock sku = inner.page().getBlock(0);
+            List<String> values = new ArrayList<>();
+            for (int p = 0; p < inner.page().getPositionCount(); p++) {
+                values.add(sku.getBytesRef(p, new BytesRef()).utf8ToString());
+            }
+            return values;
+        }
+    }
 }

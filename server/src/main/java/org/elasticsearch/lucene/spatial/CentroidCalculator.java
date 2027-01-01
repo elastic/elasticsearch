@@ -150,7 +150,8 @@ public class CentroidCalculator {
 
         @Override
         public Void visit(Point point) {
-            if (dimensionalShapeType == DimensionalShapeType.POINT) {
+            // Point.EMPTY holds placeholder coordinates of (0, 0), which must not pull the centroid towards them
+            if (point.isEmpty() == false && dimensionalShapeType == DimensionalShapeType.POINT) {
                 visitPoint(point.getX(), point.getY());
             }
             return null;
@@ -204,6 +205,10 @@ public class CentroidCalculator {
 
         @Override
         public Void visit(Rectangle rectangle) {
+            if (rectangle.isEmpty()) {
+                // Rectangle.EMPTY holds placeholder coordinates of (0, 0), which must not pull the centroid towards them
+                return null;
+            }
             double diffX = rectangle.getMaxX() - rectangle.getMinX();
             double diffY = rectangle.getMaxY() - rectangle.getMinY();
             double rectWeight = Math.abs(diffX * diffY);

@@ -2725,6 +2725,11 @@ public class ComputeService {
                 && distributionPlan.nodeAssignments().keySet().equals(Set.of(clusterService.localNode().getId())) == false;
             if (useSplitBroker) {
                 int batchSize = Math.max(1, configuration.pragmas().taskConcurrency(clusterService.getSettings()));
+                TopKBoundRelay topKBoundRelay = TopKBoundRelay.isEnabled(
+                    plannerSettings.get().crossNodeTopKBoundEnabled(),
+                    configuration.allowPartialResults(),
+                    distributionPlan.nodeAssignments().size()
+                ) && TopKBoundRelay.isEligiblePlan(dataNodePlan) ? new TopKBoundRelay() : null;
                 SplitBrokerSetup brokerSetup = setupSplitBroker(
                     sessionId,
                     clusterService.localNode().getId(),
@@ -2736,7 +2741,8 @@ public class ComputeService {
                     operatorFactoryRegistry,
                     externalSplitBrokerRegistry,
                     splitBrokerRef,
-                    useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled)
+                    useSoftAffinity(configuration.pragmas(), distributionAffinityEnabled),
+                    topKBoundRelay
                 );
                 if (execInfo != null) {
                     execInfo.queryProfile().recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
@@ -2858,7 +2864,8 @@ public class ComputeService {
             operatorFactoryRegistry,
             registry,
             splitBrokerRef,
-            false
+            false,
+            null
         );
     }
 
@@ -2874,6 +2881,36 @@ public class ComputeService {
         ExternalSplitBrokerRegistry registry,
         AtomicReference<ExternalSplitBroker> splitBrokerRef,
         boolean affinityEnabled
+    ) {
+        return setupSplitBroker(
+            sessionId,
+            coordinatorNodeId,
+            dataNodePlan,
+            distributionPlan,
+            coalesceFloor,
+            batchSize,
+            isCancelled,
+            operatorFactoryRegistry,
+            registry,
+            splitBrokerRef,
+            affinityEnabled,
+            null
+        );
+    }
+
+    static SplitBrokerSetup setupSplitBroker(
+        String sessionId,
+        String coordinatorNodeId,
+        ExchangeSinkExec dataNodePlan,
+        ExternalDistributionPlan distributionPlan,
+        int coalesceFloor,
+        int batchSize,
+        BooleanSupplier isCancelled,
+        @Nullable OperatorFactoryRegistry operatorFactoryRegistry,
+        ExternalSplitBrokerRegistry registry,
+        AtomicReference<ExternalSplitBroker> splitBrokerRef,
+        boolean affinityEnabled,
+        @Nullable TopKBoundRelay topKBoundRelay
     ) {
         List<ListingSource> sources = extractListingSources(dataNodePlan);
         if (sources.size() != 1) {
@@ -2910,7 +2947,8 @@ public class ComputeService {
                 distributionPlan.nodeAssignments().size(),
                 isCancelled,
                 new ArrayList<>(distributionPlan.nodeAssignments().keySet()),
-                affinityEnabled
+                affinityEnabled,
+                topKBoundRelay
             );
             splitBrokerRef.set(broker);
             registry.register(sessionId, broker);
@@ -2931,7 +2969,10 @@ public class ComputeService {
             }
             throw t;
         }
-        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), dispatchedFirstPage);
+        return new SplitBrokerSetup(
+            new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize, topKBoundRelay != null),
+            dispatchedFirstPage
+        );
     }
 
     static void cleanupExternalDistribution(

@@ -725,7 +725,13 @@ public abstract class AbstractInSubqueryJoin extends Join
         // cosmetic. We match HashAggregationOperator's default (TARGET_PAGE_SIZE / Long.SIZE = 4096 positions) for consistency.
         int emitBatchSize = Operator.TARGET_PAGE_SIZE / Long.SIZE;
         try (
-            BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, input.elementType())), blockFactory, emitBatchSize, false)
+            BlockHash hash = BlockHash.build(
+                List.of(new BlockHash.GroupSpec(0, input.elementType())),
+                blockFactory,
+                emitBatchSize,
+                false,
+                false
+            )
         ) {
             hash.add(new Page(input), new GroupingAggregatorFunction.AddInput() {
                 @Override
@@ -1086,7 +1092,7 @@ public abstract class AbstractInSubqueryJoin extends Join
         for (int i = 0; i < inputs.length; i++) {
             specs.add(new BlockHash.GroupSpec(i, inputs[i].elementType()));
         }
-        try (BlockHash hash = BlockHash.build(specs, blockFactory, emitBatchSize, false)) {
+        try (BlockHash hash = BlockHash.build(specs, blockFactory, emitBatchSize, false, false)) {
             hash.add(new Page(inputs), new GroupingAggregatorFunction.AddInput() {
                 @Override
                 public void add(int positionOffset, IntArrayBlock groupIds) {}

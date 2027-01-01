@@ -129,6 +129,20 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         }
     }
 
+    /**
+     * The first document of the tail of a segment that holds its {@code numHits} best hits, plus one, or {@code -1} if the segment
+     * has to be read whole. Needs {@link #setMatchTailQuery}, a segment sorted by descending {@code @timestamp} and one value of
+     * {@code field} in every document. The tail is longer by the number of deleted documents, so it holds enough live ones.
+     */
+    public int matchTailStart(LeafReaderContext context, String field, int numHits) throws IOException {
+        if (alwaysMatchTailQuery == false
+            || segmentSortedByDescTimestamp(context) == false
+            || allDocsHaveExactlyOneValue(context, field) == false) {
+            return -1;
+        }
+        return Math.max(0, context.reader().numDocs() - numHits - 1);
+    }
+
     /** Whether the search reads only the tail of each segment, where it can. Visible for tests. */
     public boolean isMatchTailQuery() {
         return alwaysMatchTailQuery;
@@ -179,13 +193,11 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                     @Override
                     protected XNumericComparator<Long>.CompetitiveDISIBuilder buildCompetitiveDISIBuilder(LeafReaderContext context)
                         throws IOException {
-                        if (alwaysMatchTailQuery == false
-                            || segmentSortedByDescTimestamp(context) == false
-                            || allDocsHaveExactlyOneValue(context, fieldname) == false) {
+                        int start = matchTailStart(context, fieldname, numHits);
+                        if (start < 0) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }
                         int maxDoc = context.reader().maxDoc();
-                        int start = Math.max(0, context.reader().numDocs() - numHits - 1);
                         return new CompetitiveDISIBuilder(this) {
                             @Override
                             protected void setScorer(Scorable scorer) throws IOException {

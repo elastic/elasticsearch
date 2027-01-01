@@ -247,6 +247,26 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         testSparseOrdinals(blockFactory(), between(3000, 5000));
     }
 
+    public void testBranchlessSearch() {
+        for (int iter = 0; iter < 100; iter++) {
+            int size = randomBoolean() ? between(1, 16) : between(17, 10_000);
+            int[] sorted = new int[size + between(0, 8)];
+            Arrays.fill(sorted, randomInt());
+            int ord = between(0, 100);
+            for (int i = 0; i < size; i++) {
+                sorted[i] = ord;
+                ord += between(1, 1000);
+            }
+            for (int i = 0; i < size; i++) {
+                int key = sorted[i];
+                assertThat(
+                    SingletonOrdinalsBuilder.branchlessSearch(sorted, size, key),
+                    equalTo(Arrays.binarySearch(sorted, 0, size, key))
+                );
+            }
+        }
+    }
+
     public void testSparseOrdinalDensityBoundaries() throws IOException {
         try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
             for (int i = 0; i < 20; i++) {

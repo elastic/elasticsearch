@@ -177,57 +177,56 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
      * Sorts the runs of equal ordinals and replaces each ordinal with its position among the distinct ordinals.
      */
     private BytesRefVector buildDictionaryFromRuns() {
-        // run = ordinal << 32 | index in starts
-        final long[] runs = blockFactory.acquireLongs(expectedCount);
-        int[] starts = null;
-        final int[] dict;
-        int dictSize = 0;
+        final int[] dict = blockFactory.acquireInts(expectedCount);
         try {
-            // first row of each run, null runs included
-            starts = blockFactory.acquireInts(expectedCount);
-            int startCount = 0;
-            int runCount = 0;
-            int prev = -2;
+            int runs = 0;
+            int prev = -1;
+            for (int i = 0; i < expectedCount; i++) {
+                int ord = ords[i];
+                if (ord != prev && ord != -1) {
+                    dict[runs++] = prev = ord;
+                }
+            }
+            Arrays.sort(dict, 0, runs);
+            int size = 0;
+            prev = -1;
+            for (int i = 0; i < runs; i++) {
+                if (dict[i] != prev) {
+                    dict[size++] = prev = dict[i];
+                }
+            }
+            prev = -1;
+            int index = -1;
             for (int i = 0; i < expectedCount; i++) {
                 int ord = ords[i];
                 if (ord != prev) {
                     prev = ord;
-                    if (ord != -1) {
-                        runs[runCount++] = ((long) ord << Integer.SIZE) | startCount;
-                    }
-                    starts[startCount++] = i;
+                    index = ord == -1 ? -1 : branchlessSearch(dict, size, ord);
                 }
+                ords[i] = index;
             }
-            Arrays.sort(runs, 0, runCount);
-            dict = blockFactory.acquireInts(runCount);
-            int last = -1;
-            for (int r = 0; r < runCount; r++) {
-                int ord = (int) (runs[r] >>> Integer.SIZE);
-                int start = (int) runs[r];
-                if (ord != last) {
-                    last = ord;
-                    dict[dictSize++] = ord;
+            try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(size)) {
+                for (int i = 0; i < size; i++) {
+                    builder.appendBytesRef(docValues.lookupOrd(dict[i]));
                 }
-                int from = starts[start];
-                int to = start + 1 == startCount ? expectedCount : starts[start + 1];
-                Arrays.fill(ords, from, to, dictSize - 1);
+                return builder.build();
             }
-        } finally {
-            blockFactory.recycleLongs(runs);
-            if (starts != null) {
-                blockFactory.recycleInts(starts);
-            }
-        }
-        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(dictSize)) {
-            for (int d = 0; d < dictSize; d++) {
-                builder.appendBytesRef(docValues.lookupOrd(dict[d]));
-            }
-            return builder.build();
         } catch (IOException e) {
             throw new UncheckedIOException("error resolving ordinals", e);
         } finally {
             blockFactory.recycleInts(dict);
         }
+    }
+
+    static int branchlessSearch(int[] sorted, int size, int key) {
+        int lo = 0;
+        int len = size;
+        while (len > 1) {
+            int half = len >>> 1;
+            lo += sorted[lo + half] <= key ? half : 0;
+            len -= half;
+        }
+        return lo;
     }
 
     private BytesRefBlock buildOrdinalBlock(BytesRefVector dictionary) {

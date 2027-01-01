@@ -89,7 +89,7 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
         try {
             String id = "0";
             Engine.IndexResult result = indexDoc(primary, "_doc", id);
-            PlainActionFuture<Boolean> f = new PlainActionFuture<>();
+            PlainActionFuture<PostWriteRefresh.RefreshShardResult> f = new PlainActionFuture<>();
             PostWriteRefresh postWriteRefresh = new PostWriteRefresh(transportService);
             postWriteRefresh.refreshShard(
                 WriteRequest.RefreshPolicy.WAIT_UNTIL,
@@ -114,7 +114,7 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
         try {
             String id = "0";
             Engine.IndexResult result = indexDoc(primary, "_doc", id);
-            PlainActionFuture<Boolean> f = new PlainActionFuture<>();
+            PlainActionFuture<PostWriteRefresh.RefreshShardResult> f = new PlainActionFuture<>();
             PostWriteRefresh postWriteRefresh = new PostWriteRefresh(transportService);
             postWriteRefresh.refreshShard(
                 WriteRequest.RefreshPolicy.IMMEDIATE,
@@ -138,7 +138,7 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
         try {
             String id = "0";
             Engine.IndexResult result = indexDoc(primary, "_doc", id);
-            PlainActionFuture<Boolean> f = new PlainActionFuture<>();
+            PlainActionFuture<PostWriteRefresh.RefreshShardResult> f = new PlainActionFuture<>();
             PostWriteRefresh postWriteRefresh = new PostWriteRefresh(transportService);
 
             ReplicationGroup replicationGroup = mock(ReplicationGroup.class);
@@ -173,7 +173,11 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
             } else {
                 releasable = () -> {};
             }
-            f.actionGet();
+            final var pendingRefresh = f.actionGet().pendingRefresh();
+            if (policy == WriteRequest.RefreshPolicy.IMMEDIATE) {
+                // we wait for the search shards to refresh once the primary permit is released
+                safeAwait(pendingRefresh);
+            }
             assertTrue(unpromotableRefreshRequestReceived.get());
             assertEngineContainsIdNoRefresh(primary, id);
             releasable.close();
@@ -223,7 +227,7 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
         recoverShardFromStore(primary);
         ReplicationGroup realReplicationGroup = primary.getReplicationGroup();
         try {
-            PlainActionFuture<Boolean> f = new PlainActionFuture<>();
+            PlainActionFuture<PostWriteRefresh.RefreshShardResult> f = new PlainActionFuture<>();
             PostWriteRefresh postWriteRefresh = new PostWriteRefresh(transportService);
 
             ReplicationGroup replicationGroup = mock(ReplicationGroup.class);

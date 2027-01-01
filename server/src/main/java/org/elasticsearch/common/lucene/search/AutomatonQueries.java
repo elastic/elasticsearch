@@ -320,7 +320,9 @@ public class AutomatonQueries {
      * leading to OOM.
      * <p>
      * The scan respects escape sequences ({@code \+}), character classes ({@code [+*?]}), and
-     * Lucene quoted strings ({@code "+++"}) where these characters are literals.
+     * Lucene quoted strings ({@code "+++"}) where these characters are literals. An operator character
+     * that starts an item (at the start of the pattern or after {@code (}, {@code |}, {@code &} or
+     * {@code ~}) is a literal too, so it is kept and only the operators after it are collapsed.
      *
      * @param pattern the raw regex pattern string
      * @return the pattern with redundant consecutive quantifiers collapsed
@@ -330,37 +332,11 @@ public class AutomatonQueries {
         Objects.requireNonNull(pattern, "pattern must not be null");
         final int length = pattern.length();
         StringBuilder sb = new StringBuilder(length);
-        boolean inCharClass = false;
-        boolean inQuotedString = false;
         boolean prevWasQuantifier = false;
-        for (int i = 0; i < length; i++) {
+        boolean atItemStart = true;
+        for (int i = 0; i < length;) {
             char c = pattern.charAt(i);
-            if (c == '\\' && i + 1 < length) {
-                sb.append(c);
-                sb.append(pattern.charAt(i + 1));
-                i++;
-                prevWasQuantifier = false;
-            } else if (inQuotedString) {
-                sb.append(c);
-                if (c == '"') {
-                    inQuotedString = false;
-                }
-                prevWasQuantifier = false;
-            } else if (inCharClass) {
-                sb.append(c);
-                if (c == ']') {
-                    inCharClass = false;
-                }
-                prevWasQuantifier = false;
-            } else if (c == '"') {
-                sb.append(c);
-                inQuotedString = true;
-                prevWasQuantifier = false;
-            } else if (c == '[') {
-                sb.append(c);
-                inCharClass = true;
-                prevWasQuantifier = false;
-            } else if (c == '+' || c == '*' || c == '?') {
+            if (atItemStart == false && isRepetitionOperator(c)) {
                 if (prevWasQuantifier == false) {
                     sb.append(c);
                     prevWasQuantifier = true;
@@ -368,12 +344,66 @@ public class AutomatonQueries {
                     int previousQuantifierIndex = sb.length() - 1;
                     sb.setCharAt(previousQuantifierIndex, collapseConsecutiveQuantifierPair(sb.charAt(previousQuantifierIndex), c));
                 }
+                i++;
             } else {
-                sb.append(c);
+                int end = Math.min(endOfToken(pattern, i), length);
+                sb.append(pattern, i, end);
                 prevWasQuantifier = false;
+                // '&' and '~' are operators only with some syntax flags. If they are literals here, one more quantifier is kept,
+                // which doesn't change what the pattern matches.
+                atItemStart = c == '(' || c == '|' || c == '&' || c == '~';
+                i = end;
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * Returns the index after the escape, quoted string, character class or single character that starts at {@code start}.
+     * It can be past the end of the pattern if the token is not closed.
+     */
+    private static int endOfToken(String pattern, int start) {
+        char c = pattern.charAt(start);
+        if (c == '\\') {
+            return nextCodePoint(pattern, start + 1);
+        }
+        if (c == '"') {
+            // a backslash is a literal in a quoted string
+            int close = pattern.indexOf('"', start + 1);
+            return close == -1 ? pattern.length() : close + 1;
+        }
+        if (c == '[') {
+            return endOfCharClass(pattern, start);
+        }
+        return nextCodePoint(pattern, start);
+    }
+
+    /** Ends the class where {@code RegExp} does: a {@code ]} that is its first character or the end of a range is a literal. */
+    private static int endOfCharClass(String pattern, int start) {
+        int i = start + 1;
+        if (hasCharAt(pattern, i, '^')) {
+            i++;
+        }
+        do {
+            if (hasCharAt(pattern, i, '\\')) {
+                i = nextCodePoint(pattern, i + 1);
+            } else {
+                i = nextCodePoint(pattern, i);
+                if (hasCharAt(pattern, i, '-')) {
+                    i++;
+                    i = nextCodePoint(pattern, hasCharAt(pattern, i, '\\') ? i + 1 : i);
+                }
+            }
+        } while (i < pattern.length() && pattern.charAt(i) != ']');
+        return i + 1;
+    }
+
+    private static int nextCodePoint(String pattern, int index) {
+        return index < pattern.length() ? index + Character.charCount(pattern.codePointAt(index)) : index + 1;
+    }
+
+    private static boolean hasCharAt(String pattern, int index, char c) {
+        return index < pattern.length() && pattern.charAt(index) == c;
     }
 
     private static char collapseConsecutiveQuantifierPair(char existing, char incoming) {

@@ -12,5 +12,6 @@ import org.elasticsearch.test.ESTestCase;
 public class LuceneTopNSourceBenchmarkTests extends ESTestCase {
     public void test() {
         LuceneTopNSourceBenchmark.selfTest();
+        LuceneTopNSourceBenchmark.selfTestStatus();
     }
 }

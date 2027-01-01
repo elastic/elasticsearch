@@ -246,6 +246,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(client.bulks, hasSize(1));
         BulkRequest bulk = client.bulks.getFirst();
         assertTrue(bulk.hasPreBuiltBatches());
+        assertFalse(bulk.autoCreateIndex());
         assertThat(bulk.requests().stream().map(r -> ((IndexRequest) r).indexSource().rowIndex()).toList(), equalTo(List.of(0, 1)));
         assertThat(
             sources(bulk),

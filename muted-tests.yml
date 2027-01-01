@@ -509,11 +509,6 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testResumingSearchableSnapshotFromPartialToFull
   issue: https://github.com/elastic/elasticsearch/issues/171853
-- class: org.elasticsearch.xpack.esql.action.IntoExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testWorkerLostAfterTheWriteWasSentFailsInto
-  issue: https://github.com/elastic/elasticsearch/issues/171921
 - class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlFetchRcs2IT
   tasks:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
@@ -522,3 +517,17 @@ tests:
   tasks:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   issue: https://github.com/elastic/elasticsearch/issues/171953
+- class: org.elasticsearch.xpack.esql.datasources.ExternalListingBoundsTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testPhase2FanOutPagedBoundsAndEarlyStopRefund
+  issue: https://github.com/elastic/elasticsearch/issues/171981
+- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecStatsIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.0.8#csvSpecTests#oldToNew
+  method: test {csv-spec:stats.nestedExpressionMultipleParams}
+  issue: https://github.com/elastic/elasticsearch/issues/172009
+- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecStatsPercentileIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.0.8#csvSpecTests#oldToNew
+  issue: https://github.com/elastic/elasticsearch/issues/172011

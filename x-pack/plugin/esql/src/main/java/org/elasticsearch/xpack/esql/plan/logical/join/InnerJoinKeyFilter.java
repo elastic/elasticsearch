@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
+import org.apache.lucene.sandbox.document.HalfFloatPoint;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
@@ -49,13 +50,13 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
  * Replaces the {@link SubqueryJoinKeys} on the left side of an {@code INNER JOIN} on a subquery once the subquery has run: with the
  * subquery's keys where the left side's index can answer them, and with nothing elsewhere. A selective subquery then lets the index
  * skip the rows that can't match, rather than read them all for the hash join to drop. The hash join still runs, finds the matches
- * and adds the subquery's columns: the filter only has to keep every row that matches.
+ * and adds the subquery's columns: the filter only has to keep every row that matches, and must never fail the query.
  * <p>
  * The optimizer has already moved each {@link SubqueryJoinKeys} as far down as a filter may go. One that sits right on an index,
  * on a field of it, becomes a filter on the keys, which the index answers as a {@code terms} query. Any other is dropped: evaluated
  * row by row, the list of keys costs more than the hash lookup it saves. The subquery must also return few enough distinct keys: as
- * many as an {@code IN} subquery keeps as a list of values (see {@link AbstractInSubqueryJoin#filterPathThreshold}). With several
- * keys, each key gets a filter of its own.
+ * many as an {@code IN} subquery keeps as a list of values (see {@link AbstractInSubqueryJoin#filterPathThreshold}), and no more
+ * than the index accepts in a {@code terms} query. With several keys, each key gets a filter of its own.
  * <p>
  * The filter is {@link MvIntersects}, which keeps a row if any value of its key is in the list, and is answered as a plain
  * {@code terms} query. The join drops a row with a multivalued key and warns about it, so the warning still comes for a multivalued
@@ -140,11 +141,12 @@ final class InnerJoinKeyFilter {
         if (block.elementType() != PlannerUtils.toElementType(field.dataType())) {
             return null;
         }
-        int threshold = AbstractInSubqueryJoin.filterPathThreshold(
-            relation,
-            context.inSubqueryHashJoinThreshold(),
-            context.maxIndexedValues()
-        );
+        int maxIndexedValues = context.maxIndexedValues().applyAsInt(relation);
+        int threshold = AbstractInSubqueryJoin.filterPathThreshold(relation, context.inSubqueryHashJoinThreshold(), r -> maxIndexedValues);
+        // An IN uses a threshold someone set even above what the index accepts, but more keys would fail the query here.
+        if (maxIndexedValues > 0) {
+            threshold = Math.min(threshold, maxIndexedValues);
+        }
         // Each index the filter landed on may accept a different number of values.
         DistinctValuesKey cacheKey = new DistinctValuesKey(channel, threshold);
         if (distinctValues.containsKey(cacheKey) == false) {
@@ -155,7 +157,19 @@ final class InnerJoinKeyFilter {
         if (values == null || values.isEmpty()) {
             return null;
         }
+        if (field.dataType() == DOUBLE && values.stream().allMatch(value -> fitsHalfFloat((Double) value)) == false) {
+            return null;
+        }
         return new MvIntersects(keys.source(), field, new Literal(keys.source(), values, field.dataType()));
+    }
+
+    /**
+     * Whether {@code value} is in the range of a {@code half_float}, the narrowest field read as {@code double}. The coordinator only
+     * sees {@code double}, and the shard of a {@code half_float} or {@code float} field rejects a {@code terms} query with a value out
+     * of its range, where a single {@code term} would match nothing.
+     */
+    private static boolean fitsHalfFloat(double value) {
+        return Float.isFinite(HalfFloatPoint.sortableShortToHalfFloat(HalfFloatPoint.halfFloatToSortableShort((float) value)));
     }
 
     private static boolean pushable(FieldAttribute field) {

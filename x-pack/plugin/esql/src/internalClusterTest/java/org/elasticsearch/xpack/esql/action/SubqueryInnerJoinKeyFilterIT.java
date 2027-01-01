@@ -16,6 +16,7 @@ import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
@@ -77,6 +78,10 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
                     "type=long",
                     "k_double",
                     "type=double",
+                    "k_half_float",
+                    "type=half_float",
+                    "k_float",
+                    "type=float",
                     "k_ip",
                     "type=ip",
                     "k_version",
@@ -97,6 +102,8 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
             source.put("k_integer", i * 3);
             source.put("k_long", 10_000_000_000L + i);
             source.put("k_double", i + 0.5);
+            source.put("k_half_float", i);
+            source.put("k_float", i + 0.5);
             source.put("k_ip", "10.0." + (i / 256) + "." + (i % 256));
             source.put("k_version", "1.0." + i);
             source.put("k_boolean", i % 10 == 0);
@@ -158,6 +165,36 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
 
         assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
         assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * A {@code half_float} field is read as {@code double}, and its shard rejects a {@code terms} query with a value it can't hold,
+     * such as {@code 100000.0}. So the left side isn't filtered, and the key that fits still matches.
+     */
+    public void testHalfFloatKeyOutOfItsRangeReadsEveryRow() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (ROW k_half_float = [1.0, 100000.0] | MV_EXPAND k_half_float) ON k_half_float
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(1L, 1L))));
+        assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
+    }
+
+    /**
+     * A {@code float} field is read as {@code double}, and its shard rejects a {@code terms} query with a value it can't hold, such as
+     * {@code 1.0E40}. So the left side isn't filtered, and the key that fits still matches.
+     */
+    public void testFloatKeyOutOfItsRangeReadsEveryRow() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (ROW k_float = [1.5, 1.0E40] | MV_EXPAND k_float) ON k_float
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(1L, 1L))));
+        assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
     }
 
     public void testIpKey() {
@@ -293,6 +330,23 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
 
         assertThat(result.rows(), equalTo(List.of(List.of(150L, 11_175L))));
         assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * A threshold set above the index's {@code index.max_terms_count} is capped at it: 150 keys are more than the index accepts in a
+     * {@code terms} query, so the left side isn't filtered rather than the query failing.
+     */
+    public void testThresholdAboveMaxTermsCountReadsEveryRow() {
+        updateIndexSettings(Settings.builder().put(IndexSettings.MAX_TERMS_COUNT_SETTING.getKey(), 120), "events");
+        updateClusterSettings(Settings.builder().put(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey(), 500));
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 150 | KEEP k_keyword) ON k_keyword
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(150L, 11_175L))));
+        assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
     }
 
     /**

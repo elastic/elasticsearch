@@ -328,7 +328,7 @@ public class PlannerSettings {
      * It also limits the keys on which an {@code INNER JOIN} on a subquery filters the index its left side reads (see
      * {@code InnerJoinKeyFilter}): when the subquery returns more distinct keys, the join reads the whole index. {@code 0} turns that
      * filter off, and {@code -1} lets it grow to the index's {@code index.max_terms_count}, when known. A value above {@code 0} is
-     * capped by a known {@code index.max_terms_count} below 100, as for a positive {@code IN}.
+     * capped by a known {@code index.max_terms_count}, whatever its value.
      */
     public static final Setting<Integer> IN_SUBQUERY_HASH_JOIN_THRESHOLD = Setting.intSetting(
         "esql.in_subquery_hash_join_threshold",

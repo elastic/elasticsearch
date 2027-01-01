@@ -11,15 +11,18 @@ package org.elasticsearch.action.search;
 
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TopDocs;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.common.util.concurrent.CountDown;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.InternalScrollSearchRequest;
 import org.elasticsearch.search.internal.SearchContext;
@@ -229,13 +232,27 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
 
     protected abstract SearchPhase moveToNextPhase(BiFunction<String, String, DiscoveryNode> clusterNodeLookup);
 
+    /**
+     * Whether the initial phase also fetches the hits of the page, as it does for a scroll over one shard, which queries and fetches in
+     * one request. Failures of it are reported as failures of the query phase. The shard has moved its scroll cursor past the page by the
+     * time a circuit breaker trips, for instance on a cross-cluster gateway that relays the page, so such a trip is handled like a failure
+     * of the fetch phase. Other failures say nothing about the cursor, so they are not.
+     *
+     * <p>Any circuit breaker trip counts, since the failure does not tell where it happened. A trip on the data node before it started
+     * the fetch, which would have left the cursor in place, frees the context too, so the scroll cannot be retried. That is accepted, as
+     * a retry that silently skips a page is worse than a scroll that has to be started again.
+     */
+    protected boolean initialPhaseFetchesHits() {
+        return false;
+    }
+
     protected abstract void onFirstPhaseResult(int shardId, T result);
 
     protected SearchPhase sendResponsePhase(
         SearchPhaseController.ReducedQueryPhase queryPhase,
         final AtomicArray<? extends SearchPhaseResult> fetchResults
     ) {
-        return new SearchPhase("fetch") {
+        return new SearchPhase(FetchSearchPhase.NAME) {
             @Override
             protected void run() {
                 sendResponse(queryPhase, fetchResults);
@@ -277,7 +294,7 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
                 ActionListener.respondAndRelease(listener, searchResponse);
             }
         } catch (Exception e) {
-            listener.onFailure(new ReduceSearchPhaseException("fetch", "inner finish failed", e, buildShardFailures()));
+            listener.onFailure(new ReduceSearchPhaseException(FetchSearchPhase.NAME, "inner finish failed", e, buildShardFailures()));
         }
     }
 
@@ -309,7 +326,28 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
                         new SearchContextMissingNodesException(SearchContextMissingNodesException.ContextType.SCROLL, missingNodeIds)
                     );
                 } else {
-                    listener.onFailure(new SearchPhaseExecutionException(phaseName, "all shards failed", failure, failures));
+                    final Exception allShardsFailed = new SearchPhaseExecutionException(phaseName, "all shards failed", failure, failures);
+                    // A shard moves its scroll cursor past a page when it starts fetching it. When no shard returned the page, a retry
+                    // with the same scroll id would continue after it and skip it without any error, so free the contexts and let the
+                    // retry fail instead. A rejection by the search thread pool happens before the cursor moves, so the shards keep
+                    // their contexts for it, and so do we.
+                    final boolean cursorMayHaveMoved = FetchSearchPhase.NAME.equals(phaseName)
+                        ? allTransientRejections(failures) == false
+                        : initialPhaseFetchesHits() && anyCircuitBreakerTrip(failures);
+                    if (cursorMayHaveMoved) {
+                        // The failure is reported once the contexts are freed, so that a retry cannot overtake the free
+                        final ActionListener<ClearScrollResponse> reportFailure = ActionListener.notifyOnce(
+                            ActionListener.running(() -> listener.onFailure(allShardsFailed))
+                        );
+                        try {
+                            freeScrollContexts(reportFailure);
+                        } catch (Exception e) {
+                            allShardsFailed.addSuppressed(e);
+                            reportFailure.onFailure(e);
+                        }
+                    } else {
+                        listener.onFailure(allShardsFailed);
+                    }
                 }
             } else {
                 SearchPhase phase = nextPhaseSupplier.get();
@@ -321,6 +359,19 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
                 }
             }
         }
+    }
+
+    private static boolean allTransientRejections(List<ShardSearchFailure> failures) {
+        return failures.stream().allMatch(f -> f.getCause() != null && SearchService.isTransientRejection(f.getCause()));
+    }
+
+    private static boolean anyCircuitBreakerTrip(List<ShardSearchFailure> failures) {
+        return failures.stream()
+            .anyMatch(f -> f.getCause() != null && ExceptionsHelper.unwrap(f.getCause(), CircuitBreakingException.class) != null);
+    }
+
+    private void freeScrollContexts(ActionListener<ClearScrollResponse> onFreed) {
+        new ClearScrollController(Arrays.asList(scrollId.getContext()), onFreed, nodes, logger, searchTransportService).run();
     }
 
     protected Transport.Connection getConnection(String clusterAlias, DiscoveryNode node) {

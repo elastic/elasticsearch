@@ -834,7 +834,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             NODE_SEARCH_ACTION_NAME,
             true,
             NodeQueryResponse::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
     }
 

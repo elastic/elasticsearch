@@ -19,6 +19,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.cluster.ClusterName;
@@ -33,6 +34,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.PeakRecordingCircuitBreaker;
+import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
@@ -96,6 +98,7 @@ import org.elasticsearch.transport.RequestHandlerRegistry;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TestProxyConnections;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportActionProxy;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestOptions;
@@ -2440,5 +2443,92 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
         TransportService transportService = mock(TransportService.class);
         when(transportService.getThreadPool()).thenReturn(threadPool);
         return transportService;
+    }
+
+    /**
+     * A cross-cluster gateway relays the response of a batched query, which holds the top docs of every shard of a node, and keeps it in
+     * memory until it is written, as the data node does. So the proxy of the batched query must be registered with the request breaker,
+     * as the proxies of the other shard search actions are, or the gateway holds these responses uncharged.
+     */
+    public void testBatchedQueryProxyChargesRelayedResponsesToTheRequestBreaker() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService transportService = MockTransportService.createNewService(
+            Settings.EMPTY,
+            VersionInformation.CURRENT,
+            TransportVersion.current(),
+            threadPool
+        );
+        try {
+            TrackingCircuitBreaker requestBreaker = new TrackingCircuitBreaker();
+            // Mocked because registering the action only asks it for the breaker, and the handler that would use the rest is replaced
+            // below
+            SearchService searchService = mock(SearchService.class);
+            when(searchService.getCircuitBreaker()).thenReturn(requestBreaker);
+            transportService.start();
+            transportService.acceptIncomingRequests();
+            SearchQueryThenFetchAsyncAction.registerNodeSearchAction(
+                new SearchTransportService(transportService, null, null),
+                searchService,
+                new SearchPhaseController((t, r) -> InternalAggregationTestCase.emptyReduceContextBuilder()),
+                new NamedWriteableRegistry(List.of())
+            );
+            // The proxy relays to this node, which answers at once, so that a response is relayed without running a search
+            transportService.addRequestHandlingBehavior(
+                SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME,
+                (handler, request, channel, task) -> channel.sendResponse(ActionResponse.Empty.INSTANCE)
+            );
+
+            AtomicBoolean sent = new AtomicBoolean();
+            TransportChannel channel = new TransportChannel() {
+                @Override
+                public String getProfileName() {
+                    return "test";
+                }
+
+                @Override
+                public void sendResponse(TransportResponse response) {
+                    sendResponse(response, null);
+                }
+
+                @Override
+                public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
+                    sent.set(true);
+                }
+
+                @Override
+                public void sendResponse(Exception exception) {
+                    throw new AssertionError("the proxy must relay the response", exception);
+                }
+            };
+            SearchRequest searchRequest = new SearchRequest();
+            searchRequest.allowPartialSearchResults(true);
+            @SuppressWarnings("unchecked") // the proxy registry of this action takes the proxy request type
+            var proxyRegistry = (RequestHandlerRegistry<TransportRequest>) transportService.getRequestHandler(
+                TransportActionProxy.getProxyAction(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME)
+            );
+            proxyRegistry.getHandler()
+                .messageReceived(
+                    TransportActionProxy.wrapRequest(
+                        transportService.getLocalNode(),
+                        new SearchQueryThenFetchAsyncAction.NodeQueryRequest(searchRequest, 1, 0L, null)
+                    ),
+                    channel,
+                    new SearchShardTask(
+                        1,
+                        "transport",
+                        SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME,
+                        "",
+                        TaskId.EMPTY_TASK_ID,
+                        Map.of()
+                    )
+                );
+
+            assertTrue("the proxy must have relayed the response", sent.get());
+            assertThat("the proxy must charge the relayed response to the request breaker", requestBreaker.peak(), greaterThan(0L));
+            assertEquals("the proxy must give back what it charged", 0L, requestBreaker.getUsed());
+        } finally {
+            transportService.close();
+            terminate(threadPool);
+        }
     }
 }

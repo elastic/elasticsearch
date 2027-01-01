@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171625
+summary: Charge shard search responses to request breaker
+type: bug

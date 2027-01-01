@@ -636,6 +636,14 @@ public class BlockFactory {
         return new BytesRefVectorBuilder(estimatedSize, bigArrays, this);
     }
 
+    /**
+     * Pre-sizes the value buffer using {@code byteHint} so the estimated entry count can size the offsets independently.
+     * A non-positive hint uses the default estimate.
+     */
+    public BytesRefVector.Builder newBytesRefVectorBuilder(int estimatedSize, long byteHint) {
+        return new BytesRefVectorBuilder(estimatedSize, bigArrays, this, byteHint);
+    }
+
     public BytesRefVector newBytesRefArrayVector(BytesRefArray values, int positionCount) {
         var b = new BytesRefArrayVector(values, positionCount, this);
         adjustBreaker(b.ramBytesUsed() - values.bigArraysRamBytesUsed());

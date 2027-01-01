@@ -603,6 +603,17 @@ public class BlockFactoryTests extends ESTestCase {
         }
     }
 
+    public void testBytesRefVectorBuilderWithByteHint() {
+        BytesRef value = new BytesRef(new byte[512]);
+        try (var builder = blockFactory.newBytesRefVectorBuilder(2, 2L * value.length)) {
+            long initialBytes = builder.estimatedBytes();
+            builder.appendBytesRef(value);
+            builder.appendBytesRef(value);
+            assertThat(builder.estimatedBytes(), equalTo(initialBytes));
+            releaseAndAssertBreaker(builder.build());
+        }
+    }
+
     public void testBytesRefVectorBuilderWithPossiblyLargeEstimateEmpty() {
         var builder = blockFactory.newBytesRefVectorBuilder(randomIntBetween(0, 2048));
         assertThat(breaker.getUsed(), greaterThan(0L));

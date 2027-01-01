@@ -25,7 +25,9 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -33,16 +35,19 @@ import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
-import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 
 public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
 
@@ -115,27 +120,6 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         }
     }
 
-    public void testCompactWithNulls() {
-        assertCompactToUnique(new int[] { -1, -1, -1, -1, 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactNoNulls() {
-        assertCompactToUnique(new int[] { 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactDups() {
-        assertCompactToUnique(new int[] { 0, 0, 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactSkips() {
-        assertCompactToUnique(new int[] { 2, 7, 1000 }, List.of(2, 7, 1000));
-    }
-
-    private void assertCompactToUnique(int[] sortedOrds, List<Integer> expected) {
-        int uniqueLength = SingletonOrdinalsBuilder.compactToUnique(sortedOrds);
-        assertMap(Arrays.stream(sortedOrds).mapToObj(Integer::valueOf).limit(uniqueLength).toList(), matchesList(expected));
-    }
-
     public void testAllNull() throws IOException {
         BlockFactory factory = blockFactory();
         int count = 1000;
@@ -148,16 +132,16 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
             try (IndexReader reader = indexWriter.getReader()) {
                 for (LeafReaderContext ctx : reader.leaves()) {
                     SortedDocValues docValues = ctx.reader().getSortedDocValues("f");
-                    try (
-                        SingletonOrdinalsBuilder builder = new SingletonOrdinalsBuilder(factory, docValues, ctx.reader().numDocs(), false);
-                    ) {
+                    try (var builder = new SingletonOrdinalsBuilder(factory, docValues, ctx.reader().numDocs(), false)) {
                         for (int i = 0; i < ctx.reader().maxDoc(); i++) {
                             if (ctx.reader().getLiveDocs() == null || ctx.reader().getLiveDocs().get(i)) {
                                 assertThat(docValues.advanceExact(i), equalTo(true));
                                 builder.appendNull();
                             }
                         }
-                        try (BytesRefBlock built = buildOrdinalsBuilder(builder)) {
+                        try (BytesRefBlock built = builder.build()) {
+                            assertThat(built.elementType(), equalTo(ElementType.BYTES_REF));
+                            assertThat(built.getPositionCount(), equalTo(ctx.reader().numDocs()));
                             for (int p = 0; p < built.getPositionCount(); p++) {
                                 assertThat(built.isNull(p), equalTo(true));
                             }
@@ -183,18 +167,16 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                 assertThat(reader.leaves(), hasSize(1));
                 for (LeafReaderContext ctx : reader.leaves()) {
                     int batchSize = between(40, 100);
-                    int ord = random().nextInt(numOrds);
-                    try (
-                        var b1 = new SingletonOrdinalsBuilder(factory, ctx.reader().getSortedDocValues("f"), batchSize, randomBoolean());
-                        var b2 = new SingletonOrdinalsBuilder(factory, ctx.reader().getSortedDocValues("f"), batchSize, randomBoolean())
-                    ) {
-                        for (int i = 0; i < batchSize; i++) {
-                            appendOrd(b1, ord);
-                            appendOrd(b2, ord);
+                    int[] rowOrds = new int[batchSize];
+                    Arrays.fill(rowOrds, random().nextInt(numOrds));
+                    SortedDocValues terms = ctx.reader().getSortedDocValues("f");
+                    try (var builder = new SingletonOrdinalsBuilder(factory, terms, batchSize, randomBoolean())) {
+                        for (int ord : rowOrds) {
+                            appendOrd(builder, ord);
                         }
-                        try (BytesRefBlock block1 = b1.build(); BytesRefBlock block2 = b2.buildRegularBlock()) {
-                            assertThat(block1, equalTo(block2));
-                            assertNotNull(block1.asOrdinals());
+                        try (BytesRefBlock actual = builder.build(); BytesRefBlock expected = buildExpectedBlock(factory, terms, rowOrds)) {
+                            assertThat(actual, equalTo(expected));
+                            assertNotNull(actual.asOrdinals());
                         }
                     }
                 }
@@ -216,24 +198,24 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                 LeafReaderContext ctx = reader.leaves().get(0);
                 for (int count : new int[] { 8000, 3000, 5000 }) {
                     boolean isDense = randomBoolean();
-                    try (
-                        var b1 = new SingletonOrdinalsBuilder(factory, ctx.reader().getSortedDocValues("f"), count, isDense);
-                        var b2 = new SingletonOrdinalsBuilder(factory, ctx.reader().getSortedDocValues("f"), count, isDense)
-                    ) {
+                    int[] rowOrds = new int[count];
+                    SortedDocValues terms = ctx.reader().getSortedDocValues("f");
+                    try (var builder = new SingletonOrdinalsBuilder(factory, terms, count, isDense)) {
                         for (int i = 0; i < count; i++) {
                             if (isDense == false && randomBoolean()) {
-                                b1.appendNull();
-                                b2.appendNull();
+                                rowOrds[i] = -1;
+                                builder.appendNull();
                             } else {
-                                int ord = random().nextInt(numOrds);
-                                b1.appendOrd(ord);
-                                b2.appendOrd(ord);
+                                rowOrds[i] = random().nextInt(numOrds);
+                                builder.appendOrd(rowOrds[i]);
                             }
                         }
-                        try (BytesRefBlock block1 = b1.build(); BytesRefBlock block2 = b2.buildRegularBlock()) {
-                            assertThat(block1.getPositionCount(), equalTo(count));
-                            assertThat(block1, equalTo(block2));
-                            assertNotNull(block1.asOrdinals());
+                        try (BytesRefBlock actual = builder.build(); BytesRefBlock expected = buildExpectedBlock(factory, terms, rowOrds)) {
+                            assertThat(actual.getPositionCount(), equalTo(count));
+                            assertThat(actual, equalTo(expected));
+                            long distinct = Arrays.stream(rowOrds).filter(ord -> ord != -1).distinct().count();
+                            boolean expectOrdinals = OrdinalBytesRefBlock.isDense(expected.getTotalValueCount(), distinct);
+                            assertThat(actual.asOrdinals() != null, equalTo(expectOrdinals));
                         }
                     }
                 }
@@ -241,6 +223,194 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         }
         local.close();
         assertThat(parent.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testEmitOrdinalForSparseOrdinals() throws IOException {
+        BlockFactory parent = blockFactory();
+        LocalCircuitBreaker local = new LocalCircuitBreaker(parent.breaker(), 0, 0);
+        testSparseOrdinals(parent.newChildFactory(local), between(2, 50));
+        local.close();
+        assertThat(parent.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testSparseOrdinalsWithCranky() {
+        testWithCrankyBlockFactory(factory -> {
+            try {
+                testSparseOrdinals(factory, randomBoolean() ? between(2, 50) : between(3000, 5000));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            assertThat(factory.breaker().getUsed(), equalTo(0L));
+        });
+    }
+
+    public void testRegularBlockForManyDistinctOrdinals() throws IOException {
+        testSparseOrdinals(blockFactory(), between(3000, 5000));
+    }
+
+    public void testBranchlessSearch() {
+        for (int iter = 0; iter < 100; iter++) {
+            int size = randomBoolean() ? between(1, 16) : between(17, 10_000);
+            int[] sorted = new int[size + between(0, 8)];
+            Arrays.fill(sorted, randomInt());
+            int ord = between(0, 100);
+            for (int i = 0; i < size; i++) {
+                sorted[i] = ord;
+                ord += between(1, 1000);
+            }
+            for (int i = 0; i < size; i++) {
+                int key = sorted[i];
+                assertThat(
+                    SingletonOrdinalsBuilder.branchlessSearch(sorted, size, key),
+                    equalTo(Arrays.binarySearch(sorted, 0, size, key))
+                );
+            }
+        }
+    }
+
+    public void testDictionarySizingWithVariableLengthTerms() throws IOException {
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (int i = 0; i <= 100; i++) {
+                // One shorter term forces an offsets array alongside the string bytes.
+                byte[] term = new byte[i == 1 ? 19 : 20];
+                term[0] = (byte) i;
+                writer.addDocument(List.of(new SortedDocValuesField("f", new BytesRef(term))));
+            }
+            try (IndexReader reader = DirectoryReader.open(writer)) {
+                SortedDocValues terms = reader.leaves().getFirst().reader().getSortedDocValues("f");
+                // The gap pushes the range over the density threshold, exercising the runs path.
+                for (int lastOrd : new int[] { 99, 100 }) {
+                    try (var builder = new SingletonOrdinalsBuilder(blockFactory(), terms, 200, true)) {
+                        for (int ord = 0; ord < 99; ord++) {
+                            builder.appendOrds(ord, 2);
+                        }
+                        builder.appendOrds(lastOrd, 2);
+                        assertThat(builder.shouldUseRangeOrdinals(), equalTo(lastOrd == 99));
+                        try (BytesRefBlock block = builder.build()) {
+                            BytesRefVector dictionary = block.asOrdinals().getDictionaryVector();
+                            assertThat(dictionary.getPositionCount(), equalTo(100));
+                            // 2,000 bytes of capacity and 101 integer offsets leave room for headers under 4 KiB.
+                            assertThat(dictionary.ramBytesUsed(), lessThan(ByteSizeValue.ofKb(4).getBytes()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public void testSparseOrdinalDensityBoundaries() throws IOException {
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (int i = 0; i < 20; i++) {
+                writer.addDocument(List.of(new SortedDocValuesField("f", new BytesRef("value-" + i))));
+            }
+            try (IndexReader reader = DirectoryReader.open(writer)) {
+                SortedDocValues terms = reader.leaves().get(0).reader().getSortedDocValues("f");
+                // A single repeated term exercises the range check. Two or more force the sparse path.
+                assertFalse(buildsOrdinalBlock(terms, 9, 1));
+                assertTrue(buildsOrdinalBlock(terms, 10, 1));
+                assertFalse(buildsOrdinalBlock(terms, 2, 2));
+                assertFalse(buildsOrdinalBlock(terms, 9, 2));
+                assertTrue(buildsOrdinalBlock(terms, 10, 5));
+                assertFalse(buildsOrdinalBlock(terms, 10, 6));
+                assertFalse(buildsOrdinalBlock(terms, 10, 10));
+                assertFalse(buildsOrdinalBlock(terms, 11, 11));
+                assertTrue(buildsOrdinalBlock(terms, 20, 10));
+                assertFalse(buildsOrdinalBlock(terms, 20, 11));
+            }
+        }
+    }
+
+    private boolean buildsOrdinalBlock(SortedDocValues terms, int valueCount, int distinctCount) {
+        // Start with the two extremes to force the sparse path even with only two distinct terms.
+        int[] ords = { 0, 19, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        try (var builder = new SingletonOrdinalsBuilder(blockFactory(), terms, 20, false)) {
+            for (int i = 0; i < valueCount; i++) {
+                builder.appendOrd(ords[i % distinctCount]);
+            }
+            for (int i = valueCount; i < 20; i++) {
+                builder.appendNull();
+            }
+            try (BytesRefBlock block = builder.build()) {
+                assertThat(block.getTotalValueCount(), equalTo(valueCount));
+                if (valueCount == block.getPositionCount() && block.asOrdinals() != null) {
+                    // With no nulls, the block owns the original array even before the builder closes.
+                    assertThat(block.blockFactory().breaker().getUsed(), equalTo(block.ramBytesUsed()));
+                }
+                return block.asOrdinals() != null;
+            }
+        }
+    }
+
+    private void testSparseOrdinals(BlockFactory factory, int maxTermsPerPage) throws IOException {
+        int numOrds = between(10_000, 20_000);
+        try (Directory directory = newDirectory(); IndexWriter indexWriter = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (int o = 0; o < numOrds; o++) {
+                indexWriter.addDocument(List.of(new SortedDocValuesField("f", new BytesRef("value-" + o))));
+            }
+            try (IndexReader reader = DirectoryReader.open(indexWriter)) {
+                assertThat(reader.leaves(), hasSize(1));
+                LeafReaderContext ctx = reader.leaves().get(0);
+                for (int count : new int[] { 4000, 1000, 2500 }) {
+                    // The first and last ordinals keep the range too wide for buildOrdinalFromRange.
+                    int[] pageOrds = new int[maxTermsPerPage];
+                    pageOrds[0] = 0;
+                    pageOrds[1] = numOrds - 1;
+                    for (int i = 2; i < pageOrds.length; i++) {
+                        pageOrds[i] = random().nextInt(numOrds);
+                    }
+                    boolean isDense = randomBoolean();
+                    double nullRate = isDense ? 0 : randomDoubleBetween(0.01, 0.5, true);
+                    boolean runs = randomBoolean();
+                    int[] rowOrds = new int[count];
+                    int values = 0;
+                    for (int i = 0; i < count; i++) {
+                        if (random().nextDouble() < nullRate) {
+                            rowOrds[i] = -1;
+                        } else {
+                            rowOrds[i] = pageOrds[values < 2 ? values
+                                : runs ? i * pageOrds.length / count
+                                : random().nextInt(pageOrds.length)];
+                            values++;
+                        }
+                    }
+                    if (randomBoolean()) {
+                        // sorted by ordinal
+                        int[] sorted = Arrays.stream(rowOrds).filter(o -> o != -1).sorted().toArray();
+                        for (int i = 0, v = 0; i < count; i++) {
+                            if (rowOrds[i] != -1) {
+                                rowOrds[i] = sorted[v++];
+                            }
+                        }
+                    }
+                    Set<Integer> distinct = new HashSet<>();
+                    SortedDocValues terms = ctx.reader().getSortedDocValues("f");
+                    try (var builder = new SingletonOrdinalsBuilder(factory, terms, count, isDense)) {
+                        for (int ord : rowOrds) {
+                            if (ord == -1) {
+                                builder.appendNull();
+                            } else {
+                                appendOrd(builder, ord);
+                                distinct.add(ord);
+                            }
+                        }
+                        assertThat(builder.shouldUseRangeOrdinals(), equalTo(false));
+                        try (BytesRefBlock actual = builder.build(); BytesRefBlock expected = buildExpectedBlock(factory, terms, rowOrds)) {
+                            assertThat(actual.getPositionCount(), equalTo(count));
+                            assertThat(actual, equalTo(expected));
+                            assertNull(expected.asOrdinals());
+                            if (OrdinalBytesRefBlock.isDense(values, distinct.size())) {
+                                OrdinalBytesRefBlock ordinals = actual.asOrdinals();
+                                assertNotNull(ordinals);
+                                assertTrue(ordinals.isDense());
+                                assertThat(ordinals.getDictionaryVector().getPositionCount(), equalTo(distinct.size()));
+                            } else {
+                                assertNull(actual.asOrdinals());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void appendOrd(SingletonOrdinalsBuilder builder, int ord) {
@@ -306,11 +476,16 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         }
     }
 
-    static BytesRefBlock buildOrdinalsBuilder(SingletonOrdinalsBuilder builder) {
-        if (randomBoolean()) {
-            return builder.buildRegularBlock();
-        } else {
-            return builder.buildOrdinal();
+    private static BytesRefBlock buildExpectedBlock(BlockFactory factory, SortedDocValues terms, int[] ords) throws IOException {
+        try (BytesRefBlock.Builder builder = factory.newBytesRefBlockBuilder(ords.length)) {
+            for (int ord : ords) {
+                if (ord == -1) {
+                    builder.appendNull();
+                } else {
+                    builder.appendBytesRef(terms.lookupOrd(ord));
+                }
+            }
+            return builder.build();
         }
     }
 }

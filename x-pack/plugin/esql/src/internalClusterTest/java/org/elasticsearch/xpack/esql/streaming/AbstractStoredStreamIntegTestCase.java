@@ -80,6 +80,24 @@ public abstract class AbstractStoredStreamIntegTestCase extends AbstractEsqlInte
     }
 
     @Before
+    public void stopMaintenanceServicesUnlessNeeded() {
+        if (needsMaintenanceServices() == false) {
+            stopMaintenanceServices();
+        }
+    }
+
+    protected boolean needsMaintenanceServices() {
+        return false;
+    }
+
+    /** Stops the reaper that each node runs. It would remove streams while a test still looks at them. */
+    public static void stopMaintenanceServices() {
+        if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled()) {
+            internalCluster().getDataNodeInstances(StreamResultsMaintenanceService.class).forEach(StreamResultsMaintenanceService::stop);
+        }
+    }
+
+    @Before
     public void chooseNode() {
         nodeName = randomFrom(internalCluster().getNodeNames());
         nodeId = internalCluster().getInstance(ClusterService.class, nodeName).localNode().getId();

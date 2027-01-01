@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.Read;
 import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.StoredStreams.Writer;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
+import org.elasticsearch.xpack.esql.streaming.AbstractStoredStreamIntegTestCase;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
@@ -131,6 +132,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
     @Before
     public void setUpStreams() throws IOException {
+        AbstractStoredStreamIntegTestCase.stopMaintenanceServices();
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
         streams = new StreamQueryTestUtils.StoredStreams(node -> createRestClient(node));
         httpNode = streams.httpNode();

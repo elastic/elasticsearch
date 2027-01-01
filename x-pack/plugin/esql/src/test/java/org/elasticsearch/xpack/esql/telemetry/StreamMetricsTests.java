@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.telemetry;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.List;
@@ -118,6 +119,87 @@ public class StreamMetricsTests extends ESTestCase {
 
     public void testNoopRecordsNothingAndDoesNotFail() {
         StreamMetrics.NOOP.recordResponse("none", StreamMetrics.Termination.FAILED, true, true, 1, 1, 1, 1);
+    }
+
+    /** The names are written out: they are what dashboards and alerts key on, so they must not change by accident. */
+    public void testRecordReaped() {
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        StreamMetrics metrics = new StreamMetrics(registry);
+
+        metrics.recordReaped(3, 2, 5);
+
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, "es.esql.stream.reaper.deleted.total"), 3, Map.of());
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, "es.esql.stream.reaper.failures.total"), 2, Map.of());
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, "es.esql.stream.reaper.swept.total"), 5, Map.of());
+    }
+
+    /** A run without removed streams adds nothing to its counter, and the same goes for failed and swept streams. */
+    public void testRecordReapedCountsOnlyWhatARunDid() {
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        StreamMetrics metrics = new StreamMetrics(registry);
+
+        metrics.recordReaped(0, 0, 0);
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), empty());
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), empty());
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), empty());
+
+        metrics.recordReaped(0, 2, 0);
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), empty());
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), empty());
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), 2, Map.of());
+
+        metrics.recordReaped(4, 0, 0);
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), 4, Map.of());
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), 2, Map.of());
+    }
+
+    /**
+     * The reaper records at the end of a run, where an exception would keep the run from completing. A counter that fails does not
+     * lose what the others count.
+     */
+    public void testRecordReapedWithACounterThatThrows() {
+        RecordingMeterRegistry deletedThrows = withCounterThatThrows(StreamMetrics.REAPER_DELETED_TOTAL);
+        new StreamMetrics(deletedThrows).recordReaped(3, 2, 5);
+        assertMeasurement(only(deletedThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), 2, Map.of());
+        assertMeasurement(only(deletedThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), 5, Map.of());
+
+        RecordingMeterRegistry failuresThrows = withCounterThatThrows(StreamMetrics.REAPER_FAILURES_TOTAL);
+        new StreamMetrics(failuresThrows).recordReaped(3, 2, 5);
+        assertMeasurement(only(failuresThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), 3, Map.of());
+        assertMeasurement(only(failuresThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), 5, Map.of());
+    }
+
+    /** The real registry, but the counter {@code broken} fails as that of a broken meter would. */
+    private static RecordingMeterRegistry withCounterThatThrows(String broken) {
+        return new RecordingMeterRegistry() {
+            @Override
+            protected LongCounter buildLongCounter(String name, String description, String unit) {
+                if (name.equals(broken) == false) {
+                    return super.buildLongCounter(name, description, unit);
+                }
+                return new LongCounter() {
+                    @Override
+                    public String getName() {
+                        return name;
+                    }
+
+                    @Override
+                    public void increment() {
+                        throw new IllegalStateException("simulated failure of [" + name + "]");
+                    }
+
+                    @Override
+                    public void incrementBy(long inc) {
+                        throw new IllegalStateException("simulated failure of [" + name + "]");
+                    }
+
+                    @Override
+                    public void incrementBy(long inc, Map<String, Object> attributes) {
+                        throw new IllegalStateException("simulated failure of [" + name + "]");
+                    }
+                };
+            }
+        };
     }
 
     private static Measurement only(RecordingMeterRegistry registry, InstrumentType type, String name) {

@@ -79,6 +79,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     public void requireStoredResults() {
         assumeTrue("stored results are behind a feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
         assumeTrue("pages are written as columnar batches, behind a feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        AbstractStoredStreamIntegTestCase.stopMaintenanceServices();
     }
 
     @Override

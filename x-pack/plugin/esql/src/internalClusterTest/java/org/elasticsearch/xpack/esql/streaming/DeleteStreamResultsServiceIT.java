@@ -113,6 +113,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void chooseNode() {
+        AbstractStoredStreamIntegTestCase.stopMaintenanceServices();
         nodeName = randomFrom(internalCluster().getNodeNames());
         nodeId = internalCluster().getInstance(ClusterService.class, nodeName).localNode().getId();
         threadPool = internalCluster().getInstance(ThreadPool.class, nodeName);

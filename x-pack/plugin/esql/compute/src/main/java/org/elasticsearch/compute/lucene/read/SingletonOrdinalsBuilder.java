@@ -143,9 +143,11 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                 }
             }
             // Resolve the terms and map each used ordinal to its dictionary index.
-            int nextOrd = 0;
-            try (BytesRefVector.Builder dict = blockFactory.newBytesRefVectorBuilder(valueCount)) {
-                for (int i = 0; i < valueCount; i++) {
+            BytesRef firstTerm = docValues.lookupOrd(minOrd);
+            try (BytesRefVector.Builder dict = blockFactory.newBytesRefVectorBuilder(valueCount * Math.max(1, firstTerm.length))) {
+                dict.appendBytesRef(firstTerm);
+                int nextOrd = 1;
+                for (int i = 1; i < valueCount; i++) {
                     if (newOrds[i] != -1) {
                         newOrds[i] = nextOrd++;
                         dict.appendBytesRef(docValues.lookupOrd(i + minOrd));
@@ -205,8 +207,10 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                 }
                 ords[i] = index;
             }
-            try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(size)) {
-                for (int i = 0; i < size; i++) {
+            BytesRef firstTerm = docValues.lookupOrd(dict[0]);
+            try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(size * Math.max(1, firstTerm.length))) {
+                builder.appendBytesRef(firstTerm);
+                for (int i = 1; i < size; i++) {
                     builder.appendBytesRef(docValues.lookupOrd(dict[i]));
                 }
                 return builder.build();

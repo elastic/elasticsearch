@@ -66,9 +66,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * two-phase flow above, when the driver's query has a {@link QueryScope} that spills and every key
  * and state family of the aggregation has a partition codec. Such an operator is shaped as it is
  * without a scope, with the same workers, queues and thresholds, until its registry is armed: the
- * driver asks the scope once with every page, and under the scope's own-state minimum that is the
- * bytes of the page's blocks summed, a few reads without a lock and a comparison, with a word from
- * each worker about its batch, one addition a page. Armed, it takes the bounds of
+ * driver asks the scope once with every page: the bytes of the page's blocks summed, one count read
+ * without a lock and the scope's question, and a word read from each worker about its batch while the
+ * rest is under the scope's own-state minimum. A worker keeps that word in a field of its own, one
+ * write a page that no other worker shares. Armed, it takes the bounds of
  * {@link PartitionedHashAggregations.Armed}: fewer workers hash and fewer pages wait for them and
  * for the driver when the budget is small for the pages, and a worker splits at a share of the
  * budget. In the first phase, once the armed registry
@@ -218,7 +219,30 @@ public final class ParallelHashAggregationOperator implements Operator {
         var globalBreaker = mainDriverContext.blockFactory().parent().breaker();
         QueryScope scope = mainDriverContext.queryScope();
         // the origin is closed by then, and builds the decoder from its configuration alone, as it builds a worker
-        return new PartitionedHashAggregations(globalBreaker, scope, mainDriverContext, operator::spawnWorker, configured, new Events());
+        return new PartitionedHashAggregations(
+            globalBreaker,
+            scope,
+            mainDriverContext,
+            operator::spawnWorker,
+            configured,
+            this::batchBytes,
+            new Events()
+        );
+    }
+
+    /**
+     * What the workers' batches hold between them, as each last said: the driver's to sum, when its question needs it,
+     * see {@link PartitionedHashAggregations#armIfDue}.
+     */
+    private long batchBytes() {
+        long bytes = 0;
+        for (Worker worker : workers) {
+            // the promoted batch is asked about before the workers are built
+            if (worker != null) {
+                bytes += worker.batchBytes;
+            }
+        }
+        return bytes;
     }
 
     /**
@@ -897,8 +921,12 @@ public final class ParallelHashAggregationOperator implements Operator {
         private PartitionedHashAggregations.Armed bounds;
         /** Whether the armed registry lets fewer workers hash than this one's index: it then takes no more input. */
         private boolean retired;
-        /** What this worker last told the registry its batch holds; zero once the registry is armed and it has split. */
-        private long batchTold;
+        /**
+         * What this worker's batch holds, for the driver's question: written by whoever holds the worker, once a page
+         * while the registry is not armed as far as the worker knows, and zero again with its split. A word of the
+         * worker's own, so that no two workers write the same one.
+         */
+        private volatile long batchBytes;
         private boolean closed = false;
         private final AtomicLong runsCount = new AtomicLong();
         final AtomicBoolean scheduled = new AtomicBoolean();
@@ -989,11 +1017,10 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
         }
 
-        /** Tells the registry what this worker's batch holds now, see {@link PartitionedHashAggregations#batchChanged}. */
+        /** Says what this worker's batch holds now, see {@link PartitionedHashAggregations#armIfDue}. */
         private void tellBatch(long bytes) {
-            if (bytes != batchTold) {
-                partitions.batchChanged(bytes - batchTold);
-                batchTold = bytes;
+            if (bytes != batchBytes) {
+                batchBytes = bytes;
             }
         }
 
@@ -1003,10 +1030,8 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             long startNanos = System.nanoTime();
             partitions.split(op.driverContext.breaker(), op);
-            if (batchTold != 0) {
-                // the batch is a generation of the registry's now
-                tellBatch(0);
-            }
+            // the batch is a generation of the registry's now
+            tellBatch(0);
             splitNanos += (System.nanoTime() - startNanos);
             splitCount++;
             updateStatus();

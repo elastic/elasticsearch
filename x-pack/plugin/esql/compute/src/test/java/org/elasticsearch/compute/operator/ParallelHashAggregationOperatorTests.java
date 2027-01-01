@@ -85,6 +85,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.both;
@@ -2685,6 +2686,58 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * What the driver's question reads of the workers, counted. A query far from its budget asks with every page and
+     * is told no for all of them: once what its generations hold and what waits for them is at the scope's own-state
+     * minimum the workers decide nothing, and are not read. Under the minimum they are read, once a question, and
+     * their word counts: with the query half way to its budget it has the decoder asked for.
+     */
+    public void testTheDriversQuestionReadsTheWorkersOnlyWhereTheyDecideIt() throws Exception {
+        long minimum = ByteSizeValue.ofMb(1).getBytes();
+        ByteSizeValue budget = ByteSizeValue.ofMb(64);
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(budget, minimum, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        AtomicInteger read = new AtomicInteger();
+        AtomicLong batches = new AtomicLong();
+        AtomicInteger decoders = new AtomicInteger();
+        PartitionedHashAggregations registry = spillingRegistry(driverContext, () -> {
+            decoders.incrementAndGet();
+            throw new CircuitBreakingException("no room for the decoder", CircuitBreaker.Durability.TRANSIENT);
+        }, 4, e -> { throw new AssertionError(e); }, () -> {
+            read.incrementAndGet();
+            return batches.get();
+        });
+        try {
+            for (int page = 0; page < 100; page++) {
+                assertNull(registry.armIfDue(0, 0, minimum + page));
+            }
+            assertThat("past the minimum without them, the workers are not read", read.get(), equalTo(0));
+            for (int page = 0; page < 100; page++) {
+                assertNull(registry.armIfDue(0, 0, minimum - 1 - page));
+            }
+            assertThat("under it they are, once a question", read.get(), equalTo(100));
+            assertThat("a query far from its budget is not armed", decoders.get(), equalTo(0));
+            // half way to its budget, what the workers hold takes the operator to the minimum
+            CircuitBreaker query = driverContext.queryScope().breaker();
+            long pressure = budget.getBytes() / 2;
+            query.addWithoutBreaking(pressure);
+            try {
+                assertNull("under the minimum with nothing in the batches", registry.armIfDue(0, 0, minimum - 1));
+                assertThat(decoders.get(), equalTo(0));
+                batches.set(1);
+                assertNull("refused its decoder", registry.armIfDue(0, 0, minimum - 1));
+                assertThat("the workers' word took it to the minimum", decoders.get(), equalTo(1));
+            } finally {
+                query.addWithoutBreaking(-pressure);
+            }
+        } finally {
+            registry.close();
+            driverContext.finish();
+        }
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
      * The data drivers of a query each run an aggregation that partitions its output, and each asks the scope with
      * every page whether its batch is to be a share of the budget from then on. Twenty-five of them, as sixteen
      * processors run, on a node with room for half of them at the configured minimum, were never told yes: each held
@@ -3036,6 +3089,19 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         int workers,
         Consumer<Exception> failed
     ) {
+        return spillingRegistry(driverContext, decoder, workers, failed, () -> 0);
+    }
+
+    /**
+     * @param batches what the workers' batches hold between them, as the driver's question reads it
+     */
+    private static PartitionedHashAggregations spillingRegistry(
+        DriverContext driverContext,
+        Supplier<HashAggregationOperator> decoder,
+        int workers,
+        Consumer<Exception> failed,
+        LongSupplier batches
+    ) {
         // nothing known of the input: the armed shape is the configured one, the split threshold a share of the budget
         var configured = new PartitionedHashAggregations.Configured(
             workers,
@@ -3052,6 +3118,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             driverContext,
             decoder,
             configured,
+            batches,
             new PartitionedHashAggregations.Events() {
                 @Override
                 public void generationPublished() {}

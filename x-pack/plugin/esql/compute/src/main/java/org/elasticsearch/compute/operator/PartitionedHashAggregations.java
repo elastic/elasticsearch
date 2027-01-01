@@ -51,6 +51,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -142,7 +143,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * worker.
      * <p>
      * Within the minimum as the registry counts it, that is. A worker's batch is counted by the estimate its split
-     * threshold is checked with, see {@link #batchChanged}: the bytes of its keys and what its functions say of their
+     * threshold is checked with, see {@link #armIfDue}: the bytes of its keys and what its functions say of their
      * states. The table those keys sit in is not in it, and a worker sizes its table for the configured key count
      * with its first page: 1.6mb for 100,000 long keys, of which the estimate knows 8 bytes a key. So workers of
      * long keys hold three times what is counted when their batches are full and forty times after a page of 5,000
@@ -194,6 +195,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * @param decoder builds an operator of the same shape that never sees input: its block hash and aggregators decode
      *                slices. Asked for once, when the registry is armed, on the driver's thread
      * @param configured the operator's shape until the registry is armed, which the armed one is cut from
+     * @param batches what the workers' batches hold between them, read by the driver's question, see {@link #armIfDue}
      */
     PartitionedHashAggregations(
         CircuitBreaker globalBreaker,
@@ -201,10 +203,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         DriverContext driverContext,
         Supplier<HashAggregationOperator> decoder,
         Configured configured,
+        LongSupplier batches,
         Events events
     ) {
         this.globalBreaker = globalBreaker;
-        this.spill = new Spill(scope, driverContext, decoder, configured, events);
+        this.spill = new Spill(scope, driverContext, decoder, configured, batches, events);
     }
 
     /**
@@ -380,17 +383,27 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
     /**
      * The driver's question with every page, the only place a registry is armed: whether the scope arms an operator
-     * holding what this one holds. That is what its admitted generations hold, what its workers say the batches they
-     * hash hold, see {@link #batchChanged}, and what the driver says waits in the input: two counts read without a
-     * lock and two values the driver has at hand. Under the scope's own-state minimum the question is those reads and
-     * a comparison. Null when the answer is no, and when the breaker refuses the decoder. A no is asked again with
-     * the next page. A refusal is asked again only once the operator holds twice what it held, or an eighth of the
+     * holding what this one holds. That is what its admitted generations hold, one count read without a lock, what the
+     * driver says waits in the input, and what its workers say the batches they hash hold. The workers are read only
+     * where they decide the answer: while the rest is under the scope's own-state minimum, and once a decoder was
+     * refused, as the point to ask again at counts them. An operator past the minimum without them, as one of a query
+     * far from its budget is for most of its pages, pays the one read and the scope's question, and no worker writes
+     * what another does. Null when the answer is no, and when the breaker refuses the decoder. A no is asked again
+     * with the next page. A refusal is asked again only once the operator holds twice what it held, or an eighth of the
      * budget more if that is less, and more than it held in any case: a query refused that little is at the
      * breaker's limit, and a decoder asked for with every page would trip the breaker with every page. The eighth is
      * for a refusal that comes late: an operator refused at half the budget, on a node that has room again a moment
      * later, is armed within an eighth of the budget and not with the whole of it in batches that are not split yet.
      * That is eight trips at most for every budget the operator grows by, where an eighth of the budget is a byte or
      * more.
+     * <p>
+     * The registry counts a batch only once it is admitted, and the workers of an operator promoted with less than
+     * the minimum may each hold nearly a batch before the first of them splits: without their word the registry would
+     * not be armed until then, however far the query is past its budget. The word is the estimate a worker's split
+     * threshold is checked with, which costs it nothing more to know: its keys' bytes and its functions' own count of
+     * their states. It leaves out the table the keys sit in and whatever a function does not count, so it is under
+     * what the breaker holds for the worker: by an eighth to a third for wide keys, by two thirds for long keys in a
+     * full batch, and by far more while a batch is small in the table sized for it, see {@link Armed}.
      *
      * @param unsplitBytes what the operator holds that no generation does yet and no worker either: the promoted
      *                     operator's batch before its split, or a received block before it is admitted
@@ -399,25 +412,16 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      */
     @Nullable
     Armed armIfDue(long unsplitBytes, long unsplitKeys, long waitingBytes) {
-        long own = spill.residentBytes.get() + unsplitBytes + waitingBytes + spill.batchBytes.get();
-        return own >= spill.askAgainAtBytes && spill.scope.mayArm(own) ? spill.arm(own, unsplitBytes, unsplitKeys) : null;
-    }
-
-    /**
-     * A worker's word about the batch it hashes, while the registry is not armed: by how much its estimate has changed
-     * since it last said, the whole of it back when the batch is split. The registry counts a batch only once it is
-     * admitted, and the workers of an operator promoted with less than the scope's own-state minimum may each hold
-     * nearly a batch before the first of them splits: without their word the registry would not be armed until then,
-     * however far the query is past its budget.
-     * <p>
-     * The word is the estimate the worker's split threshold is checked with, which costs it nothing more to know: its
-     * keys' bytes and its functions' own count of their states. It leaves out the table the keys sit in and whatever
-     * a function does not count, so it is under what the breaker holds for the worker: by an eighth to a third for
-     * wide keys, by two thirds for long keys in a full batch, and by far more while a batch is small in the table
-     * sized for it, see {@link Armed}.
-     */
-    void batchChanged(long delta) {
-        spill.batchBytes.addAndGet(delta);
+        long own = spill.residentBytes.get() + unsplitBytes + waitingBytes;
+        boolean whole = own < spill.scope.minSpillBytes() || spill.askAgainAtBytes != 0;
+        if (whole) {
+            own += spill.batches.getAsLong();
+        }
+        if (own < spill.askAgainAtBytes || spill.scope.mayArm(own) == false) {
+            return null;
+        }
+        // a refusal is asked again by all the operator held
+        return spill.arm(whole ? own : own + spill.batches.getAsLong(), unsplitBytes, unsplitKeys);
     }
 
     /**
@@ -961,8 +965,8 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         int combiners = Integer.MAX_VALUE;
         final Events events;
         final AtomicLong residentBytes = new AtomicLong();
-        /** What the workers say their batches hold, see {@link #batchChanged}. */
-        final AtomicLong batchBytes = new AtomicLong();
+        /** What the workers say their batches hold, see {@link #armIfDue}; the driver's to read. */
+        private final LongSupplier batches;
         /** The keys of what {@link #residentBytes} counts: together they say what a key takes, see {@link #arm}. */
         final AtomicLong residentKeys = new AtomicLong();
         final AtomicInteger pendingWrites = new AtomicInteger();
@@ -984,12 +988,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             DriverContext driverContext,
             Supplier<HashAggregationOperator> decoder,
             Configured configured,
+            LongSupplier batches,
             Events events
         ) {
             this.scope = scope;
             this.driverContext = driverContext;
             this.decoder = decoder;
             this.configured = configured;
+            this.batches = batches;
             this.events = events;
         }
 

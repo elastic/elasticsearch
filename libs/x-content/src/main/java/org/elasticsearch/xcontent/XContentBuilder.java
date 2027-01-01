@@ -308,6 +308,14 @@ public final class XContentBuilder implements Closeable, Flushable {
     }
 
     /**
+     * Whether {@link #rawValue(InputStream, XContentType)} copies the bytes of a value of the given type as they are, and not token by
+     * token, see {@link XContentGenerator#mayWriteRawData}.
+     */
+    public boolean mayWriteRawValue(XContentType contentType) {
+        return generator.mayWriteRawData(contentType);
+    }
+
+    /**
      * Indicate that the current {@link XContentBuilder} must write a line feed ("\n")
      * at the end of the built object.
      * <p>

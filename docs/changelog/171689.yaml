@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171673
+pr: 171689
+summary: Fix multi-column IN subquery failure with an all-null tuple
+type: bug

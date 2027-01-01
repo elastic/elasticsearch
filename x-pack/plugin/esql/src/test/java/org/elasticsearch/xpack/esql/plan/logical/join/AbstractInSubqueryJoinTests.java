@@ -33,7 +33,10 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvSingleValueOrNull;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
@@ -934,6 +937,123 @@ public class AbstractInSubqueryJoinTests extends ESTestCase {
         assertThat(caseExpr.children(), hasSize(2));
         as(caseExpr.children().get(0), IsNotNull.class);
         assertThat(caseExpr.children().get(1), equalTo(Literal.TRUE));
+    }
+
+    // -- multi-column filter path tests --
+
+    public void testMultiColumnSemiJoinWithAllNullTupleMixedWithNonNullTuple() {
+        FieldAttribute leftA = getFieldAttribute("left_a", DataType.INTEGER);
+        FieldAttribute leftB = getFieldAttribute("left_b", DataType.INTEGER);
+        FieldAttribute rightA = getFieldAttribute("right_a", DataType.INTEGER);
+        FieldAttribute rightB = getFieldAttribute("right_b", DataType.INTEGER);
+        SemiJoin join = new SemiJoin(
+            Source.EMPTY,
+            emptyLocalRelation(List.of(leftA, leftB)),
+            emptyLocalRelation(List.of(rightA, rightB)),
+            List.of(leftA, leftB),
+            List.of(rightA, rightB)
+        );
+
+        LogicalPlan inlined = AbstractInSubqueryJoin.inlineData(
+            join,
+            multiColumnRightPageWithAllNullTuple(rightA, rightB),
+            HASH_JOIN_THRESHOLD,
+            BLOCK_FACTORY,
+            null
+        );
+        Filter filter = as(inlined, Filter.class);
+        assertMultiColumnAllNullTupleCondition(filter.condition());
+    }
+
+    public void testMultiColumnAntiJoinWithAllNullTupleMixedWithNonNullTuple() {
+        FieldAttribute leftA = getFieldAttribute("left_a", DataType.INTEGER);
+        FieldAttribute leftB = getFieldAttribute("left_b", DataType.INTEGER);
+        FieldAttribute rightA = getFieldAttribute("right_a", DataType.INTEGER);
+        FieldAttribute rightB = getFieldAttribute("right_b", DataType.INTEGER);
+        AntiJoin join = new AntiJoin(
+            Source.EMPTY,
+            emptyLocalRelation(List.of(leftA, leftB)),
+            emptyLocalRelation(List.of(rightA, rightB)),
+            List.of(leftA, leftB),
+            List.of(rightA, rightB)
+        );
+
+        LogicalPlan inlined = AbstractInSubqueryJoin.inlineData(
+            join,
+            multiColumnRightPageWithAllNullTuple(rightA, rightB),
+            HASH_JOIN_THRESHOLD,
+            BLOCK_FACTORY,
+            null
+        );
+        Filter filter = as(inlined, Filter.class);
+        Not not = as(filter.condition(), Not.class);
+        assertMultiColumnAllNullTupleCondition(not.field());
+    }
+
+    public void testMultiColumnMarkJoinWithAllNullTupleMixedWithNonNullTuple() {
+        FieldAttribute leftA = getFieldAttribute("left_a", DataType.INTEGER);
+        FieldAttribute leftB = getFieldAttribute("left_b", DataType.INTEGER);
+        FieldAttribute rightA = getFieldAttribute("right_a", DataType.INTEGER);
+        FieldAttribute rightB = getFieldAttribute("right_b", DataType.INTEGER);
+        MarkJoin join = multiColumnMarkJoin(leftA, leftB, rightA, rightB);
+
+        LogicalPlan inlined = AbstractInSubqueryJoin.inlineData(
+            join,
+            multiColumnRightPageWithAllNullTuple(rightA, rightB),
+            HASH_JOIN_THRESHOLD,
+            BLOCK_FACTORY,
+            null
+        );
+        Eval eval = as(inlined, Eval.class);
+        Alias markAlias = singleMarkAlias(eval, join);
+        assertMultiColumnAllNullTupleCondition(markAlias.child());
+    }
+
+    private static void assertMultiColumnAllNullTupleCondition(Expression condition) {
+        Or or = as(condition, Or.class);
+        List<Expression> disjuncts = Predicates.splitOr(or);
+        assertThat(disjuncts, hasSize(2));
+        int nullLiterals = 0;
+        int nonNullPredicates = 0;
+        for (Expression disjunct : disjuncts) {
+            if (disjunct instanceof Literal literal) {
+                assertThat(literal.value(), nullValue());
+                assertThat(literal.dataType(), equalTo(DataType.BOOLEAN));
+                nullLiterals++;
+            } else {
+                as(disjunct, And.class);
+                nonNullPredicates++;
+            }
+        }
+        assertThat(nullLiterals, equalTo(1));
+        assertThat(nonNullPredicates, equalTo(1));
+    }
+
+    private static LocalRelation multiColumnRightPageWithAllNullTuple(FieldAttribute rightA, FieldAttribute rightB) {
+        Block[] blocks = new Block[] {
+            intBlockWithNulls(new int[] { 1, 0 }, new boolean[] { false, true }),
+            intBlockWithNulls(new int[] { 2, 0 }, new boolean[] { false, true }) };
+        return new LocalRelation(Source.EMPTY, List.of(rightA, rightB), LocalSupplier.of(new Page(blocks)));
+    }
+
+    private static MarkJoin multiColumnMarkJoin(FieldAttribute leftA, FieldAttribute leftB, FieldAttribute rightA, FieldAttribute rightB) {
+        Attribute markAttribute = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "$$mark",
+            DataType.BOOLEAN,
+            Nullability.TRUE,
+            new NameId(),
+            true
+        );
+        return new MarkJoin(
+            Source.EMPTY,
+            emptyLocalRelation(List.of(leftA, leftB)),
+            emptyLocalRelation(List.of(rightA, rightB)),
+            List.of(leftA, leftB),
+            List.of(rightA, rightB),
+            markAttribute
+        );
     }
 
     // -- subplan discovery tests --

@@ -1112,6 +1112,22 @@ public abstract class SimdVecLibrary {
         dotProductD4Q8PackedBulkMasked_raw(dataset, query, documentBytes, pitch, mask, count, scores);
     }
 
+    /** Applies the two or four little-endian ASH columns to selected scores and returns their maximum. */
+    @Function("vec_ash_apply_corrections_bulk")
+    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+    abstract float ashApplyCorrectionsBulk(
+        @RawAddress MemorySegment corrections,
+        int count,
+        int mask,
+        int mode,
+        float queryScale,
+        float queryBias,
+        float queryDotCentroid,
+        float queryCentroidSqDist,
+        float centroidNormSq,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
+    );
+
     // --- Corrections (DiskBBQ) ---
     //
     // The corrections kernels read a caller-described layout rather than a plain vector, so they carry

@@ -428,12 +428,12 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     }
 
     /**
-     * Whether the driver is to size the page it is about to hand over, for what waits in the input: while the
-     * generations alone are under the scope's own-state minimum, and again once a decoder was refused, as the point
-     * to ask again at is measured by all the operator holds. Past that the pages that wait decide nothing, and are
-     * taken to be as large as the last one sized: the driver of an operator that is not armed then does with a page
-     * what it does without a scope, and asks. The generations only grow while the registry is not armed, so the
-     * answer changes once, and once more at a refusal. The driver's, as the question is; false without a spill.
+     * Whether the driver is to go on sizing pages, one in a few, for what waits in the input: while the generations
+     * alone are under the scope's own-state minimum, and again once a decoder was refused, as the point to ask again
+     * at is measured by all the operator holds. Past that the pages that wait decide nothing, and are taken by their
+     * rows at the bytes a row took in the last one sized: the driver of an operator that is not armed then does with
+     * a page what it does without a scope, and asks. The generations only grow while the registry is not armed, so
+     * the answer changes once, and once more at a refusal. The driver's, as the question is; false without a spill.
      */
     boolean sizePages() {
         return spill != null && spill.sizePages;

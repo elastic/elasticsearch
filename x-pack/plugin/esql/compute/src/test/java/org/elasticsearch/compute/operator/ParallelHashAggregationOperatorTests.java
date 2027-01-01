@@ -1411,6 +1411,82 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * The driver of an operator that is not armed does not size every page it hands over, which alone has it later at
+     * its workers with every page than a driver without a scope is: the first, and then one in sixteen for as long as
+     * the generations alone are under the scope's own-state minimum; with no minimum to be under, the first alone. The
+     * others are taken by their rows.
+     */
+    public void testAnUnarmedOperatorSizesOnePageInSixteen() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        assertThat("under the minimum", pagesSizedOfSixtyFour(ByteSizeValue.ofMb(64).getBytes()), equalTo(4L));
+        assertThat("with no minimum", pagesSizedOfSixtyFour(0), equalTo(1L));
+    }
+
+    /**
+     * How many of sixty-four pages the driver sizes, in an operator far from its budget, so never armed, promoted
+     * with next to nothing and given no more than a few megabytes: under a minimum of megabytes throughout.
+     */
+    private long pagesSizedOfSixtyFour(long minimum) throws Exception {
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofGb(1), minimum, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        List<Runnable> tasks = new ArrayList<>();
+        var config = new HashAggregationOperator.ParallelConfig(
+            tasks::add,
+            4,
+            2,
+            20_000,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        int rowsPerPage = 64;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        long rows = 0;
+        ParallelHashAggregationOperator op;
+        try {
+            for (int page = 0; page < 8; page++) {
+                origin.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            op = new ParallelHashAggregationOperator(config, origin);
+        } finally {
+            origin.close();
+        }
+        long sized;
+        long groups = 0;
+        try {
+            for (int page = 0; page < 64; page++) {
+                assertTrue("not armed, the operator takes every page", op.needsInput());
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertNull("far from its budget", op.armed());
+            sized = op.pagesSized();
+            op.finish();
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                runAll(tasks);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+        } finally {
+            op.close();
+            runAll(tasks);
+        }
+        assertThat(groups, equalTo(rows));
+        assertThat("nothing was written", store.bytesInUse(), equalTo(0L));
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+        return sized;
+    }
+
+    /**
      * A pool with one task in its queue and no room for another, under an armed registry whose input is full: the
      * driver's question has a worker's task rejected, which signals progress at once, and the driver has nothing to
      * do before the queued task runs. It waits for that, rather than being sent straight back turn after turn, and is

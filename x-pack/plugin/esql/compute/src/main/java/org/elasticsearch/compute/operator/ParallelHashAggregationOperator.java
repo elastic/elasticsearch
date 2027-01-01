@@ -67,10 +67,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * and state family of the aggregation has a partition codec. Such an operator is shaped as it is
  * without a scope, with the same workers, queues and thresholds, until its registry is armed: the
  * driver hands a page over as it does without a scope and then asks the scope, once a page: one
- * count read without a lock and the scope's question. While the generations alone are under the
- * scope's own-state minimum it also sums the bytes of the page's blocks, for what waits, and reads a
- * word from each worker about its batch, which the worker keeps in a field of its own, one write a
- * page that no other worker shares. Armed, it takes the bounds of
+ * count read without a lock and the scope's question, with the page's rows for what waits. While the
+ * generations alone are under the scope's own-state minimum it also sizes one page in sixteen, and
+ * reads a word from each worker about its batch while the rest is under that minimum: a word the
+ * worker keeps in a field of its own, one write a page that no other worker shares. Armed, it takes
+ * the bounds of
  * {@link PartitionedHashAggregations.Armed}: fewer workers hash and fewer pages wait for them and
  * for the driver when the budget is small for the pages, and a worker splits at a share of the
  * budget. In the first phase, once the armed registry
@@ -105,8 +106,14 @@ public final class ParallelHashAggregationOperator implements Operator {
     private int inputCapacity;
     /** The driver's: whether it asks, with a page, if the registry is to be armed. False without a scope that spills. */
     private boolean askToArm;
-    /** The driver's: the bytes of the last page it sized, see {@link PartitionedHashAggregations#sizePages}. */
-    private long pageBytes;
+    /** The pages the driver hands over for each one it sizes, while it sizes any: see {@link #pageBytes}. */
+    static final int PAGES_PER_SIZING = 16;
+    /** The driver's: the bytes a row took in the last page it sized, zero before the first; see {@link #pageBytes}. */
+    private long rowBytes;
+    /** The driver's: the pages handed over since it sized one, up to {@link #PAGES_PER_SIZING}. */
+    private int pagesSinceSized;
+    /** The driver's: the pages it sized, for tests. */
+    private long pagesSized;
     /** The driver's: the bounds of the armed registry, null until then and without a scope that spills. */
     @Nullable
     private PartitionedHashAggregations.Armed armed;
@@ -436,12 +443,8 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
             return;
         }
-        if (askToArm && (pageBytes == 0 || partitions.sizePages())) {
-            // read while the page is this thread's: the pages that wait are taken to be as large as the last one sized,
-            // and one is sized only while what waits decides something, the first always. Summed in a loop that
-            // allocates nothing
-            pageBytes = SpillReplay.blockBytes(page);
-        }
+        // read while the page is this thread's: the pages that wait are taken to be as large as this one
+        final long pageBytes = askToArm ? pageBytes(page) : 0;
         handOver(page);
         if (askToArm) {
             // after the page is queued: a failure while the workers take the bounds leaves it to the close. And after
@@ -454,6 +457,30 @@ public final class ParallelHashAggregationOperator implements Operator {
             }
         }
         addInputNanos += (System.nanoTime() - startNanos);
+    }
+
+    /**
+     * About what the blocks of {@code page} hold: its rows, at the bytes a row took in the last page sized. A page is
+     * sized, the bytes of its blocks summed, once in {@link #PAGES_PER_SIZING} while what waits decides something, see
+     * {@link PartitionedHashAggregations#sizePages}, and the first always. Not every page: the sum reads each block,
+     * vector and array of a page another thread built, and that alone has the driver later at its workers with every
+     * page than one without a scope is. The scaling of {@link #schedule} then hands out more tasks that find their
+     * worker taken, and where the driver hashes beside few workers the run is longer. The rows are the page's own.
+     */
+    private long pageBytes(Page page) {
+        if (rowBytes == 0 || (pagesSinceSized >= PAGES_PER_SIZING - 1 && partitions.sizePages())) {
+            rowBytes = Math.max(1, Math.ceilDiv(SpillReplay.blockBytes(page), Math.max(1, page.getPositionCount())));
+            pagesSinceSized = 0;
+            pagesSized++;
+        } else if (pagesSinceSized < PAGES_PER_SIZING) {
+            pagesSinceSized++;
+        }
+        return page.getPositionCount() * rowBytes;
+    }
+
+    /** The pages the driver sized, see {@link #pageBytes}. */
+    long pagesSized() {
+        return pagesSized;
     }
 
     /**

@@ -1281,6 +1281,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
     }
 
+    private static float normalizeCosineVector(float[] vector, float squaredMagnitude) {
+        // Dot-product scoring implements cosine similarity when both operands have unit length.
+        float magnitude = (float) Math.sqrt(squaredMagnitude);
+        if (magnitude != 1.0f) {
+            for (int i = 0; i < vector.length; i++) {
+                vector[i] /= magnitude;
+            }
+        }
+        return magnitude;
+    }
+
     private static class FloatElement extends Element {
 
         @Override
@@ -1305,8 +1316,9 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 // Normalize the query only on the non-override path: a normalized-cosine field is scored with
                 // DOT_PRODUCT against unit-stored vectors, so the query must be unit-length too. An override uses
                 // the literal function, which normalizes both operands itself, so normalizing here would be wrong.
-                if (isOverridden == false && isNormalized && isUnitVector(squaredMagnitude) == false) {
-                    vector = DenseVectorFieldType.normalizeQueryVector(vector, squaredMagnitude);
+                if (isOverridden == false && isNormalized && squaredMagnitude != 1.0f) {
+                    vector = vector.clone();
+                    normalizeCosineVector(vector, squaredMagnitude);
                 }
             }
             // A non-cosine override on a normalized-cosine field must score against the original (denormalized) vectors.
@@ -1456,13 +1468,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 vandm.squaredMagnitude
             );
             float[] vector = vandm.vectorData.asFloatVector();
-            if (fieldMapper.fieldType().isNormalized() && isUnitVector(vandm.squaredMagnitude) == false) {
-                float length = (float) Math.sqrt(vandm.squaredMagnitude);
-                for (int i = 0; i < vector.length; i++) {
-                    vector[i] /= length;
-                }
+            float magnitude = fieldMapper.fieldType().isNormalized() ? normalizeCosineVector(vector, vandm.squaredMagnitude) : 1.0f;
+            if (magnitude != 1.0f) {
                 final String fieldName = fieldMapper.fieldType().name() + COSINE_MAGNITUDE_FIELD_SUFFIX;
-                Field magnitudeField = new FloatDocValuesField(fieldName, length);
+                Field magnitudeField = new FloatDocValuesField(fieldName, magnitude);
                 context.doc().addWithKey(fieldName, magnitudeField);
             }
             Field field = createKnnVectorField(
@@ -3838,15 +3847,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return indexVersionCreated.onOrAfter(NORMALIZE_COSINE) && VectorSimilarity.COSINE.equals(similarity);
         }
 
-        private static float[] normalizeQueryVector(float[] queryVector, float squaredMagnitude) {
-            float length = (float) Math.sqrt(squaredMagnitude);
-            float[] normalized = Arrays.copyOf(queryVector, queryVector.length);
-            for (int i = 0; i < normalized.length; i++) {
-                normalized[i] /= length;
-            }
-            return normalized;
-        }
-
         public Query createKnnQuery(
             VectorData queryVector,
             int k,
@@ -4697,18 +4697,14 @@ public class DenseVectorFieldMapper extends FieldMapper {
             }
             element.checkVectorBounds(vector);
             element.checkVectorMagnitude(ft.similarity, FloatElement.errorElementsAppender(vector), squaredMagnitude);
-            // Same arithmetic as FloatElement#parseKnnVectorAndIndex, so both paths index identical vectors.
-            if (normalize && element.isUnitVector(squaredMagnitude) == false) {
-                final float length = (float) Math.sqrt(squaredMagnitude);
-                for (int i = 0; i < dims; i++) {
-                    vector[i] /= length;
-                }
+            float magnitude = normalize ? normalizeCosineVector(vector, squaredMagnitude) : 1.0f;
+            if (magnitude != 1.0f) {
                 if (magnitudes == null) {
                     magnitudes = new byte[docCount * Long.BYTES];
                     hasMagnitude = new FixedBitSet(docCount);
                 }
                 // FloatDocValuesField stores the float's raw bits as a numeric doc value.
-                ByteUtils.writeLongLE(Float.floatToRawIntBits(length), magnitudes, doc * Long.BYTES);
+                ByteUtils.writeLongLE(Float.floatToRawIntBits(magnitude), magnitudes, doc * Long.BYTES);
                 hasMagnitude.set(doc);
             }
             vectors[doc] = vector;

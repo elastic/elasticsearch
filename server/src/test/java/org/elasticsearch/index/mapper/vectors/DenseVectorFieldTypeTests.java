@@ -43,6 +43,7 @@ import org.elasticsearch.search.vectors.IVFKnnFloatSlicedVectorQuery;
 import org.elasticsearch.search.vectors.IVFKnnFloatVectorQuery;
 import org.elasticsearch.search.vectors.RescoreKnnVectorQuery;
 import org.elasticsearch.search.vectors.VectorData;
+import org.elasticsearch.search.vectors.VectorSimilarityQuery;
 import org.elasticsearch.test.IndexSettingsModule;
 
 import java.util.ArrayList;
@@ -648,6 +649,39 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("The [cosine] similarity does not support vectors with zero magnitude."));
+    }
+
+    public void testCosineKnnQueryNormalizesNearUnitVectors() {
+        DenseVectorFieldType field = new DenseVectorFieldType(
+            "f",
+            IndexVersion.current(),
+            FLOAT,
+            2,
+            true,
+            VectorSimilarity.COSINE,
+            new DenseVectorFieldMapper.HnswIndexOptions(16, 100, -1, false),
+            Collections.emptyMap(),
+            false
+        );
+        for (float scale : new float[] { 0.9996f, 1.0f, 1.0004f }) {
+            float[] queryVector = { scale, 0.0f };
+            Query query = field.createKnnQuery(
+                VectorData.fromFloats(queryVector),
+                2,
+                64,
+                null,
+                null,
+                null,
+                scale > 1.0f ? 0.80016f : 0.79984f,
+                null,
+                randomFrom(DenseVectorFieldMapper.FilterHeuristic.values()),
+                false
+            );
+            var similarityQuery = asInstanceOf(VectorSimilarityQuery.class, query);
+            var innerQuery = asInstanceOf(KnnFloatVectorQuery.class, similarityQuery.getInnerKnnQuery());
+            assertArrayEquals(new float[] { 1.0f, 0.0f }, innerQuery.getTargetCopy(), 0.0f);
+            assertEquals(scale, queryVector[0], 0.0f);
+        }
     }
 
     public void testCreateKnnQueryMaxDims() {

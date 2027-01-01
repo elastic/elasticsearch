@@ -202,7 +202,8 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
                 doc("d1", 1L, vectorDoc(randomVectorJson(DIMS, false))),
                 doc("d2", 2L, vectorDoc(randomVectorJson(DIMS, true))),
                 doc("d3", 3L, "{}"),
-                doc("d4", 4L, vectorDoc("[1,2,3,4,5,6,7,8]"))
+                doc("d4", 4L, vectorDoc("[1,2,3,4,5,6,7,8]")),
+                doc("d5", 5L, vectorDoc("[1.0004,0,0,0,0,0,0,0]"))
             ),
             batch("cosine all unit", 1L, doc("d1", 1L, vectorDoc(randomVectorJson(DIMS, true)))),
             randomBatch("random cosine", randomBoolean())

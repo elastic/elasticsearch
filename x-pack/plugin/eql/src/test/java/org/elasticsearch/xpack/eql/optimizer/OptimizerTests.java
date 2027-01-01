@@ -137,6 +137,48 @@ public class OptimizerTests extends ESTestCase {
         }
     }
 
+    /**
+     * A constraint on a join key is not propagated to a query whose key is a missing optional field (always null):
+     * it cannot be expressed on it, and it is only an optimization since the join does not match null with non null keys.
+     * https://github.com/elastic/elasticsearch/issues/160366
+     */
+    public void testConstraintsNotPropagatedToMissingOptionalKey() {
+        for (String q : asList(
+            // mandatory key: IsNotNull constraint
+            "sequence [process where true] by process_name [process where true] by ?missing_field",
+            "sample [process where true] by process_name [process where true] by ?missing_field",
+            // user constraints, including ones that are true for null
+            "sequence [process where ?process_name != null] by ?process_name [process where true] by ?missing_field",
+            "sample [process where ?process_name != null] by ?process_name [process where true] by ?missing_field",
+            "sequence [process where process_name != \"a\"] by ?process_name [process where true] by ?missing_field",
+            "sequence [process where process_name == \"a\"] by ?process_name [process where true] by ?missing_field"
+        )) {
+            AbstractJoin join = optimizedJoin(q);
+            assertFalse(q, referencesProcessName(join.queries().get(1)));
+        }
+    }
+
+    public void testConstraintsNotPropagatedFromMissingOptionalKey() {
+        AbstractJoin join = optimizedJoin("sequence [process where true] by ?missing_field [process where true] by process_name");
+        // only the own mandatory key constraint of the second query is left
+        assertFalse(referencesProcessName(join.queries().get(0)));
+        assertTrue(referencesProcessName(join.queries().get(1)));
+    }
+
+    private static boolean referencesProcessName(KeyedFilter query) {
+        return query.anyMatch(
+            p -> p instanceof Filter f && f.condition().anyMatch(e -> e instanceof FieldAttribute fa && fa.name().equals("process_name"))
+        );
+    }
+
+    private AbstractJoin optimizedJoin(String eql) {
+        LogicalPlan plan = accept(eql);
+        assertEquals(LimitWithOffset.class, plan.getClass());
+        plan = ((LimitWithOffset) plan).child();
+        assertTrue(plan instanceof AbstractJoin);
+        return (AbstractJoin) plan;
+    }
+
     public void testEqualsWildcardOnRight() {
         String q = "foo where command_line : \"* bar *\"";
 

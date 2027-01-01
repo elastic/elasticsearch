@@ -59,6 +59,11 @@ public class ToDouble extends AbstractConvertFunction implements UnitAware.Prese
         Map.entry(DataType.COUNTER_LONG, ToDoubleFromLongEvaluator.Factory::new)
     );
 
+    /**
+     * See {@link #implicit}. It isn't serialized: it only changes how the conversion resolves, which is done on the coordinator.
+     */
+    private final boolean lenient;
+
     @FunctionInfo(
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA) },
         returnType = "double",
@@ -96,11 +101,30 @@ public class ToDouble extends AbstractConvertFunction implements UnitAware.Prese
             description = "Input value. The input can be a single- or multi-valued column or an expression."
         ) Expression field
     ) {
+        this(source, field, true);
+    }
+
+    private ToDouble(Source source, Expression field, boolean lenient) {
         super(source, field);
+        this.lenient = lenient;
     }
 
     private ToDouble(StreamInput in) throws IOException {
         super(in);
+        this.lenient = true;
+    }
+
+    /**
+     * A conversion that the language adds on its own, not one written in the query. It is strict: nobody asked for a cast, so an
+     * input it can't convert is a mistake in the query, and fails it.
+     */
+    public static ToDouble implicit(Source source, Expression field) {
+        return new ToDouble(source, field, false);
+    }
+
+    @Override
+    public boolean lenientOnInputType() {
+        return lenient;
     }
 
     @Override
@@ -120,12 +144,12 @@ public class ToDouble extends AbstractConvertFunction implements UnitAware.Prese
 
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
-        return new ToDouble(source(), newChildren.get(0));
+        return new ToDouble(source(), newChildren.get(0), lenient);
     }
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, ToDouble::new, field());
+        return NodeInfo.create(this, (source, field) -> new ToDouble(source, field, lenient), field());
     }
 
     @ConvertEvaluator(extraName = "FromBoolean")

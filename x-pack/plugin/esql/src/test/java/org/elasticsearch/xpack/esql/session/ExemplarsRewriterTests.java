@@ -7,15 +7,20 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -167,6 +172,41 @@ public class ExemplarsRewriterTests extends ESTestCase {
         LogicalPlan plan = exemplarsQuery(new ExemplarsSettings(true, null, false), false);
 
         assertThat(plan, instanceOf(OrderBy.class));
+    }
+
+    public void testNullCheckOnMetricIsAppliedToExemplars() {
+        Expression filter = exemplarsFilter("TS k8s | WHERE network.eth0.rx IS NULL | STATS max(network.eth0.rx)");
+
+        assertTrue(filter.toString(), filter.anyMatch(NotEquals.class::isInstance));
+    }
+
+    /**
+     * A cast that can't convert the metric is null for every row, whatever the metric has, so its null check says nothing about the
+     * metric and can't be turned into a condition on the metric's name.
+     */
+    public void testNullCheckThroughCastThatDoesNotConvertTheMetricIsNotApplied() {
+        Expression filter = exemplarsFilter("TS k8s | WHERE network.eth0.rx::ip IS NULL | STATS max(network.eth0.rx)");
+
+        assertFalse(filter.toString(), filter.anyMatch(NotEquals.class::isInstance));
+        assertWarnings("[network.eth0.rx] of type [integer] cannot be converted to [IP] and will be null.");
+    }
+
+    private static Expression exemplarsFilter(String query) {
+        LogicalPlan metricsQuery = EsqlTestUtils.analyzer()
+            .addIndex("k8s", "k8s-mappings.json", IndexMode.TIME_SERIES)
+            .minimumTransportVersion(TransportVersion.current())
+            .query(query);
+        IndexResolution exemplars = IndexResolution.valid(
+            exemplarsIndex(Map.of(".ds-exemplars-cpu-2026.10.08-000001", IndexMode.TIME_SERIES))
+        );
+        LogicalPlan plan = ExemplarsRewriter.exemplarsQuery(
+            metricsQuery,
+            List.of(),
+            exemplars,
+            new ExemplarsSettings(true, null, false),
+            false
+        );
+        return plan.collect(Filter.class).getFirst().condition();
     }
 
     private static LogicalPlan exemplarsQuery(ExemplarsSettings settings, boolean unlimitedResults) {

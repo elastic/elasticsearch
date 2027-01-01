@@ -354,13 +354,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // Arithmetic and a bool comparison drop the metric name; so do both operands, folding into one frame.
         TranslationContext frame = dropMetricName ? context.withoutMetricName() : context;
         IntermediateResult left = frame.translate(left());
-        Expression leftExpr = new ToDouble(left.value().source(), left.value());
+        Expression leftExpr = ToDouble.implicit(left.value().source(), left.value());
         if (filterMode()) {
             return left.with(left.plan(), left.schema(), leftExpr);
         }
 
         IntermediateResult right = frame.translate(right());
-        Expression rightExpr = new ToDouble(right.value().source(), right.value());
+        Expression rightExpr = ToDouble.implicit(right.value().source(), right.value());
         Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, frame.configuration());
 
         LogicalPlan plan;
@@ -482,8 +482,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     ) {
         PromqlCommand cmd = context.cmd();
         List<Attribute> labelColumns = labels.stream().map(NamedExpression::toAttribute).toList();
-        Expression lhs = new ToDouble(left.source(), left);
-        Expression rhs = new ToDouble(right.source(), right);
+        Expression lhs = ToDouble.implicit(left.source(), left);
+        Expression rhs = ToDouble.implicit(right.source(), right);
         Expression result = binaryOp().asFunction().create(source(), lhs, rhs, context.configuration());
         // Expose the step under the enclosing frame's step identity so enclosing translations (union branches, parent
         // aggregates) resolve it by id, not just by name.
@@ -491,7 +491,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Alias valueAlias = new Alias(
             source(),
             cmd.valueColumnName(),
-            filterMode() ? lhs : new ToDouble(result.source(), result),
+            filterMode() ? lhs : ToDouble.implicit(result.source(), result),
             new NameId()
         );
         var definitions = new ArrayList<Alias>(List.of(valueAlias, stepAlias));

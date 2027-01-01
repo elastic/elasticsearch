@@ -550,6 +550,22 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * The conversions that PromQL adds on its own are strict: nobody wrote a cast, so a value that can't be converted fails the
+     * query instead of being {@code null}.
+     */
+    public void testHiddenConversionsAreStrict() {
+        TestAnalyzer k8s = analyzer().addIndex("k8s", "k8s-mappings.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of("sqrt(client.ip)", "client.ip + 1")) {
+            k8s.error(
+                "PROMQL index=k8s step=5m " + query,
+                allOf(containsString("must be [boolean or "), containsString("found value [client.ip] type [ip]"))
+            );
+        }
+    }
+
     public void testNoMetricNameMatcherNotSupported() {
         tsdb.error(
             "PROMQL index=test step=5m {foo=\"bar\"}",

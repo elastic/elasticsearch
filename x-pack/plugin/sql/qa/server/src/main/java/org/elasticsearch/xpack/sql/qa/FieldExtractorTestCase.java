@@ -1188,7 +1188,7 @@ public abstract class FieldExtractorTestCase extends BaseRestSqlTestCase {
     /*
      * From a randomly created mapping using "object" field types and "nested" field types like the one below, we look at
      * extracting the values from the deepest "nested" field type.
-     * The query to use for the mapping below would be "SELECT HETeC.fdeuk.oDwgT FROM test"
+     * The query to use for the mapping below would be SELECT "HETeC.fdeuk.oDwgT" FROM test
      * {
      *    "mappings" : {
      *      "properties" : {
@@ -1262,7 +1262,8 @@ public abstract class FieldExtractorTestCase extends BaseRestSqlTestCase {
         Map<String, Object> expected = new HashMap<>();
         expected.put("columns", singletonList(columnInfo("plain", stringPath.toString(), "keyword", JDBCType.VARCHAR, Integer.MAX_VALUE)));
         expected.put("rows", singletonList(singletonList(randomValue.get())));
-        assertResponse(expected, runSql("SELECT " + stringPath.toString() + " FROM test"));
+        // quote the path because a random field name can be a reserved SQL keyword, for example "taBle"
+        assertResponse(expected, runSql("SELECT \\\"" + stringPath + "\\\" FROM test"));
     }
 
     private enum NestedFieldType {

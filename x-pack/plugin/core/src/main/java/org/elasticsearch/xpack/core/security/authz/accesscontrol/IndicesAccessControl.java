@@ -117,6 +117,19 @@ public class IndicesAccessControl {
         }
     }
 
+    /**
+     * @return {@code true} if an implicitly granted document level security query of any index may read the DLS principal
+     * template variable, see {@link DocumentPermissions#requiresDlsPrincipal()}
+     */
+    public boolean requiresDlsPrincipal() {
+        for (IndexAccessControl iac : this.getAllIndexPermissions().values()) {
+            if (iac.documentPermissions.hasDocumentLevelPermissions() && iac.documentPermissions.requiresDlsPrincipal()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public List<String> getIndicesWithFieldOrDocumentLevelSecurity() {
         return getIndexNames(iac -> iac.fieldPermissions.hasFieldLevelSecurity() || iac.documentPermissions.hasDocumentLevelPermissions());
     }
@@ -294,7 +307,9 @@ public class IndicesAccessControl {
          * Note: {@link #dlsFlsImplicit} is deliberately excluded from the cache key. Two entries with the
          * same DLS queries and FLS restrictions produce identical query results regardless of whether
          * the restrictions were contributed implicitly (via application-privilege-derived grants) or
-         * explicitly (via a role definition), so the request cache should be shared across them.
+         * explicitly (via a role definition), so the request cache should be shared across them. Where the origin of a
+         * query does change what it evaluates to, because only an implicitly granted query reads the DLS principal, the
+         * evaluated queries in the key differ.
          */
         @Override
         public void buildCacheKey(StreamOutput out, DlsQueryEvaluationContext context) throws IOException {

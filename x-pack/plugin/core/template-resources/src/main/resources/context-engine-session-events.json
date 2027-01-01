@@ -47,6 +47,12 @@
         "user_id": {
           "type": "keyword"
         },
+        "principal_type": {
+          "type": "keyword"
+        },
+        "principal_id": {
+          "type": "keyword"
+        },
         "type": {
           "type": "keyword"
         },
@@ -73,5 +79,5 @@
   },
   "composed_of": [],
   "priority": 500,
-  "version": 1
+  "version": 2
 }

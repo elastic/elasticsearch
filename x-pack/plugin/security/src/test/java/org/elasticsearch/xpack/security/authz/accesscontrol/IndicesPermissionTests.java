@@ -34,6 +34,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.XPackPlugin;
 import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
 import org.elasticsearch.xpack.core.security.authz.accesscontrol.IndicesAccessControl;
+import org.elasticsearch.xpack.core.security.authz.permission.DocumentPermissions;
 import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissions;
 import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissionsCache;
 import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissionsDefinition;
@@ -1425,6 +1426,64 @@ public class IndicesPermissionTests extends ESTestCase {
         final IndicesAccessControl.IndexAccessControl indexAccess = iac.getIndexPermissions("_index");
         assertThat(indexAccess, notNullValue());
         assertThat("any explicit DLS/FLS contributor must mark the IAC as not implicit", indexAccess.isDlsFlsImplicit(), is(false));
+    }
+
+    public void testImplicitDlsQueriesAreTrackedAlongsideExplicitOnes() {
+        final ProjectMetadata pmd = singleIndexProjectMetadata("_index");
+        final FieldPermissionsCache fpc = new FieldPermissionsCache(Settings.EMPTY);
+        final BytesReference roleQuery = new BytesArray("{\"term\":{\"from\":\"role\"}}");
+        final BytesReference providerQuery = new BytesArray("{\"term\":{\"from\":\"provider\"}}");
+        final BytesReference sharedQuery = new BytesArray("{\"term\":{\"from\":\"both\"}}");
+
+        // The same index is covered by a group of the role definition and by an implicitly granted group. The documents
+        // of both are accessible, and the access control remembers which queries the provider contributed.
+        final IndicesPermission permission = new IndicesPermission.Builder(RESTRICTED_INDICES).addGroup(
+            IndexPrivilege.READ,
+            FieldPermissions.DEFAULT,
+            Set.of(roleQuery, sharedQuery),
+            false,
+            false,
+            "_index"
+        ).addGroup(IndexPrivilege.READ, FieldPermissions.DEFAULT, Set.of(providerQuery, sharedQuery), false, true, "_index").build();
+
+        final IndicesAccessControl iac = permission.authorize(TransportSearchAction.TYPE.name(), Sets.newHashSet("_index"), pmd, fpc);
+        final DocumentPermissions documentPermissions = iac.getIndexPermissions("_index").getDocumentPermissions();
+        assertThat(documentPermissions.getListOfQueries(), equalTo(List.of(Set.of(roleQuery, providerQuery, sharedQuery))));
+        assertThat(documentPermissions.getListOfImplicitQueries(), equalTo(List.of(Set.of(providerQuery, sharedQuery))));
+
+        // without the implicit group nothing is tracked as implicit
+        final IndicesPermission explicitOnly = new IndicesPermission.Builder(RESTRICTED_INDICES).addGroup(
+            IndexPrivilege.READ,
+            FieldPermissions.DEFAULT,
+            Set.of(roleQuery, sharedQuery),
+            false,
+            false,
+            "_index"
+        ).build();
+        final DocumentPermissions explicitDocumentPermissions = explicitOnly.authorize(
+            TransportSearchAction.TYPE.name(),
+            Sets.newHashSet("_index"),
+            pmd,
+            fpc
+        ).getIndexPermissions("_index").getDocumentPermissions();
+        assertThat(explicitDocumentPermissions.getListOfImplicitQueries(), equalTo(List.of(Set.of())));
+
+        // a group without a query grants all documents, and then no query is left to track
+        final IndicesPermission withAllDocuments = new IndicesPermission.Builder(RESTRICTED_INDICES).addGroup(
+            IndexPrivilege.READ,
+            FieldPermissions.DEFAULT,
+            Set.of(providerQuery),
+            false,
+            true,
+            "_index"
+        ).addGroup(IndexPrivilege.READ, FieldPermissions.DEFAULT, null, false, randomBoolean(), "_index").build();
+        assertThat(
+            withAllDocuments.authorize(TransportSearchAction.TYPE.name(), Sets.newHashSet("_index"), pmd, fpc)
+                .getIndexPermissions("_index")
+                .getDocumentPermissions()
+                .hasDocumentLevelPermissions(),
+            is(false)
+        );
     }
 
     public void testIacWithoutDlsFlsIsNotMarkedDlsFlsImplicit() {

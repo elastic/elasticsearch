@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine.ParentActionAuthorization;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationServiceField;
 import org.elasticsearch.xpack.core.security.authz.accesscontrol.IndicesAccessControl;
+import org.elasticsearch.xpack.core.security.authz.support.ResolvedDlsPrincipal;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.core.security.user.User;
@@ -153,6 +154,25 @@ public class SecurityContext {
         );
         assert scrollIndicesAccessControl != null : "scroll does not contain index access control";
         AuthorizationServiceField.INDICES_PERMISSIONS_VALUE.set(getThreadContext(), scrollIndicesAccessControl);
+    }
+
+    /**
+     * @return the DLS principal resolved for the current request, or {@code null} when nothing was resolved for it
+     */
+    @Nullable
+    public ResolvedDlsPrincipal getResolvedDlsPrincipal() {
+        return ResolvedDlsPrincipal.readFromContext(threadContext);
+    }
+
+    /**
+     * Runs the action with the given DLS principal in the request headers, so that requests the action sends to other nodes
+     * carry it. The previous thread context is restored once the action returns.
+     */
+    public void executeWithResolvedDlsPrincipal(ResolvedDlsPrincipal principal, Runnable action) {
+        try (var ignore = threadContext.newStoredContext(List.of(), List.of(AuthorizationServiceField.DLS_PRINCIPAL_KEY))) {
+            principal.writeToContext(threadContext);
+            action.run();
+        }
     }
 
     /**

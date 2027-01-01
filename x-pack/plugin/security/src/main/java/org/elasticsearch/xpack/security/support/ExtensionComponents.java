@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.security.support;
 
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -16,10 +17,11 @@ import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.watcher.ResourceWatcherService;
 import org.elasticsearch.xpack.core.security.SecurityExtension;
+import org.elasticsearch.xpack.core.security.authc.ProfileUidLookup;
 import org.elasticsearch.xpack.core.security.authc.support.UserRoleMapper;
 
 /**
- * Immutable implementation of {@link SecurityExtension.SecurityComponents}.
+ * Implementation of {@link SecurityExtension.SecurityComponents}.
  */
 public final class ExtensionComponents implements SecurityExtension.SecurityComponents {
     private final Environment environment;
@@ -29,6 +31,8 @@ public final class ExtensionComponents implements SecurityExtension.SecurityComp
     private final UserRoleMapper roleMapper;
     private final ProjectResolver projectResolver;
     private final TelemetryProvider telemetryProvider;
+    // Set once the profile service exists, which is after the components are first handed to extensions
+    private final SetOnce<ProfileUidLookup> profileUidLookup = new SetOnce<>();
 
     public ExtensionComponents(
         Environment environment,
@@ -91,5 +95,24 @@ public final class ExtensionComponents implements SecurityExtension.SecurityComp
     @Override
     public TelemetryProvider telemetryProvider() {
         return telemetryProvider;
+    }
+
+    public void setProfileUidLookup(ProfileUidLookup lookup) {
+        profileUidLookup.set(lookup);
+    }
+
+    /**
+     * The returned lookup reads the delegate when it is called, so an extension may take it before the delegate is set.
+     */
+    @Override
+    public ProfileUidLookup profileUidLookup() {
+        return (authentication, listener) -> {
+            final ProfileUidLookup delegate = profileUidLookup.get();
+            if (delegate == null) {
+                listener.onResponse(null);
+            } else {
+                delegate.lookup(authentication, listener);
+            }
+        };
     }
 }

@@ -125,6 +125,109 @@ public class SecurityQueryTemplateEvaluatorTests extends ESTestCase {
             {"term":{"field":"sample@example.com"}}"""));
     }
 
+    /**
+     * The own-documents clause a consumer of {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE} puts in
+     * its template source.
+     */
+    private static final String KIBANA_PRINCIPAL_CLAUSE = "{{#_kibana_principal.known}}"
+        + "{\"bool\":{\"filter\":[{\"term\":{\"principal_type\":\"{{_kibana_principal.type}}\"}},"
+        + "{\"term\":{\"principal_id\":\"{{_kibana_principal.id}}\"}}]}}"
+        + "{{/_kibana_principal.known}}"
+        + "{{^_kibana_principal.known}}{\"match_none\":{}}{{/_kibana_principal.known}}";
+
+    public void testKibanaPrincipalClauseWithKnownPrincipal() throws Exception {
+        mockRealMustacheEngine();
+        final ResolvedDlsPrincipal principal = new ResolvedDlsPrincipal(
+            Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", "u_abc_0")
+        );
+
+        final String evaluated = SecurityQueryTemplateEvaluator.evaluateTemplate(
+            templateQuery(KIBANA_PRINCIPAL_CLAUSE),
+            scriptService,
+            randomUser(),
+            principal
+        );
+
+        assertThat(evaluated, equalTo("""
+            {"bool":{"filter":[{"term":{"principal_type":"user"}},{"term":{"principal_id":"u_abc_0"}}]}}"""));
+    }
+
+    /**
+     * The values are written between quotes with a plain variable tag, which the mustache engine JSON-escapes, so an id cannot
+     * break out of the query.
+     */
+    public void testKibanaPrincipalClauseEscapesValues() throws Exception {
+        mockRealMustacheEngine();
+        final ResolvedDlsPrincipal principal = new ResolvedDlsPrincipal(
+            Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", "a\"b\\c{{_user.username}}}")
+        );
+
+        final String evaluated = SecurityQueryTemplateEvaluator.evaluateTemplate(
+            templateQuery(KIBANA_PRINCIPAL_CLAUSE),
+            scriptService,
+            randomUser(),
+            principal
+        );
+
+        assertThat(evaluated, equalTo("""
+            {"bool":{"filter":[{"term":{"principal_type":"user"}},{"term":{"principal_id":"a\\"b\\\\c{{_user.username}}}"}}]}}"""));
+    }
+
+    public void testKibanaPrincipalClauseWithUnknownPrincipal() throws Exception {
+        mockRealMustacheEngine();
+
+        final String evaluated = SecurityQueryTemplateEvaluator.evaluateTemplate(
+            templateQuery(KIBANA_PRINCIPAL_CLAUSE),
+            scriptService,
+            randomUser(),
+            ResolvedDlsPrincipal.UNKNOWN
+        );
+
+        assertThat(evaluated, equalTo("{\"match_none\":{}}"));
+    }
+
+    public void testKibanaPrincipalClauseWithoutResolvedPrincipal() throws Exception {
+        mockRealMustacheEngine();
+        final String querySource = templateQuery(KIBANA_PRINCIPAL_CLAUSE);
+        final User user = randomUser();
+
+        assertThat(SecurityQueryTemplateEvaluator.evaluateTemplate(querySource, scriptService, user, null), equalTo("{\"match_none\":{}}"));
+        assertThat(SecurityQueryTemplateEvaluator.evaluateTemplate(querySource, scriptService, user), equalTo("{\"match_none\":{}}"));
+    }
+
+    public void testTemplateWithoutKibanaPrincipalRendersAsBefore() throws Exception {
+        mockRealMustacheEngine();
+        final User user = randomUser();
+        final String querySource = templateQuery("{\"term\":{\"field\":\"{{_user.username}}\"}}");
+        final String expected = "{\"term\":{\"field\":\"" + user.principal() + "\"}}";
+        final ResolvedDlsPrincipal principal = randomBoolean()
+            ? ResolvedDlsPrincipal.UNKNOWN
+            : new ResolvedDlsPrincipal(Map.of(ResolvedDlsPrincipal.KNOWN_KEY, true, "type", "user", "id", randomAlphaOfLength(8)));
+
+        assertThat(SecurityQueryTemplateEvaluator.evaluateTemplate(querySource, scriptService, user), equalTo(expected));
+        assertThat(SecurityQueryTemplateEvaluator.evaluateTemplate(querySource, scriptService, user, null), equalTo(expected));
+        assertThat(SecurityQueryTemplateEvaluator.evaluateTemplate(querySource, scriptService, user, principal), equalTo(expected));
+    }
+
+    private static User randomUser() {
+        return new User(randomAlphaOfLength(8), generateRandomStringArray(5, 5, false));
+    }
+
+    private static String templateQuery(String source) throws Exception {
+        return Strings.toString(jsonBuilder().startObject().startObject("template").field("source", source).endObject().endObject());
+    }
+
+    /**
+     * Compiles templates with the real mustache engine, so that the tests assert on what a shard would render.
+     */
+    private void mockRealMustacheEngine() {
+        final MustacheScriptEngine mustache = new MustacheScriptEngine(Settings.EMPTY);
+        when(scriptService.compile(any(Script.class), eq(TemplateScript.CONTEXT))).thenAnswer(inv -> {
+            Script script = (Script) inv.getArguments()[0];
+            return mustache.compile(script.getIdOrCode(), script.getIdOrCode(), TemplateScript.CONTEXT, script.getOptions());
+        });
+    }
+
     public void testSkipTemplating() throws Exception {
         XContentBuilder builder = jsonBuilder();
         String querySource = Strings.toString(new TermQueryBuilder("field", "value").toXContent(builder, ToXContent.EMPTY_PARAMS));

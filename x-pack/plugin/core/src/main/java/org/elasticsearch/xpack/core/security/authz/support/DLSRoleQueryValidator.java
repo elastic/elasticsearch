@@ -38,7 +38,97 @@ import java.util.Collections;
  */
 public final class DLSRoleQueryValidator {
 
+    /**
+     * Message of the failure that rejects a role query for reading
+     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}.
+     */
+    public static final String DLS_PRINCIPAL_NOT_SUPPORTED_MESSAGE = "["
+        + SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE
+        + "] is not supported in a role query";
+
     private DLSRoleQueryValidator() {}
+
+    /**
+     * Fails if a query of the role descriptor, in {@code indices} or in {@code remote_indices}, visibly refers to
+     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE}, see {@link #referencesDlsPrincipal}. The
+     * variable is reserved for queries that are granted implicitly. Nothing else about the queries is validated here.
+     *
+     * @throws IllegalArgumentException that names where the offending query is
+     */
+    public static void validateNoDlsPrincipalReference(RoleDescriptor roleDescriptor) {
+        final RoleDescriptor.IndicesPrivileges[] indicesPrivileges = roleDescriptor.getIndicesPrivileges();
+        if (indicesPrivileges != null) {
+            for (RoleDescriptor.IndicesPrivileges privileges : indicesPrivileges) {
+                if (privileges.getQuery() != null && referencesDlsPrincipal(privileges.getQuery())) {
+                    throw new IllegalArgumentException(
+                        DLS_PRINCIPAL_NOT_SUPPORTED_MESSAGE
+                            + ", found for indices ["
+                            + Strings.arrayToCommaDelimitedString(privileges.getIndices())
+                            + "]"
+                    );
+                }
+            }
+        }
+        final RoleDescriptor.RemoteIndicesPrivileges[] remoteIndicesPrivileges = roleDescriptor.getRemoteIndicesPrivileges();
+        if (remoteIndicesPrivileges != null) {
+            for (RoleDescriptor.RemoteIndicesPrivileges privileges : remoteIndicesPrivileges) {
+                final BytesReference query = privileges.indicesPrivileges().getQuery();
+                if (query != null && referencesDlsPrincipal(query)) {
+                    throw new IllegalArgumentException(
+                        DLS_PRINCIPAL_NOT_SUPPORTED_MESSAGE
+                            + ", found for remote indices ["
+                            + Strings.arrayToCommaDelimitedString(privileges.indicesPrivileges().getIndices())
+                            + "] of clusters ["
+                            + Strings.arrayToCommaDelimitedString(privileges.remoteClusters())
+                            + "]"
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * @return {@code true} if the query is a template that refers to
+     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE} where it can be seen: in the text of the query
+     * or in the source of an inline template. The body of a stored template is not known here and can change at any time,
+     * so a reference in it is not found. A query that is not a template is never evaluated and does not count.
+     */
+    public static boolean referencesDlsPrincipal(BytesReference query) {
+        return templateUsesDlsPrincipal(query, false);
+    }
+
+    /**
+     * @return {@code true} if the query is a template that may read
+     * {@link SecurityQueryTemplateEvaluator#KIBANA_PRINCIPAL_TEMPLATE_VARIABLE} when it is evaluated: it refers to the
+     * variable as described in {@link #referencesDlsPrincipal}, or it is a stored template, whose body is not known here.
+     */
+    public static boolean mayReadDlsPrincipal(BytesReference query) {
+        return templateUsesDlsPrincipal(query, true);
+    }
+
+    private static boolean templateUsesDlsPrincipal(BytesReference query, boolean storedTemplateUsesIt) {
+        final String text = query.utf8ToString();
+        try (XContentParser parser = XContentType.JSON.xContent().createParser(parserConfig(NamedXContentRegistry.EMPTY), text)) {
+            if (false == isTemplateQuery(parser)) {
+                return false;
+            }
+            if (text.contains(SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE)) {
+                return true;
+            }
+            if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
+                return false;
+            }
+            // The text of the query can spell the name with JSON escapes, the parsed source cannot
+            final Script template = Script.parse(parser);
+            return switch (template.getType()) {
+                case STORED -> storedTemplateUsesIt;
+                case INLINE -> template.getIdOrCode().contains(SecurityQueryTemplateEvaluator.KIBANA_PRINCIPAL_TEMPLATE_VARIABLE);
+            };
+        } catch (IOException | RuntimeException e) {
+            // Not a query that can be evaluated. Other validation reports that, and evaluation fails for it.
+            return false;
+        }
+    }
 
     /**
      * Validates the query field in the {@link RoleDescriptor.IndicesPrivileges} only if it is not a template query.<br>
@@ -54,6 +144,11 @@ public final class DLSRoleQueryValidator {
                 try {
                     if (query != null) {
                         if (isTemplateQuery(query, xContentRegistry)) {
+                            // The DLS principal variable is reserved for queries that are granted implicitly, so that a role
+                            // definition cannot depend on it.
+                            if (referencesDlsPrincipal(query)) {
+                                throw new IllegalArgumentException(DLS_PRINCIPAL_NOT_SUPPORTED_MESSAGE);
+                            }
                             // skip template query, this requires runtime information like 'User' information.
                             continue;
                         }
@@ -138,8 +233,25 @@ public final class DLSRoleQueryValidator {
         NamedXContentRegistry xContentRegistry,
         User user
     ) {
+        return evaluateAndVerifyRoleQuery(query, scriptService, xContentRegistry, user, null);
+    }
+
+    /**
+     * Same as {@link #evaluateAndVerifyRoleQuery(BytesReference, ScriptService, NamedXContentRegistry, User)}, with the DLS
+     * principal resolved for the request made available to a template query.
+     *
+     * @param principal the principal resolved for the request, or {@code null} when nothing was resolved
+     */
+    @Nullable
+    public static QueryBuilder evaluateAndVerifyRoleQuery(
+        BytesReference query,
+        ScriptService scriptService,
+        NamedXContentRegistry xContentRegistry,
+        User user,
+        @Nullable ResolvedDlsPrincipal principal
+    ) {
         if (query != null) {
-            String templateResult = SecurityQueryTemplateEvaluator.evaluateTemplate(query.utf8ToString(), scriptService, user);
+            String templateResult = SecurityQueryTemplateEvaluator.evaluateTemplate(query.utf8ToString(), scriptService, user, principal);
             try {
                 return evaluateAndVerifyRoleQuery(templateResult, xContentRegistry);
             } catch (ElasticsearchParseException | ParsingException | XContentParseException | IOException e) {

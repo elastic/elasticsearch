@@ -19,6 +19,7 @@ import org.elasticsearch.watcher.ResourceWatcherService;
 import org.elasticsearch.xpack.core.security.audit.AuditLogCustomizer;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationFailureHandler;
 import org.elasticsearch.xpack.core.security.authc.CustomAuthenticator;
+import org.elasticsearch.xpack.core.security.authc.ProfileUidLookup;
 import org.elasticsearch.xpack.core.security.authc.Realm;
 import org.elasticsearch.xpack.core.security.authc.service.NodeLocalServiceAccountTokenStore;
 import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountTokenStore;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.core.security.authz.AuthorizedProjectsResolver;
 import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
 import org.elasticsearch.xpack.core.security.authz.privilege.ImplicitPrivilegesProvider;
 import org.elasticsearch.xpack.core.security.authz.store.RoleRetrievalResult;
+import org.elasticsearch.xpack.core.security.authz.support.DlsPrincipalResolver;
 
 import java.util.Collections;
 import java.util.List;
@@ -71,6 +73,11 @@ public interface SecurityExtension {
 
         /** Provides the ability to access the APM tracer and meter registry **/
         TelemetryProvider telemetryProvider();
+
+        /** Looks up the uid of the activated user profile behind an authentication */
+        default ProfileUidLookup profileUidLookup() {
+            return ProfileUidLookup.NONE;
+        }
     }
 
     /**
@@ -187,5 +194,20 @@ public interface SecurityExtension {
      */
     default List<ImplicitPrivilegesProvider> getImplicitPrivilegesProviders(SecurityComponents components) {
         return Collections.emptyList();
+    }
+
+    /**
+     * Returns the resolver of the principal that implicitly granted document level security queries can filter on.
+     * The resolver runs once per request, before a query template that mentions the principal variable is evaluated.
+     * <p>
+     * Only one installed extension may have a DLS principal resolver. If more than
+     * one extension returns a non-null resolver, an error is raised.
+     * <p>
+     * By default, {@code null} is returned, and the principal variable is not available to query templates.
+     *
+     * @param components Access to components that may be used to build the resolver
+     */
+    default DlsPrincipalResolver getDlsPrincipalResolver(SecurityComponents components) {
+        return null;
     }
 }

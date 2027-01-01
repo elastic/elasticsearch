@@ -131,9 +131,7 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
             try (IndexReader reader = indexWriter.getReader()) {
                 for (LeafReaderContext ctx : reader.leaves()) {
                     SortedDocValues docValues = ctx.reader().getSortedDocValues("f");
-                    try (
-                        SingletonOrdinalsBuilder builder = new SingletonOrdinalsBuilder(factory, docValues, ctx.reader().numDocs(), false);
-                    ) {
+                    try (var builder = new SingletonOrdinalsBuilder(factory, docValues, ctx.reader().numDocs(), false)) {
                         for (int i = 0; i < ctx.reader().maxDoc(); i++) {
                             if (ctx.reader().getLiveDocs() == null || ctx.reader().getLiveDocs().get(i)) {
                                 assertThat(docValues.advanceExact(i), equalTo(true));
@@ -214,7 +212,9 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                         try (BytesRefBlock actual = builder.build(); BytesRefBlock expected = buildExpectedBlock(factory, terms, rowOrds)) {
                             assertThat(actual.getPositionCount(), equalTo(count));
                             assertThat(actual, equalTo(expected));
-                            assertNotNull(actual.asOrdinals());
+                            long distinct = Arrays.stream(rowOrds).filter(ord -> ord != -1).distinct().count();
+                            boolean expectOrdinals = OrdinalBytesRefBlock.isDense(expected.getTotalValueCount(), distinct);
+                            assertThat(actual.asOrdinals() != null, equalTo(expectOrdinals));
                         }
                     }
                 }
@@ -274,9 +274,17 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
             }
             try (IndexReader reader = DirectoryReader.open(writer)) {
                 SortedDocValues terms = reader.leaves().get(0).reader().getSortedDocValues("f");
-                assertTrue(buildsOrdinalBlock(terms, 2, 2));
-                assertTrue(buildsOrdinalBlock(terms, 10, 10));
+                // A single repeated term exercises the range check. Two or more force the sparse path.
+                assertFalse(buildsOrdinalBlock(terms, 9, 1));
+                assertTrue(buildsOrdinalBlock(terms, 10, 1));
+                assertFalse(buildsOrdinalBlock(terms, 2, 2));
+                assertFalse(buildsOrdinalBlock(terms, 9, 2));
+                assertTrue(buildsOrdinalBlock(terms, 10, 5));
+                assertFalse(buildsOrdinalBlock(terms, 10, 6));
+                assertFalse(buildsOrdinalBlock(terms, 10, 10));
                 assertFalse(buildsOrdinalBlock(terms, 11, 11));
+                assertTrue(buildsOrdinalBlock(terms, 20, 10));
+                assertFalse(buildsOrdinalBlock(terms, 20, 11));
             }
         }
     }
@@ -292,6 +300,11 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                 builder.appendNull();
             }
             try (BytesRefBlock block = builder.build()) {
+                assertThat(block.getTotalValueCount(), equalTo(valueCount));
+                if (valueCount == block.getPositionCount() && block.asOrdinals() != null) {
+                    // With no nulls, the block owns the original array even before the builder closes.
+                    assertThat(block.blockFactory().breaker().getUsed(), equalTo(block.ramBytesUsed()));
+                }
                 return block.asOrdinals() != null;
             }
         }
@@ -354,9 +367,10 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                             assertThat(actual.getPositionCount(), equalTo(count));
                             assertThat(actual, equalTo(expected));
                             assertNull(expected.asOrdinals());
-                            if (OrdinalBytesRefBlock.isDense(count, distinct.size())) {
+                            if (OrdinalBytesRefBlock.isDense(values, distinct.size())) {
                                 OrdinalBytesRefBlock ordinals = actual.asOrdinals();
                                 assertNotNull(ordinals);
+                                assertTrue(ordinals.isDense());
                                 assertThat(ordinals.getDictionaryVector().getPositionCount(), equalTo(distinct.size()));
                             } else {
                                 assertNull(actual.asOrdinals());

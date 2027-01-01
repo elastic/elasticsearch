@@ -33,8 +33,9 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     private final int[] ords;
     private int[] pooledOrds;
     private final int expectedCount;
-    private int count;
     private final boolean isDense;
+    private int count;
+    private int nullCount;
 
     public SingletonOrdinalsBuilder(BlockFactory blockFactory, SortedDocValues docValues, int count, boolean isDense) {
         this.blockFactory = blockFactory;
@@ -49,6 +50,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     public SingletonOrdinalsBuilder appendNull() {
         assert isDense == false;
         ords[count++] = -1; // real ords can't be < 0, so we use -1 as null
+        nullCount++;
         return this;
     }
 
@@ -89,15 +91,8 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     }
 
     private BytesRefBlock tryBuildConstantBlock() {
-        if (minOrd != maxOrd) {
+        if (minOrd != maxOrd || nullCount != 0) {
             return null;
-        }
-        if (isDense == false) {
-            for (int i = 0; i < expectedCount; i++) {
-                if (ords[i] == -1) {
-                    return null;
-                }
-            }
         }
         final BytesRef v;
         try {
@@ -130,7 +125,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
         try {
             Arrays.fill(newOrds, 0, valueCount, -1);
             // Re-mapping ordinals to be more space-efficient:
-            if (isDense) {
+            if (nullCount == 0) {
                 for (int i = 0; i < expectedCount; i++) {
                     newOrds[ords[i] - minOrd] = 0;
                 }
@@ -153,7 +148,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
                         dict.appendBytesRef(docValues.lookupOrd(i + minOrd));
                     }
                 }
-                if (isDense) {
+                if (nullCount == 0) {
                     for (int i = 0; i < expectedCount; i++) {
                         ords[i] = newOrds[ords[i] - minOrd];
                     }
@@ -237,7 +232,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
         IntBlock ordinalBlock = null;
         OrdinalBytesRefBlock result = null;
         try {
-            if (isDense) {
+            if (nullCount == 0) {
                 // Reuse the ords array as the vector's backing array.
                 IntVector ordinalVector = blockFactory.newIntArrayVector(ords, expectedCount, (long) ords.length * Integer.BYTES);
                 pooledOrds = null;
@@ -275,7 +270,8 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     }
 
     private BytesRefBlock flatten(BytesRefVector dictionary) {
-        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount)) {
+        long byteHint = dictionary.estimateTotalValueBytes() * (expectedCount - nullCount) / dictionary.getPositionCount();
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount, byteHint)) {
             var scratch = new PagedBytesCursor();
             for (int i = 0; i < expectedCount; i++) {
                 int ord = ords[i];
@@ -316,7 +312,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
             return buildOrdinalFromRange();
         }
         BytesRefVector dict = buildDictionaryFromRuns();
-        if (OrdinalBytesRefBlock.isDense(expectedCount, dict.getPositionCount())) {
+        if (OrdinalBytesRefBlock.isDense(expectedCount - nullCount, dict.getPositionCount())) {
             return buildOrdinalBlock(dict);
         } else {
             try (dict) {
@@ -328,7 +324,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     boolean shouldUseRangeOrdinals() {
         if (minOrd <= maxOrd) {
             int numOrds = maxOrd - minOrd + 1;
-            return OrdinalBytesRefBlock.isDense(expectedCount, numOrds);
+            return OrdinalBytesRefBlock.isDense(expectedCount - nullCount, numOrds);
         } else {
             return false;
         }

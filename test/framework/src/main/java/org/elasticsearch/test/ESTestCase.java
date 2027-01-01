@@ -2870,12 +2870,14 @@ public abstract class ESTestCase extends LuceneTestCase {
         return secureRandomFips;
     }
 
+    public static final String TEST_TIMEOUT_SETTING = "tests.framework.timeout";
+
     /**
      * Various timeouts in various REST APIs default to 30s, and many tests do not care about such timeouts, but must specify some value
      * anyway when constructing the corresponding transport/action request instance since we would prefer to avoid having implicit defaults
      * in these requests. This constant can be used as a slightly more meaningful way to refer to the 30s default value in tests.
      */
-    public static final TimeValue TEST_REQUEST_TIMEOUT = TimeValue.THIRTY_SECONDS;
+    public static final TimeValue TEST_REQUEST_TIMEOUT = overridableTimeout(TimeValue.THIRTY_SECONDS);
 
     /**
      * The timeout used for the various "safe" wait methods such as {@link #safeAwait} and {@link #safeAcquire}. In tests we generally want
@@ -2891,7 +2893,19 @@ public abstract class ESTestCase extends LuceneTestCase {
      * instance, use a {@link CountDownLatch} or {@link CyclicBarrier} or similar to continue execution as soon as a condition is satisfied.
      * To wait for a particular cluster state, use {@link ClusterServiceUtils#addTemporaryStateListener} rather than busy-waiting on an API.
      */
-    public static final TimeValue SAFE_AWAIT_TIMEOUT = TimeValue.timeValueSeconds(10);
+    public static final TimeValue SAFE_AWAIT_TIMEOUT = overridableTimeout(TimeValue.timeValueSeconds(10));
+
+    /**
+     * Returns {@code defaultTimeout}, unless {@code tests.framework.timeout} is set. The property value is a time value, for example
+     * {@code -Dtests.framework.timeout=3000s}.
+     */
+    static TimeValue overridableTimeout(TimeValue defaultTimeout) {
+        final String raw = System.getProperty(TEST_TIMEOUT_SETTING);
+        if (raw == null || raw.isBlank()) {
+            return defaultTimeout;
+        }
+        return TimeValue.parseTimeValue(raw.trim(), TEST_TIMEOUT_SETTING);
+    }
 
     /**
      * Await on the given {@link CyclicBarrier} with a timeout of {@link #SAFE_AWAIT_TIMEOUT}, preserving the thread's interrupt status flag

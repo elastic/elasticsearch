@@ -140,6 +140,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
+import org.elasticsearch.xpack.esql.expression.predicate.OptionalFilter;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.GrantedNames;
@@ -191,7 +192,6 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoinKeys;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -4055,9 +4055,9 @@ public class EsqlSession {
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile
     ) {
-        // Every join replaces its SubqueryJoinKeys with the result of its subquery. One that a rule carried into another subquery,
+        // Every join replaces its OptionalFilters with the result of its subquery. One that a rule carried into another subquery,
         // which runs before that result is known, is still there, and keeps every row as nothing.
-        LogicalPlan optimizedPlan = SubqueryJoinKeys.dropAll(plan);
+        LogicalPlan optimizedPlan = OptionalFilter.dropAll(plan);
         if (optimizedPlan != plan) {
             optimizedPlan.setOptimized();
         }

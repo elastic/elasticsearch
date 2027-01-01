@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.predicate.OptionalFilter;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SortPreserving;
@@ -269,7 +270,7 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
 
     /**
      * Replaces the right child with the materialized result of the right-side subquery. An ES|QL {@code INNER JOIN} also replaces
-     * the {@link SubqueryJoinKeys} on its left side, by a filter on the keys in the result or by nothing (see
+     * the {@link OptionalFilter}s on its left side, by a filter on the keys in the result or by nothing (see
      * {@link InnerJoinKeyFilter}).
      *
      * @param context {@code null} when nothing decides by the result, as in tests that only plan the join

@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.plan.logical.join;
+package org.elasticsearch.xpack.esql.expression.predicate;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -15,9 +15,9 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -30,42 +30,42 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * How {@link SubqueryJoinKeys} is replaced where the golden tests don't reach: inside another expression, and in the session, which
- * they don't run. Where it is put, where the optimizer's rules move it, and what it becomes once the subquery has run, are in
- * {@code LogicalPlanOptimizerSubqueryJoinGoldenTests}.
+ * How {@link OptionalFilter} is replaced where the golden tests don't reach: inside another expression, and in the session, which they
+ * don't run. Where an {@code INNER JOIN} on a subquery puts one, where the optimizer's rules move it, and what it becomes once the
+ * subquery has run, are in {@code LogicalPlanOptimizerSubqueryJoinGoldenTests}.
  */
-public class SubqueryJoinKeysTests extends ESTestCase {
+public class OptionalFilterTests extends ESTestCase {
 
     /**
      * One inside another expression of a filter, rather than a conjunct of its own, becomes {@code TRUE}, so the filter still keeps
-     * every row the join keeps.
+     * every row it would keep without it.
      */
     public void testReplaceTurnsOneInsideAnotherExpressionIntoTrue() {
         ReferenceAttribute code = attribute("code", DataType.INTEGER);
         IsNotNull userFilter = new IsNotNull(Source.EMPTY, code);
-        SubqueryJoinKeys own = new SubqueryJoinKeys(Source.EMPTY, code, new NameId());
-        Filter filter = new Filter(Source.EMPTY, relation(code), new Or(Source.EMPTY, own, userFilter));
+        OptionalFilter optional = new OptionalFilter(Source.EMPTY, codeIsOne(code), new NameId());
+        Filter filter = new Filter(Source.EMPTY, relation(code), new Or(Source.EMPTY, optional, userFilter));
 
-        LogicalPlan replaced = SubqueryJoinKeys.replace(filter, k -> true, k -> null);
+        LogicalPlan replaced = OptionalFilter.replace(filter, f -> true, f -> null);
 
         assertThat(as(replaced, Filter.class).condition(), equalTo(new Or(Source.EMPTY, Literal.TRUE, userFilter)));
     }
 
     /**
-     * The session drops every one left in a plan about to run, whichever join put it there.
+     * The session drops every one left in a plan about to run.
      */
-    public void testDropAllDropsThoseOfEveryJoin() {
+    public void testDropAllDropsEveryOne() {
         ReferenceAttribute code = attribute("code", DataType.INTEGER);
         IsNotNull userFilter = new IsNotNull(Source.EMPTY, code);
         Expression condition = Predicates.combineAnd(
             List.of(
-                new SubqueryJoinKeys(Source.EMPTY, code, new NameId()),
+                new OptionalFilter(Source.EMPTY, codeIsOne(code), new NameId()),
                 userFilter,
-                new SubqueryJoinKeys(Source.EMPTY, code, new NameId())
+                new OptionalFilter(Source.EMPTY, codeIsOne(code), new NameId())
             )
         );
 
-        LogicalPlan dropped = SubqueryJoinKeys.dropAll(new Filter(Source.EMPTY, relation(code), condition));
+        LogicalPlan dropped = OptionalFilter.dropAll(new Filter(Source.EMPTY, relation(code), condition));
 
         assertThat(as(dropped, Filter.class).condition(), equalTo(userFilter));
     }
@@ -77,7 +77,11 @@ public class SubqueryJoinKeysTests extends ESTestCase {
         ReferenceAttribute code = attribute("code", DataType.INTEGER);
         Filter filter = new Filter(Source.EMPTY, relation(code), new IsNotNull(Source.EMPTY, code));
 
-        assertThat(SubqueryJoinKeys.dropAll(filter), sameInstance(filter));
+        assertThat(OptionalFilter.dropAll(filter), sameInstance(filter));
+    }
+
+    private static Equals codeIsOne(ReferenceAttribute code) {
+        return new Equals(Source.EMPTY, code, new Literal(Source.EMPTY, 1, DataType.INTEGER));
     }
 
     private static ReferenceAttribute attribute(String name, DataType type) {

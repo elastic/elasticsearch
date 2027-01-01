@@ -9,11 +9,11 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
+import org.elasticsearch.xpack.esql.expression.predicate.OptionalFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoinKeys;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -100,16 +100,16 @@ public class PushDownConjunctionsToKnnPrefilters extends OptimizerRules.Optimize
     }
 
     /**
-     * Removes knn functions from the expression tree, and {@link SubqueryJoinKeys}: the filter an {@code INNER JOIN} on a subquery puts
-     * on its left side must not change results, and a prefilter changes which documents knn finds.
+     * Removes knn functions from the expression tree, and {@link OptionalFilter}s: an optional filter must not change results, and a
+     * prefilter changes which documents knn finds.
      * @param expression expression to process
-     * @return expression without knn functions or {@link SubqueryJoinKeys}, or null if nothing is left
+     * @return expression without knn functions or {@link OptionalFilter}s, or null if nothing is left
      */
     private static Expression removeKnn(Expression expression) {
         if (expression.children().isEmpty()) {
             return expression;
         }
-        if (expression instanceof Knn || expression instanceof SubqueryJoinKeys) {
+        if (expression instanceof Knn || expression instanceof OptionalFilter) {
             return null;
         }
 

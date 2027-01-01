@@ -1408,15 +1408,6 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         ExpressionNode irLeftNode = irComparisonNode.getLeftNode();
         ExpressionNode irRightNode = irComparisonNode.getRightNode();
 
-        visit(irLeftNode, writeScope);
-
-        if (irRightNode instanceof NullNode == false) {
-            visit(irRightNode, writeScope);
-        }
-
-        Label jump = new Label();
-        Label end = new Label();
-
         boolean eq = (operation == Operation.EQ || operation == Operation.EQR);
         boolean ne = (operation == Operation.NE || operation == Operation.NER);
         boolean lt = operation == Operation.LT;
@@ -1424,10 +1415,28 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         boolean gt = operation == Operation.GT;
         boolean gte = operation == Operation.GTE;
 
+        Class<?> comparisonType = irComparisonNode.getDecorationValue(IRDComparisonType.class);
+
+        boolean widenToLong = comparisonType == int.class && (lt || lte || gt || gte);
+
+        visit(irLeftNode, writeScope);
+        if (widenToLong) {
+            methodWriter.cast(Type.INT_TYPE, Type.LONG_TYPE);
+        }
+
+        if (irRightNode instanceof NullNode == false) {
+            visit(irRightNode, writeScope);
+            if (widenToLong) {
+                methodWriter.cast(Type.INT_TYPE, Type.LONG_TYPE);
+            }
+        }
+
+        Label jump = new Label();
+        Label end = new Label();
+
         boolean writejump = true;
 
-        Class<?> comparisonType = irComparisonNode.getDecorationValue(IRDComparisonType.class);
-        Type type = MethodWriter.getType(comparisonType);
+        Type type = widenToLong ? Type.LONG_TYPE : MethodWriter.getType(comparisonType);
 
         if (comparisonType == void.class || comparisonType == byte.class || comparisonType == short.class || comparisonType == char.class) {
             throw new IllegalStateException(

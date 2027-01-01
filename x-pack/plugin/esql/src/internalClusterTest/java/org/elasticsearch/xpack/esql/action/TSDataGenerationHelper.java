@@ -62,10 +62,14 @@ class TSDataGenerationHelper {
 
     TSDataGenerationHelper(long numDocs, long timeRangeSeconds, Collection<Temporality> allowedTemporalities) {
         // Metrics coming into our system have a pre-set group of attributes.
-        // Making a list-to-set-to-list to ensure uniqueness.
+        // The names must be unique, or a time series that picks the same name twice can't be turned into a map. Use distinct()
+        // rather than a Set, which would shuffle the list and make the data depend on more than the test seed.
         this.numDocs = numDocs;
         var maxAttributes = (int) Math.sqrt(numDocs);
-        List<String> tempAttributeSet = ESTestCase.randomList(1, maxAttributes, () -> ESTestCase.randomAlphaOfLengthBetween(3, 30));
+        List<String> tempAttributeSet = ESTestCase.randomList(1, maxAttributes, () -> ESTestCase.randomAlphaOfLengthBetween(3, 30))
+            .stream()
+            .distinct()
+            .toList();
         var maxTimeSeries = (int) Math.sqrt(numDocs);
         var minTimeSeries = Math.max(1, maxTimeSeries / 4);
         numTimeSeries = ESTestCase.randomIntBetween(minTimeSeries, maxTimeSeries);

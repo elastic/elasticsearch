@@ -523,7 +523,7 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(files.getLong(), equalTo(12L));
         assertThat(files.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
         assertThat(files.attributes().get(ExternalSourceMetrics.SCHEMA_RESOLUTION_ATTRIBUTE), equalTo("first_file_wins"));
-        Measurement bytes = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED);
+        Measurement bytes = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_BYTES_LISTED);
         assertThat(bytes.getLong(), equalTo(4096L));
         assertThat(bytes.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
         assertThat(bytes.attributes().get(ExternalSourceMetrics.SCHEMA_RESOLUTION_ATTRIBUTE), equalTo("first_file_wins"));
@@ -542,6 +542,20 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         Measurement files = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_FILES_SCANNED);
         assertThat(files.attributes().get(ExternalSourceMetrics.TRUNCATED_ATTRIBUTE), equalTo(true));
         assertThat(files.attributes().get(ExternalSourceMetrics.SCHEMA_RESOLUTION_ATTRIBUTE), equalTo("first_file_wins"));
+    }
+
+    /** Both gather instruments ride the discovery attributes, so they join the pass's files_scanned sample. */
+    public void testRecordGatherInstrumentsCarryDiscoveryAttributes() {
+        metrics.recordDiscovery(1L, 24L, 64L, "s3a", FormatReader.SchemaResolution.FIRST_FILE_WINS, false);
+        metrics.recordMetadataFilesResolved(3L, "s3a", FormatReader.SchemaResolution.FIRST_FILE_WINS, false);
+        metrics.recordSchemaFanOutRefused("s3a", FormatReader.SchemaResolution.FIRST_FILE_WINS, false);
+        Measurement files = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_FILES_SCANNED);
+        Measurement resolved = single(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_METADATA_FILES_RESOLVED);
+        assertThat(resolved.getLong(), equalTo(3L));
+        assertThat(resolved.attributes(), equalTo(files.attributes()));
+        Measurement refused = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL);
+        assertThat(refused.getLong(), equalTo(1L));
+        assertThat(refused.attributes(), equalTo(files.attributes()));
     }
 
     public void testRecordDiscoveryFailure() {
@@ -741,6 +755,21 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(measurements(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.STORAGE_READ_STALL_DURATION), hasSize(0));
     }
 
+    public void testRecordConfigChangeOpenCloseHaveNoReason() {
+        for (String op : new String[] { "opened", "closed" }) {
+            metrics.recordConfigChange("dataset", op, "s3", null);
+        }
+        var measurements = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.CONFIG_CHANGES_TOTAL);
+        assertThat(measurements, hasSize(2));
+        assertThat(measurements.get(0).attributes().get(ExternalSourceMetrics.OP_ATTRIBUTE), equalTo("opened"));
+        assertThat(measurements.get(1).attributes().get(ExternalSourceMetrics.OP_ATTRIBUTE), equalTo("closed"));
+        for (Measurement m : measurements) {
+            assertThat(m.attributes().get(ExternalSourceMetrics.KIND_ATTRIBUTE), equalTo("dataset"));
+            assertThat(m.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
+            assertThat(m.attributes().containsKey(ExternalSourceMetrics.REASON_ATTRIBUTE), equalTo(false));
+        }
+    }
+
     public void testRecordConfigChangeCreatedHasNoReason() {
         metrics.recordConfigChange("datasource", "created", "s3", null);
         Measurement m = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.CONFIG_CHANGES_TOTAL);
@@ -899,6 +928,145 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.CPU_READ), equalTo(2_000L));
         assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.CPU_PLANNING), equalTo(3_000L));
         assertThat(acc.queryCpuNanos(DataSourceUsageAccumulator.CPU_SPLIT_DISCOVERY), equalTo(4_000L));
+    }
+
+    /** The CPU of a query that succeeded is what is billed: it has the counter that matches the billing signal. */
+    public void testCpuOfASuccessfulQueryGoesToTheCounterThatIsBilled() {
+        metrics.recordQueryCpu(10L, 20L, 30L, 40L);
+
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_CPU_TOTAL), hasSize(4));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_UNSUCCESSFUL_CPU_TOTAL), hasSize(0));
+    }
+
+    /**
+     * The CPU of a query that failed or was cancelled is not billed: it has a counter of its own, with its outcome, so that the
+     * first keeps matching the billing signal.
+     */
+    public void testCpuOfAFailedOrCancelledQueryGoesToACounterOfItsOwn() {
+        metrics.recordQueryCpu(ExternalSourceMetrics.OUTCOME_FAILURE, 1L, 2L, 3L, 4L);
+        metrics.recordQueryCpu(ExternalSourceMetrics.OUTCOME_CANCELLED, 10L, 0L, 30L, 0L);
+
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_CPU_TOTAL), hasSize(0));
+        List<Measurement> unsuccessful = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_UNSUCCESSFUL_CPU_TOTAL);
+        // four components of the failed query, two of the cancelled one: a component that is zero is not recorded
+        assertThat(unsuccessful, hasSize(6));
+        assertThat(
+            unsuccessfulCpu(unsuccessful, ExternalSourceMetrics.OUTCOME_FAILURE, ExternalSourceMetrics.CPU_COMPONENT_EXECUTION),
+            equalTo(1L)
+        );
+        assertThat(
+            unsuccessfulCpu(unsuccessful, ExternalSourceMetrics.OUTCOME_FAILURE, ExternalSourceMetrics.CPU_COMPONENT_READ),
+            equalTo(2L)
+        );
+        assertThat(
+            unsuccessfulCpu(unsuccessful, ExternalSourceMetrics.OUTCOME_FAILURE, ExternalSourceMetrics.CPU_COMPONENT_PLANNING),
+            equalTo(3L)
+        );
+        assertThat(
+            unsuccessfulCpu(unsuccessful, ExternalSourceMetrics.OUTCOME_FAILURE, ExternalSourceMetrics.CPU_COMPONENT_SPLIT_DISCOVERY),
+            equalTo(4L)
+        );
+        assertThat(
+            unsuccessfulCpu(unsuccessful, ExternalSourceMetrics.OUTCOME_CANCELLED, ExternalSourceMetrics.CPU_COMPONENT_EXECUTION),
+            equalTo(10L)
+        );
+        assertThat(
+            unsuccessfulCpu(unsuccessful, ExternalSourceMetrics.OUTCOME_CANCELLED, ExternalSourceMetrics.CPU_COMPONENT_PLANNING),
+            equalTo(30L)
+        );
+    }
+
+    /** Recording the CPU is best effort: an outcome that is not one never fails the query, and records nothing. */
+    public void testCpuOfAnUnknownOutcomeIsNotRecorded() {
+        metrics.recordQueryCpu("unknown", 1L, 2L, 3L, 4L);
+
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_CPU_TOTAL), hasSize(0));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_UNSUCCESSFUL_CPU_TOTAL), hasSize(0));
+    }
+
+    public void testRecordWarmingMetrics() {
+        metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, 3L);
+        metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, 4L);
+        metrics.recordWarmingRun(1024L, 5L, 12L);
+        metrics.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET);
+
+        List<Measurement> entries = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_ENTRIES_TOTAL);
+        assertThat(entries, hasSize(2));
+        assertThat(entries.get(0).attributes().get(ExternalSourceMetrics.WARMING_ENTRY_ATTRIBUTE), equalTo("listing"));
+        assertThat(entries.get(0).getLong(), equalTo(3L));
+        assertThat(entries.get(1).attributes().get(ExternalSourceMetrics.WARMING_ENTRY_ATTRIBUTE), equalTo("footer_bytes"));
+        assertThat(entries.get(1).getLong(), equalTo(4L));
+
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_BYTES_READ_TOTAL).getLong(), equalTo(1024L));
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_REQUESTS_TOTAL).getLong(), equalTo(5L));
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_DURATION_MS_TOTAL).getLong(), equalTo(12L));
+
+        Measurement aborted = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_ABORTED_TOTAL);
+        assertThat(aborted.getLong(), equalTo(1L));
+        assertThat(aborted.attributes().get(ExternalSourceMetrics.WARMING_REASON_ATTRIBUTE), equalTo("budget"));
+    }
+
+    public void testDiskCacheMetersRecordDataAndMetadataAndFoldUnknownBypassReason() {
+        metrics.recordDiskCacheHit(true, 1024L);
+        metrics.recordDiskCacheHit(false, 256L);
+        metrics.recordDiskCacheMiss(true);
+        metrics.recordDiskCacheMiss(false);
+        metrics.recordDiskCacheBytesFromSource(true, 2048L);
+        metrics.recordDiskCacheBytesFromSource(false, 0L); // zero bytes omitted
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_OVERSIZED, 4096L);
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_SYNC, 0L);
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_STREAM, 0L);
+        metrics.recordDiskCacheBypass("unexpected_reason", 0L);
+        metrics.recordDiskCacheNotAdmitted(true);
+        metrics.recordDiskCacheWrite(true, 512L);
+        metrics.recordDiskCacheWrite(false, 128L);
+        metrics.recordDiskCacheDrop(true);
+        metrics.recordDiskCacheEviction(false);
+
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "metadata"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "data"), equalTo(1024L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "metadata"), equalTo(256L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data"), equalTo(2048L));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL), hasSize(1));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "oversized"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "sync"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "stream"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "other"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "oversized"), equalTo(4096L));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL), hasSize(1));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_NOT_ADMITTED_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "metadata"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "data"), equalTo(512L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "metadata"), equalTo(128L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_DROPPED_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_EVICTIONS_TOTAL, "metadata"), equalTo(1L));
+    }
+
+    private long diskKindValue(String name, String kind) {
+        return measurements(InstrumentType.LONG_COUNTER, name).stream()
+            .filter(m -> kind.equals(m.attributes().get(ExternalSourceMetrics.CACHE_KIND_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
+    private long diskBypassValue(String name, String reason) {
+        return measurements(InstrumentType.LONG_COUNTER, name).stream()
+            .filter(m -> reason.equals(m.attributes().get(ExternalSourceMetrics.CACHE_BYPASS_REASON_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
+    private static long unsuccessfulCpu(List<Measurement> measurements, String outcome, String component) {
+        List<Measurement> found = measurements.stream()
+            .filter(m -> outcome.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE)))
+            .filter(m -> component.equals(m.attributes().get(ExternalSourceMetrics.CPU_COMPONENT_ATTRIBUTE)))
+            .toList();
+        assertThat("one measurement for outcome [" + outcome + "] and component [" + component + "]", found, hasSize(1));
+        return found.get(0).getLong();
     }
 
     private List<Measurement> measurements(InstrumentType type, String name) {

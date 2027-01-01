@@ -9,7 +9,6 @@
 
 package org.elasticsearch.search.aggregations.bucket.terms;
 
-import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermsEnum;
@@ -37,24 +36,44 @@ import org.elasticsearch.search.aggregations.CardinalityUpperBound;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.SignificanceHeuristic;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.SamplingContext;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 
 import java.io.IOException;
 
 /**
  * Looks up values used for {@link SignificanceHeuristic}s.
+ * <p>
+ * With a background filter, looking up a term's frequency keeps a bit set of the filter's matches per segment. Those are charged to
+ * the request circuit breaker until the lookup returned by {@link #bytesLookup} or {@link #longLookup} drops them with
+ * {@link BackgroundFrequencies#releaseBackgroundFilterMatches} or is closed.
  */
-class SignificanceLookup {
+class SignificanceLookup implements Releasable {
+    /** The label that the bit sets of a background filter's matches are charged under. */
+    static final String BREAKER_LABEL = "significant-terms-background";
+
+    /**
+     * Lookup of the background frequencies of one aggregator's terms.
+     */
+    interface BackgroundFrequencies extends Releasable {
+        /**
+         * Drops the bit sets of the background filter's matches and releases their charge. An aggregator calls this once it has looked
+         * up the frequencies of all of its buckets, so that the bit sets are not held while its sub-aggregations are built, nor until it
+         * is released. Frequencies looked up after this build them again.
+         */
+        void releaseBackgroundFilterMatches();
+    }
+
     /**
      * Lookup frequencies for {@link BytesRef} terms.
      */
-    interface BackgroundFrequencyForBytes extends Releasable {
+    interface BackgroundFrequencyForBytes extends BackgroundFrequencies {
         long freq(BytesRef term) throws IOException;
     }
 
     /**
      * Lookup frequencies for {@code long} terms.
      */
-    interface BackgroundFrequencyForLong extends Releasable {
+    interface BackgroundFrequencyForLong extends BackgroundFrequencies {
         long freq(long term) throws IOException;
     }
 
@@ -64,6 +83,8 @@ class SignificanceLookup {
     private final Query backgroundFilter;
     private final int supersetNumDocs;
     private TermsEnum termsEnum;
+    /** What {@link #termsEnum} keeps of the background filter's matches, charged to the request circuit breaker. */
+    private long backgroundFilterBytes;
 
     SignificanceLookup(
         AggregationContext context,
@@ -121,7 +142,14 @@ class SignificanceLookup {
                 }
 
                 @Override
-                public void close() {}
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
+                }
+
+                @Override
+                public void close() {
+                    SignificanceLookup.this.close();
+                }
             };
         }
         final BytesRefHash termToPosition = new BytesRefHash(1, bigArrays);
@@ -143,8 +171,13 @@ class SignificanceLookup {
                 }
 
                 @Override
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
+                }
+
+                @Override
                 public void close() {
-                    Releasables.close(termToPosition, positionToFreq);
+                    Releasables.close(termToPosition, positionToFreq, SignificanceLookup.this);
                 }
             };
             success = true;
@@ -176,7 +209,14 @@ class SignificanceLookup {
                 }
 
                 @Override
-                public void close() {}
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
+                }
+
+                @Override
+                public void close() {
+                    SignificanceLookup.this.close();
+                }
             };
         }
         final LongHash termToPosition = new LongHash(1, bigArrays);
@@ -199,8 +239,13 @@ class SignificanceLookup {
                 }
 
                 @Override
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
+                }
+
+                @Override
                 public void close() {
-                    Releasables.close(termToPosition, positionToFreq);
+                    Releasables.close(termToPosition, positionToFreq, SignificanceLookup.this);
                 }
             };
             success = true;
@@ -251,13 +296,57 @@ class SignificanceLookup {
     }
 
     private TermsEnum getTermsEnum() throws IOException {
-        // TODO this method helps because of asMultiBucketAggregator. Once we remove it we can move this logic into the aggregators.
+        // TODO move this logic into the aggregators.
         if (termsEnum != null) {
             return termsEnum;
         }
-        IndexReader reader = context.searcher().getIndexReader();
-        termsEnum = new FilterableTermsEnum(reader, fieldType.name(), PostingsEnum.NONE, backgroundFilter);
+        termsEnum = new FilterableTermsEnum(
+            backgroundFilterSearcher(),
+            fieldType.name(),
+            PostingsEnum.NONE,
+            backgroundFilter,
+            this::chargeBackgroundFilterBytes
+        );
         return termsEnum;
+    }
+
+    /**
+     * A searcher that runs the background filter on the current thread and never caches. It shares the request circuit breaker of the
+     * context's searcher, when that has one, so that the memory the filter's scorers allocate is charged.
+     * <p>
+     * The context's searcher itself is not used: frequencies are looked up while it finishes its own search, which it cannot nest
+     * another search in, and it would cache and profile the filter's weight.
+     */
+    private IndexSearcher backgroundFilterSearcher() throws IOException {
+        if (context.searcher() instanceof ContextIndexSearcher contextSearcher) {
+            return contextSearcher.withQueryCache(null);
+        }
+        IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader());
+        searcher.setQueryCache(null);
+        return searcher;
+    }
+
+    /** Charges {@code bytes} more for the bit sets of the background filter's matches, or returns what was reserved beyond their size. */
+    private void chargeBackgroundFilterBytes(long bytes) {
+        if (bytes > 0) {
+            context.breaker().addEstimateBytesAndMaybeBreak(bytes, BREAKER_LABEL);
+        } else {
+            context.breaker().addWithoutBreaking(bytes, BREAKER_LABEL);
+        }
+        backgroundFilterBytes += bytes;
+    }
+
+    /**
+     * Drops the bit sets of the background filter's matches and releases their charge. Can be called more than once, and frequencies
+     * looked up after it build the bit sets again.
+     */
+    @Override
+    public void close() {
+        termsEnum = null;
+        if (backgroundFilterBytes > 0) {
+            context.breaker().addWithoutBreaking(-backgroundFilterBytes, BREAKER_LABEL);
+            backgroundFilterBytes = 0;
+        }
     }
 
 }

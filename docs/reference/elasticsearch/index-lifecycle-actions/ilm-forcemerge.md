@@ -42,6 +42,17 @@ Merges are one of the more expensive background tasks a cluster must perform. Me
 :::::
 
 
+## Force merging time series data streams [ilm-forcemerge-tsds]
+
+Force merging time series backing indices can significantly improve compression. However, merging each shard into a single segment too early can slow [duplicate checks](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-series-dimension) for delayed metrics. For example, when ingestion resumes after an outage, {{es}} can [route queued metrics to a rolled-over backing index](docs-content://manage-data/data-store/data-streams/time-bound-tsds.md#tsds-accepted-time-range) even if its `index.time_series.end_time` has passed.
+
+We recommend using **data stream lifecycle**, which automatically performs [tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) after rollover. This improves storage efficiency at a lower cost than merging each shard into a single segment.
+
+If you use **{{ilm-init}}**, which doesn't perform automatic tail merging, avoid configuring `forcemerge` in the `hot` phase. Instead:
+
+* **To improve storage efficiency**, consider configuring `forcemerge` in the `warm` phase. Set the phase's [`min_age`](docs-content://troubleshoot/elasticsearch/index-lifecycle-management-errors.md#min-age-calculation) to allow time for ingestion to resume and queued metrics to arrive. Increasing `min_age` also delays [automatic migration](./ilm-migrate.md) to the warm tier, so budget extra disk space on hot nodes.
+* **To optimize searchable snapshot performance**, rely on the default behavior of the [`searchable_snapshot` action](./ilm-searchable-snapshot.md#ilm-searchable-snapshot-options), which force merges the index before taking the snapshot. If you move data directly from the hot tier to the frozen tier, this merge runs on hot nodes just before the transition. You don't need a separate `forcemerge` action for this purpose.
+
 ## Options [ilm-forcemerge-options]
 
 `max_num_segments`

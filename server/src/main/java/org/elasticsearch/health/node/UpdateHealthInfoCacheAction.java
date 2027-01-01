@@ -9,13 +9,13 @@
 
 package org.elasticsearch.health.node;
 
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.routing.allocation.shards.LocalRecoveryRetriesHealthInfo;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -33,6 +33,11 @@ import java.io.IOException;
 import java.util.Locale;
 import java.util.Objects;
 
+import static org.elasticsearch.health.node.HealthInfo.DATA_RECOVERY_HEALTH_INFO;
+import static org.elasticsearch.health.node.HealthInfo.DLM_FROZEN_TRANSITIONS_HEALTH_INFO;
+import static org.elasticsearch.health.node.HealthInfo.FILE_SETTINGS_HEALTH_INFO;
+import static org.elasticsearch.health.node.HealthInfo.transportHasLegacyLocalRetries;
+
 /**
  * This action allows a node to send their health info to the selected health node.
  * When the health node receives the health info, it will update the internal cache
@@ -40,12 +45,6 @@ import java.util.Objects;
  */
 public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse> {
     private static final Logger logger = LogManager.getLogger(UpdateHealthInfoCacheAction.class);
-
-    private static final TransportVersion FILE_SETTINGS_HEALTH_INFO = TransportVersion.fromName("file_settings_health_info");
-    private static final TransportVersion DLM_FROZEN_TRANSITIONS_HEALTH_INFO = TransportVersion.fromName(
-        "dlm_frozen_transitions_health_info"
-    );
-    private static final TransportVersion DATA_RECOVERY_HEALTH_INFO = TransportVersion.fromName("data_recovery_health_info");
 
     public static class Request extends HealthNodeRequest {
         private final String nodeId;
@@ -105,6 +104,9 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             this.dataRecoveryHealthInfo = in.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)
                 ? in.readOptionalWriteable(DataRecoveryHealthInfo::new)
                 : null;
+            if (transportHasLegacyLocalRetries(in.getTransportVersion())) {
+                in.readOptionalWriteable(LocalRecoveryRetriesHealthInfo::new);
+            }
         }
 
         public String getNodeId() {
@@ -159,13 +161,17 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             if (out.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
                 out.writeOptionalWriteable(dataRecoveryHealthInfo);
             }
+            if (transportHasLegacyLocalRetries(out.getTransportVersion())) {
+                out.writeOptionalWriteable(null);
+            }
         }
 
         @Override
         public String getDescription() {
             return String.format(
                 Locale.ROOT,
-                "Update health info cache for node [%s] with disk health info [%s], DSL health info [%s], repositories health info [%s].",
+                "Update health info cache for node [%s] with disk health info [%s], DSL health info [%s], "
+                    + "repositories health info [%s].",
                 nodeId,
                 diskHealthInfo,
                 dslHealthInfo,

@@ -11,16 +11,21 @@ package org.elasticsearch.index;
 
 import org.apache.lucene.search.TopDocs;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.env.ShardLockObtainFailedException;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardTestCase;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
@@ -35,12 +40,14 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.shard.IndexShardTestCase.getEngine;
 import static org.elasticsearch.test.InternalSettingsPlugin.TRANSLOG_RETENTION_CHECK_INTERVAL_SETTING;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.core.IsEqual.equalTo;
 
 /** Unit test(s) for IndexService */
@@ -326,7 +333,7 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
         assertBusy(() -> {
             // this one either becomes visible due to a concurrently running scheduled refresh OR due to the force refresh
             // we are running on updateMetadata if the interval changes
-            try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 TopDocs search = searcher.search(Queries.ALL_DOCS_INSTANCE, 10);
                 assertEquals(1, search.totalHits.value());
             }
@@ -340,7 +347,7 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
         assertTrue(refreshTask.isClosed());
         assertBusy(() -> {
             // this one becomes visible due to the force refresh we are running on updateMetadata if the interval changes
-            try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 TopDocs search = searcher.search(Queries.ALL_DOCS_INSTANCE, 10);
                 assertEquals(2, search.totalHits.value());
             }
@@ -348,7 +355,7 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
         prepareIndex("test").setId("2").setSource("{\"foo\": \"bar\"}", XContentType.JSON).get();
         assertBusy(() -> {
             // this one becomes visible due to the scheduled refresh
-            try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 TopDocs search = searcher.search(Queries.ALL_DOCS_INSTANCE, 10);
                 assertEquals(3, search.totalHits.value());
             }
@@ -508,5 +515,33 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
         CloseUtils.executeDirectly(
             l -> indexService.close("IndexServiceTests#closeIndexService", false, EsExecutors.DIRECT_EXECUTOR_SERVICE, l)
         );
+    }
+
+    public void testRemovedShardRecordsHowItsCloseProgresses() throws Exception {
+        final IndexService indexService = createIndex("closing", indexSettings(1, 0).build());
+        final IndexShard shard = indexService.getShard(0);
+        final Store store = shard.store();
+        final ShardId shardId = shard.shardId();
+        final NodeEnvironment nodeEnvironment = getInstanceFromNode(NodeEnvironment.class);
+
+        store.incRef(); // keeps the shard lock after the shard has closed, as something that never lets go of its store would
+        boolean extraReferenceReleased = false;
+        try {
+            indexService.removeShard(0, "test", EsExecutors.DIRECT_EXECUTOR_SERVICE, () -> {});
+
+            // The close is done with every reference but ours, which is what the details of the lock say. Which event is the latest depends
+            // on the executor, as the shard closer closes the store right after it has queued the engine close.
+            final var e = expectThrows(ShardLockObtainFailedException.class, () -> nodeEnvironment.shardLock(shardId, "test", 0L));
+            assertThat(e.getMessage(), containsString("has been in state [closing shard: events so far ["));
+            assertThat(e.getMessage(), containsString(", 1 store reference(s) held"));
+
+            extraReferenceReleased = true;
+            store.decRef();
+            nodeEnvironment.shardLock(shardId, "test", TimeUnit.SECONDS.toMillis(30)).close();
+        } finally {
+            if (extraReferenceReleased == false) {
+                store.decRef();
+            }
+        }
     }
 }

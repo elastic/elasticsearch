@@ -17,12 +17,15 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Locale;
+
+import static org.hamcrest.Matchers.containsString;
 
 public class AutomatonQueriesTests extends ESTestCase {
 
@@ -149,6 +152,12 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertCollapsedAndLanguagePreserved("\\+\\*\\?", "\\+\\*\\?");
     }
 
+    public void testCollapseConsecutiveQuantifiersAfterSurrogatePair() {
+        String emoji = "\uD83D\uDE00";
+        assertCollapsedAndLanguagePreserved(emoji + "+++", emoji + "+");
+        assertCollapsedAndLanguagePreserved("\\" + emoji + "+++", "\\" + emoji + "+");
+    }
+
     public void testCollapseConsecutiveQuantifiersHandlesCharClasses() {
         assertCollapsedAndLanguagePreserved("[+*?]+", "[+*?]+");
         assertCollapsedAndLanguagePreserved("[+++]+", "[+++]+");
@@ -159,6 +168,30 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertCollapsedAndLanguagePreserved("\"+++\"a+", "\"+++\"a+");
         assertCollapsedAndLanguagePreserved("\"***\"b+", "\"***\"b+");
         assertCollapsedAndLanguagePreserved("a+\"+++\"b+", "a+\"+++\"b+");
+    }
+
+    public void testCollapseConsecutiveQuantifiersBackslashInQuotedString() {
+        // a backslash is a literal in a quoted string, so it doesn't escape the closing quote
+        assertCollapsedAndLanguagePreserved("\"\\\"+++", "\"\\\"+");
+        assertCollapsedAndLanguagePreserved("\"\\\"\"+?\"", "\"\\\"\"+?\"");
+        assertCollapsedAndLanguagePreserved("\"\\\"a\"?+\"b++", "\"\\\"a\"?+\"b+");
+    }
+
+    public void testCollapseConsecutiveQuantifiersClosingBracketInCharClass() {
+        // a ']' is a literal as the first character of a class
+        assertCollapsedAndLanguagePreserved("[]+?]++", "[]+?]+");
+        assertCollapsedAndLanguagePreserved("[^]+?]++", "[^]+?]+");
+        // and as the end of a range
+        assertCollapsedAndLanguagePreserved("[+-]+?]++", "[+-]+?]+");
+        assertCollapsedAndLanguagePreserved("[+-\\]+?]++", "[+-\\]+?]+");
+        // an escaped character doesn't start a range
+        assertCollapsedAndLanguagePreserved("[\\+-]++", "[\\+-]+");
+        assertCollapsedAndLanguagePreserved("[\\]+?]++", "[\\]+?]+");
+        // a surrogate pair is one character, so the '-' after it doesn't start another range
+        String emoji = "\uD83D\uDE00";
+        assertCollapsedAndLanguagePreserved("[a-" + emoji + "-]++", "[a-" + emoji + "-]+");
+        assertCollapsedAndLanguagePreserved("[\\" + emoji + "-]++", "[\\" + emoji + "-]+");
+        assertCollapsedAndLanguagePreserved("[a-" + emoji + "-]\"]+?\"", "[a-" + emoji + "-]\"]+?\"");
     }
 
     public void testCollapseConsecutiveQuantifiersEmptyAndSimplePatterns() {
@@ -176,9 +209,63 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertCollapsedAndLanguagePreserved("a??z**", "a?z*");
     }
 
+    public void testCollapseConsecutiveQuantifiersKeepsLiteralAtItemStart() {
+        for (String start : new String[] { "", "(", "a|", "a&", ".*&", "a|(", "(a|", "~", "a~", "~~", "~(" }) {
+            String end = start.contains("(") ? ")" : "";
+            for (char literal : new char[] { '+', '*', '?' }) {
+                // the first character is a literal, so a single quantifier after it is already collapsed
+                for (char quantifier : new char[] { '+', '*', '?' }) {
+                    String pattern = start + literal + quantifier + end;
+                    assertCollapsedAndLanguagePreservedForAllSyntaxFlags(pattern, pattern);
+                }
+                // the quantifiers after the literal still collapse
+                assertCollapsedAndLanguagePreservedForAllSyntaxFlags(start + literal + "+?" + end, start + literal + "*" + end);
+                assertCollapsedAndLanguagePreservedForAllSyntaxFlags(start + literal + "+++" + end, start + literal + "+" + end);
+            }
+        }
+    }
+
+    public void testCollapseConsecutiveQuantifiersAfterEscapedOrQuotedItemStart() {
+        // these characters don't start an item when they are escaped, quoted or in a character class
+        for (String item : new String[] { "\\(", "\\|", "\\&", "\\~", "\"(\"", "\"~\"", "[(]", "[~]" }) {
+            assertCollapsedAndLanguagePreservedForAllSyntaxFlags(item + "?+", item + "*");
+            assertCollapsedAndLanguagePreservedForAllSyntaxFlags(item + "+++", item + "+");
+        }
+        // a closed group is an item, so the quantifiers after it collapse
+        for (String group : new String[] { "()", "(a)" }) {
+            assertCollapsedAndLanguagePreservedForAllSyntaxFlags(group + "?+", group + "*");
+            assertCollapsedAndLanguagePreservedForAllSyntaxFlags(group + "+++", group + "+");
+        }
+    }
+
+    public void testCollapseConsecutiveQuantifiersLiteralAtItemStartMatches() {
+        assertMatches("?+", RegExp.ALL, new String[] { "?", "??" }, new String[] { "", "*" });
+        assertMatches("*+", RegExp.ALL, new String[] { "*", "**" }, new String[] { "", "+" });
+        assertMatches("(?+)", RegExp.ALL, new String[] { "?", "??" }, new String[] { "", "*" });
+        assertMatches("a|?+", RegExp.ALL, new String[] { "a", "?", "??" }, new String[] { "", "*" });
+        assertMatches("?*&?+", RegExp.ALL, new String[] { "?", "??" }, new String[] { "", "*" });
+        // '~' is the complement operator
+        assertMatches("~?+", RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, new String[] { "*", "a" }, new String[] { "?" });
+        // '~' is a literal
+        assertMatches("~?+", RegExp.ALL, new String[] { "", "~", "~~" }, new String[] { "?", "*", "a" });
+    }
+
+    public void testCollapseConsecutiveQuantifiersBoundsLongStacksAtItemStart() {
+        // too long to build uncollapsed, each quantifier doubles the automaton
+        String stack = "+".repeat(500);
+        for (String start : new String[] { "", "(", "a|", "a&", "~" }) {
+            assertCollapsed(start + "?" + stack, start + "?+");
+            assertCollapsed(start + stack, start + "++");
+        }
+        assertCollapsed("a" + stack, "a+");
+    }
+
     public void testCollapseConsecutiveQuantifiersUnclosedQuoteOrClass() {
         assertCollapsedAndInvalidRegexHandled("\"+++", "\"+++");
         assertCollapsedAndInvalidRegexHandled("[+++", "[+++");
+        for (String pattern : new String[] { "\"", "[", "[^", "[]", "[\\", "[+-", "[+-]", "[+-\\" }) {
+            assertCollapsedAndInvalidRegexHandled(pattern, pattern);
+        }
     }
 
     public void testCollapseConsecutiveQuantifiersNullPattern() {
@@ -197,9 +284,33 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertEquals("all reserved memory should be released after a successful build", 0, breaker.getUsed());
     }
 
-    public void testToRegexpAutomatonTripsBreakerForHugeRepetitionBeforeBuild() {
+    public void testToRegexpAutomatonWithoutBreakerMatchesLucene() {
+        Term term = new Term("field", "a{3}b?c*|[x-z]+");
+        Automaton dfa = AutomatonQueries.toRegexpAutomaton(term, RegExp.ALL, 0, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, null);
+        Automaton lucene = Operations.determinize(
+            new RegExp(term.text(), RegExp.ALL, 0).toAutomaton(),
+            Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
+        );
+        assertTrue(dfa.isDeterministic());
+        assertTrue(AutomatonTestUtil.sameLanguage(lucene, dfa));
+    }
+
+    /** A repetition past the work limit is refused before anything is reserved, so it cannot trip the breaker. */
+    public void testToRegexpAutomatonRefusesHugeRepetitionBeforeReserving() {
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(500));
         Term term = new Term("field", "a{10000000}");
+        expectThrows(
+            TooComplexToDeterminizeException.class,
+            () -> AutomatonQueries.toRegexpAutomaton(term, RegExp.ALL, 0, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, breaker)
+        );
+        assertEquals("nothing is reserved for a pattern refused for its work", 0, breaker.getUsed());
+        assertEquals("the breaker is not tripped by a pattern refused for its work", 0, breaker.getTrippedCount());
+    }
+
+    /** A repetition within the work limit whose predicted peak exceeds the breaker trips it before the build starts. */
+    public void testToRegexpAutomatonTripsBreakerForLargeRepetitionBeforeBuild() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(50));
+        Term term = new Term("field", "a{300000}");
         expectThrows(
             CircuitBreakingException.class,
             () -> AutomatonQueries.toRegexpAutomaton(term, RegExp.ALL, 0, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, breaker)
@@ -207,14 +318,66 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertEquals("no memory should remain reserved after the breaker trips", 0, breaker.getUsed());
     }
 
+    /**
+     * Lucene parses nested groups recursively, so a deep pattern overflows the stack while parsing; it must surface as a
+     * client error, with and without a breaker.
+     */
+    public void testDeeplyNestedRegexpIsAClientError() {
+        int depth = 20_000;
+        Term term = new Term("field", "(".repeat(depth) + "a" + ")".repeat(depth));
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
+        for (CircuitBreaker maybeBreaker : new CircuitBreaker[] { breaker, null }) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> AutomatonQueries.toRegexpAutomaton(term, RegExp.ALL, 0, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, maybeBreaker)
+            );
+            assertThat(e.getMessage(), containsString("too deeply nested"));
+        }
+        assertEquals(0, breaker.getUsed());
+    }
+
     private static void assertCollapsedAndLanguagePreserved(String pattern, String collapsed) {
+        assertCollapsedAndLanguagePreserved(pattern, collapsed, RegExp.ALL);
+    }
+
+    private static void assertCollapsedAndLanguagePreserved(String pattern, String collapsed, int syntaxFlags) {
         assertCollapsed(pattern, collapsed);
-        Automaton originalAutomaton = Operations.determinize(new RegExp(pattern).toAutomaton(), 10_000);
-        Automaton collapsedAutomaton = Operations.determinize(new RegExp(collapsed).toAutomaton(), 10_000);
+        Automaton originalAutomaton = Operations.determinize(new RegExp(pattern, syntaxFlags).toAutomaton(), 10_000);
+        Automaton collapsedAutomaton = Operations.determinize(new RegExp(collapsed, syntaxFlags).toAutomaton(), 10_000);
         assertTrue(
-            "collapsed regex must accept the same language, pattern=[" + pattern + "], collapsed=[" + collapsed + "]",
+            "collapsed regex must accept the same language, pattern=["
+                + pattern
+                + "], collapsed=["
+                + collapsed
+                + "], syntaxFlags=["
+                + syntaxFlags
+                + "]",
             AutomatonTestUtil.sameLanguage(originalAutomaton, collapsedAutomaton)
         );
+    }
+
+    private static void assertCollapsedAndLanguagePreservedForAllSyntaxFlags(String pattern, String collapsed) {
+        // the collapsing doesn't know the syntax flags, so it has to be right with '&' and '~' as operators and as literals
+        for (int syntaxFlags : new int[] {
+            RegExp.NONE,
+            RegExp.ALL,
+            RegExp.DEPRECATED_COMPLEMENT,
+            RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT }) {
+            assertCollapsedAndLanguagePreserved(pattern, collapsed, syntaxFlags);
+        }
+        // query_string collapses the pattern in the parser and again in the field type
+        assertCollapsed(collapsed, collapsed);
+    }
+
+    private static void assertMatches(String pattern, int syntaxFlags, String[] matching, String[] notMatching) {
+        String collapsed = AutomatonQueries.collapseConsecutiveQuantifiers(pattern);
+        Automaton dfa = Operations.determinize(new RegExp(collapsed, syntaxFlags).toAutomaton(), 10_000);
+        for (String s : matching) {
+            assertTrue("[" + pattern + "] must match [" + s + "]", Operations.run(dfa, s));
+        }
+        for (String s : notMatching) {
+            assertFalse("[" + pattern + "] must not match [" + s + "]", Operations.run(dfa, s));
+        }
     }
 
     private void assertCollapsedAndInvalidRegexHandled(String pattern, String expectedCollapsed) {

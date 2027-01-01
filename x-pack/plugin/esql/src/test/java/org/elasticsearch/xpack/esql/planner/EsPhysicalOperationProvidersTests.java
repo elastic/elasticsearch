@@ -7,6 +7,19 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.FilterNumericDocValues;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.SortedNumericDocValues;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -14,9 +27,18 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
+import org.elasticsearch.compute.lucene.query.DataPartitioning;
+import org.elasticsearch.compute.lucene.query.LuceneOperator;
+import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
+import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
+import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -35,6 +57,7 @@ import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper.IgnoredSourceForm
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -50,6 +73,8 @@ import org.elasticsearch.index.mapper.flattened.KeyedFlattenedDocValuesBlockLoad
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
+import org.elasticsearch.index.query.MatchQueryBuilder;
+import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -58,6 +83,11 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.search.vectors.ExactKnnQueryBuilder;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
+import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -72,20 +102,27 @@ import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
+import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.stream.IntStream;
 
 import static java.util.Collections.emptyMap;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -115,6 +152,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
         EsPhysicalOperationProviders provider = new EsPhysicalOperationProviders(
             FoldContext.small(),
+            TEST_CFG,
             new IndexedByShardIdFromSingleton<>(
                 new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, createMockContext(), AliasFilter.EMPTY)
             ),
@@ -173,6 +211,78 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
     }
 
     /**
+     * An {@link EsQueryExec} with several query slices (as produced by {@code ROUND_TO} pushdown) emits the documents of all of
+     * them, so a field is only dense when it is dense in every slice.
+     */
+    public void testNullsFilteredFieldsAfterSourceQueriesIntersectsSlices() {
+        QueryBuilder existsF1 = new ExistsQueryBuilder("f1");
+        QueryBuilder existsF1AndF2 = new BoolQueryBuilder().filter(new ExistsQueryBuilder("f1")).filter(new ExistsQueryBuilder("f2"));
+        QueryBuilder noF1 = new BoolQueryBuilder().mustNot(new ExistsQueryBuilder("f1"));
+
+        // A single slice keeps its dense fields.
+        assertThat(slices(existsF1), equalTo(Set.of("f1")));
+        assertThat(slices(existsF1AndF2), equalTo(Set.of("f1", "f2")));
+        // Slices that agree keep the field.
+        assertThat(slices(existsF1, existsF1AndF2), equalTo(Set.of("f1")));
+        // The shape of the single-point ROUND_TO pushdown: documents with a value, plus the documents without one.
+        assertThat(slices(existsF1, noF1), equalTo(Set.of()));
+        assertThat(slices(noF1, existsF1), equalTo(Set.of()));
+        // Only the field that is dense in every slice survives.
+        assertThat(slices(existsF1AndF2, new BoolQueryBuilder().filter(new ExistsQueryBuilder("f2"))), equalTo(Set.of("f2")));
+        // A slice without a query matches every document.
+        assertThat(slices(existsF1, null), equalTo(Set.of()));
+        assertThat(slices((QueryBuilder) null), equalTo(Set.of()));
+        assertThat(EsPhysicalOperationProviders.nullsFilteredFieldsAfterSourceQueries(List.of()), equalTo(Set.of()));
+    }
+
+    private static Set<String> slices(QueryBuilder... queries) {
+        List<EsQueryExec.QueryBuilderAndTags> slices = new ArrayList<>();
+        for (QueryBuilder query : queries) {
+            slices.add(new EsQueryExec.QueryBuilderAndTags(query, List.of()));
+        }
+        return EsPhysicalOperationProviders.nullsFilteredFieldsAfterSourceQueries(slices);
+    }
+
+    /**
+     * Regression test for the node crash {@code nullsFiltered is true, but doc [N] has no value}: {@code ROUND_TO} pushdown
+     * splits the source query into {@code exists(f)} (tagged with the rounding point) and {@code must_not(exists(f))} (tagged
+     * {@code null}). Loading {@code f} must not be told that nulls are filtered, because the second slice matches only documents
+     * without a value for {@code f}.
+     */
+    public void testRoundToQuerySlicesDoNotFilterNulls() {
+        EsPhysicalOperationProviders provider = new EsPhysicalOperationProviders(
+            FoldContext.small(),
+            TEST_CFG,
+            new IndexedByShardIdFromSingleton<>(
+                new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, createMockContext(), AliasFilter.EMPTY)
+            ),
+            null,
+            PlannerSettings.DEFAULTS,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+        List<EsQueryExec.QueryBuilderAndTags> roundToSlices = List.of(
+            new EsQueryExec.QueryBuilderAndTags(new ExistsQueryBuilder("f1"), List.of(0.5)),
+            new EsQueryExec.QueryBuilderAndTags(
+                new BoolQueryBuilder().mustNot(new ExistsQueryBuilder("f1")),
+                Collections.singletonList(null)
+            )
+        );
+        EsQueryExec queryExec = new EsQueryExec(Source.EMPTY, "test", IndexMode.STANDARD, List.of(), null, null, 10, roundToSlices);
+        FieldExtractExec fieldExtractExec = new FieldExtractExec(
+            Source.EMPTY,
+            queryExec,
+            List.of(
+                new FieldAttribute(Source.EMPTY, "f1", new EsField("f1", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+            ),
+            MappedFieldType.FieldExtractPreference.NONE
+        );
+        var fieldInfos = provider.extractFields(fieldExtractExec);
+        assertThat(fieldInfos.size(), equalTo(1));
+        assertThat("f1 has documents without a value in the null slice", fieldInfos.get(0).nullsFiltered(), equalTo(false));
+    }
+
+    /**
      * When unmapped_fields="load" and the unmapped field is a keyed subfield of a flattened field,
      * the shard context should resolve it from the mapping and use the keyed flattened block loader
      * instead of falling back to source.
@@ -192,13 +302,13 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             ),
             null
         );
-        var defaultCtx = new EsPhysicalOperationProviders.DefaultShardContext(
+        // The plan reads resource.attributes.host.name as a field some shards may not map, and this shard resolves it
+        var unmappedCtx = new EsPhysicalOperationProviders.DefaultShardContext(
             0,
             new NoOpReleasable(),
-            searchExecutionContext,
+            new EsqlSearchExecutionContext(searchExecutionContext, QueryWarnings.EMIT, Set.of("resource.attributes.host.name")),
             AliasFilter.EMPTY
         );
-        var unmappedCtx = EsPhysicalOperationProviders.wrapWithUnmappedFieldContext(defaultCtx, "resource.attributes.host.name");
 
         MappedFieldType fieldType = unmappedCtx.fieldType("resource.attributes.host.name");
         assertThat(
@@ -356,6 +466,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         assertTrue("nested subfield is mapped; isMappedField alone would not skip the shard", shardContext.isMappedField("item.value"));
         var provider = new EsPhysicalOperationProviders(
             FoldContext.small(),
+            TEST_CFG,
             new IndexedByShardIdFromSingleton<>(shardContext),
             null,
             PlannerSettings.DEFAULTS,
@@ -369,6 +480,50 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             provider.querySupplierForField(new ExistsQueryBuilder("item.value"), "item.value").apply(luceneShard),
             equalTo(List.of())
         );
+    }
+
+    public void testEvaluatorQueryMakesOnlyKnnExact() throws IOException {
+        SearchExecutionContext searchExecutionContext = createSearchExecutionContext(
+            createMapperService(
+                mapping(
+                    b -> b.startObject("chunks")
+                        .field("type", "nested")
+                        .startObject("properties")
+                        .startObject("embeddings")
+                        .field("type", "dense_vector")
+                        .field("dims", 3)
+                        .endObject()
+                        .startObject("text")
+                        .field("type", "text")
+                        .endObject()
+                        .endObject()
+                        .endObject()
+                )
+            ),
+            null
+        );
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            searchExecutionContext,
+            AliasFilter.EMPTY
+        );
+        float[] vector = { 1f, 2f, 3f };
+        QueryBuilder knn = new NestedQueryBuilder(
+            "chunks",
+            new KnnVectorQueryBuilder("chunks.embeddings", vector, null, null, null, null, null),
+            ScoreMode.Max
+        );
+        QueryBuilder exactKnn = new NestedQueryBuilder(
+            "chunks",
+            new ExactKnnQueryBuilder(VectorData.fromFloats(vector), "chunks.embeddings", null),
+            ScoreMode.Max
+        );
+        assertThat(shardContext.toEvaluatorQuery(knn), equalTo(shardContext.toQuery(exactKnn)));
+        assertThat(shardContext.toEvaluatorQuery(knn), not(equalTo(shardContext.toQuery(knn))));
+
+        QueryBuilder match = new NestedQueryBuilder("chunks", new MatchQueryBuilder("chunks.text", "violins"), ScoreMode.Max);
+        assertThat(shardContext.toEvaluatorQuery(match), equalTo(shardContext.toQuery(match)));
     }
 
     /** A mapped nested subfield stays null under {@code unmapped_fields=load}. */
@@ -388,13 +543,13 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             ),
             null
         );
-        var defaultCtx = new EsPhysicalOperationProviders.DefaultShardContext(
+        // The plan reads item.value as a field some shards may not map, and this shard resolves it
+        var unmappedCtx = new EsPhysicalOperationProviders.DefaultShardContext(
             0,
             new NoOpReleasable(),
-            searchExecutionContext,
+            new EsqlSearchExecutionContext(searchExecutionContext, QueryWarnings.EMIT, Set.of("item.value")),
             AliasFilter.EMPTY
         );
-        var unmappedCtx = EsPhysicalOperationProviders.wrapWithUnmappedFieldContext(defaultCtx, "item.value");
         BlockLoader blockLoader = unmappedCtx.blockLoader(
             "item.value",
             false,
@@ -409,20 +564,20 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
     /**
      * A leaf that is not declared anywhere in the mapping behaves like any other unmapped field even when its parent is
-     * a nested object: the wrap loads it from {@code _source}.
+     * a nested object: the shard loads it from {@code _source}.
      */
     public void testUnmappedLeafUnderNestedParentLoadsFromSource() throws IOException {
         SearchExecutionContext searchExecutionContext = createSearchExecutionContext(
             createMapperService(mapping(b -> b.startObject("item").field("type", "nested").endObject())),
             null
         );
-        var defaultCtx = new EsPhysicalOperationProviders.DefaultShardContext(
+        // The plan reads item.extra as a field some shards may not map, and this shard resolves it
+        var unmappedCtx = new EsPhysicalOperationProviders.DefaultShardContext(
             0,
             new NoOpReleasable(),
-            searchExecutionContext,
+            new EsqlSearchExecutionContext(searchExecutionContext, QueryWarnings.EMIT, Set.of("item.extra")),
             AliasFilter.EMPTY
         );
-        var unmappedCtx = EsPhysicalOperationProviders.wrapWithUnmappedFieldContext(defaultCtx, "item.extra");
         BlockLoader blockLoader = unmappedCtx.blockLoader(
             "item.extra",
             false,
@@ -444,13 +599,13 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             createMapperService(mapping(b -> b.startObject("mapped_kw").field("type", "keyword").endObject())),
             null
         );
-        var defaultCtx = new EsPhysicalOperationProviders.DefaultShardContext(
+        // The plan reads unmapped_kw as a field some shards may not map, and this shard resolves it
+        var unmappedCtx = new EsPhysicalOperationProviders.DefaultShardContext(
             0,
             new NoOpReleasable(),
-            searchExecutionContext,
+            new EsqlSearchExecutionContext(searchExecutionContext, QueryWarnings.EMIT, Set.of("unmapped_kw")),
             AliasFilter.EMPTY
         );
-        var unmappedCtx = EsPhysicalOperationProviders.wrapWithUnmappedFieldContext(defaultCtx, "unmapped_kw");
 
         BlockLoader blockLoader = unmappedCtx.blockLoader(
             "unmapped_kw",
@@ -478,14 +633,16 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             createMapperService(mapping(b -> b.startObject("mapped_kw").field("type", "keyword").endObject())),
             null
         );
+        // The plan reads first and second.leaf as fields some shards may not map, and this shard reads them from _source
         var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
             0,
             new NoOpReleasable(),
-            searchExecutionContext,
+            new EsqlSearchExecutionContext(searchExecutionContext, QueryWarnings.EMIT, Set.of("first", "second.leaf")),
             AliasFilter.EMPTY
         );
         var provider = new EsPhysicalOperationProviders(
             FoldContext.small(),
+            TEST_CFG,
             new IndexedByShardIdFromSingleton<>(shardContext),
             null,
             PlannerSettings.DEFAULTS,
@@ -566,6 +723,203 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
     }
 
+    public void testAscTimestampSortReadsOnlySegmentTail() throws IOException {
+        // Also at least 2048 documents, where a dense match-all scorer can collect the whole segment in one call
+        int numDocs = between(1000, 5000);
+        int limit = between(1, 10);
+        DataPartitioning partitioning = randomFrom(DataPartitioning.SHARD, DataPartitioning.SEGMENT, DataPartitioning.DOC);
+        int docsRead = docsReadByAscTimestampSort(true, numDocs, limit, partitioning);
+        assertThat(partitioning + " with " + numDocs + " docs", docsRead, lessThanOrEqualTo(limit + 1));
+    }
+
+    public void testAscTimestampSortWithoutDataStreamTimestampReadsEveryDocument() throws IOException {
+        int numDocs = between(1000, 5000);
+        int limit = between(1, 10);
+        assertThat(docsReadByAscTimestampSort(false, numDocs, limit, DataPartitioning.SHARD), greaterThan(limit + 1));
+    }
+
+    /** Each document is smaller than the ones before, so without the tail each one is competitive. */
+    private int docsReadByAscTimestampSort(boolean dataStreamTimestamp, int numDocs, int limit, DataPartitioning partitioning)
+        throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
+            timestampMapping(dataStreamTimestamp)
+        );
+        int[] docsRead = new int[1];
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numDocs; i++) {
+                long timestamp = 1_000_000_000L + i * 1000L;
+                iw.addDocuments(mapperService.documentMapper().parse(source(b -> b.field("@timestamp", timestamp))).docs());
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            Set<Integer> read = new HashSet<>();
+            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, read));
+            assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, partitioning, 1, limit);
+            assertThat(result.rows(), equalTo(limit));
+            docsRead[0] = read.size();
+        });
+        return docsRead[0];
+    }
+
+    /** The mapping of a backing index of a data stream, or of a plain index. */
+    private static XContentBuilder timestampMapping(boolean dataStreamTimestamp) throws IOException {
+        return topMapping(b -> {
+            if (dataStreamTimestamp) {
+                b.startObject("_data_stream_timestamp").field("enabled", true).endObject();
+            }
+            b.startObject("properties").startObject("@timestamp").field("type", "date").endObject().endObject();
+        });
+    }
+
+    public void testAscTimestampSortReadsOnlySegmentTailOfSplitSegment() throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
+            timestampMapping(true)
+        );
+        // The slices have at least MIN_DOCS_PER_SLICE documents, and a segment of less than about 1.5 slices stays whole
+        int taskConcurrency = 4;
+        int numDocs = between(4 * LuceneSliceQueue.MIN_DOCS_PER_SLICE, 6 * LuceneSliceQueue.MIN_DOCS_PER_SLICE);
+        int limit = between(1, 10);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numDocs; i++) {
+                // The fields that a date field writes, without the cost of parsing each document
+                long timestamp = 1_000_000_000L + i * 1000L;
+                Document doc = new Document();
+                doc.add(new LongPoint("@timestamp", timestamp));
+                doc.add(new SortedNumericDocValuesField("@timestamp", timestamp));
+                iw.addDocument(doc);
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            Set<Integer> docsRead = new HashSet<>();
+            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, docsRead));
+            assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, DataPartitioning.DOC, taskConcurrency, limit);
+            assertThat("the segment is split", result.totalSlices(), greaterThan(1));
+            // The index is sorted by descending timestamp, so the oldest documents are the last ones. One operator takes every
+            // slice, with one collector. If an earlier range collected the tail too, the collector would hold the tail twice, so
+            // the rows are compared without removing duplicates.
+            List<Integer> oldest = IntStream.range(numDocs - limit, numDocs).boxed().toList();
+            assertThat(result.rows(), equalTo(limit));
+            assertThat(result.docs().stream().sorted().toList(), equalTo(oldest));
+            assertThat(docsRead.size(), lessThanOrEqualTo(limit + 1));
+        });
+    }
+
+    private record TopNResult(int rows, List<Integer> docs, int totalSlices) {}
+
+    private TopNResult runAscTimestampTopN(
+        MapperService mapperService,
+        IndexSearcher searcher,
+        DataPartitioning partitioning,
+        int taskConcurrency,
+        int limit
+    ) throws IOException {
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            createSearchExecutionContext(mapperService, searcher),
+            AliasFilter.EMPTY
+        );
+        var provider = new EsPhysicalOperationProviders(
+            FoldContext.small(),
+            TEST_CFG,
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            null,
+            PlannerSettings.DEFAULTS,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+        var factory = new LuceneTopNSourceOperator.Factory(
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            // The query ES|QL builds when there is no filter
+            provider.querySupplier((QueryBuilder) null),
+            partitioning,
+            LuceneSourceOperator.Factory::autoStrategy,
+            taskConcurrency,
+            between(10, 100),
+            limit,
+            List.of(new FieldSortBuilder("@timestamp").order(SortOrder.ASC)),
+            16,
+            false,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        int rows = 0;
+        List<Integer> docs = new ArrayList<>();
+        int totalSlices;
+        try (SourceOperator operator = factory.get(driverContext)) {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    rows += page.getPositionCount();
+                    DocVector docVector = ((DocBlock) page.getBlock(0)).asVector();
+                    for (int i = 0; i < docVector.getPositionCount(); i++) {
+                        docs.add(docVector.docs().getInt(i));
+                    }
+                    page.releaseBlocks();
+                }
+            }
+            totalSlices = ((LuceneOperator.Status) operator.status()).totalSlices();
+        }
+        return new TopNResult(rows, docs, totalSlices);
+    }
+
+    /** Records each document whose {@code @timestamp} doc value is read. */
+    private static class TimestampReadCountingReader extends FilterDirectoryReader {
+        private final Set<Integer> docsRead;
+
+        TimestampReadCountingReader(DirectoryReader in, Set<Integer> docsRead) throws IOException {
+            super(in, new SubReaderWrapper() {
+                @Override
+                public LeafReader wrap(LeafReader reader) {
+                    return new FilterLeafReader(reader) {
+                        @Override
+                        public SortedNumericDocValues getSortedNumericDocValues(String field) throws IOException {
+                            SortedNumericDocValues values = super.getSortedNumericDocValues(field);
+                            NumericDocValues singleton = DocValues.unwrapSingleton(values);
+                            if ("@timestamp".equals(field) == false || singleton == null) {
+                                return values;
+                            }
+                            // Keep the singleton, because the tail needs single-valued doc values
+                            return DocValues.singleton(new FilterNumericDocValues(singleton) {
+                                @Override
+                                public boolean advanceExact(int target) throws IOException {
+                                    docsRead.add(target);
+                                    return super.advanceExact(target);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public CacheHelper getCoreCacheHelper() {
+                            return null;
+                        }
+
+                        @Override
+                        public CacheHelper getReaderCacheHelper() {
+                            return null;
+                        }
+                    };
+                }
+            });
+            this.docsRead = docsRead;
+        }
+
+        @Override
+        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
+            return new TimestampReadCountingReader(in, docsRead);
+        }
+
+        @Override
+        public CacheHelper getReaderCacheHelper() {
+            return null;
+        }
+    }
+
     private static FieldAttribute maybeUnmapped(String name) {
         return new FieldAttribute(Source.EMPTY, null, null, name, new PotentiallyUnmappedKeywordEsField(name));
     }
@@ -583,6 +937,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
         var provider = new EsPhysicalOperationProviders(
             FoldContext.small(),
+            TEST_CFG,
             new IndexedByShardIdFromSingleton<>(shardContext),
             null,
             PlannerSettings.DEFAULTS,
@@ -617,6 +972,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
         var provider = new EsPhysicalOperationProviders(
             FoldContext.small(),
+            TEST_CFG,
             new IndexedByShardIdFromSingleton<>(shardContext),
             null,
             PlannerSettings.DEFAULTS,

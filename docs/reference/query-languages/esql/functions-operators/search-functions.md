@@ -32,15 +32,6 @@ Full text functions are significantly more performant for text search use cases
 on large data sets than using pattern matching or regular expressions with
 `LIKE` or `RLIKE`.
 
-{applies_to}`stack: preview =9.5, ga 9.6+` {applies_to}`serverless: ga`
-[`MATCH`](/reference/query-languages/esql/functions-operators/search-functions/match.md) can also search expressions that are not backed by an index,
-such as computed columns produced by `EVAL` or `STATS`.
-When an expression is not indexed, the search evaluates by scanning values,
-which may be slower than searching an indexed field.
-
-{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
-[`MATCH_PHRASE`](/reference/query-languages/esql/functions-operators/search-functions/match_phrase.md) supports searching `text` and `keyword` expressions in the same way.
-
 See [full text search limitations](/reference/query-languages/esql/limitations.md#esql-limitations-full-text-search)
 for information on the limitations of full text search.
 
@@ -48,3 +39,10 @@ for information on the limitations of full text search.
 
 :::{include} ../_snippets/lists/search-functions.md
 :::
+
+[Runtime search](/reference/query-languages/esql/esql-runtime-search.md) lets some of these functions also search expressions
+that are not backed by an index, such as computed columns produced by `EVAL` or `STATS`.
+The tags in this list show when runtime search became available for each function:
+
+* {applies_to}`stack: preview =9.5, ga 9.6+` {applies_to}`serverless: ga` [`MATCH`](/reference/query-languages/esql/functions-operators/search-functions/match.md)
+* {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` [`MATCH_PHRASE`](/reference/query-languages/esql/functions-operators/search-functions/match_phrase.md)

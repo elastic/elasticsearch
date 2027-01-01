@@ -19,6 +19,8 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.health.HealthStatus;
 import org.elasticsearch.health.node.UpdateHealthInfoCacheAction.Request;
 import org.elasticsearch.test.ESTestCase;
@@ -38,6 +40,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.health.node.HealthInfoTests.randomDataRecoveryHealthInfo;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 import static org.elasticsearch.test.ClusterServiceUtils.createClusterService;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
 import static org.hamcrest.Matchers.equalTo;
@@ -112,6 +116,32 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
         assertThat(healthInfoCache.getHealthInfo().diskInfoByNode().get(localNode.getId()), equalTo(diskHealthInfo));
     }
 
+    /**
+     * Local recovery retries are no longer tracked, so {@code Request} no longer carries that field at all. The read/write
+     * is still gated behind {@code local_recovery_retries_health_info} / {@code recovery_local_retry_count_removed}
+     * so that a peer whose negotiated transport version predates the removal is sent (and can send) a wire-compatible
+     * absent value instead of desyncing the stream. Verify this round-trips cleanly and leaves nothing unread.
+     */
+    public void testRoundTripsCleanlyBeforeLocalRecoveryRetriesHealthInfoRemoval() throws Exception {
+        Request request = new Request.Builder().nodeId(randomAlphaOfLength(10))
+            .dlmFrozenTransitionsHealthInfo(HealthInfoTests.randomDlmFrozenTransitionsHealthInfo())
+            .dataRecoveryHealthInfo(randomDataRecoveryHealthInfo())
+            .build();
+        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(
+            RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION
+        );
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(versionBeforeRemoval);
+        request.writeTo(out);
+
+        StreamInput in = out.bytes().streamInput();
+        in.setTransportVersion(versionBeforeRemoval);
+        Request copy = new Request(in);
+        assertThat(in.available(), equalTo(0));
+        assertThat(copy, equalTo(request));
+    }
+
     public void testOlderTransportVersionOmitsDlmFrozenTransitionsHealthInfo() throws Exception {
         Request request = new Request.Builder().nodeId(randomAlphaOfLength(10))
             .dlmFrozenTransitionsHealthInfo(HealthInfoTests.randomDlmFrozenTransitionsHealthInfo())
@@ -127,7 +157,7 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
 
     public void testOlderTransportVersionOmitsDataRecoveryHealthInfo() throws Exception {
         Request request = new Request.Builder().nodeId(randomAlphaOfLength(10))
-            .dataRecoveryHealthInfo(HealthInfoTests.randomDataRecoveryHealthInfo())
+            .dataRecoveryHealthInfo(randomDataRecoveryHealthInfo())
             .build();
         // Version that supports dlm_frozen_transitions_health_info but not data_recovery_health_info.
         TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("data_recovery_health_info"));

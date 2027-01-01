@@ -455,10 +455,147 @@ public class ChangePointOperatorTests extends OperatorTestCase {
             assertThat(outputPages, hasSize(2));
             assertChangePointAt(outputPages.get(0), 500);
             assertChangePointAt(outputPages.get(1), 500);
+            // The 1001st row of each group is dropped.
+            assertThat(outputPages.get(0).getPositionCount(), equalTo(1000));
+            assertThat(outputPages.get(1).getPositionCount(), equalTo(1000));
             assertCollectedWarnings(
                 ctx,
                 "Line 1:1: warnings during evaluation of [null]. Only first 20 failures recorded.",
                 "Line 1:1: java.lang.IllegalArgumentException: too many values in a group; keeping only first 1000 values per group"
+            );
+        } finally {
+            outputPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testGroupedTooManyValuesSplitAcrossPagesDropsExtraRow() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+
+        // Group A (1001 rows) spans three input pages; the last one also holds group B, so it is sliced at the group boundary.
+        List<String> groupsColumn = Stream.concat(nCopies(1001, "A").stream(), nCopies(30, "B").stream()).toList();
+        List<Long> valuesColumn = Stream.of(nCopies(500, 0L), nCopies(501, 1L), nCopies(15, 0L), nCopies(15, 1L))
+            .flatMap(List::stream)
+            .toList();
+        List<Page> pages = buildPages(blockFactory, List.of(600, 900), valuesColumn, groupsColumn);
+
+        List<Page> outputPages = invokeChangePoint(ctx, pages, 1);
+        try {
+            // Group A: the 101-row slice of the last page is cut to 100 rows (row 1001 is dropped); group B is untouched.
+            int groupARows = 0;
+            int groupBRows = 0;
+            for (Page page : outputPages) {
+                BytesRefBlock groups = page.getBlock(1);
+                String group = groups.getBytesRef(0, new BytesRef()).utf8ToString();
+                if (group.equals("A")) {
+                    groupARows += page.getPositionCount();
+                } else {
+                    groupBRows += page.getPositionCount();
+                }
+            }
+            assertThat(groupARows, equalTo(1000));
+            assertThat(groupBRows, equalTo(30));
+            assertChangePointAt(outputPages.get(0), 500);
+            assertCollectedWarnings(
+                ctx,
+                "Line 1:1: warnings during evaluation of [null]. Only first 20 failures recorded.",
+                "Line 1:1: java.lang.IllegalArgumentException: too many values in a group; keeping only first 1000 values per group"
+            );
+        } finally {
+            outputPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testGroupedExtraRowOnSeparatePageIsDropped() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+
+        // Group A has exactly 1000 rows on page 0 and its 1001st row alone on page 1, which is released whole.
+        // Group B follows on page 2.
+        List<String> groupsColumn = Stream.of(nCopies(1001, "A"), nCopies(30, "B")).flatMap(List::stream).toList();
+        List<Long> valuesColumn = Stream.of(nCopies(500, 0L), nCopies(501, 1L), nCopies(15, 0L), nCopies(15, 1L))
+            .flatMap(List::stream)
+            .toList();
+        List<Page> pages = buildPages(blockFactory, List.of(1000, 1001), valuesColumn, groupsColumn);
+
+        List<Page> outputPages = invokeChangePoint(ctx, pages, 1);
+        try {
+            assertThat(outputPages, hasSize(2));
+            assertThat(outputPages.get(0).getPositionCount(), equalTo(1000));
+            assertChangePointAt(outputPages.get(0), 500);
+            assertThat(outputPages.get(1).getPositionCount(), equalTo(30));
+            assertChangePointAt(outputPages.get(1), 15);
+            assertCollectedWarnings(
+                ctx,
+                "Line 1:1: warnings during evaluation of [null]. Only first 20 failures recorded.",
+                "Line 1:1: java.lang.IllegalArgumentException: too many values in a group; keeping only first 1000 values per group"
+            );
+        } finally {
+            outputPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testGroupedExtraRowsOnSeveralSeparatePagesAreDropped() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+
+        // Group A has 1000 rows on page 0, then 1 row on page 1 and 1 row on page 2: both extra pages are released whole.
+        List<String> groupsColumn = nCopies(1002, "A");
+        List<Long> valuesColumn = Stream.of(nCopies(500, 0L), nCopies(502, 1L)).flatMap(List::stream).toList();
+        List<Page> pages = buildPages(blockFactory, List.of(1000, 1001), valuesColumn, groupsColumn);
+
+        List<Page> outputPages = invokeChangePoint(ctx, pages, 1);
+        try {
+            assertThat(outputPages, hasSize(1));
+            assertThat(outputPages.get(0).getPositionCount(), equalTo(1000));
+            assertChangePointAt(outputPages.get(0), 500);
+            assertCollectedWarnings(
+                ctx,
+                "Line 1:1: warnings during evaluation of [null]. Only first 20 failures recorded.",
+                "Line 1:1: java.lang.IllegalArgumentException: too many values in a group; keeping only first 1000 values per group"
+            );
+        } finally {
+            outputPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testUngroupedExtraRowOnSeparatePageIsDropped() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+
+        List<Long> valuesColumn = Stream.of(nCopies(500, 0L), nCopies(501, 1L)).flatMap(List::stream).toList();
+        List<Page> pages = buildPages(blockFactory, List.of(1000), valuesColumn);
+
+        List<Page> outputPages = invokeChangePoint(ctx, pages);
+        try {
+            assertThat(outputPages, hasSize(1));
+            assertThat(outputPages.get(0).getPositionCount(), equalTo(1000));
+            assertChangePointAt(outputPages.get(0), 500);
+            assertCollectedWarnings(
+                ctx,
+                "Line 1:1: warnings during evaluation of [null]. Only first 20 failures recorded.",
+                "Line 1:1: java.lang.IllegalArgumentException: too many values; keeping only first 1000 values"
+            );
+        } finally {
+            outputPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    public void testUngroupedTooManyValuesDropsExtraRow() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+
+        List<Long> valuesColumn = Stream.of(nCopies(500, 0L), nCopies(501, 1L)).flatMap(List::stream).toList();
+        List<Page> pages = buildPages(blockFactory, List.of(700), valuesColumn);
+
+        List<Page> outputPages = invokeChangePoint(ctx, pages);
+        try {
+            assertThat(outputPages.stream().mapToInt(Page::getPositionCount).sum(), equalTo(1000));
+            assertChangePointAt(outputPages.get(0), 500);
+            assertCollectedWarnings(
+                ctx,
+                "Line 1:1: warnings during evaluation of [null]. Only first 20 failures recorded.",
+                "Line 1:1: java.lang.IllegalArgumentException: too many values; keeping only first 1000 values"
             );
         } finally {
             outputPages.forEach(Page::releaseBlocks);

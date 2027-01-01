@@ -36,9 +36,7 @@ class GradlePluginConventionsArchUnitSpec extends AbstractArchUnitSpec {
      * configuration (providers, {@code configureEach}) instead. Existing entries should be removed
      * as they are migrated (the staleness test enforces this).
      */
-    private static final Set<String> KNOWN_AFTER_EVALUATE = [
-        "org.elasticsearch.gradle.internal.BaseInternalPluginBuildPlugin",
-    ] as Set
+    private static final Set<String> KNOWN_AFTER_EVALUATE = [] as Set
 
     @Shared
     JavaClasses productionClasses = importProductionClasses()

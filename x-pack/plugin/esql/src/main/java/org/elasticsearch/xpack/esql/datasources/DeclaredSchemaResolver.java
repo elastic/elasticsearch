@@ -9,10 +9,8 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
 import java.util.ArrayList;
@@ -24,7 +22,7 @@ import java.util.Set;
 
 /**
  * Bridges a {@link DatasetMapping} (the String-typed, server-side declaration) into the ES|QL currency the
- * external-source resolver speaks: {@link Attribute}s typed with {@link DataType}, plus the logical&rarr;physical
+ * external-source resolver speaks: {@link DatasetField}s typed with {@link DataType}, plus the logical&rarr;physical
  * rename map. This is the one place the declared {@code type} String becomes a {@code DataType}; everything
  * downstream (planner, reader, output) sees logical names only.
  *
@@ -78,18 +76,18 @@ public final class DeclaredSchemaResolver {
     }
 
     /**
-     * The declared columns as ES|QL attributes, keyed by <b>logical</b> name and in declaration order. Returns an empty
+     * The declared columns as fields, keyed by <b>logical</b> name and in declaration order. Returns an empty
      * list when there is no {@code mappings} block, or when the block declares no {@code properties}.
      */
-    public static List<Attribute> declaredAttributes(DatasetMapping mapping) {
+    public static List<DatasetField> declaredAttributes(DatasetMapping mapping) {
         DatasetMapping.Mappings mappings = mapping == null ? null : mapping.mappings();
         if (mappings == null) {
             return List.of();
         }
         LinkedHashMap<String, ColSpec> cols = declaredLogicalColumns(mappings);
-        List<Attribute> attributes = new ArrayList<>(cols.size());
+        List<DatasetField> attributes = new ArrayList<>(cols.size());
         for (Map.Entry<String, ColSpec> e : cols.entrySet()) {
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, e.getKey(), e.getValue().type()));
+            attributes.add(DatasetField.value(e.getKey(), e.getValue().type(), false));
         }
         return attributes;
     }
@@ -129,9 +127,9 @@ public final class DeclaredSchemaResolver {
      * by name, null-fills them where the data does not carry them, and warns. Empty when every declared column was
      * found.
      */
-    public record Overlaid(List<Attribute> output, List<Attribute> fileSchema, List<Attribute> absent) {
+    public record Overlaid(List<DatasetField> output, List<DatasetField> fileSchema, List<DatasetField> absent) {
         /** Convenience form: no absent columns (every declared column was found). */
-        public Overlaid(List<Attribute> output, List<Attribute> fileSchema) {
+        public Overlaid(List<DatasetField> output, List<DatasetField> fileSchema) {
             this(output, fileSchema, List.of());
         }
     }
@@ -144,7 +142,7 @@ public final class DeclaredSchemaResolver {
      * declared column the source does not carry reads null with a warning, exactly as under {@code dynamic: false}.
      * It is not an error, since nothing failed to read (see {@link SchemaProvenance#DECLARED}).
      */
-    public static Overlaid overlayNonStrict(List<Attribute> inferred, DatasetMapping mapping) {
+    public static Overlaid overlayNonStrict(List<DatasetField> inferred, DatasetMapping mapping) {
         return overlayNonStrict(inferred, mapping, false);
     }
 
@@ -155,7 +153,7 @@ public final class DeclaredSchemaResolver {
      * a column may legitimately be absent from one file under union-by-name; the caller decides what that file's
      * read schema carries).
      */
-    public static Overlaid overlayNonStrict(List<Attribute> inferred, DatasetMapping mapping, boolean lenient) {
+    public static Overlaid overlayNonStrict(List<DatasetField> inferred, DatasetMapping mapping, boolean lenient) {
         DatasetMapping.Mappings mappings = mapping == null ? null : mapping.mappings();
         if (mappings == null || mappings.properties().isEmpty()) {
             return new Overlaid(inferred, inferred);
@@ -170,7 +168,7 @@ public final class DeclaredSchemaResolver {
             typeByPhysical.put(e.getValue().physical(), e.getValue().type());
         }
         Set<String> inferredNames = new HashSet<>(inferred.size());
-        for (Attribute a : inferred) {
+        for (DatasetField a : inferred) {
             inferredNames.add(a.name());
         }
         // Declared columns whose physical name is absent from the inferred schema.
@@ -181,17 +179,19 @@ public final class DeclaredSchemaResolver {
         // NDJSON looks JSON keys up natively, Parquet/ORC bind by column name, and for CSV/TSV the caller upgrades the
         // DeclaredReadSpec to DECLARED provenance so the reader binds by header name (or col<N> to field N) rather
         // than by schema position.
-        List<Attribute> absent = new ArrayList<>(missing.size());
+        List<DatasetField> absent = new ArrayList<>(missing.size());
         for (String physical : missing) {
-            absent.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(physical), typeByPhysical.get(physical)));
+            String logical = logicalByPhysical.get(physical);
+            absent.add(DatasetField.value(logical, typeByPhysical.get(physical), false));
         }
         // Walk inferred: a declared column overrides the inferred column of its physical name (renamed to its logical
         // name, retyped) at that column's position; undeclared inferred columns pass through unchanged.
-        List<Attribute> output = new ArrayList<>(inferred.size() + absent.size());
-        for (Attribute a : inferred) {
+        List<DatasetField> output = new ArrayList<>(inferred.size() + absent.size());
+        for (DatasetField a : inferred) {
             DataType declaredType = typeByPhysical.get(a.name());
             if (declaredType != null) {
-                output.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(a.name()), declaredType));
+                String logical = logicalByPhysical.get(a.name());
+                output.add(DatasetField.value(logical, declaredType, false));
             } else {
                 output.add(a);
             }
@@ -202,7 +202,7 @@ public final class DeclaredSchemaResolver {
         // Reject against the authoritative unified schema (lenient == false); PUT cannot catch this — it needs the file.
         if (lenient == false) {
             Set<String> seen = new HashSet<>(output.size());
-            for (Attribute a : output) {
+            for (DatasetField a : output) {
                 if (seen.add(a.name()) == false) {
                     throw new IllegalArgumentException(
                         "declared rename produces a duplicate column [" + a.name() + "]: it collides with an inferred column"

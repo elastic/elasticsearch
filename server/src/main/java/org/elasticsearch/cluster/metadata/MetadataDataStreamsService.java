@@ -508,29 +508,33 @@ public class MetadataDataStreamsService {
         });
         Settings mergedDataStreamSettings = mergedSettingsBuilder.build();
 
-        final ComposableIndexTemplate template = lookupTemplateForDataStream(dataStreamName, projectMetadata);
+        final ComposableIndexTemplate template = DataStream.templateForNextBackingIndex(
+            projectMetadata,
+            dataStream,
+            lookupTemplateForDataStream(dataStreamName, projectMetadata)
+        );
         Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
         Settings mergedEffectiveSettings = templateSettings.merge(mergedDataStreamSettings);
-        CompressedXContent effectiveMappings = dataStream.getEffectiveMappings(projectMetadata, indicesService);
+        DataStream updatedDataStream = dataStream.copy().setSettings(mergedDataStreamSettings).build();
+        // The effective mappings depend on the data stream's settings, so compute them with the new settings, not the current ones.
+        CompressedXContent effectiveMappings = updatedDataStream.getEffectiveMappings(
+            projectMetadata,
+            indicesService,
+            indexSettingProviders
+        );
         MetadataIndexTemplateService.validateTemplate(
-            addSettingsFromIndexSettingProviders(
-                dataStreamName,
-                template.isRegistryInstalled(),
-                effectiveMappings,
-                projectMetadata,
-                mergedEffectiveSettings
-            ),
+            addSettingsFromIndexSettingProviders(dataStreamName, template, effectiveMappings, projectMetadata, mergedEffectiveSettings),
             effectiveMappings,
             indicesService,
             dataStreamName
         );
 
-        return dataStream.copy().setSettings(mergedDataStreamSettings).build();
+        return updatedDataStream;
     }
 
     private Settings addSettingsFromIndexSettingProviders(
         String dataStreamName,
-        boolean registryInstalledTemplate,
+        ComposableIndexTemplate template,
         CompressedXContent effectiveMappings,
         ProjectMetadata projectMetadata,
         Settings settings
@@ -539,8 +543,9 @@ public class MetadataDataStreamsService {
             indexSettingProviders.getIndexSettingProviders(),
             dataStreamName,
             dataStreamName,
-            projectMetadata.dataStreams().get(dataStreamName).getIndexMode(),
-            registryInstalledTemplate,
+            // The template's mode, as on rollover. The data stream's mode is the write index's mode, which the template may have changed.
+            projectMetadata.retrieveIndexModeFromTemplate(template),
+            template.isRegistryInstalled(),
             projectMetadata,
             Instant.now(),
             settings,
@@ -564,8 +569,9 @@ public class MetadataDataStreamsService {
             projectMetadata,
             template,
             mappingsOverrides,
-            dataStream.getWriteIndex(),
-            indicesService
+            dataStream,
+            indicesService,
+            indexSettingProviders
         );
         MetadataIndexTemplateService.validateTemplate(
             getEffectiveSettings(projectMetadata, dataStream, mappingsOverrides),
@@ -603,18 +609,23 @@ public class MetadataDataStreamsService {
      */
     public Settings getEffectiveSettings(ProjectMetadata projectMetadata, DataStream dataStream, CompressedXContent mappingOverrides)
         throws IOException {
-        ComposableIndexTemplate template = lookupTemplateForDataStream(dataStream.getName(), projectMetadata);
+        ComposableIndexTemplate template = DataStream.templateForNextBackingIndex(
+            projectMetadata,
+            dataStream,
+            lookupTemplateForDataStream(dataStream.getName(), projectMetadata)
+        );
         Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
         CompressedXContent effectiveMappings = DataStream.getEffectiveMappings(
             projectMetadata,
             template,
             mappingOverrides,
-            dataStream.getWriteIndex(),
-            indicesService
+            dataStream,
+            indicesService,
+            indexSettingProviders
         );
         return addSettingsFromIndexSettingProviders(
             dataStream.getName(),
-            template.isRegistryInstalled(),
+            template,
             effectiveMappings,
             projectMetadata,
             templateSettings.merge(dataStream.getSettings())

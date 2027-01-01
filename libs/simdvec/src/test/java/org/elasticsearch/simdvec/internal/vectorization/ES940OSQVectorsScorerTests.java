@@ -17,17 +17,14 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.store.MMapDirectory;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
 import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ES940OSQVectorsScorer;
-import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
+import org.elasticsearch.simdvec.ScoringQuery;
 
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Stream;
@@ -45,12 +42,6 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
     private final byte queryBits;
     private final VectorSimilarityFunction similarityFunction;
     private final ES940OSQVectorsScorer.BitEncoding bitEncoding;
-
-    public enum DirectoryType {
-        NIOFS,
-        MMAP,
-        SNAP
-    }
 
     public ES940OSQVectorsScorerTests(
         DirectoryType directoryType,
@@ -104,7 +95,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         final byte[] vector = new byte[length];
         final int queryBytes = queryPackedLength(dimensions);
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("tests.bin", IOContext.DEFAULT)) {
                 for (int i = 0; i < numVectors; i++) {
                     random().nextBytes(vector);
@@ -147,13 +138,50 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                 ES940OSQVectorsScorer nativeScorer = nativeProvider().getVectorScorerFactory()
                     .newES940OSQVectorsScorer(in, queryBits, indexBits, dimensions, length, ES940OSQVectorsScorer.BULK_SIZE, bitEncoding());
                 for (int i = 0; i < numVectors; i++) {
-                    long expectedScore = defaultScorer.quantizeScore(query);
-                    assertEquals(expectedScore, panamaScorer.quantizeScore(query));
-                    assertEquals(expectedScore, nativeScorer.quantizeScore(query));
+                    long expectedScore = defaultScorer.quantizeScore(new ScoringQuery(query));
+                    assertEquals(expectedScore, panamaScorer.quantizeScore(new ScoringQuery(query)));
+                    assertEquals(expectedScore, nativeScorer.quantizeScore(new ScoringQuery(query)));
                     assertEquals(in.getFilePointer(), slice.getFilePointer());
                 }
                 assertEquals((long) length * numVectors, slice.getFilePointer());
                 assertEquals((long) length * numVectors, in.getFilePointer());
+            }
+        }
+    }
+
+    public void testQuantizeScoreRevisitedQuery() throws Exception {
+        final int dimensions = random().nextInt(1, 2000);
+        final int numVectors = 3;
+        final int length = docPackedLength(dimensions);
+        final int queryBytes = queryPackedLength(dimensions);
+
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
+            try (IndexOutput out = dir.createOutput("tests.bin", IOContext.DEFAULT)) {
+                final byte[] vector = new byte[length];
+                Arrays.fill(vector, (byte) 0xFF);
+                if (indexBits == 7) clampTo7Bit(vector, dimensions);
+                for (int i = 0; i < numVectors; i++) {
+                    out.writeBytes(vector, 0, length);
+                }
+                CodecUtil.writeFooter(out);
+            }
+            final byte[] queryA = new byte[queryBytes];
+            final byte[] queryB = new byte[queryBytes];
+            Arrays.fill(queryB, (byte) 0xFF);
+            if ((indexBits == 2 || indexBits == 4) && bitEncoding == ES940OSQVectorsScorer.BitEncoding.PACKED) {
+                clampTo4Bit(queryB);
+            }
+            if (indexBits == 7) clampTo7Bit(queryB, dimensions);
+            try (IndexInput in = dir.openInput("tests.bin", IOContext.DEFAULT)) {
+                ES940OSQVectorsScorer nativeScorer = nativeProvider().getVectorScorerFactory()
+                    .newES940OSQVectorsScorer(in, queryBits, indexBits, dimensions, length, ES940OSQVectorsScorer.BULK_SIZE, bitEncoding());
+                ScoringQuery a = new ScoringQuery(queryA);
+                ScoringQuery b = new ScoringQuery(queryB);
+                assertEquals("scoring against 'a' (zero vector) should return 0", 0, nativeScorer.quantizeScore(a));
+                // Passing 'b' should update the underlying cached query; we check that by asserting that the score is different
+                assertNotEquals("scoring against 'b' (non-zero vector) should not return 0", 0, nativeScorer.quantizeScore(b));
+                // Passing 'a' should update again the underlying cached query; we check that by asserting that the score is again 0
+                assertEquals("scoring against 'a' a second time should return 0 again", 0, nativeScorer.quantizeScore(a));
             }
         }
     }
@@ -170,7 +198,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
         byte[] paddingBytes = new byte[padding];
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
@@ -249,7 +277,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                             ES940OSQVectorsScorer.BULK_SIZE,
                             bitEncoding()
                         );
-                    long qDist = defaultScorer.quantizeScore(queryData.quantizedVector());
+                    long qDist = defaultScorer.quantizeScore(new ScoringQuery(queryData.quantizedVector()));
                     slice.readFloats(floatScratch, 0, 3);
                     int quantizedComponentSum = slice.readInt();
                     float defaultScore = defaultScorer.applyCorrectionsIndividually(
@@ -266,7 +294,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                         qDist
                     );
 
-                    qDist = panamaScorer.quantizeScore(queryData.quantizedVector());
+                    qDist = panamaScorer.quantizeScore(new ScoringQuery(queryData.quantizedVector()));
                     panamaIn.readFloats(floatScratch, 0, 3);
                     quantizedComponentSum = panamaIn.readInt();
                     float panamaScore = panamaScorer.applyCorrectionsIndividually(
@@ -285,7 +313,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                     assertEquals(defaultScore, panamaScore, 1e-2f);
                     assertEquals(((long) (i + 1) * perVectorBytes), slice.getFilePointer());
 
-                    qDist = nativeScorer.quantizeScore(queryData.quantizedVector());
+                    qDist = nativeScorer.quantizeScore(new ScoringQuery(queryData.quantizedVector()));
                     nativeIn.readFloats(floatScratch, 0, 3);
                     quantizedComponentSum = nativeIn.readInt();
                     float nativeScore = nativeScorer.applyCorrectionsIndividually(
@@ -333,7 +361,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
         byte[] paddingBytes = new byte[padding];
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
@@ -416,7 +444,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                             bitEncoding()
                         );
                     float defaultMaxScore = defaultScorer.scoreBulk(
-                        queryData.quantizedVector(),
+                        new ScoringQuery(queryData.quantizedVector()),
                         queryData.lowerInterval(),
                         queryData.upperInterval(),
                         queryData.quantizedComponentSum(),
@@ -427,7 +455,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                         bulkSize
                     );
                     float panamaMaxScore = panamaScorer.scoreBulk(
-                        queryData.quantizedVector(),
+                        new ScoringQuery(queryData.quantizedVector()),
                         queryData.lowerInterval(),
                         queryData.upperInterval(),
                         queryData.quantizedComponentSum(),
@@ -440,7 +468,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                     assertEquals(defaultMaxScore, panamaMaxScore, 1e-2f);
                     assertArrayEqualsPercent(scoresDefault, scoresPanama, 0.05f, 1e-2f);
                     float nativeMaxScore = nativeScorer.scoreBulk(
-                        queryData.quantizedVector(),
+                        new ScoringQuery(queryData.quantizedVector()),
                         queryData.lowerInterval(),
                         queryData.upperInterval(),
                         queryData.quantizedComponentSum(),
@@ -508,7 +536,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
         byte[] paddingBytes = new byte[padding];
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
@@ -592,7 +620,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                             bitEncoding()
                         );
                     float defaultMaxScore = defaultScorer.scoreBulkMasked(
-                        queryData.quantizedVector(),
+                        new ScoringQuery(queryData.quantizedVector()),
                         queryData.lowerInterval(),
                         queryData.upperInterval(),
                         queryData.quantizedComponentSum(),
@@ -604,7 +632,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                         count
                     );
                     float panamaMaxScore = panamaScorer.scoreBulkMasked(
-                        queryData.quantizedVector(),
+                        new ScoringQuery(queryData.quantizedVector()),
                         queryData.lowerInterval(),
                         queryData.upperInterval(),
                         queryData.quantizedComponentSum(),
@@ -618,7 +646,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                     assertEquals(defaultMaxScore, panamaMaxScore, 1e-2f);
                     assertArrayEqualsPercent(Arrays.copyOf(scoresDefault, count), Arrays.copyOf(scoresPanama, count), 0.05f, 1e-2f);
                     float nativeMaxScore = nativeScorer.scoreBulkMasked(
-                        queryData.quantizedVector(),
+                        new ScoringQuery(queryData.quantizedVector()),
                         queryData.lowerInterval(),
                         queryData.upperInterval(),
                         queryData.quantizedComponentSum(),
@@ -675,7 +703,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         final int length = docPackedLength(dimensions);
         final int queryBytes = queryPackedLength(dimensions);
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("testNegInf.bin", IOContext.DEFAULT)) {
                 byte[] vector = new byte[length];
                 for (int i = 0; i < bulkSize; i++) {
@@ -714,7 +742,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                 // With all-zero corrections and zero query intervals, the base score is zero,
                 // and adding -Infinity makes every element's total raw score -Infinity.
                 float defaultMaxScore = defaultScorer.scoreBulk(
-                    query,
+                    new ScoringQuery(query),
                     0f,
                     0f,
                     0,
@@ -724,7 +752,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                     scoresDefault
                 );
                 float panamaMaxScore = panamaScorer.scoreBulk(
-                    query,
+                    new ScoringQuery(query),
                     0f,
                     0f,
                     0,
@@ -735,7 +763,7 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
                 );
 
                 float nativeMaxScore = nativeScorer.scoreBulk(
-                    query,
+                    new ScoringQuery(query),
                     0f,
                     0f,
                     0,
@@ -783,14 +811,6 @@ public class ES940OSQVectorsScorerTests extends BaseVectorizationTests {
         for (int i = 0; i < dimensions; i++) {
             vector[i] = (byte) (vector[i] & 0x7F);
         }
-    }
-
-    private Directory newParametrizedDirectory() throws IOException {
-        return switch (directoryType) {
-            case NIOFS -> new NIOFSDirectory(createTempDir());
-            case MMAP -> new MMapDirectory(createTempDir());
-            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
-        };
     }
 
     @ParametersFactory

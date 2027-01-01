@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169640
+summary: Wire TopNPreFilter dynamic threshold to external sources
+type: enhancement

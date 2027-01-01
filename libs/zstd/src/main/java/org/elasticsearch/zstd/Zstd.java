@@ -54,6 +54,13 @@ public final class Zstd {
     // the cap fails fast with libzstd's "Frame requires too much memory for decoding".
     private static final int DECOMPRESS_WINDOW_LOG_MAX = 23;
 
+    // ZSTD_cParameter enum values, stable API since libzstd 1.4.0.
+    private static final int ZSTD_C_PARAM_COMPRESSION_LEVEL = 100;
+    private static final int ZSTD_C_PARAM_WINDOW_LOG = 101;
+    private static final int ZSTD_C_PARAM_HASH_LOG = 102;
+    // Level 1 looks 512KB back on large inputs.
+    private static final int LEVEL_1_WINDOW_LOG = 19;
+
     /**
      * Visible-for-testing running total of native bytes currently reserved by live {@link DStream}s.
      * A stream's {@link DStream#accountedBytes()} footprint is added once the stream is fully
@@ -181,6 +188,56 @@ public final class Zstd {
             throw new IllegalStateException("Integer overflow? ret=" + ret);
         }
         return (int) ret;
+    }
+
+    /**
+     * Compress at level 1 with a window that spans the whole input, up to 8MB. Inputs up to 512KB, which
+     * level 1 already spans, compress exactly as at level 1.
+     */
+    public int compressWithFullReach(byte[] dst, int dstOffset, int dstSize, byte[] src, int srcOffset, int srcSize) {
+        if (srcSize <= 1 << LEVEL_1_WINDOW_LOG) {
+            return compress(dst, dstOffset, dstSize, src, srcOffset, srcSize, 1);
+        }
+        Objects.requireNonNull(dst, "Null destination buffer");
+        Objects.requireNonNull(src, "Null source buffer");
+        checkRange("Destination", dstOffset, dstSize, dst.length);
+        checkRange("Source", srcOffset, srcSize, src.length);
+        final int windowLog = Math.min(DECOMPRESS_WINDOW_LOG_MAX, 32 - Integer.numberOfLeadingZeros(srcSize - 1));
+        final MemorySegment cctx = zstdLib.createCCtx();
+        if (cctx == null || cctx.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException("ZSTD_createCCtx returned NULL");
+        }
+        try {
+            setParameter(cctx, ZSTD_C_PARAM_COMPRESSION_LEVEL, 1);
+            setParameter(cctx, ZSTD_C_PARAM_WINDOW_LOG, windowLog);
+            // The hash table grows with the window so that far matches stay findable.
+            setParameter(cctx, ZSTD_C_PARAM_HASH_LOG, windowLog - 5);
+            long ret = zstdLib.compress2Heap(
+                cctx,
+                MemorySegment.ofArray(dst).asSlice(dstOffset, dstSize),
+                (long) dstSize,
+                MemorySegment.ofArray(src).asSlice(srcOffset, srcSize),
+                (long) srcSize
+            );
+            if (zstdLib.isError(ret)) {
+                throw new IllegalArgumentException(zstdLib.getErrorName(ret));
+            } else if (ret < 0 || ret > Integer.MAX_VALUE) {
+                throw new IllegalStateException("Integer overflow? ret=" + ret);
+            }
+            return (int) ret;
+        } finally {
+            long freeRc = zstdLib.freeCCtx(cctx);
+            assert freeRc == 0 : "ZSTD_freeCCtx returned " + freeRc;
+        }
+    }
+
+    private void setParameter(MemorySegment cctx, int param, int value) {
+        long ret = zstdLib.cctxSetParameter(cctx, param, value);
+        if (zstdLib.isError(ret)) {
+            throw new IllegalStateException(
+                "Failed to set compression parameter " + param + "=" + value + ": " + zstdLib.getErrorName(ret)
+            );
+        }
     }
 
     private static void checkRange(String label, int offset, int size, int capacity) {

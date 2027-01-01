@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171461
+summary: Skip per-file schema inference for pinned streaming text reads
+type: enhancement

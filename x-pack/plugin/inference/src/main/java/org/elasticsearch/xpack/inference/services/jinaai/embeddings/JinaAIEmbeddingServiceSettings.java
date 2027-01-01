@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.inference.services.jinaai.JinaAIServiceSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.common.parser.StatefulValue.applyUpdate;
@@ -60,7 +61,21 @@ public class JinaAIEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServiceS
         boolean multimodalModel,
         @Nullable RateLimitSettings rateLimitSettings
     ) {
-        super(modelId, similarity, dimensions, maxInputTokens, embeddingType, dimensionsSetByUser, multimodalModel, rateLimitSettings);
+        this(modelId, similarity, dimensions, maxInputTokens, embeddingType, dimensionsSetByUser, multimodalModel, null, rateLimitSettings);
+    }
+
+    public JinaAIEmbeddingServiceSettings(
+        String modelId,
+        @Nullable SimilarityMeasure similarity,
+        @Nullable Integer dimensions,
+        @Nullable Integer maxInputTokens,
+        @Nullable JinaAIEmbeddingType embeddingType,
+        boolean dimensionsSetByUser,
+        boolean multimodalModel,
+        @Nullable URI url,
+        @Nullable RateLimitSettings rateLimitSettings
+    ) {
+        super(modelId, similarity, dimensions, maxInputTokens, embeddingType, dimensionsSetByUser, multimodalModel, url, rateLimitSettings);
     }
 
     public JinaAIEmbeddingServiceSettings(StreamInput in) throws IOException {
@@ -77,6 +92,7 @@ public class JinaAIEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServiceS
             getEmbeddingType(),
             dimensionsSetByUser(),
             isMultimodal(),
+            url(),
             rateLimitSettings()
         );
     }
@@ -119,6 +135,7 @@ public class JinaAIEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServiceS
             Integer maxInputTokens,
             JinaAIEmbeddingType embeddingType,
             boolean dimensionsSetByUser,
+            URI url,
             RateLimitSettings rateLimitSettings
         ) {
             return new JinaAIEmbeddingServiceSettings(
@@ -129,6 +146,7 @@ public class JinaAIEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServiceS
                 embeddingType,
                 dimensionsSetByUser,
                 multimodalModel,
+                url,
                 rateLimitSettings
             );
         }
@@ -151,6 +169,7 @@ public class JinaAIEmbeddingServiceSettings extends BaseJinaAIEmbeddingsServiceS
                 existing.getEmbeddingType(),
                 existing.dimensionsSetByUser(),
                 existing.isMultimodal(),
+                existing.url(),
                 mergedRateLimitSettings(existing)
             );
         }

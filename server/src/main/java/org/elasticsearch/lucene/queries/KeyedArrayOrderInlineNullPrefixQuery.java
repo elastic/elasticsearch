@@ -14,7 +14,10 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -32,8 +35,13 @@ public class KeyedArrayOrderInlineNullPrefixQuery extends AbstractBinaryDocValue
     private final BytesRef prefix;
 
     public KeyedArrayOrderInlineNullPrefixQuery(String fieldName, BytesRef prefix) {
-        super(fieldName, slot -> startsWith(slot, prefix), BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL);
-        this.prefix = Objects.requireNonNull(prefix);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(prefix)), fieldName);
+    }
+
+    /** Takes a prefix this query owns, so the matcher and the field share the same copy. */
+    private KeyedArrayOrderInlineNullPrefixQuery(BytesRef ownedPrefix, String fieldName) {
+        super(fieldName, slot -> startsWith(slot, ownedPrefix), BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL);
+        this.prefix = ownedPrefix;
     }
 
     private static boolean startsWith(BytesRef slot, BytesRef prefix) {
@@ -49,11 +57,16 @@ public class KeyedArrayOrderInlineNullPrefixQuery extends AbstractBinaryDocValue
     }
 
     @Override
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
+        charger.charge(
+            context,
+            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+        );
         NumericDocValues counts = context.reader().getNumericDocValues(fieldName + COUNT_FIELD_SUFFIX);
         assert counts != null : "KeyedArrayOrderInlineNull always writes a companion count field";
         return keyedInlineNullIterator(values, counts, matcher, matchCost);

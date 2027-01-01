@@ -26,22 +26,26 @@ import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LRUQueryCache;
 import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCachingPolicy;
+import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.search.DummyTotalHitCountCollector;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.search.CaseInsensitivePrefixQuery;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
-import org.elasticsearch.search.internal.BreakerWeightTestUtils.CountingCollectorManager;
 import org.elasticsearch.search.internal.BreakerWeightTestUtils.TrackingCircuitBreaker;
 import org.elasticsearch.search.profile.query.QueryProfiler;
 import org.elasticsearch.test.ESTestCase;
@@ -135,7 +139,12 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
     }
 
     private static Query termRangeQuery() {
-        return new TermRangeQuery(FIELD, new BytesRef(term(0)), new BytesRef(term(NUM_TERMS - 1)), true, true);
+        return termRangeQuery(NUM_TERMS);
+    }
+
+    /** A range over the first {@code numTerms} indexed terms. */
+    private static Query termRangeQuery(int numTerms) {
+        return new TermRangeQuery(FIELD, new BytesRef(term(0)), new BytesRef(term(numTerms - 1)), true, true);
     }
 
     public void testTermInSetQueryChargesAndReleasesAcrossSearch() throws IOException {
@@ -212,10 +221,46 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
         searcher.setCircuitBreaker(breaker);
         searcher.setProfiler(new QueryProfiler());
-        int hits = searcher.search(fewPresentTermsQuery(), new CountingCollectorManager());
+        int hits = searcher.search(fewPresentTermsQuery(), DummyTotalHitCountCollector.createManager());
         assertThat("the query must match documents so its scorer actually runs", hits, greaterThan(0));
         assertThat("profiling must not hide the query Lucene runs as a plain disjunction", breaker.peak(), equalTo(0L));
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** A prefix query does not know its term count up front, so the skip decision walks the leaf's matching terms. */
+    public void testPrefixQueryChargedOnlyWhenMatchingManyTerms() throws IOException {
+        // term-0000 .. term-0009: 10 terms
+        assertNeverCharges(new PrefixQuery(new Term(FIELD, "term-000")));
+        // term-0000 .. term-0099: 100 terms
+        assertChargesThenReleases(new PrefixQuery(new Term(FIELD, "term-00")));
+    }
+
+    public void testTermRangeChargedOnlyAboveBooleanRewriteThreshold() throws IOException {
+        assertNeverCharges(termRangeQuery(BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD));
+        assertChargesThenReleases(termRangeQuery(BOOLEAN_REWRITE_TERM_COUNT_THRESHOLD + 1));
+    }
+
+    public void testEmptyTermRangeChargesNothing() throws IOException {
+        // Equal bounds with an exclusive lower bound compile to Lucene's NONE automaton.
+        BytesRef bound = new BytesRef(term(0));
+        Query query = new TermRangeQuery(FIELD, bound, bound, false, true);
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
+        assertThat(runSearch(query, breaker), equalTo(0));
+        assertThat("an empty range builds no doc-id set", breaker.peak(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Queries whose matches can be spread over the term dictionary are not walked, even when they match few terms, since the walk
+     * could scan the whole dictionary right before Lucene does.
+     */
+    public void testNonAdjacentMatchQueriesChargedEvenWhenMatchingFewTerms() throws IOException {
+        // a leading wildcard matching a single term
+        assertChargesThenReleases(new WildcardQuery(new Term(FIELD, "*-0007")));
+        // term-0010 .. term-0019: 10 terms
+        assertChargesThenReleases(new RegexpQuery(new Term(FIELD, "term-001[0-9]")));
+        // matches term-0000 .. term-0009 here, but its case variants (TERM-000...) sort apart from them, so it is not walked
+        assertChargesThenReleases(new CaseInsensitivePrefixQuery(new Term(FIELD, "term-000")));
     }
 
     public void testTermMatchingEveryDocChargesNothing() throws IOException {
@@ -240,7 +285,7 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
                 TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
                 ContextIndexSearcher searcher = newContextIndexSearcher(sharedReader);
                 searcher.setCircuitBreaker(breaker);
-                int hits = searcher.search(new TermInSetQuery(FIELD, terms), new CountingCollectorManager());
+                int hits = searcher.search(new TermInSetQuery(FIELD, terms), DummyTotalHitCountCollector.createManager());
                 assertThat(hits, equalTo(numDocs));
                 assertThat("a term matching every doc is run as a single term query, with no doc-id set", breaker.peak(), equalTo(0L));
                 assertThat(breaker.getUsed(), equalTo(0L));
@@ -283,7 +328,7 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
         searcher.setCircuitBreaker(breaker);
-        int hits = searcher.search(new TermQuery(new Term(FIELD, term(0))), new CountingCollectorManager());
+        int hits = searcher.search(new TermQuery(new Term(FIELD, term(0))), DummyTotalHitCountCollector.createManager());
         assertThat("the term query must match documents so the search actually runs", hits, greaterThan(0));
         assertFalse(
             "a search whose query tree contains no costly multi-term query must not allocate accounting",
@@ -296,13 +341,13 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
         searcher.setCircuitBreaker(breaker);
         assertFalse("accounting must not be allocated before any query has run", searcher.hasLeafExecutionAccounting());
-        searcher.search(termInSetQuery(), new CountingCollectorManager());
+        searcher.search(termInSetQuery(), DummyTotalHitCountCollector.createManager());
         assertTrue("wrapping a costly multi-term query must lazily allocate accounting", searcher.hasLeafExecutionAccounting());
     }
 
     public void testNoCircuitBreakerConfiguredIsNoop() throws IOException {
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
-        int hits = searcher.search(termInSetQuery(), new CountingCollectorManager());
+        int hits = searcher.search(termInSetQuery(), DummyTotalHitCountCollector.createManager());
         assertThat("the query must still match documents when no breaker is configured", hits, greaterThan(0));
         assertFalse("no breaker means no accounting is allocated", searcher.hasLeafExecutionAccounting());
     }
@@ -345,11 +390,11 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
             )
         ) {
             searcher.setCircuitBreaker(breaker);
-            assertThat(searcher.search(query, new CountingCollectorManager()), equalTo(RARE_DOCS));
+            assertThat(searcher.search(query, DummyTotalHitCountCollector.createManager()), equalTo(RARE_DOCS));
             assertThat("filling the cache builds the result set", breaker.charges(), hasSize(1));
             assertThat(queryCache.getCacheCount(), equalTo(1L));
 
-            assertThat(searcher.search(query, new CountingCollectorManager()), equalTo(RARE_DOCS));
+            assertThat(searcher.search(query, DummyTotalHitCountCollector.createManager()), equalTo(RARE_DOCS));
             assertThat(queryCache.getHitCount(), equalTo(1L));
             assertThat("a cached clause must not be charged", breaker.charges(), hasSize(1));
             assertThat(breaker.getUsed(), equalTo(0L));

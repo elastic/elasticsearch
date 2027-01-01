@@ -7,7 +7,9 @@
 package org.elasticsearch.upgrades;
 
 import com.carrotsearch.randomizedtesting.annotations.Name;
+import com.carrotsearch.randomizedtesting.annotations.TimeoutSuite;
 
+import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.Version;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
@@ -29,6 +31,10 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
+// Boots two 3-node clusters and performs up to 6 rolling node restarts in one suite;
+// under CI contention this leaves too little margin against the default 20min suite
+// timeout. See #163301, #163266, #160284.
+@TimeoutSuite(millis = 30 * TimeUnits.MINUTE)
 public class CcrRollingUpgradeIT extends AbstractMultiClusterUpgradeTestCase {
 
     public CcrRollingUpgradeIT(
@@ -385,8 +391,13 @@ public class CcrRollingUpgradeIT extends AbstractMultiClusterUpgradeTestCase {
     }
 
     private static void assertTotalHitCount(final String index, final int expectedTotalHits, final RestClient client) throws Exception {
-        assertOK(client.performRequest(new Request("POST", "/" + index + "/_refresh")));
-        assertBusy(() -> verifyTotalHitCount(index, expectedTotalHits, client));
+        // The refresh must be inside the retry: follower indices are created asynchronously by auto-follow, so the index may not exist yet
+        assertBusy(() -> {
+            final Request refreshRequest = new Request("POST", "/" + index + "/_refresh");
+            setIgnoredErrorResponseCodes(refreshRequest, RestStatus.NOT_FOUND); // trip the assertOK (i.e. retry) rather than throwing
+            assertOK(client.performRequest(refreshRequest));
+            verifyTotalHitCount(index, expectedTotalHits, client);
+        });
     }
 
     private static void verifyTotalHitCount(final String index, final int expectedTotalHits, final RestClient client) throws IOException {

@@ -9,13 +9,20 @@
 
 package org.elasticsearch.test;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
+import org.elasticsearch.common.logging.AccumulatingMockAppender;
 import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.common.logging.Loggers;
+import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
 
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_ACTION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_DURATION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogger.QUERY_LOGGER_ENABLED;
@@ -53,6 +60,28 @@ public class ActivityLoggingUtils {
         updateClusterSettings(builder);
     }
 
+    /**
+     * Runs {@code query} with the query log on, and returns the fields of the last query it logged.
+     */
+    public static Map<String, String> lastQueryLog(Runnable query) throws IllegalAccessException {
+        Logger queryLog = LogManager.getLogger(QueryLogging.QUERY_LOGGER_NAME);
+        Level level = queryLog.getLevel();
+        AccumulatingMockAppender appender = new AccumulatingMockAppender("last_query_log");
+        appender.start();
+        Loggers.addAppender(queryLog, appender);
+        Loggers.setLevel(queryLog, Level.TRACE);
+        enableLoggers();
+        try {
+            query.run();
+            return getMessageData(appender.getLastEventAndReset());
+        } finally {
+            disableLoggers();
+            Loggers.removeAppender(queryLog, appender);
+            Loggers.setLevel(queryLog, level);
+            appender.stop();
+        }
+    }
+
     private static String stringify(Object t) {
         if (t instanceof String[]) return String.join(",", (String[]) t);
         return t.toString();
@@ -76,6 +105,7 @@ public class ActivityLoggingUtils {
     public static void assertMessageSuccess(Map<String, String> message, String type, String query) {
         assertThat(message.get(EVENT_OUTCOME_FIELD), equalTo("success"));
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "type"), equalTo(type));
+        assertThat(message.get(EVENT_ACTION_FIELD), equalTo(type + "-query"));
         assertThat(Long.valueOf(message.get(ES_QUERY_FIELDS_PREFIX + "took")), greaterThan(0L));
         assertThat(Long.valueOf(message.get(ES_QUERY_FIELDS_PREFIX + "took_millis")), greaterThanOrEqualTo(0L));
         assertThat(message.get(QUERY_FIELD_QUERY), containsString(query));
@@ -91,6 +121,7 @@ public class ActivityLoggingUtils {
     ) {
         assertThat(message.get(EVENT_OUTCOME_FIELD), equalTo("failure"));
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "type"), equalTo(type));
+        assertThat(message.get(EVENT_ACTION_FIELD), equalTo(type + "-query"));
         assertThat(Long.valueOf(message.get(ES_QUERY_FIELDS_PREFIX + "took")), greaterThan(0L));
         assertThat(Long.valueOf(message.get(ES_QUERY_FIELDS_PREFIX + "took_millis")), greaterThanOrEqualTo(0L));
         assertThat(message.get(QUERY_FIELD_QUERY), containsString(query));

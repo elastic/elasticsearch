@@ -13,6 +13,7 @@ module org.elasticsearch.compute {
     requires org.apache.lucene.memory;
     requires org.elasticsearch.base;
     requires org.elasticsearch.server;
+    requires org.elasticsearch.simdjson;
     requires org.elasticsearch.compute.ann;
     requires org.elasticsearch.xcontent;
     // required due to dependency on org.elasticsearch.common.util.concurrent.AbstractAsyncTask
@@ -41,6 +42,7 @@ module org.elasticsearch.compute {
     exports org.elasticsearch.compute.aggregation.blockhash;
     exports org.elasticsearch.compute.aggregation.spatial;
     exports org.elasticsearch.compute.operator.lookup;
+    exports org.elasticsearch.compute.operator.fetch;
     exports org.elasticsearch.compute.operator.topn;
     exports org.elasticsearch.compute.operator.mvdedupe;
     exports org.elasticsearch.compute.aggregation.table;

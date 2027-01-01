@@ -284,6 +284,45 @@ public class FromDatasetViewIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    public void testRepeatedDatasetViewSubqueryRunsInOnePhase() {
+        registerEmployees();
+        createRealEmployees();
+        createView("staff", "FROM employees | KEEP emp_no");
+        var request = syncEsqlQueryRequest("""
+            FROM real_employees
+            | EVAL next_emp_no = emp_no + 1
+            | WHERE emp_no IN (FROM staff)
+            | WHERE next_emp_no NOT IN (FROM staff)
+            | KEEP emp_no
+            """);
+        request.profile(true);
+        try (var response = run(request)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+            List<String> phases = response.profile().drivers().stream().map(d -> d.phase()).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "main")));
+        }
+    }
+
+    public void testWildcardAndSingleDatasetViewRunInSeparatePhases() {
+        registerEmployees();
+        registerEmployeesAlt();
+        createView("staff", "FROM employees | KEEP emp_no");
+        var request = syncEsqlQueryRequest("""
+            SET wildcards_match_datasets = true;
+            FROM employees*
+            | EVAL next_emp_no = emp_no + 1
+            | WHERE next_emp_no IN (FROM employees* | KEEP emp_no)
+            | WHERE emp_no NOT IN (FROM staff)
+            | KEEP emp_no
+            """);
+        request.profile(true);
+        try (var response = run(request)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(10))));
+            List<String> phases = response.profile().drivers().stream().map(d -> d.phase()).distinct().toList();
+            assertThat(phases, equalTo(List.of("subplan-0", "subplan-1", "main")));
+        }
+    }
+
     // dataset with processing commands inside view
 
     public void testWhereInsideDatasetView() {
@@ -895,6 +934,39 @@ public class FromDatasetViewIT extends AbstractExternalDataSourceIT {
             throw new AssertionError("query failed: " + query, failure.get());
         }
         return warnings;
+    }
+
+    /**
+     * Unlike the caller's {@code SET}, the cluster default of {@code wildcards_match_datasets} reaches a view body whose definition
+     * does not {@code SET} it: it is the operator's default for every query, inside views too.
+     */
+    public void testClusterDefaultOfWildcardsMatchDatasetsReachesViewBody() throws Exception {
+        registerEmployees();
+        registerEmployeesAlt();
+        createView("emp_star_view", "FROM employees*");
+        String key = "esql.query.settings.wildcards_match_datasets";
+        updateClusterSettings(Settings.builder().put(key, true));
+        try {
+            List<List<Object>> both = List.of(List.of(1), List.of(2), List.of(3), List.of(10), List.of(11));
+            try (var response = run(syncEsqlQueryRequest("FROM employees* | KEEP emp_no | SORT emp_no"))) {
+                assertThat(getValuesList(response), equalTo(both));
+            }
+            try (var response = run(syncEsqlQueryRequest("FROM emp_star_view | KEEP emp_no | SORT emp_no"))) {
+                assertThat(getValuesList(response), equalTo(both));
+            }
+            // The caller's SET does not reach inside, so turning it off at the caller does not change the view.
+            try (
+                var response = run(
+                    syncEsqlQueryRequest("SET wildcards_match_datasets = false; FROM emp_star_view | KEEP emp_no | SORT emp_no")
+                )
+            ) {
+                assertThat(getValuesList(response), equalTo(both));
+            }
+            // The caller and the view body agree, so no boundary stopped anything and nothing is reported.
+            assertThat(warningHeaders("FROM emp_star_view"), not(hasItem(containsString("does not affect the contents of view"))));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(key));
+        }
     }
 
     /**

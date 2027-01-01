@@ -16,6 +16,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkProcessor2;
 import org.elasticsearch.action.bulk.BulkRequest;
@@ -24,6 +25,7 @@ import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.Rounding;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -67,7 +69,6 @@ import org.elasticsearch.xpack.core.exponentialhistogram.fielddata.ExponentialHi
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -132,7 +133,7 @@ class DownsampleShardIndexer {
         this.downsampleMetrics = downsampleMetrics;
         this.indexShard = indexService.getShard(shardId.id());
         this.downsampleIndex = downsampleIndex;
-        this.searcher = indexShard.acquireSearcher("downsampling");
+        this.searcher = indexShard.acquireExternalSearcher("downsampling", SplitShardCountSummary.IRRELEVANT);
         this.state = state;
         Closeable toClose = searcher;
         try {
@@ -202,11 +203,13 @@ class DownsampleShardIndexer {
 
         TimeValue duration = TimeValue.timeValueMillis(client.threadPool().relativeTimeInMillis() - startTime);
         logger.info(
-            "Shard [{}] successfully sent [{}], received source doc [{}], indexed downsampled doc [{}], failed [{}], took [{}]",
+            "Shard [{}] successfully sent [{}], received source doc [{}], indexed downsampled doc [{}], "
+                + "skipped already indexed [{}], failed [{}], took [{}]",
             indexShard.shardId(),
             task.getNumReceived(),
             task.getNumSent(),
             task.getNumIndexed(),
+            task.getNumSkippedAlreadyIndexed(),
             task.getNumFailed(),
             duration
         );
@@ -320,20 +323,47 @@ class DownsampleShardIndexer {
                 long bulkIngestTookMillis = response.getIngestTookInMillis() >= 0 ? response.getIngestTookInMillis() : 0;
                 long bulkTookMillis = response.getTook().getMillis();
                 task.addNumIndexed(request.numberOfActions());
+                List<BulkItemResponse> failedItems = List.of();
+                if (response.hasFailures()) {
+                    // Version conflicts are expected when a task resumes after an interruption, the documents are created with op type
+                    // CREATE, so the bucket that were already indexed by the previous run are rejected. They are skipped rather
+                    // than counted as failures.
+                    int conflicts = 0;
+                    for (BulkItemResponse item : response.getItems()) {
+                        if (item.isFailed() == false) {
+                            continue;
+                        }
+                        if (item.getFailure().getStatus() == RestStatus.CONFLICT) {
+                            conflicts++;
+                        } else {
+                            if (failedItems.isEmpty()) {
+                                failedItems = new ArrayList<>();
+                            }
+                            failedItems.add(item);
+                        }
+                    }
+                    if (conflicts > 0) {
+                        task.addNumSkippedAlreadyIndexed(conflicts);
+                        logger.debug(
+                            "Shard [{}] skipped [{}] downsampled documents that were already indexed",
+                            indexShard.shardId(),
+                            conflicts
+                        );
+                    }
+                }
                 task.setAfterBulkInfo(
                     new DownsampleAfterBulkInfo(
                         client.threadPool().absoluteTimeInMillis(),
                         executionId,
                         bulkIngestTookMillis,
                         bulkTookMillis,
-                        response.hasFailures(),
+                        failedItems.isEmpty() == false,
                         RestStatus.OK.getStatus()
                     )
                 );
                 task.updateBulkInfo(bulkIngestTookMillis, bulkTookMillis);
 
-                if (response.hasFailures()) {
-                    List<BulkItemResponse> failedItems = Arrays.stream(response.getItems()).filter(BulkItemResponse::isFailed).toList();
+                if (failedItems.isEmpty() == false) {
                     task.addNumFailed(failedItems.size());
 
                     Map<String, String> failures = failedItems.stream()
@@ -707,15 +737,21 @@ class DownsampleShardIndexer {
         private void flushIfNotEmpty() throws IOException {
             if (downsampleBucketBuilder.isEmpty() == false) {
                 downsampleBucketBuilder.updateResetDataPoints();
+                // The document is built before the reset documents are indexed because its doc count depends on them.
                 XContentBuilder downsampleDocument = downsampleBucketBuilder.buildDownsampleDocument();
-                indexBucket(downsampleDocument);
 
+                // Reset documents are within the bucket interval, so they are newer than the bucket start. To keep all the documents
+                // of a _tsid sorted from the newest to the oldest timestamp, we index them (newest first) before the bucket document.
                 downsampleBucketBuilder.flushResetDocumentsIfNeeded(this::indexBucket);
+                indexBucket(downsampleDocument);
             }
         }
 
         private void indexBucket(XContentBuilder doc) {
             IndexRequestBuilder request = client.prepareIndex(downsampleIndex);
+            // The _id is derived from _tsid and timestamp. Use CREATE so that a bucket already indexed by a previous,
+            // interrupted run of this task is rejected with a version conflict instead of being indexed a second time.
+            request.setOpType(DocWriteRequest.OpType.CREATE);
             request.setSource(doc);
             if (logger.isTraceEnabled()) {
                 logger.trace("Indexing downsample doc: [{}]", Strings.toString(doc));
@@ -759,7 +795,7 @@ class DownsampleShardIndexer {
         private int tsidOrd = -1;
         private long timestamp;
         private int docCount;
-        private ResetDataPoints resetDataPoints;
+        private final ResetDataPoints resetDataPoints;
         private boolean dimensionsCollected = false;
         // A list of all the downsamplers so we can reset them before moving on to the next bucket
         private final List<AbstractFieldDownsampler<?>> fieldDownsamplers;
@@ -782,6 +818,8 @@ class DownsampleShardIndexer {
             this.dimensionDownsamplers = dimensionDownsamplers;
             this.aggregateCounterDownsamplers = aggregateCounterDownsamplers;
             this.aggregateHistogramDownsamplers = aggregateHistogramDownsamplers;
+            boolean needResetTracking = aggregateCounterDownsamplers.length > 0 || aggregateHistogramDownsamplers.length > 0;
+            this.resetDataPoints = needResetTracking ? new ResetDataPoints() : null;
             /*
              * The field downsamplers for aggregate_metric_double all share the same name (this is
              * the name they will be serialized in the target index). We group all field downsamplers by
@@ -827,8 +865,9 @@ class DownsampleShardIndexer {
             for (AbstractFieldDownsampler<?> downsampler : fieldDownsamplers) {
                 downsampler.reset();
             }
-            boolean needResetTracking = aggregateCounterDownsamplers.length > 0 || aggregateHistogramDownsamplers.length > 0;
-            this.resetDataPoints = needResetTracking ? new ResetDataPoints() : null;
+            if (resetDataPoints != null) {
+                resetDataPoints.clear();
+            }
             if (logger.isTraceEnabled()) {
                 logger.trace(
                     "New bucket for _tsid: [{}], @timestamp: [{}]",

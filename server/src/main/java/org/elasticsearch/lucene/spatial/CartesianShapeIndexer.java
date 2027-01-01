@@ -72,6 +72,9 @@ public class CartesianShapeIndexer implements ShapeIndexer {
 
         @Override
         public Void visit(Line line) {
+            if (line.isEmpty()) {
+                return null;
+            }
             addFields(XYShape.createIndexableFields(name, LuceneGeometriesUtils.toXYLine(line)));
             return null;
         }
@@ -107,18 +110,28 @@ public class CartesianShapeIndexer implements ShapeIndexer {
 
         @Override
         public Void visit(Point point) {
+            if (point.isEmpty()) {
+                // an empty geometry is a null value, and Point.EMPTY holds placeholder coordinates of (0, 0) that must not be indexed
+                return null;
+            }
             addFields(XYShape.createIndexableFields(name, (float) point.getX(), (float) point.getY()));
             return null;
         }
 
         @Override
         public Void visit(Polygon polygon) {
+            if (polygon.isEmpty()) {
+                return null;
+            }
             addFields(XYShape.createIndexableFields(name, LuceneGeometriesUtils.toXYPolygon(polygon), true));
             return null;
         }
 
         @Override
         public Void visit(Rectangle r) {
+            if (r.isEmpty()) {
+                return null;
+            }
             addFields(XYShape.createIndexableFields(name, toLuceneXYPolygon(r)));
             return null;
         }

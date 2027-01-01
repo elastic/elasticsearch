@@ -1,9 +1,4 @@
 
-```yaml {applies_to}
-serverless: ga
-stack: ga 9.4+, preview 9.2-9.3
-```
-
 The `RERANK` command uses an inference model to compute a new relevance score
 for an initial set of documents, directly within your ES|QL queries.
 
@@ -113,6 +108,10 @@ reduced to the top results (for example, 100) using `LIMIT`. The `RERANK`
 command then processes this smaller, refined subset, which is a good balance
 between performance and accuracy.
 
+`RERANK` writes the new scores but doesn't sort the rows by them. To get the
+rows in reranked order, add a [`SORT`](/reference/query-languages/esql/commands/sort.md)
+on the score column, descending, after `RERANK`.
+
 When using `RERANK` with a multivalue column, each value is ranked individually.
 The score column is then assigned the maximum score resulting from ranking the
 individual values.
@@ -132,6 +131,11 @@ available by default.
 For improved relevance, you can use the preconfigured
 `.jina-reranker-v3` endpoint, powered by the
 [Elastic Inference Service (EIS)](docs-content://explore-analyze/elastic-inference/eis.md).
+`.jina-reranker-v3` is a listwise model, which scores documents relative to the other
+documents in the same request. `RERANK` sends each value of each `ON` field as a separate
+document, about 10 per request, so even a few rows can span several requests. Because of a
+[known issue](https://github.com/elastic/elasticsearch/issues/164149), scores from different
+requests can't currently be compared, so sorting by them doesn't give a reliable ranking.
 To use a different model, create a `rerank` inference endpoint and specify
 its ID in the `WITH` clause. Refer to
 [semantic reranking](docs-content://solutions/search/ranking/semantic-reranking.md)

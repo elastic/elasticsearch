@@ -23,8 +23,9 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.script.Script;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -522,6 +523,7 @@ public class BulkRequestTests extends ESTestCase {
         bulkRequest.routing(randomBoolean() ? null : randomAlphaOfLength(10));
         bulkRequest.requireAlias(randomBoolean());
         bulkRequest.requireDataStream(randomBoolean());
+        bulkRequest.autoCreateIndex(false);
         BulkRequest shallowCopy = bulkRequest.shallowClone();
         assertThat(shallowCopy.requests, equalTo(List.of()));
         assertThat(shallowCopy.getRefreshPolicy(), equalTo(bulkRequest.getRefreshPolicy()));
@@ -531,6 +533,11 @@ public class BulkRequestTests extends ESTestCase {
         assertThat(shallowCopy.routing(), equalTo(bulkRequest.routing()));
         assertThat(shallowCopy.requireAlias(), equalTo(bulkRequest.requireAlias()));
         assertThat(shallowCopy.requireDataStream(), equalTo(bulkRequest.requireDataStream()));
+        assertThat(shallowCopy.autoCreateIndex(), equalTo(bulkRequest.autoCreateIndex()));
+    }
+
+    public void testAutoCreateIndexIsSerialized() throws IOException {
+        assertFalse(copyWriteable(new BulkRequest().autoCreateIndex(false), writableRegistry(), BulkRequest::new).autoCreateIndex());
     }
 
     public void testTakePreBuiltBatchesTransfersOwnership() {
@@ -601,12 +608,12 @@ public class BulkRequestTests extends ESTestCase {
         }
 
         @Override
-        public SourceRow row(int docIndex) {
+        public SourceRowCursor rowCursor() {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public SourceBatch slice(int from, int to) {
+        public Slicer<SourceBatch> slicer() {
             throw new UnsupportedOperationException();
         }
 

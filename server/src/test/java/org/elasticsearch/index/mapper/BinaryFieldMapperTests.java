@@ -63,6 +63,10 @@ public class BinaryFieldMapperTests extends MapperTestCase {
         checker.registerConflictCheck("store", b -> b.field("store", true));
     }
 
+    public void testExplicitDocValuesFalseMatchesDefault() throws IOException {
+        assertExplicitDocValuesFalseMatchesDisabledDefault();
+    }
+
     public void testExistsQueryDocValuesEnabled() throws IOException {
         MapperService mapperService = createMapperService(fieldMapping(b -> {
             minimalMapping(b);
@@ -130,7 +134,11 @@ public class BinaryFieldMapperTests extends MapperTestCase {
 
         ParsedDocument fromBytes = mapperService.documentMapper().parse(new SourceToParse("1", json, XContentType.JSON));
         try (EscfBatch batch = EscfEncoder.encode(List.of(json), XContentType.JSON)) {
-            RowSource row = new RowSource(SourceRowXContentParser.buildSchemaTree(batch.schema()), batch.row(0), XContentType.JSON);
+            RowSource row = new RowSource(
+                SourceRowXContentParser.buildSchemaTree(batch.schema()),
+                batch.rowCursor().advanceTo(0),
+                XContentType.JSON
+            );
             ParsedDocument fromRow = mapperService.documentMapper()
                 .parse(new SourceToParse("1", row, null, Map.of(), Map.of(), XContentMeteringParserDecorator.NOOP, null));
 

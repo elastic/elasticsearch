@@ -94,7 +94,8 @@ public class TimeSeriesCollapseOperator extends HashAggregationOperator {
         long end,
         long step,
         int maxPageSize,
-        int aggregationBatchSize
+        int aggregationBatchSize,
+        boolean runCombineEnabled
     ) implements OperatorFactory {
 
         public Factory(List<BlockHash.GroupSpec> groups, int valueChannel, int stepChannel, long start, long end, long step) {
@@ -106,8 +107,22 @@ public class TimeSeriesCollapseOperator extends HashAggregationOperator {
                 end,
                 step,
                 Operator.TARGET_PAGE_SIZE / Long.SIZE,
-                Operator.TARGET_PAGE_SIZE / Long.SIZE
+                Operator.TARGET_PAGE_SIZE / Long.SIZE,
+                true
             );
+        }
+
+        public Factory(
+            List<BlockHash.GroupSpec> groups,
+            int valueChannel,
+            int stepChannel,
+            long start,
+            long end,
+            long step,
+            int maxPageSize,
+            int aggregationBatchSize
+        ) {
+            this(groups, valueChannel, stepChannel, start, end, step, maxPageSize, aggregationBatchSize, true);
         }
 
         public Factory {
@@ -133,7 +148,7 @@ public class TimeSeriesCollapseOperator extends HashAggregationOperator {
                 end,
                 step,
                 maxPageSize,
-                dc -> BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, false),
+                dc -> BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, false, runCombineEnabled),
                 driverContext
             );
         }
@@ -252,7 +267,7 @@ public class TimeSeriesCollapseOperator extends HashAggregationOperator {
     }
 
     @Override
-    protected boolean shouldEmitPartialResultsPeriodically() {
+    protected boolean canEmitCurrentBatchPeriodically() {
         return false;
     }
 

@@ -73,6 +73,7 @@ public abstract class LuceneQueryEvaluator<T extends Block.Builder> implements R
         }
         assert docBlock != null : "LuceneQueryExpressionEvaluator expects a DocBlock";
         DocVector docs = (DocVector) docBlock.asVector();
+        docs.ensureAttached("LuceneQueryEvaluator");
         try {
             if (docs.singleSegmentNonDecreasing()) {
                 return evalSingleSegmentNonDecreasing(docs);
@@ -121,7 +122,8 @@ public abstract class LuceneQueryEvaluator<T extends Block.Builder> implements R
         int max = docs.docs().getInt(docs.getPositionCount() - 1);
         int length = max - min + 1;
         try (T scoreBuilder = createBlockBuilder(blockFactory, docs.getPositionCount())) {
-            if (length == docs.getPositionCount() && length > 1) {
+            // A repeated doc can fill the place of a doc the range skips, so only a vector without repeats is the whole range.
+            if (docs.mayContainDuplicates() == false && length == docs.getPositionCount() && length > 1) {
                 return segmentState.scoreDense(scoreBuilder, min, max, docs.getPositionCount());
             }
             return segmentState.scoreSparse(scoreBuilder, docs.docs());
@@ -150,7 +152,7 @@ public abstract class LuceneQueryEvaluator<T extends Block.Builder> implements R
         SegmentState segmentState = null;
         try (T scoreBuilder = createBlockBuilder(blockFactory, docs.getPositionCount())) {
             for (int i = 0; i < docs.getPositionCount(); i++) {
-                int shard = docs.shards().getInt(docs.shards().getInt(map[i]));
+                int shard = docs.shards().getInt(map[i]);
                 int segment = docs.segments().getInt(map[i]);
                 if (segmentState == null || prevShard != shard || prevSegment != segment) {
                     segmentState = shardState(shard).segmentState(segment);

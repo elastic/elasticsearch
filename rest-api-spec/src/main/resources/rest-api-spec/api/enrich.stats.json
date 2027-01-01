@@ -1,7 +1,7 @@
 {
   "enrich.stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-stats",
       "description": "Get enrich stats"
     },
     "stability": "stable",

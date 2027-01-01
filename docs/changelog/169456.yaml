@@ -1,0 +1,14 @@
+area: TSDB
+deprecation:
+  area: TSDB
+  details: |-
+    The `data_stream.past_tsdb_index_creation_enabled` cluster setting is
+    deprecated in favour of `data_streams.past_tsdb_index_creation_enabled`.
+  impact: |-
+    Configuring the old setting returns a deprecation warning. Use
+    `data_streams.past_tsdb_index_creation_enabled` instead.
+  title: Deprecate data_stream.past_tsdb_index_creation_enabled
+issues: []
+pr: 169456
+summary: Deprecate `data_stream.past_tsdb_index_creation_enabled` in favor of `data_streams.past_tsdb_index_creation_enabled`
+type: deprecation

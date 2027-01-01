@@ -16,6 +16,8 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterInfoSimulator;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.routing.MoveReason;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -34,7 +36,6 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 
 import java.util.ArrayList;
@@ -48,6 +49,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -85,7 +87,27 @@ public class DesiredBalanceComputer {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Whether the simulation starts the shard of each move that the delegate allocator makes as soon as the allocator initializes it, so
+     * that the allocator carries on to move the other shards that cannot remain within the same call, and a long drain takes far fewer
+     * iterations. When {@code false} the allocator stops at its first change, which the computer then starts before it calls the
+     * allocator again, so every iteration makes at most one relocation, or one batch of assignments of unassigned shards.
+     * <p>
+     * This is a temporary, undocumented switch for operators, to be removed once starting shards inline has run in production. It
+     * defaults to {@code false} so that it can be rolled out gradually, and the default is to become {@code true} before it is removed.
+     * <p>
+     * It is registered only by the stateless plugin, so that it is not exposed in stateful distributions.
+     */
+    // TODO: Remove this once we default to true https://github.com/elastic/elasticsearch-team/issues/5978
+    public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
+        "cluster.routing.allocation.desired_balance.simulation.start_shards_inline",
+        false,
+        Setting.Property.OperatorDynamic,
+        Setting.Property.NodeScope
+    );
+
     private TimeValue progressLogInterval;
+    private volatile boolean startShardsInline;
     private long maxBalanceComputationTimeDuringIndexCreationMillis;
     private long numComputeCallsSinceLastConverged;
     private long numIterationsSinceLastConverged;
@@ -114,6 +136,7 @@ public class DesiredBalanceComputer {
         this.lastComputeRunConverged = true;
         this.convergenceLogMsgLevel = Level.DEBUG;
         clusterSettings.initializeAndWatch(PROGRESS_LOG_INTERVAL_SETTING, value -> this.progressLogInterval = value);
+        clusterSettings.initializeAndWatchIfRegistered(START_SHARDS_INLINE_SETTING, value -> this.startShardsInline = value);
         clusterSettings.initializeAndWatch(
             MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING,
             value -> this.maxBalanceComputationTimeDuringIndexCreationMillis = value.millis()
@@ -140,7 +163,11 @@ public class DesiredBalanceComputer {
             logger.debug("Recomputing desired balance for [{}]", desiredBalanceInput.index());
         }
 
-        final var routingAllocation = desiredBalanceInput.routingAllocation().mutableCloneForSimulation();
+        final var computedMoveReasons = new ComputedMoveReasonCollector(
+            desiredBalanceInput.routingAllocation().routingNodes(),
+            previousDesiredBalance.computedMoveReasons()
+        );
+        final var routingAllocation = desiredBalanceInput.routingAllocation().mutableCloneForSimulation(computedMoveReasons);
         final var routingNodes = routingAllocation.routingNodes();
         final var knownNodeIds = routingNodes.getAllNodeIds();
         final var changes = routingAllocation.changes();
@@ -238,12 +265,12 @@ public class DesiredBalanceComputer {
                             .type() != Decision.Type.NO) {
                         // Use the unknown recovery priority here: it does not make any difference to the calculation, and this routing will
                         // not be added to the cluster state:
-                        ShardRouting.RecoveryPriority recoveryPriority = ShardRouting.RecoveryPriority.UNKNOWN;
+                        RecoveryPriority recoveryPriority = RecoveryPriority.UNKNOWN;
                         final var targetShard = routingNodes.relocateShard(
                             shardRouting,
                             targetNodeId,
                             0L,
-                            "computation",
+                            MoveReason.INHERITED,
                             changes,
                             recoveryPriority
                         ).v2();
@@ -346,6 +373,18 @@ public class DesiredBalanceComputer {
         final int iterationCountReportInterval = computeIterationCountReportInterval(routingAllocation);
         final long timeWarningInterval = progressLogInterval.millis();
         final long computationStartedTime = timeProvider.relativeTimeInMillis();
+        final var startedInline = new AtomicBoolean(false);
+        if (startShardsInline) {
+            // the shard of each move is started as the allocator makes it, so that it is applied for the allocator's next decision
+            routingAllocation.setInlineShardStarter(initializingShard -> {
+                assert initializingShard.isRelocationTarget() : "Unexpected shard passed to in-line shard starter " + initializingShard;
+                clusterInfoSimulator.simulateShardStarted(initializingShard);
+                final var startedShard = routingNodes.startShard(initializingShard, changes, 0L);
+                routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
+                startedInline.set(true);
+                return startedShard;
+            });
+        }
         if (lastComputeRunConverged) {
             // mark our first effort at compute since a convergence,
             // so that a logging period for non-convergence warning are based from this time
@@ -378,7 +417,8 @@ public class DesiredBalanceComputer {
             delegateAllocator.allocate(routingAllocation);
             assert routingNodes.unassigned().isEmpty(); // any unassigned shards should now be ignored
 
-            hasChanges = false;
+            // shards started inline are no longer initializing, but they are changes all the same
+            hasChanges = startedInline.getAndSet(false);
             for (final var routingNode : routingNodes) {
                 for (final var shardRouting : routingNode) {
                     if (shardRouting.initializing()) {
@@ -545,7 +585,13 @@ public class DesiredBalanceComputer {
         maybeLogAllocationExplainForUnassigned(finishReason, routingNodes, routingAllocation, desiredBalanceInput.index());
 
         long lastConvergedIndex = hasChanges ? previousDesiredBalance.lastConvergedIndex() : desiredBalanceInput.index();
-        return new DesiredBalance(lastConvergedIndex, assignments, routingNodes.getBalanceWeightStatsPerNode(), finishReason);
+        return new DesiredBalance(
+            lastConvergedIndex,
+            assignments,
+            routingNodes.getBalanceWeightStatsPerNode(),
+            finishReason,
+            computedMoveReasons.finish(assignments)
+        );
     }
 
     /**
@@ -566,11 +612,11 @@ public class DesiredBalanceComputer {
         RoutingNodes routingNodes,
         ClusterInfoSimulator clusterInfoSimulator
     ) {
-        // Find all shards that are started/relocating in RoutingNodes but have no data on corresponding node in ClusterInfo
+        // Find all shards that are started/relocating in RoutingNodes but have no data on corresponding node in ClusterInfo.
         //
-        // We include relocating shards because they are effectively started shards. We will subsequently assume these relocations
-        // complete, at which point we'll deduct their heap usage from the source and add it to the target. So we need to add it
-        // to the source first if it's not already accounted for.
+        // Relocating shards are included because they are effectively started. Disk, write load, and cache commitment are still applied
+        // as movement deltas, so a shard that the snapshot has not yet observed has to be simulated onto its current node first.
+        // Node heap is not part of that delta. It is recomputed from the routing table when simulated cluster info is read.
         final var startedShards = new ArrayList<ShardRouting>();
         for (var routingNode : routingNodes) {
             for (var shardRouting : routingNode) {
@@ -591,8 +637,6 @@ public class DesiredBalanceComputer {
         // For started shards, attempt to find its source node. If found, it is a relocation, otherwise it is a new shard.
         // The same shard on the same source node cannot be relocated twice to different nodes. So we exclude it once used.
         final Map<ShardId, Set<String>> alreadySeenSourceNodes = new HashMap<>();
-        final Map<String, Map<Index, Integer>> mapOfNodeIdsToCountOfNewShardsPerIndex = new HashMap<>();
-        final Map<String, Set<Index>> mapOfNodeIdsToIndicesWithRemovedShards = new HashMap<>();
         for (var startedShard : startedShards) {
             // The source node is found by checking whether the ClusterInfo has a node hosting a shard with the same ShardId
             // and has compatible node role. If multiple nodes are found, simply pick the first one.
@@ -615,40 +659,10 @@ public class DesiredBalanceComputer {
                 .orElse(null);
 
             if (sourceNodeId != null) {
-                mapOfNodeIdsToIndicesWithRemovedShards.computeIfAbsent(sourceNodeId, ignored -> new HashSet<>()).add(startedShard.index());
                 alreadySeenSourceNodes.computeIfAbsent(startedShard.shardId(), k -> new HashSet<>()).add(sourceNodeId);
             }
 
-            var nodeToIndexCountMap = mapOfNodeIdsToCountOfNewShardsPerIndex.computeIfAbsent(
-                startedShard.currentNodeId(),
-                ignored -> new HashMap<>()
-            );
-            nodeToIndexCountMap.put(startedShard.index(), nodeToIndexCountMap.getOrDefault(startedShard.index(), 0) + 1);
-
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, sourceNodeId);
-        }
-
-        for (var nodeToIndexCountMap : mapOfNodeIdsToCountOfNewShardsPerIndex.entrySet()) {
-            for (var indexToCount : nodeToIndexCountMap.getValue().entrySet()) {
-                // Check if the number of shards for an index moved to the particular node, since the ClusterInfo was created, is equal to
-                // the total number of shards for that index on that node, in which case the index is new to the node and any index stats
-                // should be added to the node. Count started and relocating shards to be consistent with the logic above.
-                if (indexToCount.getValue() == routingNodes.node(nodeToIndexCountMap.getKey())
-                    .numberOfActiveShardsForIndex(indexToCount.getKey())) {
-                    clusterInfoSimulator.simulateAddIndexToNode(nodeToIndexCountMap.getKey(), indexToCount.getKey());
-                }
-            }
-        }
-
-        for (var nodeIdToIndicesWithRemovedShards : mapOfNodeIdsToIndicesWithRemovedShards.entrySet()) {
-            // For each index on a node, we need to check whether node no longer holds any shards for that index. If the node no longer
-            // holds the index, then the index stats should be removed from the node. Count started and relocating shards to be
-            // consistent with the logic above.
-            for (var index : nodeIdToIndicesWithRemovedShards.getValue()) {
-                if (routingNodes.node(nodeIdToIndicesWithRemovedShards.getKey()).numberOfActiveShardsForIndex(index) == 0) {
-                    clusterInfoSimulator.simulateRemoveIndexFromNode(nodeIdToIndicesWithRemovedShards.getKey(), index);
-                }
-            }
         }
     }
 

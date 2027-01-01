@@ -42,7 +42,7 @@ The direction, the decisions that constrain it, and the build order. Update as d
   in full at open, the only part on the heap). Content is split by how it is read: values in `.cnd`,
   per-document addressing in `.cna`, a plain column's lengths in `.cnl`, per-block and per-chunk
   navigation in `.cnn` (fetched up front, so it stays coarse and small), the skip index in `.cns`.
-  Every table streams into its file; nothing is staged but a dictionary's ordinals and escapes.
+  Every table streams into its file; nothing is staged but a dictionary's escapes.
   See `AGENTS.md`.
 
 ## Done
@@ -93,11 +93,16 @@ The direction, the decisions that constrain it, and the build order. Update as d
   with); DICTIONARY reserves ordinal zero for null, shifting all terms to ordinal one and above, so nothing null reaches the dictionary
   or the escape store and a null lies in no term's ordinal range. The null-slot count is shared in the
   column metadata — a merge reads it off each input and the layout is not chosen until after the count.
+- From `FormatVersion.VERSION_NO_NULL_SLOTS` a string column holds no null slot: the integration drops
+  nulls before they reach the codec, the metadata records no null count, and the null length code and
+  null ordinal stay reserved but are never written. An index writes every segment in one version, so a
+  merge never meets an older input's null slots; writing one throws. Older versions are still read.
 
 ## Next
 
 - **Required before the first format bump**: readers must validate recorded ids against the segment
-  header version while loading metadata; add v0 fixture reads and a BWC fixture test class.
+  header version while loading metadata. `ColumnarFormatVersionRoundTripTests` writes and reads back every
+  format version.
   While ColumNAR is behind a feature flag and has no stable on-disk compatibility commitment,
   a format-version bump is required only for layout changes, not for id additions.
 

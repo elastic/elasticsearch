@@ -4,10 +4,13 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-security.html
 ---
 
-# Connectors security [es-connectors-security]
+# Content crawlers security [es-connectors-security]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-This document describes security considerations for connectors.
+This document describes security considerations for content crawlers.
 
 Self-managed deployments require more upfront work to ensure strong security. Refer to [Secure the Elastic Stack^](docs-content://deploy-manage/security.md) in the Elasticsearch documentation for more information.
 
@@ -19,11 +22,11 @@ Credentials for the data source â€” such as API keys or username/password pairâ€
 
 % ## Access to internally stored API keys [es-native-connectors-security-api-key]
 
-% API keys for Elastic managed connectors are stored in the internal system index `.connector-secrets`. Access to this index is restricted to authorized API calls only. The cluster privilege `write_connector_secrets` is required to store or update secrets through the API. Only the Enterprise Search instance has permission to read from this index.
+% API keys for Elastic managed content crawlers are stored in the internal system index `.connector-secrets`. Access to this index is restricted to authorized API calls only. The cluster privilege `write_connector_secrets` is required to store or update secrets through the API. Only the Enterprise Search instance has permission to read from this index.
 
 ### Document-level security [es-native-connectors-security-dls]
 
-Document-level security is available for a subset of connectors. DLS is available by default for the following connectors:
+Document-level security is available for a subset of content crawlers. DLS is available by default for the following content crawlers:
 
 * [Confluence](/reference/search-connectors/es-connectors-confluence.md)
 * [Dropbox](/reference/search-connectors/es-connectors-dropbox.md)

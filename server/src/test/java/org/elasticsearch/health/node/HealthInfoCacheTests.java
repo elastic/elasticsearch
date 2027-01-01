@@ -60,7 +60,8 @@ public class HealthInfoCacheTests extends ESTestCase {
             latestDslHealthInfo,
             repoHealthInfo,
             FileSettingsHealthInfo.INDETERMINATE,
-            latestDlmFrozenTransitionsHealthInfo
+            latestDlmFrozenTransitionsHealthInfo,
+            null
         );
         healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE);
 
@@ -161,11 +162,11 @@ public class HealthInfoCacheTests extends ESTestCase {
         );
 
         // update from master (node1) is accepted
-        healthInfoCache.updateNodeHealth(node1.getId(), GREEN, null, null, FileSettingsHealthInfo.INDETERMINATE, fromMaster);
+        healthInfoCache.updateNodeHealth(node1.getId(), GREEN, null, null, FileSettingsHealthInfo.INDETERMINATE, fromMaster, null);
         assertThat(healthInfoCache.getHealthInfo().dlmFrozenTransitionsHealthInfo(), equalTo(fromMaster));
 
         // update from non-master (node2) is rejected; old value is preserved
-        healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE, fromNonMaster);
+        healthInfoCache.updateNodeHealth(node2.getId(), RED, null, null, FileSettingsHealthInfo.INDETERMINATE, fromNonMaster, null);
         assertThat(healthInfoCache.getHealthInfo().dlmFrozenTransitionsHealthInfo(), equalTo(fromMaster));
     }
 

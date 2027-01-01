@@ -127,6 +127,14 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             }
 
             @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                // Every position counts once here, so a run counts as many as it is long.
+                for (int run = 0; run < runs.runCount(); run++) {
+                    accumulateCount(runs.groupId(run), runs.length(run));
+                }
+            }
+
+            @Override
             public void close() {}
         };
     }
@@ -456,9 +464,13 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     }
 
     @Override
-    public IntVector selectTopN(IntVector selected, int limit, boolean asc) {
+    public IntVector selectTopN(IntVector selected, int limit, boolean asc, boolean hasTieBreaker) {
+        if (limit == 0) {
+            return driverContext.blockFactory().newIntArrayVector(new int[0], 0);
+        }
         int positionCount = selected.getPositionCount();
-        if (positionCount <= limit) {
+        // With a tie-breaker, at least limit groups survive the boundary, so the tie-storm fallback below is guaranteed.
+        if (positionCount <= limit || (hasTieBreaker && limit >= positionCount / 2)) {
             selected.incRef();
             return selected;
         }
@@ -485,32 +497,89 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
                 };
             }
             final int[][] pages = intPages;
+            final long[][] longs = longPages;
+            final int capacity = this.capacity;
             if (pages != null) {
-                final int capacity = this.capacity;
                 for (int i = 0; i < positionCount; i++) {
                     final int groupId = selected.getInt(i);
                     final long count = groupId < capacity ? pages[groupId >>> INT_PAGE_SHIFT][groupId & INT_PAGE_MASK] : 0L;
+                    if (pq.size() == limit && (asc ? count >= pq.top().count : count <= pq.top().count)) {
+                        continue;
+                    }
                     pq.insertWithOverflow(new GroupIdAndCount(groupId, count));
                 }
             } else {
-                final long[][] longs = longPages;
-                final int capacity = this.capacity;
                 for (int i = 0; i < positionCount; i++) {
                     final int groupId = selected.getInt(i);
                     final long count = groupId < capacity ? longs[groupId >>> LONG_PAGE_SHIFT][groupId & LONG_PAGE_MASK] : 0L;
+                    if (pq.size() == limit && (asc ? count >= pq.top().count : count <= pq.top().count)) {
+                        continue;
+                    }
                     pq.insertWithOverflow(new GroupIdAndCount(groupId, count));
                 }
             }
-            final int[] topGroupIds = new int[pq.size()];
-            int idx = 0;
-            for (GroupIdAndCount groupIdAndCount : pq) {
-                topGroupIds[idx++] = groupIdAndCount.groupId;
+            if (hasTieBreaker == false) {
+                final int[] topGroupIds = new int[pq.size()];
+                int idx = 0;
+                for (GroupIdAndCount groupIdAndCount : pq) {
+                    topGroupIds[idx++] = groupIdAndCount.groupId;
+                }
+                // sort the new selected
+                Arrays.sort(topGroupIds);
+                IntVector vector = driverContext.blockFactory().newIntArrayVector(topGroupIds, topGroupIds.length, usedBytes);
+                usedBytes = 0;
+                return vector;
             }
-            // sort the new selected
-            Arrays.sort(topGroupIds);
-            IntVector vector = driverContext.blockFactory().newIntArrayVector(topGroupIds, topGroupIds.length, usedBytes);
+            // Extract boundary and release the PQ reservation before allocating any tie-preserving vector.
+            final long boundary = pq.top().count;
+            final long pqBytes = usedBytes;
             usedBytes = 0;
-            return vector;
+            driverContext.blockFactory().adjustBreaker(-pqBytes);
+            int tieCount = 0;
+            if (pages != null) {
+                for (int i = 0; i < positionCount; i++) {
+                    final int groupId = selected.getInt(i);
+                    final long count = groupId < capacity ? pages[groupId >>> INT_PAGE_SHIFT][groupId & INT_PAGE_MASK] : 0L;
+                    if (asc ? count <= boundary : count >= boundary) {
+                        tieCount++;
+                    }
+                }
+            } else {
+                for (int i = 0; i < positionCount; i++) {
+                    final int groupId = selected.getInt(i);
+                    final long count = groupId < capacity ? longs[groupId >>> LONG_PAGE_SHIFT][groupId & LONG_PAGE_MASK] : 0L;
+                    if (asc ? count <= boundary : count >= boundary) {
+                        tieCount++;
+                    }
+                }
+            }
+            // Tie-storm fallback: avoid copying when half or more groups survive the boundary.
+            if (tieCount >= positionCount / 2) {
+                selected.incRef();
+                return selected;
+            }
+            try (IntVector.FixedBuilder builder = driverContext.blockFactory().newIntVectorFixedBuilder(tieCount)) {
+                int idx = 0;
+                if (pages != null) {
+                    for (int i = 0; i < positionCount; i++) {
+                        final int groupId = selected.getInt(i);
+                        final long count = groupId < capacity ? pages[groupId >>> INT_PAGE_SHIFT][groupId & INT_PAGE_MASK] : 0L;
+                        if (asc ? count <= boundary : count >= boundary) {
+                            builder.appendInt(idx++, groupId);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < positionCount; i++) {
+                        final int groupId = selected.getInt(i);
+                        final long count = groupId < capacity ? longs[groupId >>> LONG_PAGE_SHIFT][groupId & LONG_PAGE_MASK] : 0L;
+                        if (asc ? count <= boundary : count >= boundary) {
+                            builder.appendInt(idx++, groupId);
+                        }
+                    }
+                }
+                assert idx == tieCount : idx + " != " + tieCount;
+                return builder.build();
+            }
         } finally {
             if (usedBytes > 0) {
                 driverContext.blockFactory().adjustBreaker(-usedBytes);
@@ -549,7 +618,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     }
 
     @Override
-    public boolean supportPartitioning() {
+    public boolean supportPartitioning(AggregatorMode mode) {
         return true;
     }
 

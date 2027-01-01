@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171177
+summary: Add validated UTF-8 byte fast path for CSV reader
+type: enhancement

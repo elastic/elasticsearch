@@ -12,12 +12,16 @@ package org.elasticsearch.ingest.attachment;
 import org.apache.lucene.util.SetOnce;
 import org.apache.tika.exception.ZeroByteFileException;
 import org.apache.tika.langdetect.tika.LanguageIdentifier;
+import org.apache.tika.langdetect.tika.LanguageProfile;
+import org.apache.tika.langdetect.tika.ProfilingWriter;
 import org.apache.tika.metadata.Metadata;
 import org.apache.tika.metadata.Office;
 import org.apache.tika.metadata.TikaCoreProperties;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.settings.Setting;
@@ -30,7 +34,10 @@ import org.elasticsearch.ingest.IngestDocument;
 import org.elasticsearch.ingest.Processor;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -90,6 +97,9 @@ public final class AttachmentProcessor extends AbstractProcessor {
     private final long maxFieldSizeFromNodeBytes;
     private final String maxFieldSizeExceededMessage;
     private final SetOnce<AttachmentIngestMetrics> attachmentMetrics;
+    private final SetOnce<CircuitBreaker> requestBreaker;
+
+    private static final CircuitBreaker NOOP_BREAKER = new NoopCircuitBreaker(CircuitBreaker.REQUEST);
 
     AttachmentProcessor(
         String tag,
@@ -105,7 +115,8 @@ public final class AttachmentProcessor extends AbstractProcessor {
         int maxFieldBytesFromProcessor,
         RelativeByteSizeValue maxFieldSizeFromNode,
         String maxFieldSizeExceededMessage,
-        SetOnce<AttachmentIngestMetrics> attachmentMetrics
+        SetOnce<AttachmentIngestMetrics> attachmentMetrics,
+        SetOnce<CircuitBreaker> requestBreaker
     ) {
         super(tag, description);
         this.field = field;
@@ -121,6 +132,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
         this.maxFieldSizeFromNodeBytes = resolveMaxFieldSizeFromNode(maxFieldSizeFromNode);
         this.maxFieldSizeExceededMessage = maxFieldSizeExceededMessage;
         this.attachmentMetrics = attachmentMetrics;
+        this.requestBreaker = requestBreaker;
     }
 
     /**
@@ -186,8 +198,71 @@ public final class AttachmentProcessor extends AbstractProcessor {
         return maxFieldSizeFromNode;
     }
 
+    /**
+     * Returns the raw in-memory size in bytes of a field value that {@link #asBytes} accepts, before any decoding.
+     *
+     * @param fieldValue the field value, which must not be null (the caller deals with a missing value)
+     * @return size in bytes, an integer (because the underlying format can be a byte array or a string)
+     * @throws IllegalArgumentException if the field value is not a string or a byte array
+     */
+    private static int rawBytesLength(String field, Object fieldValue) {
+        if (fieldValue instanceof byte[] bytes) {
+            return bytes.length;
+        } else if (fieldValue instanceof String string) {
+            return string.length(); // one base64 character is assumed to be one byte
+        } else {
+            throw notStringOrByteArray(field, fieldValue);
+        }
+    }
+
+    /**
+     * Returns a field value as a byte array: a string is base64 decoded, and a byte array is just returned.
+     *
+     * @param fieldValue the field value, which must not be null (the caller deals with a missing value)
+     * @throws IllegalArgumentException if the field value is not a string or a byte array
+     */
+    private static byte[] asBytes(String field, Object fieldValue) {
+        if (fieldValue instanceof byte[] bytes) {
+            return bytes;
+        } else if (fieldValue instanceof String string) {
+            return Base64.getDecoder().decode(string);
+        } else {
+            throw notStringOrByteArray(field, fieldValue);
+        }
+    }
+
+    private static IllegalArgumentException notStringOrByteArray(String field, Object fieldValue) {
+        return new IllegalArgumentException(
+            "Content field [" + field + "] of unknown type [" + fieldValue.getClass().getName() + "], must be string or byte array"
+        );
+    }
+
+    // decoded length of a Base64 encoded string
+    static long base64DecodedLength(String base64) {
+        int length = base64.length();
+        int padding = 0;
+        if (length > 0 && base64.charAt(length - 1) == '=') {
+            padding++;
+            if (length > 1 && base64.charAt(length - 2) == '=') {
+                padding++;
+            }
+        }
+        long chars = length - padding;
+        return chars / 4 * 3 + Math.max(0, chars % 4 - 1);
+    }
+
+    /**
+     * Charges the memory required for processing the attachment, to the request circuit breaker and releases the charge right after.
+     */
     @Override
     public IngestDocument execute(IngestDocument ingestDocument) {
+        CircuitBreaker breaker = requestBreaker.get() != null ? requestBreaker.get() : NOOP_BREAKER;
+        try (AttachmentMemoryReservation reservation = new AttachmentMemoryReservation(breaker, field)) {
+            return execute(ingestDocument, reservation);
+        }
+    }
+
+    private IngestDocument execute(IngestDocument ingestDocument, AttachmentMemoryReservation reservation) {
         Map<String, Object> additionalFields = new HashMap<>();
 
         Object fieldValue = ingestDocument.getFieldValue(field, Object.class, ignoreMissing);
@@ -200,12 +275,15 @@ public final class AttachmentProcessor extends AbstractProcessor {
         } else if (fieldValue == null) {
             throw new IllegalArgumentException("field [" + field + "] is null, cannot parse.");
         }
-        final int rawBytes = ingestDocument.getFieldValueRawBytesLength(field, fieldValue);
+        final int rawBytes = rawBytesLength(field, fieldValue);
         if (attachmentMetrics.get() != null) {
             attachmentMetrics.get().recordRawBytesReceived(rawBytes);
         }
         checkMaxAttachmentFieldSize(rawBytes);
-        byte[] input = ingestDocument.getFieldValueAsBytes(field, fieldValue);
+        // a byte[] value is used as is; a base64 string is decoded and charged accordingly
+        final long decodedBytes = fieldValue instanceof String base64 ? base64DecodedLength(base64) : 0;
+        reservation.charge(decodedBytes);
+        byte[] input = asBytes(field, fieldValue);
 
         Integer indexedCharsValue = this.indexedChars;
 
@@ -222,26 +300,43 @@ public final class AttachmentProcessor extends AbstractProcessor {
         if (resourceNameInput != null) {
             metadata.set(TikaCoreProperties.RESOURCE_NAME_KEY, resourceNameInput);
         }
-        String parsedContent = "";
+        // Collects the text in chunks, so the full text only exists once, as the trimmed content.
+        ChunkedTextWriter text = new ChunkedTextWriter(ChunkedTextWriter.DEFAULT_CHUNK_SIZE, reservation::charge);
         try {
-            parsedContent = TikaImpl.parse(input, metadata, indexedCharsValue);
+            TikaImpl.parse(input, metadata, indexedCharsValue, text);
         } catch (ZeroByteFileException e) {
             // tika 1.17 throws an exception when the InputStream has 0 bytes.
             // previously, it did not mind. This is here to preserve that behavior.
+            text = new ChunkedTextWriter(ChunkedTextWriter.DEFAULT_CHUNK_SIZE, reservation::charge);
         } catch (Exception e) {
+            // a breaker trip is not a parse failure, even if Tika wrapped or swallowed it
+            text.ensureNotTripped();
             throw new ElasticsearchParseException("Error parsing document in field [{}]", e, field);
         }
+        text.ensureNotTripped();
+        // drop the decoded bytes so they can be reclaimed before the text is joined
+        input = null;
+        reservation.release(decodedBytes);
 
-        if (properties.contains(Property.CONTENT) && Strings.hasLength(parsedContent)) {
-            // somehow tika seems to append a newline at the end automatically, lets remove that again
-            additionalFields.put(Property.CONTENT.toLowerCase(), parsedContent.trim());
+        // Untrimmed length: the content_length fallback, and whether there is any content at all.
+        final long untrimmedLength = text.length();
+        final boolean extractContent = properties.contains(Property.CONTENT) && untrimmedLength > 0;
+        // Charge for the joined content before changing the document, so a trip leaves it as it was for on_failure handlers.
+        final long chunkBytes = text.chunkBytes();
+        if (extractContent) {
+            reservation.charge(text.trimmedStringBytes());
         }
 
-        if (properties.contains(Property.LANGUAGE) && Strings.hasLength(parsedContent)) {
-            // TODO: stop using LanguageIdentifier...
-            LanguageIdentifier identifier = new LanguageIdentifier(parsedContent);
-            String language = identifier.getLanguage();
-            additionalFields.put(Property.LANGUAGE.toLowerCase(), language);
+        if (properties.contains(Property.LANGUAGE) && untrimmedLength > 0) {
+            // Detect on the untrimmed chunks before joining, avoiding a full char[] copy.
+            additionalFields.put(Property.LANGUAGE.toLowerCase(), detectLanguage(text));
+        }
+
+        if (extractContent) {
+            // somehow tika seems to append a newline at the end automatically, lets remove that again
+            additionalFields.put(Property.CONTENT.toLowerCase(), text.toTrimmedString());
+            // the chunks are garbage once joined
+            reservation.release(chunkBytes);
         }
 
         addAdditionalField(additionalFields, Property.DATE, metadata.get(TikaCoreProperties.CREATED));
@@ -258,7 +353,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
             if (Strings.hasLength(contentLength)) {
                 length = Long.parseLong(contentLength);
             } else {
-                length = parsedContent.length();
+                length = untrimmedLength;
             }
             additionalFields.put(Property.CONTENT_LENGTH.toLowerCase(), length);
         }
@@ -296,6 +391,22 @@ public final class AttachmentProcessor extends AbstractProcessor {
             attachmentMetrics.get().recordRawBytesProcessed(rawBytes);
         }
         return ingestDocument;
+    }
+
+    /**
+     * Same result as {@code new LanguageIdentifier(text)}, but feeds the profile chunk by chunk instead of copying the text into a char[].
+     */
+    static String detectLanguage(ChunkedTextWriter text) {
+        LanguageProfile profile = new LanguageProfile();
+        // closing the writer ends the last word, as LanguageProfile(String) does
+        try (ProfilingWriter profilingWriter = new ProfilingWriter(profile)) {
+            text.writeTo(profilingWriter);
+        } catch (IOException e) {
+            // neither writer does any I/O
+            throw new UncheckedIOException(e);
+        }
+        // TODO: stop using LanguageIdentifier...
+        return new LanguageIdentifier(profile).getLanguage();
     }
 
     /**
@@ -338,11 +449,13 @@ public final class AttachmentProcessor extends AbstractProcessor {
         private final RelativeByteSizeValue maxFieldSizeFromNode;
         private final String maxFieldSizeExceededMessage;
         private final SetOnce<AttachmentIngestMetrics> attachmentMetrics;
+        private final SetOnce<CircuitBreaker> requestBreaker;
 
-        public Factory(Settings nodeSettings, SetOnce<AttachmentIngestMetrics> attachmentMetrics) {
+        public Factory(Settings nodeSettings, SetOnce<AttachmentIngestMetrics> attachmentMetrics, SetOnce<CircuitBreaker> requestBreaker) {
             this.maxFieldSizeFromNode = MAX_FIELD_SIZE_SETTING.get(nodeSettings);
             this.maxFieldSizeExceededMessage = MAX_FIELD_SIZE_MESSAGE_SUFFIX_SETTING.get(nodeSettings);
             this.attachmentMetrics = attachmentMetrics;
+            this.requestBreaker = requestBreaker;
         }
 
         @Override
@@ -417,7 +530,8 @@ public final class AttachmentProcessor extends AbstractProcessor {
                 maxFieldBytesFromProcessor,
                 maxFieldSizeFromNode,
                 maxFieldSizeExceededMessage,
-                attachmentMetrics
+                attachmentMetrics,
+                requestBreaker
             );
         }
     }

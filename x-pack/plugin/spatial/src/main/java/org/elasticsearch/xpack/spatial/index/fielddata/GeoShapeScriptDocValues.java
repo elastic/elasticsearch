@@ -14,6 +14,7 @@ import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
 import org.elasticsearch.lucene.spatial.CentroidCalculator;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
 import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.search.aggregations.support.ValuesSourceType;
@@ -27,7 +28,7 @@ import java.util.List;
  */
 public final class GeoShapeScriptDocValues extends GeoShapeValues {
     private final GeometryFieldScript script;
-    private final GeoShapeValues.GeoShapeValue geoShapeValue = new GeoShapeValues.GeoShapeValue();
+    private final GeoShapeValues.GeoShapeValue geoShapeValue = new GeoShapeValues.GeoShapeValue(GeometryDocValueFormat.LEGACY);
     private final GeoShapeIndexer indexer;
 
     public GeoShapeScriptDocValues(GeometryFieldScript script, String fieldName) {
@@ -38,7 +39,8 @@ public final class GeoShapeScriptDocValues extends GeoShapeValues {
     @Override
     public boolean advanceExact(int docId) {
         script.runForDoc(docId);
-        return script.count() != 0;
+        // a geometry with nothing to index has no triangles to encode, so like an empty indexed value it has no value
+        return script.count() != 0 && GeoShapeIndexer.hasNothingToIndex(script.geometry()) == false;
     }
 
     @Override
@@ -55,7 +57,7 @@ public final class GeoShapeScriptDocValues extends GeoShapeValues {
         final List<IndexableField> fields = indexer.getIndexableFields(geometry);
         final CentroidCalculator centroidCalculator = new CentroidCalculator();
         centroidCalculator.add(geometry);
-        geoShapeValue.reset(GeometryDocValueWriter.write(fields, CoordinateEncoder.GEO, centroidCalculator));
+        geoShapeValue.reset(GeometryDocValueWriter.writeLegacy(fields, CoordinateEncoder.GEO, centroidCalculator));
         return geoShapeValue;
     }
 }

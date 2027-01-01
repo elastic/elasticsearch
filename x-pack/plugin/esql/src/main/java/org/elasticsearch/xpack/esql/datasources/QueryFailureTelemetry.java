@@ -111,6 +111,10 @@ public final class QueryFailureTelemetry {
         if (timeout != null) {
             return new Failure(DataSourceUsageAccumulator.ERROR_TYPE_TIMEOUT, status(timeout));
         }
+        Throwable closed = unwrapCause(failure, DatasetClosedException::isClosedRefusal);
+        if (closed != null) {
+            return new Failure(DataSourceUsageAccumulator.ERROR_TYPE_CLOSED, status(closed));
+        }
         Throwable analysis = ExceptionsHelper.unwrap(failure, EsqlClientException.class);
         if (analysis != null) {
             return new Failure(DataSourceUsageAccumulator.ERROR_TYPE_VERIFICATION, status(analysis));
@@ -157,7 +161,7 @@ public final class QueryFailureTelemetry {
             case MALFORMED_DATA -> DataSourceUsageAccumulator.ERROR_TYPE_FORMAT;
             case LOCAL_CAPACITY, SCHEMA_TOO_WIDE -> DataSourceUsageAccumulator.ERROR_TYPE_RESOURCE_LIMIT;
             case METADATA_UNAVAILABLE, LISTING_FAILED -> DataSourceUsageAccumulator.ERROR_TYPE_DISCOVERY;
-            case CLIENT_BUG -> DataSourceUsageAccumulator.ERROR_TYPE_OTHER;
+            case CLIENT_BUG, WORKER_NOT_READY -> DataSourceUsageAccumulator.ERROR_TYPE_OTHER;
         };
     }
 }

@@ -15,7 +15,6 @@
 
 
 import org.elasticsearch.gradle.Version
-import org.elasticsearch.gradle.internal.test.RestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.bwc-test'
@@ -38,7 +37,7 @@ def ccsSupportedVersion = bwcVersion -> {
 
 buildParams.bwcVersions.withWireCompatible(ccsSupportedVersion) { bwcVersion, baseName ->
 
-  tasks.register("${baseName}#multi-cluster", RestIntegTestTask) {
+  restTests.register("${baseName}#multi-cluster") {
     usesBwcDistribution(bwcVersion)
     maxParallelForks = 1
     testClassesDirs = sourceSets.javaRestTest.output.classesDirs
@@ -51,7 +50,7 @@ buildParams.bwcVersions.withWireCompatible(ccsSupportedVersion) { bwcVersion, ba
 
   // Reverse version: old local coordinator + new remote.
 
-  tasks.register("${baseName}#multi-cluster-reverse", RestIntegTestTask) {
+  restTests.register("${baseName}#multi-cluster-reverse") {
     usesBwcDistribution(bwcVersion)
     maxParallelForks = 1
     testClassesDirs = sourceSets.javaRestTest.output.classesDirs

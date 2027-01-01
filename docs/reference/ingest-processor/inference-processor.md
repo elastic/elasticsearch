@@ -1,12 +1,15 @@
 ---
 navigation_title: "{{infer-cap}}"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/inference-processor.html
 ---
 
 # {{infer-cap}} processor [inference-processor]
 
-Uses a pre-trained {{dfanalytics}} model or a model deployed for natural language processing tasks to infer against the data that is being ingested in the pipeline.
+The {{infer}} processor runs inference on documents in an ingest pipeline. Set `model_id` to an inference endpoint or a trained model that supports the task you want to run.
 
 $$$inference-options$$$
 

@@ -30,17 +30,23 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.core.LocalStateCompositeXPackPlugin;
+import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
+import org.elasticsearch.xpack.esql.datasources.dataset.CloseDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.DeleteDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.GetDatasetAction;
+import org.elasticsearch.xpack.esql.datasources.dataset.OpenDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.PutDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsResponse;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 
 import java.nio.file.Path;
@@ -931,6 +937,261 @@ public class DataSourceCrudIT extends ESIntegTestCase {
         assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
     }
 
+    public void testCloseOpenDataSourceAndDataset() throws Exception {
+        final String dsName = "toggle_ds";
+        final String datasetName = "toggle_dataset";
+
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+        assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://logs/*.parquet", Map.of())));
+
+        GetDataSourceAction.Response dsResp = client().execute(GetDataSourceAction.INSTANCE, getDataSourceRequest(dsName)).get();
+        assertThat(dsResp.getDataSources().iterator().next().enabled(), equalTo(true));
+        GetDatasetAction.Response dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(true));
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("open"));
+
+        assertAcked(client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest(dsName)));
+        dsResp = client().execute(GetDataSourceAction.INSTANCE, getDataSourceRequest(dsName)).get();
+        assertThat(dsResp.getDataSources().iterator().next().enabled(), equalTo(false));
+        // Closing the data source does not touch its datasets: their own state stays open, but queries cannot read them
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(true));
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("closed"));
+
+        // PUT replace keeps a closed data source closed
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "eu-west-1"))));
+        dsResp = client().execute(GetDataSourceAction.INSTANCE, getDataSourceRequest(dsName)).get();
+        assertThat(dsResp.getDataSources().iterator().next().enabled(), equalTo(false));
+        assertThat(dsResp.getDataSources().iterator().next().settings().get("region").nonSecretValue(), equalTo("eu-west-1"));
+
+        // New dataset against a closed parent is rejected; existing replace still works
+        ExecutionException createEx = expectThrows(
+            ExecutionException.class,
+            () -> client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("new_child", dsName, "test://x/", Map.of())).get()
+        );
+        assertThat(createEx.getCause().getMessage(), containsString("closed data source"));
+        assertAcked(
+            client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://logs2/*.parquet", Map.of()))
+        );
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(true));
+        assertThat(dsetResp.getDatasets().iterator().next().resource(), equalTo("test://logs2/*.parquet"));
+
+        assertAcked(client().execute(OpenDataSourceAction.INSTANCE, openDataSourceRequest(dsName)));
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("open"));
+        assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(datasetName)));
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(false));
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("closed"));
+
+        // PUT replace keeps a closed dataset closed
+        assertAcked(
+            client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://logs3/*.parquet", Map.of()))
+        );
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(false));
+
+        assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest(datasetName)));
+        // Idempotent open
+        assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest(datasetName)));
+
+        assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest(datasetName)));
+        assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+    }
+
+    /**
+     * Dataset close and open resolve their names like delete does: an explicit name that is not a dataset is a 404, while a
+     * wildcard that matches no dataset is an acknowledged no-op, and a wildcard that matches changes every matching dataset.
+     */
+    public void testCloseOpenDatasetResolution() throws Exception {
+        final String dsName = "toggle_resolution_ds";
+        // Closing with a wildcard needs the setting that production keeps on by default, see the guard test below
+        updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), false));
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+        assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_res_a", dsName, "test://a/", Map.of())));
+        assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_res_b", dsName, "test://b/", Map.of())));
+        try {
+            ExecutionException missing = expectThrows(
+                ExecutionException.class,
+                () -> client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_res_missing")).get()
+            );
+            assertThat(missing.getCause(), instanceOf(ResourceNotFoundException.class));
+            missing = expectThrows(
+                ExecutionException.class,
+                () -> client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("toggle_res_missing")).get()
+            );
+            assertThat(missing.getCause(), instanceOf(ResourceNotFoundException.class));
+
+            // A wildcard matching nothing acknowledges and changes nothing.
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("no_such_prefix_*")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_res_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(true));
+            }
+
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_res_*")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_res_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(false));
+            }
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("toggle_res_*")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_res_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(true));
+            }
+        } finally {
+            assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest("toggle_res_*")));
+            assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+            updateClusterSettings(Settings.builder().putNull(DestructiveOperations.REQUIRES_NAME_SETTING.getKey()));
+        }
+    }
+
+    /**
+     * With {@code action.destructive_requires_name=true} (the production default) closing or opening datasets with a wildcard, or
+     * with {@code _all}, is rejected before any dataset is touched, as closing and opening an index are. Named requests still work.
+     * Security rewrites the request names before the action runs, which is why {@code EsqlSecurityIT} repeats this with security.
+     */
+    public void testWildcardCloseAndOpenGuardedByDestructiveRequiresName() throws Exception {
+        final String dsName = "close_guard_ds";
+        final String datasetName = "close_guard_dataset";
+        updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), true));
+        try {
+            assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+            assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://x/", Map.of())));
+
+            final String sets = "datasources.config.datasets.changes.by_op.";
+            final long rejectedBefore = configCounter(sets + "rejected");
+            for (String wildcard : new String[] { "*", "close_guard_*", "_all" }) {
+                for (boolean close : new boolean[] { true, false }) {
+                    ExecutionException guarded = expectThrows(
+                        ExecutionException.class,
+                        () -> (close
+                            ? client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(wildcard))
+                            : client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest(wildcard))).get()
+                    );
+                    assertThat(wildcard + (close ? " close" : " open"), guarded.getCause(), instanceOf(IllegalArgumentException.class));
+                    assertThat(guarded.getCause().getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+                }
+            }
+            // Each refusal is counted as a rejected change: three wildcards, for close and for open
+            assertThat(configCounter(sets + "rejected"), equalTo(rejectedBefore + 6));
+            // Nothing was closed, and the named requests work
+            assertThat(
+                client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
+                equalTo(true)
+            );
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(datasetName)));
+            assertThat(
+                client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
+                equalTo(false)
+            );
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest(datasetName)));
+            assertThat(
+                client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
+                equalTo(true)
+            );
+
+            assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest(datasetName)));
+            assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(DestructiveOperations.REQUIRES_NAME_SETTING.getKey()));
+        }
+    }
+
+    /**
+     * With {@code action.destructive_requires_name=false}, {@code _all} is a target like {@code *}: it closes and opens every dataset
+     * and never reaches a regular index, instead of being taken for the name of a dataset.
+     */
+    public void testCloseOpenAllTargetWhenTheGuardIsOff() throws Exception {
+        final String dsName = "toggle_all_ds";
+        final String index = "toggle_all_regular_index";
+        updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), false));
+        try {
+            assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+            assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_all_a", dsName, "test://a/", Map.of())));
+            assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_all_b", dsName, "test://b/", Map.of())));
+            assertAcked(client().execute(TransportCreateIndexAction.TYPE, new CreateIndexRequest(index)).get(30, TimeUnit.SECONDS));
+
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("_all")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_all_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(false));
+            }
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("_all")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_all_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(true));
+            }
+            assertThat(indexExists(index), equalTo(true));
+        } finally {
+            assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest("toggle_all_*")));
+            assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+            updateClusterSettings(Settings.builder().putNull(DestructiveOperations.REQUIRES_NAME_SETTING.getKey()));
+        }
+    }
+
+    /**
+     * Close and open feed the config-change phone-home counters, and count only changes of state: closing a closed
+     * resource, or opening an open one, is acknowledged but not counted, and a refused one is counted as rejected.
+     */
+    public void testCloseOpenConfigChangeTelemetry() throws Exception {
+        final String dsName = "toggle_telemetry_ds";
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+        assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_tel_a", dsName, "test://a/", Map.of())));
+        assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_tel_b", dsName, "test://b/", Map.of())));
+        try {
+            final String sources = "datasources.config.datasources.changes.by_op.";
+            final String sets = "datasources.config.datasets.changes.by_op.";
+            final long sourcesClosed = configCounter(sources + "closed");
+            final long sourcesOpened = configCounter(sources + "opened");
+            final long setsClosed = configCounter(sets + "closed");
+            final long setsOpened = configCounter(sets + "opened");
+            final long sourcesRejected = configCounter(sources + "rejected");
+            final long setsRejected = configCounter(sets + "rejected");
+
+            assertAcked(client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest(dsName)));
+            assertAcked(client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest(dsName)));
+            assertThat(configCounter(sources + "closed"), equalTo(sourcesClosed + 1));
+            assertAcked(client().execute(OpenDataSourceAction.INSTANCE, openDataSourceRequest(dsName)));
+            assertAcked(client().execute(OpenDataSourceAction.INSTANCE, openDataSourceRequest(dsName)));
+            assertThat(configCounter(sources + "opened"), equalTo(sourcesOpened + 1));
+
+            // A batch counts once per dataset that changed; the one already closed is skipped.
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_tel_a")));
+            assertThat(configCounter(sets + "closed"), equalTo(setsClosed + 1));
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_tel_*")));
+            assertThat(configCounter(sets + "closed"), equalTo(setsClosed + 2));
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("toggle_tel_*")));
+            assertThat(configCounter(sets + "opened"), equalTo(setsOpened + 2));
+
+            // A refused close is counted as rejected, for a data source and for a dataset
+            assertThat(configCounter(sources + "rejected"), equalTo(sourcesRejected));
+            expectThrows(
+                ExecutionException.class,
+                () -> client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest("toggle_tel_missing")).get()
+            );
+            assertThat(configCounter(sources + "rejected"), equalTo(sourcesRejected + 1));
+
+            assertThat(configCounter(sets + "rejected"), equalTo(setsRejected));
+            expectThrows(
+                ExecutionException.class,
+                () -> client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_tel_missing_dataset")).get()
+            );
+            assertThat(configCounter(sets + "rejected"), equalTo(setsRejected + 1));
+        } finally {
+            assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest("toggle_tel_*")));
+            assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+        }
+    }
+
+    /** Sums one phone-home counter over every node: a change is counted on the master that applied it. */
+    private long configCounter(String name) throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        long total = 0;
+        for (EsqlStatsResponse.NodeStatsResponse node : client().execute(EsqlStatsAction.INSTANCE, request).get().getNodes()) {
+            Counters stats = node.getStats();
+            total += stats == null ? 0 : stats.get(name);
+        }
+        return total;
+    }
+
     static PutDataSourceAction.Request putDataSourceRequest(String name, Map<String, Object> settings) {
         return new PutDataSourceAction.Request(TEST_TIMEOUT, TEST_TIMEOUT, name, "test", null, new HashMap<>(settings));
     }
@@ -982,6 +1243,22 @@ public class DataSourceCrudIT extends ESIntegTestCase {
 
     private static DeleteDatasetAction.Request deleteDatasetRequest(String name) {
         return new DeleteDatasetAction.Request(TEST_TIMEOUT, TEST_TIMEOUT, new String[] { name });
+    }
+
+    private static OpenDataSourceAction.Request openDataSourceRequest(String name) {
+        return new OpenDataSourceAction.Request(TEST_TIMEOUT, TEST_TIMEOUT, new String[] { name });
+    }
+
+    private static CloseDataSourceAction.Request closeDataSourceRequest(String name) {
+        return new CloseDataSourceAction.Request(TEST_TIMEOUT, TEST_TIMEOUT, new String[] { name });
+    }
+
+    private static OpenDatasetAction.Request openDatasetRequest(String name) {
+        return new OpenDatasetAction.Request(TEST_TIMEOUT, TEST_TIMEOUT, new String[] { name });
+    }
+
+    private static CloseDatasetAction.Request closeDatasetRequest(String name) {
+        return new CloseDatasetAction.Request(TEST_TIMEOUT, TEST_TIMEOUT, new String[] { name });
     }
 
     private void expectDataSourceMissing(String name) {

@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.indices.ExecutorSelector;
@@ -64,6 +65,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.TransportSettings;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Collections;
@@ -131,8 +133,8 @@ public class MockNode extends Node {
             FetchPhase fetchPhase,
             CircuitBreakerService circuitBreakerService,
             ExecutorSelector executorSelector,
-            Tracer tracer,
-            OnlinePrewarmingService onlinePrewarmingService
+            OnlinePrewarmingService onlinePrewarmingService,
+            TaskManager taskManager
         ) {
             if (pluginsService.filterPlugins(MockSearchService.TestPlugin.class).findAny().isEmpty()) {
                 return super.newSearchService(
@@ -145,8 +147,8 @@ public class MockNode extends Node {
                     fetchPhase,
                     circuitBreakerService,
                     executorSelector,
-                    tracer,
-                    onlinePrewarmingService
+                    onlinePrewarmingService,
+                    taskManager
                 );
             }
 
@@ -159,8 +161,8 @@ public class MockNode extends Node {
                 fetchPhase,
                 circuitBreakerService,
                 executorSelector,
-                tracer,
-                onlinePrewarmingService
+                onlinePrewarmingService,
+                taskManager
             );
         }
 
@@ -292,7 +294,14 @@ public class MockNode extends Node {
             TerminationHandler terminationHandler
         ) {
             if (pluginsService.filterPlugins(ListenableShutdownPrepareService.TestPlugin.class).findAny().isPresent()) {
-                return new ListenableShutdownPrepareService(settings, httpServerTransport, transportService, terminationHandler);
+                return new ListenableShutdownPrepareService(
+                    settings,
+                    httpServerTransport,
+                    transportService,
+                    terminationHandler,
+                    actionsToAwaitOnShutdown(pluginsService),
+                    drainsOnShutdown(pluginsService)
+                );
             }
             return super.newShutdownPrepareService(pluginsService, settings, httpServerTransport, transportService, terminationHandler);
         }
@@ -302,6 +311,8 @@ public class MockNode extends Node {
 
     // handle for temporarily entitled node paths for this node; these will be removed on close.
     private final Closeable entitledNodePaths;
+    // Stop can fail before CLOSED, and an Error can abort the component close loop after CLOSED.
+    private boolean closeAborted;
 
     public MockNode(final Settings settings, final Collection<Class<? extends Plugin>> classpathPlugins) {
         this(settings, classpathPlugins, true, () -> {});
@@ -354,12 +365,50 @@ public class MockNode extends Node {
     }
 
     @Override
-    public synchronized boolean awaitClose(long timeout, TimeUnit timeUnit) throws InterruptedException {
+    public synchronized void close() throws IOException {
         try {
-            return super.awaitClose(timeout, timeUnit);
-        } finally {
-            IOUtils.closeWhileHandlingException(entitledNodePaths);
+            super.close();
+        } catch (RuntimeException e) {
+            closeAborted |= isClosed() == false;
+            throw e;
+        } catch (Error e) {
+            closeAborted = true;
+            throw e;
         }
+    }
+
+    /**
+     * Confirms shutdown before running {@code onShutdown}, even if {@link #close()} reports a component failure.
+     * A close failure remains the primary exception if shutdown cannot be confirmed.
+     */
+    public synchronized void closeAndAwait(Runnable onShutdown) throws IOException {
+        try (Releasable awaitShutdown = () -> {
+            if (isClosed()) {
+                try {
+                    if (awaitClose(10, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("Node didn't close within 10 seconds.");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interruption while waiting for the node to close", e);
+                }
+                onShutdown.run();
+            }
+        }) {
+            close();
+        }
+    }
+
+    @Override
+    public synchronized boolean awaitClose(long timeout, TimeUnit timeUnit) throws InterruptedException {
+        if (super.awaitClose(timeout, timeUnit)) {
+            if (closeAborted) {
+                throw new IllegalStateException("Node shutdown was aborted before all components could close");
+            }
+            IOUtils.closeWhileHandlingException(entitledNodePaths);
+            return true;
+        }
+        return false;
     }
 
     /**

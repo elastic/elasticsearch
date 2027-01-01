@@ -54,7 +54,6 @@ public class IbmWatsonxChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "modelId",
-                "n": 1,
                 "stream": true
             }
             """;

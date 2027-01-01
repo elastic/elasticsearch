@@ -62,7 +62,6 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -858,7 +857,8 @@ public class IndexStatsIT extends ESIntegTestCase {
             Flag.Shards,
             Flag.Mappings,
             Flag.DenseVector,
-            Flag.SparseVector };
+            Flag.SparseVector,
+            Flag.CoordinatorLoad };
 
         assertThat(flags.length, equalTo(Flag.values().length));
         for (int i = 0; i < flags.length; i++) {
@@ -1073,6 +1073,9 @@ public class IndexStatsIT extends ESIntegTestCase {
                 return response.getDenseVectorStats() != null;
             case SparseVector:
                 return response.getSparseVectorStats() != null;
+            case CoordinatorLoad:
+                // selects entries of the node stats, there is no stat of it in the indices stats
+                return false;
             default:
                 fail("new flag? " + flag);
                 return false;
@@ -1305,7 +1308,7 @@ public class IndexStatsIT extends ESIntegTestCase {
                         final IndicesStatsResponse response = indicesAdmin().stats(request).get();
                         if (response.getFailedShards() > 0) {
                             failed.set(true);
-                            shardFailures.get().addAll(Arrays.asList(response.getShardFailures()));
+                            shardFailures.get().addAll(response.getShardFailures());
                             latch.countDown();
                         }
                     } catch (final ExecutionException | InterruptedException e) {

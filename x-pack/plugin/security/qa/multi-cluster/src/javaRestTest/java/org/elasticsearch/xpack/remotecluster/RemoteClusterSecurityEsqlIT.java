@@ -28,6 +28,7 @@ import org.elasticsearch.test.junit.RunnableTestRuleAdapter;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.After;
 import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
@@ -51,9 +52,11 @@ import java.util.stream.Stream;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
 // uses RCS 2.0
@@ -81,6 +84,8 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
             .setting("xpack.security.remote_cluster_server.ssl.key", "remote-cluster.key")
             .setting("xpack.security.remote_cluster_server.ssl.certificate", "remote-cluster.crt")
             .setting("xpack.security.authc.token.enabled", "true")
+            // the reaper checks every 100ms, so a reader of a query's snapshot that isn't renewed goes away within a test
+            .setting("search.keep_alive_interval", "100ms")
             .keystore("xpack.security.remote_cluster_server.ssl.secure_key_passphrase", "remote-cluster-password")
             .node(0, spec -> spec.setting("remote_cluster_server.enabled", "true"))
             .node(1, spec -> spec.setting("remote_cluster_server.enabled", () -> String.valueOf(NODE1_RCS_SERVER_ENABLED.get())))
@@ -360,6 +365,7 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/employees"));
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/employees2"));
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/employees3"));
+            performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/index_eql_events"));
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/_enrich/policy/countries"));
         };
         wipe.accept(fulfillingClusterClient);
@@ -543,6 +549,166 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         // AND this role has DLS set to: "query": {"term" : {"emp_id" : "21"}}
         // AND this role has FLS set to: "field_security": {"grant": [ "department" ]}
         assertThat(flatList, containsInAnyOrder("engineering"));
+    }
+
+    /**
+     * The EQL source command delegates to the EQL search action, which for a remote pattern runs cross-cluster. The
+     * fulfilling cluster's document- and field-level security must apply to that delegated search too — the same as a
+     * cross-cluster {@code FROM}. Uses a dedicated EQL-compatible index matched by the cross-cluster API key's
+     * {@code index*} grant (which carries no DLS/FLS), so this isolates the role's remote_indices DLS/FLS.
+     */
+    @SuppressWarnings("unchecked")
+    public void testCrossClusterEqlCommandWithRemoteDLSAndFLS() throws Exception {
+        configureRemoteCluster();
+        populateData();
+
+        Request createEqlIndex = new Request("PUT", "index_eql_events");
+        createEqlIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "@timestamp": { "type": "date" },
+                  "event": { "properties": { "category": { "type": "keyword" } } },
+                  "emp_id": { "type": "keyword" },
+                  "department": { "type": "keyword" }
+                }
+              }
+            }""");
+        assertOK(performRequestAgainstFulfillingCluster(createEqlIndex));
+        Request bulk = new Request("POST", "/index_eql_events/_bulk?refresh=true");
+        bulk.setJsonEntity("""
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:01Z", "event": { "category": "process" }, "emp_id": "21", "department": "engineering" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:02Z", "event": { "category": "process" }, "emp_id": "25", "department": "engineering" }
+            """);
+        assertOK(performRequestAgainstFulfillingCluster(bulk));
+
+        // Role grants remote read on the EQL index, with DLS restricting to emp_id = 21.
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [
+                {
+                  "names": ["index_eql_events"],
+                  "privileges": ["read"],
+                  "clusters": ["my_remote_cluster"],
+                  "query": {"term": {"emp_id": "21"}}
+                }
+              ]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        // The delegated cross-cluster EQL search must honor the remote DLS: only emp_id 21 comes back, not 25.
+        Response dls = performRequestWithRemoteSearchUser(esqlRequest("""
+            EQL my_remote_cluster:index_eql_events "any where true" WITH {"size": 100}
+            | KEEP emp_id
+            | SORT emp_id
+            | LIMIT 100"""));
+        assertOK(dls);
+        List<List<Object>> dlsValues = (List<List<Object>>) entityAsMap(dls).get("values");
+        assertThat(dlsValues.stream().map(row -> row.get(0)).collect(Collectors.toList()), containsInAnyOrder("21"));
+
+        Response dlsSequence = performRequestWithRemoteSearchUser(esqlRequest("""
+            EQL my_remote_cluster:index_eql_events "sequence by department [process where true] [process where true]" WITH {"size": 100}
+            | KEEP emp_id
+            | LIMIT 100"""));
+        assertOK(dlsSequence);
+        assertThat((List<List<Object>>) entityAsMap(dlsSequence).get("values"), empty());
+
+        // Add FLS: grant only the EQL-required fields plus department, denying emp_id. METADATA _source must drop it.
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [
+                {
+                  "names": ["index_eql_events"],
+                  "privileges": ["read"],
+                  "clusters": ["my_remote_cluster"],
+                  "query": {"term": {"emp_id": "21"}},
+                  "field_security": {"grant": ["@timestamp", "event.category", "department"]}
+                }
+              ]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        Response fls = performRequestWithRemoteSearchUser(esqlRequest("""
+            EQL my_remote_cluster:index_eql_events "any where true" METADATA _source WITH {"size": 100}
+            | KEEP _source
+            | LIMIT 100"""));
+        assertOK(fls);
+        List<List<Object>> flsValues = (List<List<Object>>) entityAsMap(fls).get("values");
+        assertThat(flsValues.size(), equalTo(1));
+        Map<String, Object> source = (Map<String, Object>) flsValues.get(0).get(0);
+        assertFalse("FLS-hidden emp_id leaked into the cross-cluster EQL _source: " + source, source.containsKey("emp_id"));
+        assertTrue("granted department must remain in _source: " + source, source.containsKey("department"));
+    }
+
+    public void testCrossClusterEqlCommandSequencesSamplesAndMixedPatterns() throws Exception {
+        configureRemoteCluster();
+        populateData();
+        createEqlEvents(fulfillingClusterClient, """
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:01Z", "event": { "category": "process" }, "user": "alice" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:02Z", "event": { "category": "network" }, "user": "alice" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:03Z", "event": { "category": "process" }, "user": "bob" }
+            """);
+        createEqlEvents(client(), """
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:04Z", "event": { "category": "process" }, "user": "carol" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:05Z", "event": { "category": "network" }, "user": "carol" }
+            """);
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": ["index_eql_events"], "privileges": ["read"]}],
+              "remote_indices": [{"names": ["index_eql_events"], "privileges": ["read"], "clusters": ["my_remote_cluster"]}]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        String remote = "my_remote_cluster:index_eql_events";
+        String both = "index_eql_events," + remote;
+        String sequence = "sequence by user [process where true] [network where true]";
+        String sample = "sample by user [process where true] [network where true]";
+        assertEqlEventsByUser(remote, sequence, List.of(List.of(2, "alice")));
+        assertEqlEventsByUser(remote, sample, List.of(List.of(2, "alice")));
+        assertEqlEventsByUser(both, sequence, List.of(List.of(2, "alice"), List.of(2, "carol")));
+        assertEqlEventsByUser(both, sample, List.of(List.of(2, "alice"), List.of(2, "carol")));
+        assertEqlEventsByUser(both, "process where true", List.of(List.of(1, "alice"), List.of(1, "bob"), List.of(1, "carol")));
+    }
+
+    private static void createEqlEvents(RestClient client, String events) throws IOException {
+        Request createIndex = new Request("PUT", "index_eql_events");
+        createIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "@timestamp": { "type": "date" },
+                  "event": { "properties": { "category": { "type": "keyword" } } },
+                  "user": { "type": "keyword" }
+                }
+              }
+            }""");
+        assertOK(performRequestWithAdminUser(client, createIndex));
+        Request bulk = new Request("POST", "/index_eql_events/_bulk?refresh=true");
+        bulk.setJsonEntity(events);
+        assertOK(performRequestWithAdminUser(client, bulk));
+    }
+
+    private void assertEqlEventsByUser(String pattern, String eql, List<List<Object>> expected) throws IOException {
+        Response response = performRequestWithRemoteSearchUser(esqlRequest(Strings.format("""
+            EQL %s "%s" WITH {"size": 100}
+            | STATS events = COUNT(*) BY user
+            | SORT user
+            | LIMIT 100""", pattern, eql)));
+        assertOK(response);
+        Map<String, Object> body = entityAsMap(response);
+        assertThat(pattern + " " + eql, body.get("values"), equalTo(expected));
+        assertThat(pattern + " " + eql, body.get("is_partial"), equalTo(false));
     }
 
     /**
@@ -1395,14 +1561,14 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         // Adding a delay there so that the async query is not completed before we check the status
         Request request = esqlRequestAsync("""
             FROM employees, *:employees
+            | WHERE delay(2s)
             | SORT emp_id ASC
             | LIMIT 10
-            | WHERE delay(10ms)
             | KEEP emp_id, department""");
         Response response = performRequestWithRemoteSearchUser(request);
         assertOK(response);
         Map<String, Object> responseAsMap = entityAsMap(response);
-        assumeTrue("Query finished too fast, can not test", (boolean) responseAsMap.get("is_running"));
+        assertThat(responseAsMap.get("is_running"), equalTo(true));
 
         String asyncId = (String) responseAsMap.get("id");
         response = performRequestWithRemoteSearchUser(esqlAsyncGetRequest(asyncId));
@@ -1429,12 +1595,12 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         populateData();
         String otherUser = populateOtherUser();
 
-        // query remote cluster only
+        // Delay before SORT/LIMIT so STOP closes the data-node exchange early instead of waiting on every row
         Request request = esqlRequestAsync("""
             FROM employees, *:employees
+            | WHERE delay(2s)
             | SORT emp_id ASC
             | LIMIT 10
-            | WHERE delay(10ms)
             | KEEP emp_id, department""");
         Response response = performRequestWithRemoteSearchUser(request);
         assertOK(response);
@@ -1463,6 +1629,251 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         // Clean up
         response = performRequestWithRemoteSearchUser(esqlAsyncDeleteRequest(asyncId));
         assertOK(response);
+    }
+
+    /**
+     * An INLINE STATS reads the remote cluster in two executions, through a snapshot that the query opens there with the cross
+     * cluster API key. A snapshot that fails to open fails the query. Both executions count the same rows, and the query frees
+     * the snapshot when it ends.
+     */
+    public void testQuerySnapshotOnTheRemoteCluster() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+
+        Response response = performRequestWithRemoteSearchUser(esqlRequest("""
+            FROM my_remote_cluster:employees
+            | INLINE STATS c = COUNT(*)
+            | STATS rows = COUNT(*), c = MAX(c)
+            | LIMIT 10"""));
+        assertCountedTwice(response, 5);
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * The document level security of the cross cluster API key applies to both executions of an INLINE STATS, which read the
+     * remote cluster through the snapshot.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterWithDLS() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+        // the user may read employees3, which the API key limits to the engineering department
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [
+                {
+                  "names": ["employees*"],
+                  "privileges": ["read"],
+                  "clusters": ["my_remote_cluster"]
+                }
+              ]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        Response response = performRequestWithRemoteSearchUser(esqlRequest("""
+            FROM my_remote_cluster:employees3
+            | INLINE STATS c = COUNT(*)
+            | STATS rows = COUNT(*), c = MAX(c)
+            | LIMIT 10"""));
+        // two of the four documents are in the engineering department
+        assertCountedTwice(response, 2);
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * The API key and the user may read the remote index only through its alias, so neither can name the index. The snapshot of
+     * the query opens on the alias, and its renewals keep the readers open for three times their keep-alive.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterThroughAFilteredAlias() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("delay() is only available in snapshot builds", Build.current().isSnapshot());
+        configureRemoteCluster();
+        populateData();
+        createStaffIndexReadableThroughItsAlias("{\"filter\": {\"term\": {\"emp_id\": \"1\"}}}");
+        updateClusterSettings(Settings.builder().put("search.default_keep_alive", "1s").put("search.max_keep_alive", "2s").build());
+        try {
+            ResponseException denied = expectThrows(
+                ResponseException.class,
+                () -> performRequestWithRemoteSearchUser(esqlRequest("FROM my_remote_cluster:staff | LIMIT 10"))
+            );
+            assertThat("the user can't name the index", denied.getMessage(), containsString("staff"));
+
+            Response response = performRequestWithRemoteSearchUser(esqlRequest("""
+                FROM my_remote_cluster:alias-*
+                | WHERE emp_id IN (FROM my_remote_cluster:alias-staff | SORT emp_id | LIMIT 1 | WHERE delay(6s) | KEEP emp_id)
+                | KEEP emp_id
+                | LIMIT 10"""));
+            assertOK(response);
+            Map<String, Object> result = entityAsMap(response);
+            assertThat(result.get("values"), equalTo(List.of(List.of("1"))));
+            assertThat(ObjectPath.evaluate(result, "_clusters.details.my_remote_cluster.status"), equalTo("successful"));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("search.default_keep_alive").putNull("search.max_keep_alive").build());
+            performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * The remote cluster doesn't report an alias without a filter. The snapshot of the query opens on the name of the request.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterThroughAnAliasWithoutAFilter() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+        createStaffIndexReadableThroughItsAlias("{}");
+        try {
+            for (String from : List.of("my_remote_cluster:alias-staff", "my_remote_cluster:alias-*")) {
+                Response response = performRequestWithRemoteSearchUser(
+                    esqlRequest("FROM " + from + " | INLINE STATS c = COUNT(*) | KEEP emp_id, c | SORT emp_id | LIMIT 10")
+                );
+                assertThat(from, entityAsMap(response).get("values"), equalTo(List.of(List.of("1", 2), List.of("2", 2))));
+            }
+        } finally {
+            performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * The user may name one remote index, and reads the other only through an alias without a filter.
+     */
+    public void testQuerySnapshotOnARemoteIndexNextToAnAliasWithoutAFilter() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        configureRemoteCluster();
+        populateData();
+        createStaffIndexReadableThroughItsAlias("{}");
+        putRemoteSearchRole("alias-*", "employees");
+        try {
+            String from = "FROM my_remote_cluster:alias-staff,my_remote_cluster:employees METADATA _index";
+            Response response = performRequestWithRemoteSearchUser(
+                esqlRequest(
+                    from + " | INLINE STATS c = COUNT(*) BY _index | STATS rows = COUNT(*), c = MAX(c) BY _index | SORT _index | LIMIT 10"
+                )
+            );
+            Map<String, Object> result = entityAsMap(response);
+            assertThat("no shard is denied", result.get("is_partial"), equalTo(false));
+            List<?> rows = (List<?>) result.get("values");
+            assertThat("both indices", rows, hasSize(2));
+            assertThat(rows.get(1), equalTo(List.of(2, 2, "my_remote_cluster:staff")));
+        } finally {
+            performRequestAgainstFulfillingCluster(new Request("DELETE", "/staff"));
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * Creates {@code staff} with two documents on the fulfilling cluster, and lets the user read it through {@code alias-staff}
+     * only.
+     */
+    private static void createStaffIndexReadableThroughItsAlias(String alias) throws IOException {
+        final var createIndex = new Request("PUT", "/staff");
+        createIndex.setJsonEntity(
+            "{\"mappings\": {\"properties\": {\"emp_id\": {\"type\": \"keyword\"}}}, \"aliases\": {\"alias-staff\": " + alias + "}}"
+        );
+        assertOK(performRequestAgainstFulfillingCluster(createIndex));
+        final var bulk = new Request("POST", "/staff/_bulk?refresh=true");
+        bulk.setJsonEntity("""
+            {"index": {}}
+            {"emp_id": "1"}
+            {"index": {}}
+            {"emp_id": "2"}
+            """);
+        assertOK(performRequestAgainstFulfillingCluster(bulk));
+        putRemoteSearchRole("alias-*");
+    }
+
+    /**
+     * Lets the user read {@code names} on the fulfilling cluster.
+     */
+    private static void putRemoteSearchRole(String... names) throws IOException {
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity(Strings.format("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [{"names": ["%s"], "privileges": ["read"], "clusters": ["my_remote_cluster"]}]
+            }""", String.join("\", \"", names)));
+        assertOK(adminClient().performRequest(putRoleRequest));
+    }
+
+    /**
+     * A query that runs longer than the keep-alive of its snapshot's readers renews them on the fulfilling cluster with the
+     * cross cluster API key. The subquery waits on the query cluster for three times the keep-alive, after its read of the
+     * remote cluster ended, and before the main query reads it again. Without the renewals, the readers would be gone by
+     * then, and the query would fail.
+     */
+    public void testQuerySnapshotOnTheRemoteClusterIsRenewed() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("delay() is only available in snapshot builds", Build.current().isSnapshot());
+        configureRemoteCluster();
+        populateData();
+        // the query cluster sets the keep-alive of the snapshot's readers, also the remote ones
+        updateClusterSettings(
+            Settings.builder()
+                // the default can't be above the max
+                .put("search.default_keep_alive", "1s")
+                .put("search.max_keep_alive", "2s")
+                .build()
+        );
+        try {
+            Response response = performRequestWithRemoteSearchUser(esqlRequestAsync("""
+                FROM my_remote_cluster:employees
+                | WHERE emp_id IN (FROM my_remote_cluster:employees | SORT emp_id | LIMIT 1 | WHERE delay(6s) | KEEP emp_id)
+                | KEEP emp_id, department
+                | LIMIT 10"""));
+            Map<String, Object> started = entityAsMap(response);
+            assertThat(started.get("is_running"), equalTo(true));
+            String asyncId = (String) started.get("id");
+            try {
+                assertBusy(
+                    () -> assertThat("the snapshot is open on the fulfilling cluster", openContextsOnTheFulfillingCluster(), greaterThan(0))
+                );
+                Request get = new Request("GET", "_query/async/" + asyncId);
+                get.addParameter("wait_for_completion_timeout", "30s");
+                Map<String, Object> done = entityAsMap(performRequestWithRemoteSearchUser(get));
+                assertThat(done.get("is_running"), equalTo(false));
+                assertThat(done.get("values"), equalTo(List.of(List.of("1", "engineering"))));
+                assertThat(ObjectPath.evaluate(done, "_clusters.details.my_remote_cluster.status"), equalTo("successful"));
+            } finally {
+                performRequestWithRemoteSearchUser(esqlAsyncDeleteRequest(asyncId));
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("search.default_keep_alive").putNull("search.max_keep_alive").build());
+        }
+        assertNoOpenContextsOnTheFulfillingCluster();
+    }
+
+    /**
+     * Checks the response to {@code STATS rows = COUNT(*), c = MAX(c)} after {@code INLINE STATS c = COUNT(*)}: both executions
+     * counted {@code count} rows on the remote cluster.
+     */
+    private static void assertCountedTwice(Response response, int count) throws IOException {
+        assertOK(response);
+        Map<String, Object> result = entityAsMap(response);
+        assertThat(result.get("values"), equalTo(List.of(List.of(count, count))));
+        assertThat(ObjectPath.evaluate(result, "_clusters.details.my_remote_cluster.status"), equalTo("successful"));
+    }
+
+    /**
+     * The search contexts open on the nodes of the fulfilling cluster, the readers of a point in time included.
+     */
+    private static int openContextsOnTheFulfillingCluster() throws IOException {
+        ObjectPath stats = ObjectPath.createFromResponse(
+            performRequestAgainstFulfillingCluster(new Request("GET", "/_nodes/stats/indices/search"))
+        );
+        Map<String, Object> nodes = stats.evaluate("nodes");
+        int contexts = 0;
+        for (String node : nodes.keySet()) {
+            contexts += (int) stats.evaluate("nodes." + node + ".indices.search.open_contexts");
+        }
+        return contexts;
+    }
+
+    private static void assertNoOpenContextsOnTheFulfillingCluster() throws Exception {
+        assertBusy(() -> assertThat("the snapshot was freed", openContextsOnTheFulfillingCluster(), equalTo(0)));
     }
 
     protected Request esqlRequest(String command) throws IOException {

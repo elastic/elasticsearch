@@ -11,14 +11,18 @@ import org.elasticsearch.Build;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.util.Check;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -33,7 +37,7 @@ import java.util.function.Supplier;
  * Readers are created lazily on first access to avoid pulling in heavy dependencies at startup.
  * Supports compound extensions (e.g. .csv.gz) via {@link DecompressionCodecRegistry}.
  */
-public class FormatReaderRegistry {
+public class FormatReaderRegistry implements Closeable {
 
     /**
      * Whole-file compression codecs supported for text formats on release builds, keyed by
@@ -46,19 +50,31 @@ public class FormatReaderRegistry {
 
     private final Map<String, Supplier<FormatReader>> byName = new ConcurrentHashMap<>();
     private final Map<String, Supplier<FormatReader>> byExtension = new ConcurrentHashMap<>();
+    private final List<FormatReader> materialized = new ArrayList<>();
     private final DecompressionCodecRegistry codecRegistry;
     private volatile AdmissionTracker admissionTracker = AdmissionTracker.NOOP;
     private final NodeByteBudget nodeByteBudget;
+    @Nullable
+    private final ExternalByteCache externalByteCache;
     private volatile int maxDecompressionRatio = ExternalSourceSettings.MAX_DECOMPRESSION_RATIO.getDefault(Settings.EMPTY);
     private volatile int maxDecompressionRatioZstd = ExternalSourceSettings.MAX_DECOMPRESSION_RATIO_ZSTD.getDefault(Settings.EMPTY);
 
     public FormatReaderRegistry(DecompressionCodecRegistry codecRegistry) {
-        this(codecRegistry, null);
+        this(codecRegistry, null, null);
     }
 
     public FormatReaderRegistry(DecompressionCodecRegistry codecRegistry, @Nullable NodeByteBudget nodeByteBudget) {
+        this(codecRegistry, nodeByteBudget, null);
+    }
+
+    public FormatReaderRegistry(
+        DecompressionCodecRegistry codecRegistry,
+        @Nullable NodeByteBudget nodeByteBudget,
+        @Nullable ExternalByteCache externalByteCache
+    ) {
         this.codecRegistry = codecRegistry;
         this.nodeByteBudget = nodeByteBudget;
+        this.externalByteCache = externalByteCache;
     }
 
     /** Shared node I/O byte tickets; {@code null} in tests that construct a registry without one. */
@@ -98,7 +114,7 @@ public class FormatReaderRegistry {
                 if (instance == null) {
                     synchronized (this) {
                         if (instance == null) {
-                            FormatReader created = factory.create(settings, blockFactory, nodeByteBudget);
+                            FormatReader created = factory.create(settings, blockFactory, nodeByteBudget, externalByteCache);
                             created.bindAdmissionTracker(admissionTracker);
                             // Claim extension mappings before publishing the instance, under the same
                             // conflict rule as registerExtension: a reader-declared extension already
@@ -124,6 +140,9 @@ public class FormatReaderRegistry {
                                 throw e;
                             }
                             instance = created;
+                            synchronized (materialized) {
+                                materialized.add(created);
+                            }
                         }
                     }
                 }
@@ -514,5 +533,42 @@ public class FormatReaderRegistry {
             return false;
         }
         return byExtension.containsKey(normalizeExtension(extension));
+    }
+
+    /**
+     * Highest fill ratio across any materialized format readers' node-level footer/split-range caches.
+     */
+    public double maxFooterCacheFillRatio() {
+        List<FormatReader> snapshot;
+        synchronized (materialized) {
+            snapshot = List.copyOf(materialized);
+        }
+        double max = 0.0;
+        for (FormatReader reader : snapshot) {
+            max = Math.max(max, reader.maxCacheFillRatio());
+        }
+        return max;
+    }
+
+    /**
+     * Returns {@code true} if the bound {@link ExternalByteCache} is currently under asynchronous
+     * write pressure (e.g., SSD write queue saturation or recent pinned-wrap drops / write errors).
+     */
+    public boolean isExternalByteCacheUnderWritePressure() {
+        return externalByteCache != null && externalByteCache.isUnderWritePressure();
+    }
+
+    /**
+     * Closes each prototype this registry has materialized. Unaccessed formats are left uncreated.
+     * Called from {@link DataSourceModule#close()} at node shutdown.
+     */
+    @Override
+    public void close() throws IOException {
+        List<FormatReader> toClose;
+        synchronized (materialized) {
+            toClose = List.copyOf(materialized);
+            materialized.clear();
+        }
+        IOUtils.close(toClose);
     }
 }

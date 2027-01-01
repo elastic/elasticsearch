@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168653
+summary: "Reduce the CPU and heap cost of ES|QL Arrow output"
+type: enhancement

@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -56,7 +57,7 @@ public class RequestFilterRewriterTests extends ESTestCase {
 
     private static ExternalRelation relation() {
         List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", "file:///data.csv");
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", "file:///data.csv");
         return new ExternalRelation(Source.EMPTY, "file:///data.csv", metadata, output, FileList.UNRESOLVED, Map.of(), "ds");
     }
 
@@ -171,7 +172,7 @@ public class RequestFilterRewriterTests extends ESTestCase {
     private static ExternalRelation relation(String name, Attribute... attrs) {
         List<Attribute> output = List.of(attrs);
         String path = "file:///" + name + ".csv";
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", path);
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", path);
         return new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), name);
     }
 
@@ -242,7 +243,7 @@ public class RequestFilterRewriterTests extends ESTestCase {
     /** When a dataset has no name, the version-gate warning falls back to its source path. */
     public void testWarningFallsBackToSourcePathWhenDatasetNameIsNull() {
         List<Attribute> output = List.of(attr("a", DataType.INTEGER));
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", "file:///data.csv");
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", "file:///data.csv");
         ExternalRelation relation = new ExternalRelation(
             Source.EMPTY,
             "file:///data.csv",
@@ -262,7 +263,7 @@ public class RequestFilterRewriterTests extends ESTestCase {
     public void testWarningFallbackRedactsHttpUrl() {
         String url = "https://user:pass@host:8443/a/b.csv?X-Amz-Signature=abc";
         List<Attribute> output = List.of(attr("a", DataType.INTEGER));
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", url);
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", url);
         ExternalRelation relation = new ExternalRelation(Source.EMPTY, url, metadata, output, FileList.UNRESOLVED, Map.of(), null);
         RequestFilterRewriter.rewrite(relation, QueryBuilders.termQuery("a", 1), CONFIG, TOO_OLD, false);
         assertWarnings(

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -56,6 +57,12 @@ public abstract class PositionToXContent {
     }
 
     public XContentBuilder positionToXContent(XContentBuilder builder, ToXContent.Params params, int position) throws IOException {
+        if (builder.isFilteredOut()) {
+            // A response filtered with filter_path drops this value. Do not render it: for a _source or _unmapped_fields value that would
+            // be
+            // parsing it token by token on the network thread only to drop it.
+            return builder;
+        }
         if (block.isNull(position)) {
             return builder.nullValue();
         }
@@ -259,18 +266,21 @@ public abstract class PositionToXContent {
                     throws IOException {
                     BytesRef val = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
                     BytesArray bytes = new BytesArray(val);
-                    XContentType sourceType = XContentHelper.xContentType(bytes);
-                    if (sourceType == null) {
-                        // Not recognisable as xcontent, e.g. a compressed _source. Leave it to the general-purpose parser
-                        // factory.
-                        return copyStructure(builder, bytes);
+                    if (XContentHelper.xContentTypeOfSource(bytes) == null) {
+                        // Not recognisable as xcontent, even as YAML stored without its leading "---", e.g. a compressed
+                        // _source. Leave it to the general-purpose parser factory.
+                        try {
+                            return copyStructure(builder, bytes);
+                        } catch (NotXContentException e) {
+                            // Neither: e.g. corrupt bytes. An exception here would reach the response after it has started,
+                            // and the client would get neither a result nor an error, so this is a null.
+                            return builder.nullValue();
+                        }
                     }
-                    /*
-                     * _source is already serialised, so copy its bytes into the response instead of parsing and
-                     * re-emitting every token. rawValue only does the raw copy when the output is JSON of the same content
-                     * type, without pretty printing or filtering; otherwise it falls back to a token-by-token copy.
-                     */
-                    return builder.rawValue(bytes.streamInput(), sourceType);
+                    // _source is already serialised, so this copies its bytes into the response when it can, instead of parsing and
+                    // re-emitting every token.
+                    XContentHelper.writeRawSourceValue(bytes, builder);
+                    return builder;
                 }
             };
             case FLATTENED -> new PositionToXContent(block) {
@@ -295,8 +305,10 @@ public abstract class PositionToXContent {
                     return builder.value(TimeSeriesIdFieldMapper.encodeTsid(bytesRef));
                 }
             };
-            case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG ->
-                throw new IllegalArgumentException("can't convert values of type [" + columnInfo.type() + "]");
+            case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,
+                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
+                    "can't convert values of type [" + columnInfo.type() + "]"
+                );
         };
     }
 }

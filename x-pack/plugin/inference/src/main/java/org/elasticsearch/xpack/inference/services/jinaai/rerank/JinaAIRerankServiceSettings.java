@@ -18,11 +18,12 @@ import org.elasticsearch.xpack.inference.services.jinaai.JinaAIServiceSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
 
 /**
  * Service settings for the JinaAI rerank task. Rerank adds no settings of its own beyond the common {@link JinaAIServiceSettings}
- * fields (model identity and rate limiting).
+ * fields (model identity, optional custom endpoint url and rate limiting).
  */
 public class JinaAIRerankServiceSettings extends JinaAIServiceSettings {
     public static final String NAME = "jinaai_rerank_service_settings";
@@ -46,7 +47,11 @@ public class JinaAIRerankServiceSettings extends JinaAIServiceSettings {
     }
 
     public JinaAIRerankServiceSettings(String modelId, @Nullable RateLimitSettings rateLimitSettings) {
-        super(modelId, rateLimitSettings);
+        this(modelId, null, rateLimitSettings);
+    }
+
+    public JinaAIRerankServiceSettings(String modelId, @Nullable URI url, @Nullable RateLimitSettings rateLimitSettings) {
+        super(modelId, url, rateLimitSettings);
     }
 
     public JinaAIRerankServiceSettings(StreamInput in) throws IOException {
@@ -77,21 +82,21 @@ public class JinaAIRerankServiceSettings extends JinaAIServiceSettings {
         }
 
         @Override
-        protected JinaAIRerankServiceSettings build(String modelId, RateLimitSettings rateLimitSettings) {
-            return new JinaAIRerankServiceSettings(modelId, rateLimitSettings);
+        protected JinaAIRerankServiceSettings build(String modelId, @Nullable URI url, RateLimitSettings rateLimitSettings) {
+            return new JinaAIRerankServiceSettings(modelId, url, rateLimitSettings);
         }
     }
 
     /**
      * Parses an update request, which may only contain the mutable {@code rate_limit} field. Including any immutable field (such as
-     * {@code model_id}) causes the strict parser to reject the request.
+     * {@code model_id} or {@code url}) causes the strict parser to reject the request.
      */
     private static class Update extends JinaAIServiceSettings.CommonUpdate {
 
         private static final ObjectParser<Update, Void> PARSER = buildCommonUpdateParser(Update::new);
 
         public JinaAIRerankServiceSettings mergeInto(JinaAIRerankServiceSettings existing) {
-            return new JinaAIRerankServiceSettings(existing.modelId(), mergedRateLimitSettings(existing));
+            return new JinaAIRerankServiceSettings(existing.modelId(), existing.url(), mergedRateLimitSettings(existing));
         }
     }
 }

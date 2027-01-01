@@ -8,12 +8,17 @@
 package org.elasticsearch.xpack.stateless.engine;
 
 import org.apache.lucene.document.KnnFloatVectorField;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.InfoStream;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.CheckedBiFunction;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -34,14 +39,18 @@ import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.index.engine.MergeMemoryEstimator;
 import org.elasticsearch.index.engine.MergeMetrics;
+import org.elasticsearch.index.engine.SizeTrackingOneMerge;
 import org.elasticsearch.index.engine.ThreadPoolMergeScheduler;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
+import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.merge.OnGoingMerge;
 import org.elasticsearch.index.shard.DocsStats;
 import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardSplittingQuery;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.DocumentSizeAccumulator;
@@ -51,11 +60,14 @@ import org.elasticsearch.sourcebatch.MappedColumns;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalCommitsTracker;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
@@ -66,12 +78,14 @@ import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.reshard.ReshardIndexService;
 import org.junit.After;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -81,6 +95,8 @@ import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.IntToLongFunction;
 import java.util.stream.LongStream;
 
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.PRIMARY;
@@ -89,9 +105,11 @@ import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
 import static org.elasticsearch.search.vectors.KnnSearchBuilderTests.randomVector;
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -335,19 +353,19 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         StatelessCommitService commitService = mockCommitService(Settings.EMPTY);
         Set<PrimaryTermAndGeneration> openReaderGenerations = new HashSet<>();
         Set<Long> closedReaderGenerations = new HashSet<>();
-        when(commitService.getCommitBCCResolverForShard(any())).thenReturn(commitGeneration -> {
+        when(commitService.getCommitBlobsDependenciesResolverForShard(any())).thenReturn(commitGeneration -> {
             var commitPrimaryTermAndGeneration = new PrimaryTermAndGeneration(1, commitGeneration);
             openReaderGenerations.add(commitPrimaryTermAndGeneration);
-            return Set.of(commitPrimaryTermAndGeneration);
+            return Set.of(new BccBlob(commitPrimaryTermAndGeneration));
         });
         when(commitService.getShardLocalCommitsTracker(any())).thenReturn(
             new ShardLocalCommitsTracker(new ShardLocalReadersTracker((bccHoldingClosedCommit, openBCCs) -> {
                 for (PrimaryTermAndGeneration primaryTermAndGeneration : openReaderGenerations) {
-                    if (openBCCs.contains(primaryTermAndGeneration) == false) {
+                    if (openBCCs.contains(new BccBlob(primaryTermAndGeneration)) == false) {
                         closedReaderGenerations.add(primaryTermAndGeneration.generation());
                     }
                 }
-                openReaderGenerations.removeIf(gen -> openBCCs.contains(gen) == false);
+                openReaderGenerations.removeIf(gen -> openBCCs.contains(new BccBlob(gen)) == false);
             }), null)
         );
         Settings nodeSettings = Settings.builder().put(StatelessPlugin.STATELESS_ENABLED.getKey(), true).build();
@@ -386,7 +404,7 @@ public class IndexEngineTests extends AbstractEngineTestCase {
             NavigableMap<Long, Engine.Searcher> searchers = new TreeMap<>();
             for (int i = 0; i < commits; ++i) {
                 if (randomBoolean()) {
-                    searchers.put(i + gen, engine.acquireSearcher("test"));
+                    searchers.put(i + gen, engine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT));
                 }
                 engine.index(randomDoc(String.valueOf(i + 1)));
                 engine.flush(true, true);
@@ -556,30 +574,52 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP)
             )
         ) {
-            // Success case: all docs in the batch succeed. The columnar batch path reports metering for the
-            // materialized per-op views (see IndexOperationBatch#materializeIndexOps), not the original
-            // Engine.Index#parsedDoc() instances, so we match the reported document by id rather than by
-            // object identity.
-            // TODO: The materialized ParsedDocument carries only id/routing, not the ingested source, so
-            // document-size metering for batch-indexed docs is not yet accurate. Revisit once the columnar
-            // path threads real per-document sizes through to the reporter.
-            List<Engine.Index> ops = List.of(randomDoc("id1"), randomDoc("id2"), randomDoc("id3"));
+            List<Engine.Index> ops = List.of(
+                randomDoc("id1", randomLongBetween(1, 10_000)),
+                randomDoc("id2", randomLongBetween(1, 10_000)),
+                randomDoc("id3", randomLongBetween(1, 10_000))
+            );
+
+            // Parsing is reported once for the whole chunk, through the hook the shard calls while columns can
+            // still be attached; the per-document onParsingCompleted is never used on the batch path.
+            try (
+                var context = new BatchMappingContext(
+                    EngineTestCase.fromIndexOps(ops, encodeAsEscfBatch(ops)),
+                    MappingLookup.EMPTY,
+                    indexConfig.getIndexSettings(),
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                )
+            ) {
+                engine.onBatchParsingCompleted(context);
+                ArgumentCaptor<IntToLongFunction> normalizedSizes = ArgumentCaptor.forClass(IntToLongFunction.class);
+                verify(documentSizeReporter).onBatchParsingCompleted(eq(ops.size()), normalizedSizes.capture(), any());
+                for (int i = 0; i < ops.size(); i++) {
+                    assertThat(normalizedSizes.getValue().applyAsLong(i), equalTo(ops.get(i).parsedDoc().getNormalizedSize()));
+                }
+            }
+
+            // Success case: all docs in the batch succeed. Indexing is reported for the materialized per-op views
+            // (see IndexOperationBatch#materializeIndexOps), not the original Engine.Index#parsedDoc() instances, so
+            // we match the reported document by id rather than by object identity and check that the size metered
+            // on the primary travelled with the batch.
             List<Engine.IndexResult> results = engine.indexBatch(engineBatch(ops, encodeAsEscfBatch(ops)));
             for (int i = 0; i < results.size(); i++) {
                 final String id = ops.get(i).id();
+                final long normalizedSize = ops.get(i).parsedDoc().getNormalizedSize();
                 assertThat(results.get(i).getResultType(), equalTo(Engine.Result.Type.SUCCESS));
-                verify(documentSizeReporter).onParsingCompleted(argThat(doc -> doc.id().equals(id)));
-                verify(documentSizeReporter).onIndexingCompleted(argThat(doc -> doc.id().equals(id)), eq(PRIMARY));
+                verify(documentSizeReporter).onIndexingCompleted(
+                    argThat(doc -> doc.id().equals(id) && doc.getNormalizedSize() == normalizedSize),
+                    eq(PRIMARY)
+                );
             }
+            verify(documentSizeReporter, never()).onParsingCompleted(any(ParsedDocument.class));
 
-            // Failure case: a version-conflicting op is parsed but never gets onIndexingCompleted. It reuses
-            // id "id1", so onParsingCompleted has now fired twice for that id (success batch + this batch)
-            // while onIndexingCompleted stays at the single success-batch call.
+            // Failure case: a version-conflicting op never gets onIndexingCompleted. It reuses id "id1", so
+            // onIndexingCompleted stays at the single success-batch call for that id.
             Engine.Index conflictingOp = versionConflictingIndexOperation(randomDoc("id1"));
             List<Engine.Index> failOps = List.of(conflictingOp);
             List<Engine.IndexResult> failResults = engine.indexBatch(engineBatch(failOps, encodeAsEscfBatch(failOps)));
             assertThat(failResults.get(0).getResultType(), equalTo(Engine.Result.Type.FAILURE));
-            verify(documentSizeReporter, times(2)).onParsingCompleted(argThat(doc -> doc.id().equals("id1")));
             verify(documentSizeReporter, times(1)).onIndexingCompleted(argThat(doc -> doc.id().equals("id1")), eq(PRIMARY));
         }
     }
@@ -758,6 +798,53 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         }
     }
 
+    /**
+     * {@link IndexEngine} overrides {@code wrapMergePolicy} to add relocation-abort behaviour, and {@code ThreadPoolMergeScheduler}
+     * requires the merges it runs to be {@link SizeTrackingOneMerge}s, so the merges the engine's policy produces must be of that type.
+     */
+    public void testMergePolicyProducesSizeTrackingMerges() throws Exception {
+        try (var engine = newIndexEngine(indexConfig(Settings.EMPTY, Settings.EMPTY, () -> 1L, new TieredMergePolicy()))) {
+            for (int i = 0; i < randomIntBetween(2, 5); i++) {
+                engine.index(randomDoc(String.valueOf(i)));
+                PlainActionFuture<Engine.FlushResult> flushFuture = new PlainActionFuture<>();
+                engine.flush(true, true, flushFuture);
+                flushFuture.actionGet();
+            }
+            SegmentInfos segmentInfos = engine.getLastCommittedSegmentInfos();
+            Map<SegmentCommitInfo, Boolean> segmentsToMerge = new HashMap<>();
+            segmentInfos.forEach(info -> segmentsToMerge.put(info, Boolean.TRUE));
+
+            MergePolicy.MergeSpecification spec = engine.wrapMergePolicy(new TieredMergePolicy())
+                .findForcedMerges(segmentInfos, 1, segmentsToMerge, new MergePolicy.MergeContext() {
+                    @Override
+                    public int numDeletesToMerge(SegmentCommitInfo info) {
+                        return 0;
+                    }
+
+                    @Override
+                    public int numDeletedDocs(SegmentCommitInfo info) {
+                        return 0;
+                    }
+
+                    @Override
+                    public InfoStream getInfoStream() {
+                        return InfoStream.NO_OUTPUT;
+                    }
+
+                    @Override
+                    public Set<SegmentCommitInfo> getMergingSegments() {
+                        return Set.of();
+                    }
+                });
+
+            assertNotNull(spec);
+            assertThat(spec.merges, not(empty()));
+            for (MergePolicy.OneMerge merge : spec.merges) {
+                assertThat(merge, instanceOf(SizeTrackingOneMerge.class));
+            }
+        }
+    }
+
     private static Engine.Index versionConflictingIndexOperation(Engine.Index indexOp) throws IOException {
         return new Engine.Index(
             newUid(indexOp.parsedDoc()),
@@ -868,7 +955,7 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 mock(SharedBlobCacheWarmingService.class),
                 new RefreshManagerService.Noop(),
                 mock(ReshardIndexService.class),
-                commitService.getCommitBCCResolverForShard(indexConfig.getShardId()),
+                commitService.getCommitBlobsDependenciesResolverForShard(indexConfig.getShardId()),
                 DocumentParsingProvider.EMPTY_INSTANCE,
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                 newIndexEngineDynamicSettings(indexConfig.getIndexSettings().getNodeSettings()),
@@ -1078,5 +1165,62 @@ public class IndexEngineTests extends AbstractEngineTestCase {
             assertThat(secondUuid, not(equalTo(firstUuid)));
             assertThat(engine.getLastCommittedSegmentInfos().getUserData().get(Engine.FORCE_MERGE_UUID_KEY), equalTo(secondUuid));
         }
+    }
+
+    /**
+     * The {@link org.elasticsearch.index.engine.InternalEngine} constructor acquires a store reference, the index writer (and its lock),
+     * the translog and the reader managers. If the {@link IndexEngine} constructor fails afterwards, these resources must be released,
+     * otherwise the store (and with it the shard lock) is never closed.
+     */
+    public void testReleasesResourcesWhenConstructionFailsAfterInternalEngineIsCreated() throws Exception {
+        final EngineConfig config = indexConfig();
+        final Store store = config.getStore();
+        assertThat(store.refCount(), equalTo(1));
+
+        final StatelessCommitService commitService = mockCommitService(config.getIndexSettings().getNodeSettings());
+        // Fail either early, when creating the refresh manager, or late, when tracking the initial local reader. Fields the merge
+        // scheduler reads are assigned before either failure, so closing the half-built engine can abort merges.
+        final boolean failEarly = randomBoolean();
+        final RefreshManagerService refreshManagerService = failEarly ? new RefreshManagerService.Noop() {
+            @Override
+            public RefreshManager createRefreshManager(IndexSettings indexSettings, Consumer<RefreshManager.Request> refresh) {
+                throw new IllegalStateException("simulated failure to create the refresh manager");
+            }
+        } : new RefreshManagerService.Noop();
+        final CommitBlobsDependenciesResolver commitBlobsDependenciesResolver = failEarly
+            ? commitService.getCommitBlobsDependenciesResolverForShard(config.getShardId())
+            : generation -> {
+                throw new IllegalStateException("simulated failure to resolve referenced blobs for generation [" + generation + "]");
+            };
+        final IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> new IndexEngine(
+                config,
+                mock(TranslogReplicator.class),
+                mock(ObjectStoreService.class)::getTranslogBlobContainer,
+                commitService,
+                mock(HollowShardsService.class),
+                mock(SharedBlobCacheWarmingService.class),
+                refreshManagerService,
+                mockReshardIndexService(),
+                commitBlobsDependenciesResolver,
+                DocumentParsingProvider.EMPTY_INSTANCE,
+                new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
+                newIndexEngineDynamicSettings(config.getIndexSettings().getNodeSettings()),
+                commitService.getShardLocalCommitsTracker(config.getShardId()).shardLocalReadersTracker()
+            )
+        );
+        assertThat(
+            e.getMessage(),
+            containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve referenced blobs")
+        );
+        assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
+
+        // the index writer lock must have been released as well, so that a new engine can be opened on the same store
+        try (IndexEngine engine = newIndexEngine(config)) {
+            assertThat(engine.getLastCommittedSegmentInfos().getGeneration(), greaterThan(0L));
+        }
+        // closing the engine created by newIndexEngine also releases the initial store reference
+        assertThat(store.refCount(), equalTo(0));
     }
 }

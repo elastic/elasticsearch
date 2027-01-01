@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
@@ -17,18 +19,22 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Scalar;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -49,12 +55,12 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
-import org.elasticsearch.xpack.esql.plan.logical.join.InnerJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -62,6 +68,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -229,6 +236,47 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(eval.fields().getFirst().child(), instanceOf(Add.class));
         assertThat(plan.collect(MvExpand.class), hasSize(1));
         assertNoIndexBackedPromqlPlan(plan);
+    }
+
+    /** {@code scalar()} of a vector reading nothing but the step is that expression of the step, as {@code time()} is. */
+    public void testScalarOfTimeRangeQueryDoesNotTouchIndex() {
+        var plan = planPromql(
+            "PROMQL index=empty_index start=\"2025-01-01T00:00:00Z\" end=\"2025-01-01T00:02:00Z\" step=1m "
+                + "result=(scalar(vector(time())))",
+            false,
+            false
+        );
+
+        Row row = plan.collect(Row.class).getFirst();
+        assertThat(row.fields().getFirst().name(), equalTo("step"));
+        assertThat(((Literal) row.fields().getFirst().child()).value(), equalTo(List.of(1735689600000L, 1735689660000L, 1735689720000L)));
+        assertThat(findEvalWithField(plan, "result").fields().getFirst().child().collect(Coalesce.class), hasSize(1));
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step")));
+        assertNoIndexBackedPromqlPlan(plan);
+    }
+
+    public void testScalarOfTimeInstantQueryDoesNotTouchIndex() {
+        var plan = planPromql("PROMQL index=k8s time=\"2024-05-10T00:10:00Z\" result=(scalar(vector(time()) - 60) + 1)", false, false);
+
+        assertInstantConstFolded(plan, List.of(1715299800000L));
+    }
+
+    /**
+     * {@code scalar()} of a vector reading nothing but the step, beside a vector, is read in that vector's aggregate like
+     * {@code time()}: no aggregate of its own collapses the index, which would count every document at a step.
+     */
+    public void testScalarOfTimeBesideVectorIsAnExpression() {
+        for (String query : List.of(
+            "network.bytes_in * scalar(vector(time()))",
+            "network.bytes_in / scalar(vector(time()) - 1)",
+            "sum(network.bytes_in) - scalar(vector(time()))"
+        )) {
+            var analyzed = planPromql("PROMQL index=k8s step=5m result=(" + query + ")", false);
+            List<Scalar> scalars = new ArrayList<>();
+            analyzed.forEachExpressionDown(Scalar.class, scalars::add);
+            assertThat(query, scalars, empty());
+            assertThat(query, planPromql("PROMQL index=k8s step=5m result=(" + query + ")").output().getFirst().name(), equalTo("result"));
+        }
     }
 
     public void testScalarAndInstantVectorArithmeticOperators() {
@@ -496,9 +544,9 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         var plan = planPromql(
             "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) / on (cluster) sum by (cluster) (network.eth0.rx))"
         );
-        var joins = plan.collect(InnerJoin.class);
+        var joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(1));
-        InnerJoin join = joins.getFirst();
+        HashJoin join = joins.getFirst();
         assertThat(join.unique(), equalTo(true));
         assertThat(join.leftFields().getFirst().name(), equalTo("step"));
         assertThat(keyedLabels(join.left()), containsInAnyOrder("cluster"));
@@ -511,7 +559,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) / on (cluster) "
                 + "sum by (cluster) (network.eth0.rx)) / ignoring (pod) sum by (cluster, region) (network.eth0.rx))"
         );
-        var joins = plan.collect(InnerJoin.class);
+        var joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(2));
         joins.forEach(join -> assertFalse(join.leftFields().stream().map(Attribute::name).toList().contains("region")));
     }
@@ -523,9 +571,9 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=(sum by (cluster, pod) (network.eth0.tx) "
                 + "/ on (cluster) group_left sum by (cluster) (network.eth0.rx))"
         );
-        var joins = plan.collect(InnerJoin.class);
+        var joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(1));
-        InnerJoin join = joins.getFirst();
+        HashJoin join = joins.getFirst();
         assertThat(join.unique(), equalTo(false));
         assertThat(keyedLabels(join.left()), containsInAnyOrder("cluster"));
         assertThat(keyedLabels(join.right()), containsInAnyOrder("cluster"));
@@ -547,9 +595,9 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) "
                 + "/ on (cluster) group_right sum by (cluster, pod) (network.eth0.rx))"
         );
-        var joins = plan.collect(InnerJoin.class);
+        var joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(1));
-        InnerJoin join = joins.getFirst();
+        HashJoin join = joins.getFirst();
         assertThat(join.unique(), equalTo(false));
         // After the swap the probe (left of the join) is the RHS "many" side, grouped by (cluster, pod).
         assertThat(keyedLabels(join.left()), containsInAnyOrder("cluster"));
@@ -561,7 +609,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         var plan = planPromql(
             "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) > bool on (cluster) sum by (cluster) (network.eth0.rx))"
         );
-        var joins = plan.collect(InnerJoin.class);
+        var joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(1));
         assertThat(keyedLabels(joins.getFirst().left()), containsInAnyOrder("cluster"));
     }
@@ -572,7 +620,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         var plan = planPromql(
             "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) > on (cluster) sum by (cluster) (network.eth0.rx))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
         boolean hasGreaterThanFilter = plan.collect(Filter.class)
             .stream()
             .anyMatch(f -> f.condition().anyMatch(GreaterThan.class::isInstance));
@@ -586,7 +634,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         LogicalPlan plan = planPromql(
             "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) + sum by (pod) (network.eth0.rx))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
     }
 
     public void testVectorMatchOnLabelAbsentFromBothOperandsJoinsOnStep() {
@@ -597,7 +645,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         var plan = planPromql(
             "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) / on (pod) sum by (cluster) (network.eth0.rx))"
         );
-        var joins = plan.collect(InnerJoin.class);
+        var joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(1));
         assertThat(
             joins.getFirst().leftFields().stream().map(Attribute::name).toList(),
@@ -662,7 +710,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=(1 + (sum by (cluster) (network.eth0.tx) "
                 + "/ on (cluster) sum by (cluster) (network.eth0.rx)))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
     }
 
     public void testVectorMatchNestedInAggregation() {
@@ -672,7 +720,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=(sum(sum by (cluster) (network.eth0.tx) "
                 + "/ on (cluster) sum by (cluster) (network.eth0.rx)))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
     }
 
     public void testVectorMatchNestedInFunction() {
@@ -682,7 +730,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=(abs(sum by (cluster) (network.eth0.tx) "
                 + "/ on (cluster) sum by (cluster) (network.eth0.rx)))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
     }
 
     public void testVectorMatchComparisonInsideUnion() {
@@ -692,7 +740,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
                 + "> on (cluster) sum by (cluster) (network.eth0.rx)) or sum by (cluster) (network.eth0.rx))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
     }
 
     public void testVectorMatchComposedWithPlainVectorOperand() {
@@ -702,7 +750,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
                 + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + sum by (cluster) (network.eth0.rx))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(2));
+        assertThat(plan.collect(HashJoin.class), hasSize(2));
     }
 
     public void testTopKOverVectorMatchInsideUnion() {
@@ -712,7 +760,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=5m result=(topk(2, sum by (cluster) (network.eth0.tx) "
                 + "/ on (cluster) sum by (cluster) (network.eth0.rx)) or sum by (cluster) (network.eth0.rx))"
         );
-        assertThat(plan.collect(InnerJoin.class), hasSize(1));
+        assertThat(plan.collect(HashJoin.class), hasSize(1));
     }
 
     /**
@@ -776,6 +824,16 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "PROMQL index=k8s step=1m result=(max by (cluster) (absent_over_time(network.eth0.tx[5m])) "
                 + "- max by (cluster) (absent_over_time(network.eth0.rx{pod=\"one\"}[5m])))"
         );
+        assertThat(plan.toString(), timestampPresence(plan), hasSize(0));
+    }
+
+    /**
+     * A counter is a metric too: the series a counter selector selects have a sample of it, so its {@code absent_over_time}
+     * plans no row-presence check of the series.
+     */
+    public void testAbsentOverTimeOfCounterChecksNoRowPresence() {
+        // network.total_bytes_in is mapped as a counter (k8s-mappings.json)
+        LogicalPlan plan = planPromql("PROMQL index=k8s step=1m result=(absent_over_time(network.total_bytes_in[5m]))");
         assertThat(plan.toString(), timestampPresence(plan), hasSize(0));
     }
 
@@ -920,40 +978,47 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * Plans against the layout of {@code metrics-prometheus@template}: {@code labels} and {@code metrics} are passthrough
-     * objects, so each sub-field is also exposed under its bare name, and {@code labels.__name__} is a dimension.
+     * Value transforms, arithmetic and {@code bool} comparisons decide at analysis, by the cluster's minimum version, whether
+     * they drop a stored {@code __name__}: with a node that predates the label container functions they keep it, as before.
+     * The translation agrees with the output they declare either way: the result reads the series' labels without the name,
+     * or the source's.
      */
-    private LogicalPlan planPrometheusLayout(String promql) {
-        EsField name = dimension("__name__");
-        EsField instance = dimension("instance");
-        EsField job = dimension("job");
-        EsField available = metric("node_memory_MemAvailable_bytes", DataType.DOUBLE);
-        EsField total = metric("node_memory_MemTotal_bytes", DataType.DOUBLE);
-        EsField cpu = metric("node_cpu_seconds_total", DataType.COUNTER_DOUBLE);
-        Map<String, EsField> labels = Map.of(name.getName(), name, instance.getName(), instance, job.getName(), job);
-        Map<String, EsField> metrics = Map.of(available.getName(), available, total.getName(), total, cpu.getName(), cpu);
-        Map<String, EsField> mapping = new HashMap<>(labels);
-        mapping.putAll(metrics);
-        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
-        mapping.put("labels", new EsField("labels", DataType.OBJECT, labels, false, EsField.TimeSeriesFieldType.NONE));
-        mapping.put("metrics", new EsField("metrics", DataType.OBJECT, metrics, false, EsField.TimeSeriesFieldType.NONE));
-        var index = new EsIndex(
-            "metrics-node.prometheus-default",
-            mapping,
-            Map.of("metrics-node.prometheus-default", new IndexProperties(IndexMode.TIME_SERIES, 0)),
-            Map.of(),
-            Map.of()
+    public void testStoredMetricNameDropFollowsTheMinimumVersion() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            boolean drops = PromqlCommand.enableTsMetaFunctions(version);
+            assertThat(leavesOutMetricName("abs(node_memory_MemTotal_bytes)", version), equalTo(drops));
+            assertThat(leavesOutMetricName("node_memory_MemTotal_bytes > bool 1", version), equalTo(drops));
+            assertThat(leavesOutMetricName("node_memory_MemTotal_bytes > 1", version), equalTo(false));
+            for (String promql : List.of("abs(node_memory_MemTotal_bytes)", "node_memory_MemTotal_bytes > 1")) {
+                assertThat(projectedFrom(promql, version, MetadataAttribute.TIMESERIES), equalTo(MetadataAttribute.TIMESERIES));
+            }
+            assertThat(
+                projectedFrom("sum by (__name__, job) (node_memory_MemTotal_bytes * 2)", version, "__name__"),
+                equalTo(drops ? "__name__" : "labels.__name__")
+            );
+        }
+    }
+
+    /** Whether the {@code _timeseries} the plan loads leaves the metric name out. */
+    private boolean leavesOutMetricName(String promql, TransportVersion version) {
+        var found = new boolean[1];
+        planPrometheusLayout(promql, version).forEachExpressionDown(
+            TimeSeriesMetadataAttribute.class,
+            attribute -> found[0] |= attribute.excludedFields().stream().anyMatch(field -> field.endsWith(LabelMatcher.NAME))
         );
-        var analyzed = tsAnalyzer().addIndex(index).query("PROMQL index=metrics-node.prometheus-default step=1m result=(" + promql + ")");
-        return logicalOptimizerWithLatestVersion.optimize(analyzed);
+        return found[0];
     }
 
-    private static EsField dimension(String name) {
-        return new KeywordEsField(name, Map.of(), true, 0, false, false, EsField.TimeSeriesFieldType.DIMENSION);
-    }
-
-    private static EsField metric(String name, DataType type) {
-        return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.METRIC);
+    /** The name of the attribute the command projects as its output column {@code column}. */
+    private String projectedFrom(String promql, TransportVersion version, String column) {
+        Project project = as(planPrometheusLayout(promql, version), Project.class);
+        for (NamedExpression projection : project.projections()) {
+            if (projection.name().equals(column)) {
+                return as(Alias.unwrap(projection), Attribute.class).name();
+            }
+        }
+        throw new AssertionError("no column [" + column + "] in " + project.projections());
     }
 
     private List<String> outputNames(String promql) {

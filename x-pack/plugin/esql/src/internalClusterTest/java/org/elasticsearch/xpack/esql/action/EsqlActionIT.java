@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.DocWriteRequest;
@@ -56,6 +57,8 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.ListMatcher;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -68,6 +71,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.session.EsqlSession;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
@@ -113,6 +117,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXPLAIN;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FILLNULL;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.VIEWS_IN_CLUSTER_STATE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.WHERE_IN_SUBQUERY;
@@ -131,6 +136,7 @@ import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlActionIT extends AbstractEsqlIntegTestCase {
@@ -143,6 +149,7 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
     private static final int EXPLAIN_COL_ROLE = explainColIndex("role");
     private static final int EXPLAIN_COL_TYPE = explainColIndex("type");
     private static final int EXPLAIN_COL_PLAN = explainColIndex("plan");
+    private static final int EXPLAIN_COL_PLAN_JSON = explainColIndex("plan_json");
 
     private static int explainColIndex(String name) {
         for (int i = 0; i < Explain.OUTPUT_ATTRIBUTES.size(); i++) {
@@ -872,6 +879,15 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
                 )
         );
         ensureYellow(indexName);
+        Index index = resolveIndex(indexName);
+        List<IndexShard> shards = new ArrayList<>();
+        for (IndicesService indicesService : internalCluster().getInstances(IndicesService.class)) {
+            IndexService indexService = indicesService.indexService(index);
+            if (indexService != null) {
+                indexService.forEach(shards::add);
+            }
+        }
+        assertThat(shards, hasSize(numShards));
         AtomicLong totalValues = new AtomicLong();
         CountDownLatch latch = new CountDownLatch(1);
         AtomicBoolean stopped = new AtomicBoolean();
@@ -899,25 +915,21 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         indexingThread.start();
         try {
             logger.info("--> waiting for shards to have pending refresh");
-            Index index = resolveIndex(indexName);
             latch.countDown();
             assertBusy(() -> {
-                int pendingRefreshes = 0;
-                for (IndicesService indicesService : internalCluster().getInstances(IndicesService.class)) {
-                    IndexService indexService = indicesService.indexService(index);
-                    if (indexService != null) {
-                        for (IndexShard shard : indexService) {
-                            if (shard.hasRefreshPending()) {
-                                pendingRefreshes++;
-                            }
-                        }
-                    }
+                for (IndexShard shard : shards) {
+                    assertTrue("shard " + shard.shardId() + " doesn't have a pending refresh", shard.hasRefreshPending());
                 }
-                assertThat("shards don't have any pending refresh", pendingRefreshes, equalTo(numShards));
             }, 30, TimeUnit.SECONDS);
         } finally {
             stopped.set(true);
             indexingThread.join();
+        }
+        // A scheduled refresh that ran while a write was in flight may have recorded a pending location that does not
+        // cover that write, so record the pending location again now that every write has been acknowledged.
+        for (IndexShard shard : shards) {
+            assertFalse(safeAwait(shard::scheduledRefresh));
+            assertTrue(shard.hasRefreshPending());
         }
         try (EsqlQueryResponse results = run("from test_refresh | stats s = sum(value)")) {
             logger.info(results);
@@ -2010,6 +2022,63 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testLateMaterializeLastWithLocallyMissingFields() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String node1 = randomDataNode().getName();
+        String node2 = randomValueOtherThan(node1, () -> randomDataNode().getName());
+
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("idx_a")
+                .setSettings(Settings.builder().put("index.number_of_replicas", 0).put("index.routing.allocation.require._name", node1))
+                .setMapping("g", "type=keyword", "ts", "type=date", "a", "type=keyword")
+        );
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("idx_bc")
+                .setSettings(Settings.builder().put("index.number_of_replicas", 0).put("index.routing.allocation.require._name", node2))
+                .setMapping("g", "type=keyword", "ts", "type=date", "b", "type=keyword", "c", "type=keyword")
+        );
+
+        client().prepareIndex("idx_a").setSource("g", "g1", "ts", "2026-01-01T00:00:01Z", "a", "a_old").get();
+        client().prepareIndex("idx_a").setSource("g", "g1", "ts", "2026-01-01T00:00:03Z", "a", "a_new").get();
+        client().prepareIndex("idx_a").setSource("g", "g2", "ts", "2026-01-01T00:00:02Z", "a", "a_only").get();
+        client().prepareIndex("idx_bc").setSource("g", "g1", "ts", "2026-01-01T00:00:02Z", "b", "b_mid", "c", "c_mid").get();
+        client().prepareIndex("idx_bc").setSource("g", "g3", "ts", "2026-01-01T00:00:04Z", "b", "b_only", "c", "c_only").get();
+        client().prepareIndex("idx_a").setSource("g", "g4", "ts", "2026-01-01T00:00:01Z", "a", "a_early").get();
+        client().prepareIndex("idx_bc").setSource("g", "g4", "ts", "2026-01-01T00:00:05Z", "b", "b_late", "c", "c_late").get();
+        refresh("idx_a", "idx_bc");
+
+        try (var resp = run("""
+            FROM idx_a, idx_bc
+            | EVAL s = CASE(a IS NOT NULL OR b IS NOT NULL OR c IS NOT NULL, ts, null)
+            | STATS f0 = LAST(a, s), f1 = LAST(b, s), f2 = LAST(c, s) BY g
+            | SORT g
+            """)) {
+            var rows = getValuesList(resp);
+            assertThat(rows, hasSize(4));
+            assertThat(rows.get(0), contains("a_new", null, null, "g1"));
+            assertThat(rows.get(1), contains("a_only", null, null, "g2"));
+            assertThat(rows.get(2), contains(null, "b_only", "c_only", "g3"));
+            assertThat(rows.get(3), contains(null, "b_late", "c_late", "g4"));
+        }
+
+        try (var resp = run("""
+            FROM idx_a, idx_bc
+            | STATS f1 = LAST(b, ts), f2 = LAST(c, ts) BY g
+            | SORT g
+            """)) {
+            var rows = getValuesList(resp);
+            assertThat(rows, hasSize(4));
+            assertThat(rows.get(0), contains(null, null, "g1"));
+            assertThat(rows.get(1), contains(null, null, "g2"));
+            assertThat(rows.get(2), contains("b_only", "c_only", "g3"));
+            assertThat(rows.get(3), contains("b_late", "c_late", "g4"));
+        }
+    }
+
     public void testStatsMissingFieldWithStats() {
         final String node1, node2;
         if (randomBoolean()) {
@@ -2420,6 +2489,17 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testFillNullWholeNumberIntoUnsignedLong() {
+        assumeTrue("requires FILLNULL capability", FILLNULL.isEnabled());
+        assumeTrue("requires whole number fills into unsigned_long", FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG.isEnabled());
+        try (EsqlQueryResponse results = run("ROW ul = null | EVAL ul = ul::unsigned_long | FILLNULL 7 ON ul | KEEP ul")) {
+            assertThat(results.columns().get(0).type(), is(DataType.UNSIGNED_LONG));
+            List<List<Object>> values = getValuesList(results);
+            assertThat(values, hasSize(1));
+            assertThat(((Number) values.get(0).get(0)).longValue(), is(7L));
+        }
+    }
+
     public void testMaxFillNullFieldsSetting() {
         assumeTrue("requires FILLNULL capability", FILLNULL.isEnabled());
         updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey(), 1));
@@ -2434,6 +2514,50 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
             }
         } finally {
             clearPersistentSettings(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS);
+        }
+    }
+
+    public void testMaxBinaryOperatorsPerExpressionSetting() {
+        String query = "row x = 1 + 1 + 1 | keep x";
+        updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getKey(), 1));
+        try {
+            var e = expectThrows(ParsingException.class, () -> runParsedOnTheNode(query));
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "exceeded the maximum number of binary operators allowed between commas or pipes (1), "
+                        + "set by the [esql.query.max_binary_operators_per_expression] cluster setting"
+                )
+            );
+            // raising the setting makes the same query work, without restarting anything
+            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getKey(), 2));
+            try (EsqlQueryResponse results = runParsedOnTheNode(query)) {
+                assertThat(getValuesList(results), equalTo(List.of(List.of(3))));
+            }
+        } finally {
+            clearPersistentSettings(EsqlFlags.ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION);
+        }
+    }
+
+    public void testMaxParenthesesCountSetting() {
+        String query = "row x = abs(abs(-1)) | keep x";
+        // the parser allows half of the parentheses, so two function calls need a count of four
+        updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_PARENTHESES_COUNT.getKey(), 2));
+        try {
+            var e = expectThrows(ParsingException.class, () -> runParsedOnTheNode(query));
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "exceeded the maximum number of left parentheses allowed in an expression (1), "
+                        + "which is half of the [esql.query.max_parentheses_count] cluster setting"
+                )
+            );
+            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_MAX_PARENTHESES_COUNT.getKey(), 4));
+            try (EsqlQueryResponse results = runParsedOnTheNode(query)) {
+                assertThat(getValuesList(results), equalTo(List.of(List.of(1))));
+            }
+        } finally {
+            clearPersistentSettings(EsqlFlags.ESQL_MAX_PARENTHESES_COUNT);
         }
     }
 
@@ -2752,6 +2876,15 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * Runs the query on the node, like {@link #run(String)} but never as a pre-built statement. {@link #run(EsqlQueryRequest)} randomly
+     * parses the query in the test with the default flags, which would skip the limits the cluster settings configure on the node.
+     */
+    private EsqlQueryResponse runParsedOnTheNode(String query) {
+        return client().execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query).pragmas(randomPragmas()))
+            .actionGet(DEFAULT_REQUEST_TIMEOUT);
+    }
+
     private void clearPersistentSettings(Setting<?>... settings) {
         Settings.Builder clearedSettings = Settings.builder();
 
@@ -2806,7 +2939,8 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
                         new ColumnInfoImpl("node", "keyword", null),
                         new ColumnInfoImpl("role", "keyword", null),
                         new ColumnInfoImpl("type", "keyword", null),
-                        new ColumnInfoImpl("plan", "keyword", null)
+                        new ColumnInfoImpl("plan", "keyword", null),
+                        new ColumnInfoImpl("plan_json", "keyword", null)
                     )
                 )
             );
@@ -2897,7 +3031,7 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
         return operators;
     }
 
-    public void testExplainSimple() {
+    public void testExplainSimple() throws IOException {
         assumeTrue("EXPLAIN requires the capability to be enabled", EXPLAIN.isEnabled());
         try (EsqlQueryResponse results = run("EXPLAIN (ROW x = 1)")) {
             // Verify the columns are correct
@@ -2909,7 +3043,8 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
                         new ColumnInfoImpl("node", "keyword", null),
                         new ColumnInfoImpl("role", "keyword", null),
                         new ColumnInfoImpl("type", "keyword", null),
-                        new ColumnInfoImpl("plan", "keyword", null)
+                        new ColumnInfoImpl("plan", "keyword", null),
+                        new ColumnInfoImpl("plan_json", "keyword", null)
                     )
                 )
             );
@@ -2917,6 +3052,12 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
             // Verify we have rows with plan information (ROW doesn't need data nodes)
             List<List<Object>> values = getValuesList(results);
             assertThat(values.size(), greaterThanOrEqualTo(3));
+            String planJson = (String) values.get(0).get(EXPLAIN_COL_PLAN_JSON);
+            try (var parser = createParser(JsonXContent.jsonXContent, planJson)) {
+                Map<String, Object> parsed = parser.map();
+                assertThat(parsed.get("type"), notNullValue());
+                assertThat(parsed.get("children") instanceof List, is(true));
+            }
 
             // The node column must contain an actual node name for local-cluster rows.
             // Remote-cluster rows (cluster != "") are excluded: this test has no CCS setup.
@@ -3422,6 +3563,54 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
             assertThat("First executed subplan should be the MAX aggregation", subplan0Logical, containsString("MAX"));
             assertNotNull("subplan-1 logicalPlan row should be present", subplan1Logical);
             assertThat("Second executed subplan should be the SUM aggregation", subplan1Logical, containsString("SUM"));
+        }
+    }
+
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.session.EsqlSession:DEBUG",
+        reason = "asserts the size of sub-plan results is logged"
+    )
+    public void testInlineStatsLogsSubPlanResultsSize() {
+        assumeTrue("INLINE STATS requires the capability to be enabled", INLINE_STATS.isEnabled());
+        assertSubPlanResultsSizeLogged(
+            "FROM test | INLINE STATS m = MAX(data) BY color | INLINE STATS s = SUM(count) BY color",
+            Map.of("MAX(data)", 3, "SUM(count)", 3)
+        );
+    }
+
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.session.EsqlSession:DEBUG",
+        reason = "asserts the size of sub-plan results is logged"
+    )
+    public void testInSubqueryLogsSubPlanResultsSize() {
+        assumeTrue("IN subquery requires the capability to be enabled", WHERE_IN_SUBQUERY.isEnabled());
+        assertSubPlanResultsSizeLogged(
+            "FROM test | WHERE count IN (FROM test | WHERE color == \"red\" | KEEP count)"
+                + " | WHERE data NOT IN (FROM test | WHERE color == \"green\" | KEEP data)",
+            Map.of("KEEP count", 20, "KEEP data", 10)
+        );
+    }
+
+    private void assertSubPlanResultsSizeLogged(String query, Map<String, Integer> rowsBySubPlan) {
+        try (var mockLog = MockLog.capture(EsqlSession.class)) {
+            rowsBySubPlan.forEach(
+                (subPlan, rows) -> mockLog.addExpectation(
+                    new MockLog.PatternSeenEventExpectation(
+                        subPlan,
+                        EsqlSession.class.getName(),
+                        Level.DEBUG,
+                        "Sub-plan results for \\[.*"
+                            + Pattern.quote(subPlan)
+                            + ".*\\]: \\["
+                            + rows
+                            + "\\] rows, \\[[\\d.]+[kmg]?b\\] of the \\[[\\d.]+[kmg]?b\\] allowed by "
+                            + "\\[esql\\.intermediate_local_relation_max_size\\]"
+                    )
+                )
+            );
+            try (EsqlQueryResponse ignored = run(query)) {
+                mockLog.assertAllExpectationsMatched();
+            }
         }
     }
 

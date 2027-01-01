@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -39,12 +41,14 @@ import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DeltaOnlyHistogramMergeOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.HistogramMerge;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Increase;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.histogram.ExtractHistogramComponent;
@@ -63,6 +67,7 @@ import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.OptimizerRules;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.LocalPropagateEmptyRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -77,6 +82,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
@@ -264,14 +270,12 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
 
     /**
      * {@snippet lang="text":
-     * Project[[first_name{f}#7, last_name{r}#17]]
-     * \_Limit[1000[INTEGER],true]
-     *   \_MvExpand[last_name{f}#10,last_name{r}#17]
-     *     \_Project[[_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, gender{f}#8, hire_date{f}#13, job{f}#14, job.raw{f}#15, lang
-     * uages{f}#9, last_name{r}#10, long_noidx{f}#16, salary{f}#11]]
-     *       \_Eval[[null[KEYWORD] AS last_name]]
-     *         \_Limit[1000[INTEGER],false]
-     *           \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
+     * Project[[first_name{f}#8, last_name{r}#18]]
+     * \_Limit[1000[INTEGER],true,false]
+     *   \_MvExpand[last_name{f}#11,last_name{r}#18]
+     *     \_Eval[[null[KEYWORD] AS last_name#11]]
+     *       \_Limit[1000[INTEGER],false,false]
+     *         \_EsRelation[test][_meta_field{f}#13, emp_no{f}#7, first_name{f}#8, ge..]
      * }
      */
     public void testMissingFieldInMvExpand() {
@@ -284,20 +288,17 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         var testStats = statsForMissingField("last_name");
         var localPlan = localPlan(plan, testStats);
 
-        // It'd be much better if this project was pushed down past the MvExpand, because MvExpand's cost scales with the number of
-        // involved attributes/columns.
         var project = as(localPlan, Project.class);
         var projections = project.projections();
         assertThat(Expressions.names(projections), contains("first_name", "last_name"));
 
         var limit1 = asLimit(project.child(), 1000, true);
         var mvExpand = as(limit1.child(), MvExpand.class);
-        var project2 = as(mvExpand.child(), Project.class);
-        var eval = as(project2.child(), Eval.class);
-        assertEquals(eval.fields().size(), 1);
-        var lastName = eval.fields().get(0);
-        assertEquals(lastName.name(), "last_name");
-        assertEquals(lastName.child(), new Literal(EMPTY, null, KEYWORD));
+        var eval = as(mvExpand.child(), Eval.class);
+        assertEquals(1, eval.fields().size());
+        var lastName = eval.fields().getFirst();
+        assertEquals("last_name", lastName.name());
+        assertEquals(new Literal(EMPTY, null, KEYWORD), lastName.child());
         var limit2 = asLimit(eval.child(), 1000, false);
         var relation = as(limit2.child(), EsRelation.class);
         assertThat(Expressions.names(relation.output()), not(contains("last_name")));
@@ -822,6 +823,44 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         assertThat(local.supplier(), equalTo(EmptyLocalSupplier.EMPTY));
     }
 
+    public void testLocalPropagateEmptyRelationThroughPlanDeeperThanRuleExecutionLimit() {
+        StringBuilder query = new StringBuilder("FROM test | WHERE TO_LOWER(TO_UPPER(first_name)) LIKE \"VALÜ*\"");
+        for (int i = 0; i < 150; i++) {
+            query.append(" | EVAL language_code = languages + ").append(i).append(" | LOOKUP JOIN languages_lookup ON language_code");
+        }
+
+        var plan = localPlan(query.toString());
+
+        var local = as(plan, LocalRelation.class);
+        assertThat(local.supplier(), equalTo(EmptyLocalSupplier.EMPTY));
+    }
+
+    /**
+     * {@code LocalPropagateEmptyRelation} writes {@code true} into every BOOLEAN intermediate column assuming a {@code #seen}
+     * flag. {@code CountDistinctExactBooleanAggregator} uses an {@code INT} bitmask intermediate instead, so an empty shard
+     * emits {@code null} (unseen) rather than a spurious {@code true} that would count as 1.
+     */
+    public void testLocalPropagateEmptyRelationCountDistinctExactBoolean() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        var boolField = new ReferenceAttribute(EMPTY, "b", DataType.BOOLEAN);
+        var emptyRelation = new LocalRelation(EMPTY, List.of(boolField), EmptyLocalSupplier.EMPTY);
+        var agg = new Aggregate(EMPTY, emptyRelation, List.of(), List.of(new Alias(EMPTY, "c", new CountDistinctExact(EMPTY, boolField))));
+        var local = as(new LocalPropagateEmptyRelation().apply(agg, unboundLogicalOptimizerContext()), LocalRelation.class);
+        try (var page = local.supplier().get()) {
+            assertThat(page.getBlockCount(), equalTo(1));
+            assertThat(page.getBlock(0).getPositionCount(), equalTo(1));
+            assertNull(BlockUtils.toJavaObject(page.getBlock(0), 0));
+        }
+
+        // Control: VALUES(boolean) uses a BOOLEAN #seen intermediate, so the same rule emits true.
+        var valuesAgg = new Aggregate(EMPTY, emptyRelation, List.of(), List.of(new Alias(EMPTY, "v", new Values(EMPTY, boolField))));
+        var valuesLocal = as(new LocalPropagateEmptyRelation().apply(valuesAgg, unboundLogicalOptimizerContext()), LocalRelation.class);
+        try (var valuesPage = valuesLocal.supplier().get()) {
+            assertThat(valuesPage.getBlockCount(), equalTo(1));
+            assertThat(BlockUtils.toJavaObject(valuesPage.getBlock(0), 0), equalTo(true));
+        }
+    }
+
     /**
      * {@snippet lang="text":
      * \_Aggregate[[first_name{r}#7, $$first_name$temp_name$17{r}#18],[SUM(salary{f}#11,true[BOOLEAN]) AS SUM(salary)#5, first_nam
@@ -1074,6 +1113,90 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         assertThat(field1Eval.value(), is(nullValue()));
         assertThat(field1Eval.dataType(), is(INTEGER));
         var source = as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * The same pruning on a data node, for the {@link HashJoin} a JOIN on a subquery becomes there. The right side is the subquery's
+     * result, and its second column of a type must still come out as an alias of the first one's null:
+     * {@snippet lang="text":
+     * Project[[key{r}#2, int{f}#3, field1{r}#7, field1{r}#7 AS field2#8]]
+     * \_Eval[[null[KEYWORD] AS key#2, null[INTEGER] AS field1#7]]
+     *   \_EsRelation[JLfQlKmn][key{f}#2, int{f}#3]
+     * }
+     */
+    public void testPruneLeftHashJoinOnNullMatchingFieldKeepsEveryRightColumn() {
+        var keyLeft = getFieldAttribute("key", KEYWORD);
+        var intFieldLeft = getFieldAttribute("int");
+        var leftRelation = EsqlTestUtils.relation(IndexMode.STANDARD).withAttributes(List.of(keyLeft, intFieldLeft));
+
+        var keyRight = new ReferenceAttribute(EMPTY, "key", KEYWORD);
+        var fieldRight1 = new ReferenceAttribute(EMPTY, "field1", INTEGER);
+        var fieldRight2 = new ReferenceAttribute(EMPTY, "field2", INTEGER);
+        var rightRelation = new LocalRelation(EMPTY, List.of(keyRight, fieldRight1, fieldRight2), EmptyLocalSupplier.EMPTY);
+
+        var join = new HashJoin(
+            EMPTY,
+            leftRelation,
+            rightRelation,
+            List.of(keyLeft),
+            List.of(keyRight),
+            List.of(fieldRight1, fieldRight2),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN,
+            ExecuteLocation.ANY
+        );
+        var project = new Project(EMPTY, join, List.of(keyLeft, intFieldLeft, fieldRight1, fieldRight2));
+
+        var localPlan = localPlan(project, statsForMissingField("key"));
+
+        var projectOut = as(localPlan, Project.class);
+        var projectionsOut = projectOut.projections();
+        assertThat(Expressions.names(projectionsOut), contains("key", "int", "field1", "field2"));
+        assertThat(projectionsOut.get(2).id(), is(fieldRight1.id()));
+        var aliasField2 = as(projectionsOut.get(3), Alias.class);
+        assertThat(aliasField2.id(), is(fieldRight2.id()));
+
+        var eval = as(projectOut.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("key", "field1"));
+        var field1Eval = as(Alias.unwrap(eval.fields().get(1)), Literal.class);
+        assertThat(field1Eval.value(), is(nullValue()));
+        assertThat(field1Eval.dataType(), is(INTEGER));
+        as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * Two missing fields of the same type: the first becomes a null and the next an alias of it, so the key {@code k} becomes an alias
+     * of {@code a}, a name the subquery has too. The subquery's {@code a} must still reach the output.
+     */
+    public void testHashJoinKeyAliasedToSubqueryColumnName() {
+        var aLeft = getFieldAttribute("a", KEYWORD);
+        var keyLeft = getFieldAttribute("k", KEYWORD);
+        var intFieldLeft = getFieldAttribute("int");
+        var leftRelation = EsqlTestUtils.relation(IndexMode.STANDARD).withAttributes(List.of(aLeft, keyLeft, intFieldLeft));
+
+        var keyRight = new ReferenceAttribute(EMPTY, "key", KEYWORD);
+        var aRight = new ReferenceAttribute(EMPTY, "a", INTEGER);
+        var rightRelation = new LocalRelation(EMPTY, List.of(keyRight, aRight), EmptyLocalSupplier.EMPTY);
+
+        var join = new HashJoin(
+            EMPTY,
+            leftRelation,
+            rightRelation,
+            List.of(keyLeft),
+            List.of(keyRight),
+            List.of(aRight),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN,
+            ExecuteLocation.ANY
+        );
+        var project = new Project(EMPTY, join, List.of(keyLeft, intFieldLeft, aRight));
+
+        var localPlan = localPlan(project, statsForMissingField("a", "k"));
+
+        var projectOut = as(localPlan, Project.class);
+        var projectionsOut = projectOut.projections();
+        assertThat(Expressions.names(projectionsOut), contains("k", "int", "a"));
+        assertThat(projectionsOut.get(0).id(), is(keyLeft.id()));
+        assertThat(projectionsOut.get(2).id(), is(aRight.id()));
+        assertThat(projectionsOut.get(2).dataType(), is(INTEGER));
     }
 
     public void testVectorFunctionsNotPushedDownWhenNotIndexed() {
@@ -1829,7 +1952,8 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
             ),
             null,
             timestampAttr,
-            TimeSeriesAggregate.Origin.TS_COMMAND
+            TimeSeriesAggregate.Origin.TS_COMMAND,
+            false
         );
 
         var searchStats = new EsqlTestUtils.TestSearchStats() {
@@ -1878,7 +2002,8 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
             List.of(new Alias(EMPTY, "merged", new HistogramMerge(EMPTY, histogramAttr, Literal.TRUE, AggregateFunction.NO_WINDOW))),
             null,
             timestampAttr,
-            TimeSeriesAggregate.Origin.TS_COMMAND
+            TimeSeriesAggregate.Origin.TS_COMMAND,
+            false
         );
 
         var searchStats = new EsqlTestUtils.TestSearchStats() {
@@ -1926,7 +2051,8 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
             List.of(new Alias(EMPTY, "total", new Max(EMPTY, sumAlias.toAttribute()))),
             null,
             timestampAttr,
-            TimeSeriesAggregate.Origin.TS_COMMAND
+            TimeSeriesAggregate.Origin.TS_COMMAND,
+            false
         );
 
         var searchStats = new EsqlTestUtils.TestSearchStats() {

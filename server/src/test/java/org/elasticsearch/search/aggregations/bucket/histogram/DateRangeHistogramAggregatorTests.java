@@ -21,6 +21,7 @@ import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.time.DateFormatters;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.RangeFieldMapper;
 import org.elasticsearch.index.mapper.RangeType;
@@ -32,6 +33,14 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static java.util.Collections.singleton;
@@ -176,6 +185,136 @@ public class DateRangeHistogramAggregatorTests extends AggregatorTestCase {
 
             assertTrue(AggregationInspectionHelper.hasValue(histo));
         });
+    }
+
+    /**
+     * Strict columnar indices store the ranges in source order with duplicates, and each bucket still counts the document once.
+     */
+    public void testMultipleRangesInSourceOrder() throws Exception {
+        RangeFieldMapper.Range septemberRange = new RangeFieldMapper.Range(
+            RangeType.DATE,
+            asLong("2019-09-01T00:00:00"),
+            asLong("2019-09-30T23:59:59"),
+            true,
+            true
+        );
+        RangeFieldMapper.Range julyToAugustRange = new RangeFieldMapper.Range(
+            RangeType.DATE,
+            asLong("2019-07-15T00:00:00"),
+            asLong("2019-08-15T00:00:00"),
+            true,
+            true
+        );
+        BytesRef encoded = RangeType.DATE.encodeRangesInOrder(
+            List.of(septemberRange, julyToAugustRange, septemberRange, julyToAugustRange)
+        );
+        testCase(
+            new DateHistogramAggregationBuilder("_name").field(FIELD_NAME).calendarInterval(DateHistogramInterval.MONTH),
+            Queries.ALL_DOCS_INSTANCE,
+            writer -> writer.addDocument(singleton(new BinaryDocValuesField(FIELD_NAME, encoded))),
+            histo -> {
+                assertEquals(3, histo.getBuckets().size());
+
+                assertEquals(asZDT("2019-07-01T00:00:00"), histo.getBuckets().get(0).getKey());
+                assertEquals(1, histo.getBuckets().get(0).getDocCount());
+
+                assertEquals(asZDT("2019-08-01T00:00:00"), histo.getBuckets().get(1).getKey());
+                assertEquals(1, histo.getBuckets().get(1).getDocCount());
+
+                assertEquals(asZDT("2019-09-01T00:00:00"), histo.getBuckets().get(2).getKey());
+                assertEquals(1, histo.getBuckets().get(2).getDocCount());
+            },
+            columnarDateRangeField()
+        );
+    }
+
+    /**
+     * Documents whose ranges are stored in source order, shuffled, duplicated, overlapping and nested, each count once in every daily
+     * bucket one of their ranges reaches. The expected buckets are computed per document from the ranges themselves.
+     */
+    public void testRandomRangesInSourceOrder() throws Exception {
+        long day = TimeUnit.DAYS.toMillis(1);
+        long start = asLong("2019-08-01T00:00:00");
+        Map<Long, Long> expected = new TreeMap<>();
+        List<BytesRef> docs = new ArrayList<>();
+        int numDocs = randomIntBetween(1, 20);
+        for (int d = 0; d < numDocs; d++) {
+            List<RangeFieldMapper.Range> ranges = new ArrayList<>();
+            Set<Long> keys = new HashSet<>();
+            int numRanges = randomIntBetween(1, 8);
+            for (int r = 0; r < numRanges; r++) {
+                long from = start + randomLongBetween(0, 30 * day);
+                long to = randomLongBetween(from, start + 40 * day);
+                RangeFieldMapper.Range range = new RangeFieldMapper.Range(RangeType.DATE, from, to, true, true);
+                ranges.add(range);
+                if (randomBoolean()) {
+                    ranges.add(range);
+                }
+                for (long key = from - Math.floorMod(from, day); key <= to; key += day) {
+                    keys.add(key);
+                }
+            }
+            Collections.shuffle(ranges, random());
+            docs.add(RangeType.DATE.encodeRangesInOrder(ranges));
+            for (long key : keys) {
+                expected.merge(key, 1L, Long::sum);
+            }
+        }
+        testCase(
+            new DateHistogramAggregationBuilder("_name").field(FIELD_NAME).fixedInterval(DateHistogramInterval.DAY).minDocCount(1),
+            Queries.ALL_DOCS_INSTANCE,
+            writer -> {
+                for (BytesRef doc : docs) {
+                    writer.addDocument(singleton(new BinaryDocValuesField(FIELD_NAME, doc)));
+                }
+            },
+            histo -> {
+                Map<Long, Long> actual = new TreeMap<>();
+                for (InternalDateHistogram.Bucket bucket : histo.getBuckets()) {
+                    actual.put(((ZonedDateTime) bucket.getKey()).toInstant().toEpochMilli(), bucket.getDocCount());
+                }
+                assertEquals(expected, actual);
+            },
+            columnarDateRangeField()
+        );
+    }
+
+    /** A range above the upper hard bound, stored before the ranges inside the bounds, leaves their buckets counted. */
+    public void testHardBoundsInSourceOrder() throws Exception {
+        BytesRef encoded = RangeType.DATE.encodeRangesInOrder(
+            List.of(
+                new RangeFieldMapper.Range(RangeType.DATE, asLong("2019-08-05T00:00:00"), asLong("2019-08-06T00:00:00"), true, true),
+                new RangeFieldMapper.Range(RangeType.DATE, asLong("2019-08-01T12:00:00"), asLong("2019-08-02T12:00:00"), true, true)
+            )
+        );
+        testCase(
+            new DateHistogramAggregationBuilder("_name").field(FIELD_NAME)
+                .fixedInterval(DateHistogramInterval.DAY)
+                .hardBounds(new LongBounds("2019-08-01T00:00:00", "2019-08-03T00:00:00")),
+            Queries.ALL_DOCS_INSTANCE,
+            writer -> writer.addDocument(singleton(new BinaryDocValuesField(FIELD_NAME, encoded))),
+            histo -> {
+                assertEquals(2, histo.getBuckets().size());
+                assertEquals(asZDT("2019-08-01T00:00:00"), histo.getBuckets().get(0).getKey());
+                assertEquals(1, histo.getBuckets().get(0).getDocCount());
+                assertEquals(asZDT("2019-08-02T00:00:00"), histo.getBuckets().get(1).getKey());
+                assertEquals(1, histo.getBuckets().get(1).getDocCount());
+            },
+            columnarDateRangeField()
+        );
+    }
+
+    /** A field of a strict columnar index, whose doc values hold each document's ranges in source order. */
+    private static MappedFieldType columnarDateRangeField() {
+        return new RangeFieldMapper.RangeFieldType(
+            FIELD_NAME,
+            IndexType.points(true, true),
+            false,
+            RangeFieldMapper.Defaults.DATE_FORMATTER,
+            false,
+            true,
+            Map.of()
+        );
     }
 
     /*

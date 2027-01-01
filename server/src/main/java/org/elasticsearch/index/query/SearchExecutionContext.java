@@ -29,6 +29,8 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.lucene.search.SharedAutomaton;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
@@ -69,6 +71,7 @@ import org.elasticsearch.script.ScriptContext;
 import org.elasticsearch.script.ScriptFactory;
 import org.elasticsearch.search.NestedDocuments;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.lookup.LeafFieldLookupProvider;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
@@ -114,6 +117,14 @@ import static org.elasticsearch.index.IndexService.parseRuntimeMappings;
 public class SearchExecutionContext extends QueryRewriteContext {
 
     /**
+     * The name of the field types built by {@link #buildAnonymousFieldType}. It ends up as the field name of the sort fields built
+     * for an {@code unmapped_type}, which is how the coordinating node tells them apart from the sort fields of mapped fields when
+     * merging shard results (see {@link org.elasticsearch.search.sort.SortFieldValidation}), so it must not change: nodes of other
+     * versions rely on it.
+     */
+    public static final String ANONYMOUS_FIELD_NAME = "__anonymous_";
+
+    /**
      * Per-call telemetry for the pre-flight reservation swap in
      * {@link #addCircuitBreakerMemory(long, long, String)}. Enable at {@code DEBUG} to observe
      * the {@code reservation/actual} ratio in production and inform tuning of the automaton peak
@@ -142,6 +153,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
     private QueryBuilder aliasFilter;
     private SliceSelection sliceSelection = SliceSelection.UNSPECIFIED;
     private boolean rewriteToNamedQueries = false;
+    private boolean validatingWithoutRewrite;
 
     private final Integer requestSize;
     private final MapperMetrics mapperMetrics;
@@ -152,6 +164,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
     private final ConcurrentMap<String, AtomicLong> queryConstructionMemoryByLabel = new ConcurrentHashMap<>();
     private final Set<Query> preChargedQueries = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     private final ConcurrentMap<AutomatonKey, SharedAutomaton> sharedAutomata = new ConcurrentHashMap<>();
+    private final List<Releasable> queryConstructionReleasables = new ArrayList<>();
 
     public SearchExecutionContext(
         int shardId,
@@ -247,6 +260,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
         );
         this.sliceSelection = source.sliceSelection;
         this.fieldVisibilityPredicate = source.fieldVisibilityPredicate;
+        this.validatingWithoutRewrite = source.validatingWithoutRewrite;
     }
 
     private SearchExecutionContext(
@@ -476,6 +490,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return mapperService.isMetadataField(field);
     }
 
+    /**
+     * Whether {@code type} is a runtime field type of {@code field}, one the search request defines or the mapping defines in its
+     * {@code runtime} section. A runtime field is defined at the root, so it has no nested parent whatever its name suggests.
+     * The type is compared as well as the name because a request runtime field can share its name with a mapped field.
+     */
+    public boolean isRuntimeField(String field, @Nullable MappedFieldType type) {
+        if (type == null) {
+            return false;
+        }
+        return runtimeMappings.get(field) == type || (mappingLookup.isRuntimeField(field) && mappingLookup.getFieldType(field) == type);
+    }
+
     public boolean isMultiField(String field) {
         if (runtimeMappings.containsKey(field)) {
             return false;
@@ -546,12 +572,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         if (typeParser == null) {
             throw new IllegalArgumentException("No mapper found for type [" + type + "]");
         }
-        Mapper.Builder builder = typeParser.parse("__anonymous_", Collections.emptyMap(), parserContext);
+        Mapper.Builder builder = typeParser.parse(ANONYMOUS_FIELD_NAME, Collections.emptyMap(), parserContext);
         Mapper mapper = builder.build(MapperBuilderContext.root(false, false));
         if (mapper instanceof FieldMapper) {
             return ((FieldMapper) mapper).fieldType();
         }
         throw new IllegalArgumentException("Mapper for type [" + type + "] must be a leaf field");
+    }
+
+    /** The index-time analyzer of {@code field}, or null if it has none. */
+    @Nullable
+    public NamedAnalyzer getIndexAnalyzer(String field) {
+        return mappingLookup.indexAnalyzer(field, f -> null);
     }
 
     /**
@@ -623,8 +655,28 @@ public class SearchExecutionContext extends QueryRewriteContext {
                 )
             ),
             sourceProvider,
-            fieldLookupProvider
+            fieldLookupProvider,
+            // Account decode buffers that script doc-values readers retain (e.g. the uncompressed-block buffer of
+            // the TSDB binary doc-values format) on the request breaker. One such buffer is held per field, leaf
+            // and clause that reads doc values through a script, so an unbounded fan-out (many runtime-field
+            // clauses in a filters aggregation, say) trips the breaker instead of exhausting the heap. When the
+            // request is driven by a ContextIndexSearcher with a breaker, the memory is attributed to the leaf it
+            // was opened against and released as soon as that leaf is done being collected, so sequential execution
+            // does not accumulate charges across leaves. Otherwise (percolator's memory-index searcher, contexts
+            // without a searcher) it accumulates in this context's query construction pool and is drained at
+            // request end by releaseQueryConstructionMemory().
+            this::accountScriptFieldMemory
         );
+    }
+
+    // Package-private for testing.
+    void accountScriptFieldMemory(LeafReaderContext ctx, long bytes, String label) {
+        if (searcher instanceof ContextIndexSearcher contextIndexSearcher
+            && ContextIndexSearcher.circuitBreakerOrNull(contextIndexSearcher) != null) {
+            contextIndexSearcher.chargeLeaf(ctx, bytes, label);
+        } else if (bytes > 0) {
+            addCircuitBreakerMemory(bytes, label);
+        }
     }
 
     public NestedScope nestedScope() {
@@ -773,6 +825,19 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return this;
     }
 
+    /** Marks a validation context whose explanation exposes the query before Lucene rewrites it. */
+    public void setValidatingWithoutRewrite() {
+        validatingWithoutRewrite = true;
+    }
+
+    /**
+     * Whether the validate query API can return this query's string representation without a rewrite.
+     * In this case query builders must avoid exposing shard statistics that can include hidden documents.
+     */
+    public boolean isValidatingWithoutRewrite() {
+        return validatingWithoutRewrite;
+    }
+
     /** Return the current {@link IndexReader}, or {@code null} if no index reader is available,
      *  for instance if this rewrite context is used to index queries (percolation).
      */
@@ -871,6 +936,11 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return circuitBreaker;
     }
 
+    @Override
+    protected CircuitBreaker parsedContentBreaker() {
+        return circuitBreaker;
+    }
+
     /**
      * Adds memory usage to the request circuit breaker, accumulating against this SEC's pool drained by
      * {@link #releaseQueryConstructionMemory()}; the rewrite-phase clone in {@code SearchService} must not charge here.
@@ -963,12 +1033,38 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     /**
-     * Drops all pre-charge markers and shared automata. An override of {@link #releaseQueryConstructionMemory()} must call
-     * this, or it keeps automata alive that the breaker no longer accounts for.
+     * Registers {@code releasable} to run when this context's query construction memory is released. It is meant for breaker
+     * charges that several contexts share, so a charge can stay held while any context using it is open.
+     */
+    void addQueryConstructionReleasable(Releasable releasable) {
+        synchronized (queryConstructionReleasables) {
+            queryConstructionReleasables.add(releasable);
+        }
+    }
+
+    /**
+     * Whether a query built with this context registered a shared breaker charge that is still held. Lets callers that never
+     * release a context, such as the rewrite copy in {@code SearchService}, assert that no query was built with it.
+     */
+    public boolean hasQueryConstructionReleasables() {
+        synchronized (queryConstructionReleasables) {
+            return queryConstructionReleasables.isEmpty() == false;
+        }
+    }
+
+    /**
+     * Drops all pre-charge markers and shared automata and runs the registered releasables. An override of
+     * {@link #releaseQueryConstructionMemory()} must call this, or it keeps automata alive that the breaker no longer accounts for.
      */
     protected final void clearQueryConstructionState() {
         preChargedQueries.clear();
         sharedAutomata.clear();
+        final List<Releasable> releasables;
+        synchronized (queryConstructionReleasables) {
+            releasables = List.copyOf(queryConstructionReleasables);
+            queryConstructionReleasables.clear();
+        }
+        Releasables.close(releasables);
     }
 
     /**
@@ -976,18 +1072,20 @@ public class SearchExecutionContext extends QueryRewriteContext {
      * call multiple times; subsequent calls after the pool is drained are no-ops.
      */
     public void releaseQueryConstructionMemory() {
-        clearQueryConstructionState();
-        if (circuitBreaker == null) {
-            return;
-        }
-        for (var entry : queryConstructionMemoryByLabel.entrySet()) {
-            long held = entry.getValue().getAndSet(0);
-            if (held > 0) {
-                circuitBreaker.addWithoutBreaking(-held, entry.getKey());
+        try {
+            clearQueryConstructionState();
+        } finally {
+            if (circuitBreaker != null) {
+                for (var entry : queryConstructionMemoryByLabel.entrySet()) {
+                    long held = entry.getValue().getAndSet(0);
+                    if (held > 0) {
+                        circuitBreaker.addWithoutBreaking(-held, entry.getKey());
+                    }
+                }
+                queryConstructionMemoryByLabel.clear();
+                queryConstructionMemoryUsed.set(0);
             }
         }
-        queryConstructionMemoryByLabel.clear();
-        queryConstructionMemoryUsed.set(0);
     }
 
     /**

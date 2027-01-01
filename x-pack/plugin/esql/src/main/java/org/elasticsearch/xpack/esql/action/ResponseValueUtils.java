@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.collect.Iterators;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -28,6 +29,7 @@ import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
@@ -195,11 +197,20 @@ public final class ResponseValueUtils {
             );
             case SOURCE -> (block, offset, scratch) -> {
                 BytesRef val = ((BytesRefBlock) block).getBytesRef(offset, scratch);
+                BytesArray bytes = new BytesArray(val);
                 try {
-                    try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, new BytesArray(val))) {
+                    XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
+                    try (
+                        XContentParser parser = sourceType != null
+                            ? XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, bytes, sourceType)
+                            : XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes)
+                    ) {
                         parser.nextToken();
                         return parser.mapOrdered();
                     }
+                } catch (NotXContentException e) {
+                    // Not recognisable as xcontent even after attempting decompression, e.g. corrupt bytes.
+                    return null;
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
@@ -211,8 +222,8 @@ public final class ResponseValueUtils {
             case DENSE_VECTOR -> (block, offset, scratch) -> ((FloatBlock) block).getFloat(offset);
             case FLATTENED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
             case NULL, UNSUPPORTED -> (block, offset, scratch) -> null;
-            case SHORT, BYTE, FLOAT, HALF_FLOAT, SCALED_FLOAT, OBJECT, DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, PARTIAL_AGG ->
-                throw EsqlIllegalArgumentException.illegalDataType(dataType);
+            case SHORT, BYTE, FLOAT, HALF_FLOAT, SCALED_FLOAT, OBJECT, DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, PARTIAL_AGG,
+                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
         };
     }
 }

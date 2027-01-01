@@ -1,0 +1,5 @@
+area: Codec
+issues: []
+pr: 170887
+summary: "ColumNAR: align skip intervals on block windows"
+type: enhancement

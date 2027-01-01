@@ -7,9 +7,21 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.aggregation.CountDistinctExactDoubleAggregatorFunctionSupplier;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.BooleanVector;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
@@ -18,14 +30,22 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -34,11 +54,14 @@ import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.TopNPreFilter;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 import static org.elasticsearch.xpack.core.enrich.EnrichPolicy.MATCH_TYPE;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
@@ -48,8 +71,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.S3_PATH;
-import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.external;
-import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.EMBEDDING_INFERENCE_ID;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerExternalTests.externalCommand;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -94,6 +116,26 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assumeTrue("requires like_rlike_constant_expression", EsqlCapabilities.Cap.LIKE_RLIKE_CONSTANT_EXPRESSION.isEnabled());
         var err = error(defaultAnalyzer().query("from test | where first_name like last_name::keyword"));
         assertThat(err, containsString("[LIKE] pattern must be a constant"));
+    }
+
+    /**
+     * DENSE_VECTOR is rewritten into a LIMIT surrogate by the optimizer; the error for a full text function placed
+     * after it must name DENSE_VECTOR rather than an empty command, which happened when the surrogate had no source text.
+     */
+    public void testFullTextFunctionAfterDenseVectorNamesCommand() {
+        // The command name is the first whitespace-delimited token, whatever whitespace separates it from its arguments.
+        for (String separator : List.of(" ", "\t", "\n", " \t\n ")) {
+            var err = error(
+                fullTextAnalyzer().addAnalysisTestsInferenceResolution()
+                    .minimumTransportVersion(TransportVersion.current())
+                    .query(
+                        "FROM test | DENSE_VECTOR"
+                            + separator
+                            + "emb = title WITH { \"inference_id\": \"text-embedding-inference-id\" } | WHERE MATCH(title, \"cat\")"
+                    )
+            );
+            assertThat(err, containsString("[MATCH] function cannot be used after DENSE_VECTOR when it targets an indexed field"));
+        }
     }
 
     /**
@@ -241,7 +283,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * even asked.
      */
     public void testRuntimeTextSearchAfterUnionAllReachesTheBranches() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(fullTextAnalyzer().query("""
             FROM (FROM test | WHERE category == 1 | SORT id | LIMIT 5),
                  (FROM test | WHERE category == 2 | SORT id | LIMIT 5)
@@ -256,7 +297,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * runtime search on a merged column - so the query succeeds.
      */
     public void testRuntimeTextSearchAfterUnionAllWithoutBreakerReachesTheBranches() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var plan = optimize(fullTextAnalyzer().query("""
             FROM (FROM test | WHERE category == 1),
                  (FROM test | WHERE category == 2)
@@ -272,8 +312,126 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /**
+     * A subquery union whose filter sits above a pipeline breaker over the merge. Unlike the shapes above, the breaker
+     * is above the union rather than in its branches, so the filter stays where it is and searches the merged column.
+     */
+    private static final String UNION_THEN_TOP_N = """
+        FROM (FROM test | WHERE category == 1 %s),
+             (FROM test | WHERE category == 2 %s)
+        | SORT id | LIMIT 5
+        """;
+
+    private static String unionThenTopN(String firstBranch, String secondBranch) {
+        return String.format(Locale.ROOT, UNION_THEN_TOP_N, firstBranch, secondBranch);
+    }
+
+    public void testRuntimeTextSearchRejectedAfterUnionAllOnMappedTextField() {
+        var err = error(fullTextAnalyzer().query(unionThenTopN("", "") + "| WHERE match(title, \"data\")"));
+        assertThat(err, containsString("[MATCH] function cannot search column [title] after subqueries in FROM"));
+        // unlike after FORK, declaring an analyzer doesn't work here - TO_TEXT above the subqueries is pushed into them,
+        // where the declaration lands on the mapped field and is rejected
+        assertThat(err, containsString("Search [title] in the subqueries instead."));
+        assertThat(err, not(containsString("TO_TEXT(")));
+    }
+
+    public void testRuntimeTextSearchRejectedAfterUnionAllWithConflictingAnalyzers() {
+        var err = error(
+            fullTextAnalyzer().query(
+                unionThenTopN(
+                    "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})",
+                    "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"simple\"})"
+                ) + "| WHERE match(t, \"data\")"
+            )
+        );
+        assertThat(err, containsString("[MATCH] function cannot search column [t] after subqueries in FROM"));
+        assertThat(err, containsString("its subqueries analyze its values with different analyzers [simple] and [whitespace]"));
+        assertThat(err, containsString("TO_TEXT(t, {\"analyzer\": ...})"));
+        // declaring nothing is declaring the standard analyzer, in whichever order the branches come
+        for (var branches : List.of(
+            List.of("| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})", "| EVAL t = to_text(concat(title, body))"),
+            List.of("| EVAL t = to_text(concat(title, body))", "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})")
+        )) {
+            err = error(fullTextAnalyzer().query(unionThenTopN(branches.get(0), branches.get(1)) + "| WHERE match_phrase(t, \"data\")"));
+            assertThat(err, containsString("different analyzers [standard] and [whitespace]"));
+        }
+    }
+
+    public void testRuntimeTextSearchRejectedAfterUnionAllOfMappedAndDeclaredColumn() {
+        // the merged column loses the mapping either way, so the mapped rows are analyzed with standard
+        String declared = "| EVAL title = to_text(concat(title, \"\"), {\"analyzer\": \"whitespace\"})";
+        for (var branches : List.of(List.of("", declared), List.of(declared, ""))) {
+            var err = error(fullTextAnalyzer().query(unionThenTopN(branches.get(0), branches.get(1)) + "| WHERE title : \"data\""));
+            assertThat(err, containsString("[:] operator cannot search column [title] after subqueries in FROM"));
+            assertThat(err, containsString("different analyzers [standard] and [whitespace]"));
+            assertThat(err, containsString("Search [title] in the subqueries instead."));
+            assertThat(err, not(containsString("TO_TEXT(")));
+        }
+    }
+
+    public void testRuntimeTextSearchRejectedAfterUnionAllOfForksOnMappedTextField() {
+        // each subquery's column is merged again by its own FORK, so the mapped field sits one merge further down
+        String fork = "| FORK (WHERE id > 0) (WHERE id <= 0)";
+        var err = error(fullTextAnalyzer().query(unionThenTopN(fork, fork) + "| WHERE match(title, \"data\")"));
+        assertThat(err, containsString("[MATCH] function cannot search column [title] after subqueries in FROM"));
+        assertThat(err, containsString("rather than the analyzer mapped for [title]"));
+    }
+
+    public void testRuntimeTextSearchRejectedAfterNestedUnionAllWithConflictingAnalyzers() {
+        // the nested merge disagrees with itself, while its first branch agrees with the outer one's other branch
+        var err = error(fullTextAnalyzer().query("""
+            FROM (FROM (FROM test | WHERE category == 1 | EVAL t = to_text(concat(title, body), {"analyzer": "whitespace"})),
+                       (FROM test | WHERE category == 2 | EVAL t = to_text(concat(title, body), {"analyzer": "simple"}))),
+                 (FROM test | WHERE category == 3 | EVAL t = to_text(concat(title, body), {"analyzer": "whitespace"}))
+            | SORT id | LIMIT 5
+            | WHERE match(t, "data")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot search column [t] after subqueries in FROM"));
+        assertThat(err, containsString("different analyzers [simple] and [whitespace]"));
+    }
+
+    public void testRuntimeTextSearchRejectedAfterUnionAllOfMappedAndStandardDeclaredColumn() {
+        // declaring the standard analyzer in the other branch does not restore the mapped rows' analyzer, whichever
+        // branch comes first and so lends the merged column its declaration
+        String declared = "| EVAL title = to_text(concat(title, \"\"), {\"analyzer\": \"standard\"})";
+        for (var branches : List.of(List.of("", declared), List.of(declared, ""))) {
+            var err = error(fullTextAnalyzer().query(unionThenTopN(branches.get(0), branches.get(1)) + "| WHERE match(title, \"data\")"));
+            assertThat(err, containsString("[MATCH] function cannot search column [title] after subqueries in FROM"));
+            assertThat(err, containsString("rather than the analyzer mapped for [title]"));
+        }
+    }
+
+    public void testRuntimeTextSearchAllowedAfterUnionAllWithInlineDeclaredAnalyzer() {
+        // the declaration is pushed into the subqueries like any conversion, and lands on a computed column, where it is allowed
+        optimize(
+            fullTextAnalyzer().query(
+                unionThenTopN(
+                    "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})",
+                    "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"simple\"})"
+                ) + "| WHERE match(to_text(t, {\"analyzer\": \"whitespace\"}), \"data\")"
+            )
+        );
+    }
+
+    public void testRuntimeTextSearchAllowedAfterUnionAllWithAgreeingAnalyzers() {
+        String declared = "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})";
+        optimize(fullTextAnalyzer().query(unionThenTopN(declared, declared) + "| WHERE match(t, \"data\")"));
+        // a branch that does not produce the column at all is filled with nulls, which have nothing to analyze
+        optimize(fullTextAnalyzer().query(unionThenTopN(declared, "") + "| WHERE match(t, \"data\")"));
+        // and no branch computing the column without a declaration is the standard analyzer everywhere
+        String undeclared = "| EVAL t = to_text(concat(title, body))";
+        optimize(fullTextAnalyzer().query(unionThenTopN(undeclared, undeclared) + "| WHERE match(t, \"data\")"));
+    }
+
+    public void testRuntimeTextSearchAllowedAfterForkWithInlineDeclaredAnalyzer() {
+        // TO_TEXT declares the analyzer for every row of the merged column right where it is searched, so nothing is
+        // substituted - exactly what the rejection of the undeclared column suggests writing
+        String search = "match(to_text(title, {\"analyzer\": \"whitespace\"}), \"data\")";
+        optimize(fullTextAnalyzer().query(HYBRID_FORK + "| KEEP title | WHERE " + search));
+        optimize(fullTextAnalyzer().query(HYBRID_FORK + "| KEEP title | WHERE match_phrase" + search.substring("match".length())));
+    }
+
     public void testRuntimeTextSearchRejectedAfterForkNestedInSubqueryBranch() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // The bare FORK at the top of the subquery branch is lifted into the enclosing union by compaction, so no
         // Fork node survives for the after-FORK check; the query is still rejected, by the SORT+LIMIT (TopN) check
         // on the lifted branches instead.
@@ -284,6 +442,166 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             | WHERE match(title, "data")
             """));
         assertThat(err, containsString("[MATCH] function cannot be used after SORT and LIMIT when it targets an indexed field"));
+    }
+
+    /**
+     * The full-text filter of an aggregate function is evaluated by the aggregation. The optimizer has the final say on which
+     * filters remain there: one shared by all the aggregate functions becomes a WHERE that is pushed into the FORK branches.
+     */
+    /**
+     * A command that only runs on the coordinator takes the aggregation there. A filter shared by all the aggregate
+     * functions becomes a WHERE that is pushed below a LOOKUP JOIN, to the shards, so only the optimized plan can tell.
+     */
+    public void testFullTextInStatsFilterAfterCoordinatorCommands() {
+        String lookup = "FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code";
+        String stats = " | STATS c = COUNT(*) WHERE match(title, \"Meditation\")";
+        optimize(fullTextAnalyzer().addLanguagesLookup().query(lookup + stats));
+        var err = error(fullTextAnalyzer().addLanguagesLookup().query(lookup + stats + ", d = COUNT(*)"));
+        assertThat(err, containsString("[MATCH] function cannot be used after LOOKUP when it targets an indexed field"));
+
+        // nothing is pushed below CHANGE_POINT
+        for (String aggs : List.of(stats, stats + ", d = COUNT(*)")) {
+            err = error(fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id" + aggs));
+            assertThat(aggs, err, containsString("[MATCH] function cannot be used after CHANGE_POINT when it targets an indexed field"));
+        }
+        // a plain WHERE right after CHANGE_POINT is rejected already by the analyzer, and names CHANGE_POINT, not the SORT and
+        // LIMIT of its plan
+        var e = expectThrows(
+            VerificationException.class,
+            () -> fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id | WHERE match(title, \"Meditation\")")
+        );
+        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after CHANGE_POINT"));
+        assertThat(e.getMessage(), not(containsString("SORT and LIMIT")));
+    }
+
+    /**
+     * A filter is pushed below an ENRICH that runs on the coordinator, to the shards, unless it needs the fields that
+     * the ENRICH adds. That goes for a WHERE and for the filter shared by all the aggregate functions of a STATS, which
+     * becomes one.
+     */
+    public void testFullTextAfterCoordinatorEnrich() {
+        String enrich = "FROM test | EVAL language_code = id | ENRICH _coordinator:languages ON language_code";
+        String match = "match(title, \"Meditation\")";
+        String both = match + " OR language_name == \"English\"";
+
+        optimize(coordinatorEnrichAnalyzer().query(enrich + " | WHERE " + match));
+        optimize(coordinatorEnrichAnalyzer().query(enrich + " | STATS c = COUNT(*) WHERE " + match));
+
+        // the subquery runs on its own, its ENRICH doesn't take the rows of the main query to the coordinator
+        optimize(coordinatorEnrichAnalyzer().query("FROM test | WHERE id IN (" + enrich + " | KEEP id) | WHERE " + match));
+
+        String error = "[MATCH] function cannot be used in a filter that stays after ENRICH _coordinator:";
+        assertThat(error(coordinatorEnrichAnalyzer().query(enrich + " | WHERE " + both)), containsString(error));
+        assertThat(error(coordinatorEnrichAnalyzer().query(enrich + " | STATS c = COUNT(*) WHERE " + both)), containsString(error));
+        // not shared by all the aggregate functions, so it stays in the aggregation
+        assertThat(
+            error(coordinatorEnrichAnalyzer().query(enrich + " | STATS c = COUNT(*) WHERE " + match + ", d = COUNT(*)")),
+            containsString("[MATCH] function cannot be used after ENRICH when it targets an indexed field")
+        );
+    }
+
+    private TestAnalyzer coordinatorEnrichAnalyzer() {
+        return analyzer().addIndex("test", "mapping-full_text_search.json")
+            .addEnrichPolicy(Enrich.Mode.COORDINATOR, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
+    }
+
+    /**
+     * The subquery is checked on its own, so a full-text filter in it after its {@code LOOKUP JOIN _coordinator:} is rejected.
+     */
+    public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
+        var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
+            FROM test
+            | WHERE id IN (FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+              | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
+            """));
+        assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
+    }
+
+    /**
+     * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
+     * plan the filter has been pushed down in, and the filter can't move past the LIMIT.
+     */
+    public void testFullTextAfterLimitWithUnionAllInInSubquery() {
+        var err = error(fullTextAnalyzer().query("""
+            FROM test
+            | LIMIT 5
+            | WHERE id IN (FROM test, (FROM test) | KEEP id)
+            | WHERE match(title, "Meditation")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
+        assumeTrue("requires JOIN on subqueries", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        var err = error(analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | LIMIT 5
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
+            | WHERE MATCH(first_name, "x")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    public void testFullTextInStatsFilterAfterFork() {
+        String fork = "FROM test | FORK (WHERE id > 0) (WHERE id > 1) | STATS c = COUNT(*) WHERE ";
+        for (String ftf : List.of("kql(\"title: Meditation\")", "qstr(\"title: Meditation\")")) {
+            optimize(fullTextAnalyzer().query(fork + ftf));
+            optimize(fullTextAnalyzer().query(fork + ftf + ", d = MAX(id) WHERE " + ftf));
+
+            var err = error(fullTextAnalyzer().query(fork + ftf + ", d = COUNT(*)"));
+            assertThat(ftf, err, containsString(" function cannot be used after FORK"));
+        }
+    }
+
+    /**
+     * INLINE STATS keeps the rows tied to their documents. In the optimized plan its aggregation is on the right of a join,
+     * and must not be taken for the one of a STATS, nor the join for a command that runs on the coordinator.
+     */
+    public void testFullTextInStatsFilterAfterInlineStats() {
+        assumeTrue("INLINE STATS must be enabled", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
+        for (String ftf : List.of("match(title, \"Meditation\")", "qstr(\"title: Meditation\")")) {
+            String stats = " | STATS c = COUNT(*) WHERE " + ftf + ", d = COUNT(*)";
+            optimize(fullTextAnalyzer().query("FROM test | INLINE STATS m = MAX(id)" + stats));
+            optimize(fullTextAnalyzer().query("FROM test | INLINE STATS m = MAX(id) + 1 BY category" + stats));
+        }
+    }
+
+    /**
+     * The subquery of {@code IN} runs as a query of its own, before the main one. Its LIMIT or STATS doesn't move the
+     * aggregation of the main query to the coordinator, unlike the same commands in the main query.
+     */
+    public void testFullTextInStatsFilterWithInSubquery() {
+        for (String ftf : List.of("match(title, \"Meditation\")", "qstr(\"title: Meditation\")")) {
+            for (String subquery : List.of("(FROM test | SORT id | LIMIT 3 | KEEP id)", "(FROM test | STATS id = MAX(id))")) {
+                String in = "id IN " + subquery;
+                optimize(fullTextAnalyzer().query("FROM test | WHERE " + in + " | STATS c = COUNT(*) WHERE " + ftf + ", d = COUNT(*)"));
+                optimize(fullTextAnalyzer().query("FROM test | STATS c = COUNT(*) WHERE " + ftf + " AND " + in + ", d = COUNT(*)"));
+                optimize(fullTextAnalyzer().query("FROM test | STATS c = COUNT(*) WHERE " + ftf + ", d = COUNT(*) WHERE " + in));
+
+                // the same command in the main query is rejected, already by the analyzer. Below the join it tells that
+                // only the subquery is skipped, not both of its sides.
+                for (String limit : List.of("LIMIT 10 | WHERE " + in, "WHERE " + in + " | LIMIT 10")) {
+                    String query = "FROM test | " + limit + " | STATS c = COUNT(*) WHERE " + ftf + ", d = COUNT(*)";
+                    var e = expectThrows(VerificationException.class, () -> fullTextAnalyzer().query(query));
+                    assertThat(query, e.getMessage(), containsString(" function cannot be used after LIMIT"));
+                }
+            }
+        }
+    }
+
+    /**
+     * A column that is an alias of an indexed field looks like one to search row by row in the analyzed plan, but the
+     * optimizer replaces it with the field, making it a Lucene query that the aggregation can't evaluate after LIMIT.
+     */
+    public void testFullTextInStatsFilterOnAliasedField() {
+        String stats = " | STATS c = COUNT(*) WHERE match(t, \"Meditation\"), d = COUNT(*)";
+        for (String commands : List.of("RENAME title AS t | LIMIT 10", "LIMIT 10 | RENAME title AS t", "EVAL t = title | LIMIT 10")) {
+            var err = error(fullTextAnalyzer().query("FROM test | " + commands + stats));
+            assertThat(commands, err, containsString("[MATCH] function cannot be used after LIMIT when it targets an indexed field"));
+        }
+        optimize(fullTextAnalyzer().query("FROM test | RENAME title AS t" + stats));
+        optimize(fullTextAnalyzer().query("FROM test | EVAL t = title" + stats));
     }
 
     public void testRuntimeTextSearchRejectedAfterForkThroughCast() {
@@ -369,7 +687,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      */
     public void testKnnIndexBackedInUnionAllSubqueryAllowedOnOlderTransportVersion() {
         assumeKnnRuntimeEnabled();
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var plan = optimizeBelowKnnRuntimeVersion(subqueryAnalyzer(), """
             FROM colors, (FROM languages)
             | WHERE KNN(rgb_vector, "007800")
@@ -378,6 +695,261 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         Knn knn = findKnn(plan);
         assertThat(knn.isRuntimeSearch(), is(false));
         assertThat(knn.field(), instanceOf(FieldAttribute.class));
+    }
+
+    // Older nodes don't support runtime MATCH options (see Match#writeTo)
+    public void testRuntimeMatchWithOptionsRejectedOnOlderTransportVersion() {
+        var e = expectThrows(VerificationException.class, () -> optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
+            ROW t = TO_TEXT("the quick brown fox")
+            | WHERE MATCH(t, "quick fox", {"operator": "AND"})
+            """));
+        assertThat(e.getMessage(), containsString(RUNTIME_MATCH_OPTIONS_UNSUPPORTED));
+    }
+
+    public void testRuntimeKeywordMatchWithLenientRejectedOnOlderTransportVersion() {
+        var e = expectThrows(VerificationException.class, () -> optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
+            ROW k = "fox"
+            | WHERE MATCH(k, "fox", {"lenient": true})
+            """));
+        assertThat(e.getMessage(), containsString(RUNTIME_MATCH_OPTIONS_UNSUPPORTED));
+    }
+
+    public void testRuntimeMatchWithoutOptionsAllowedOnOlderTransportVersion() {
+        var plan = optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
+            ROW t = TO_TEXT("the quick brown fox")
+            | WHERE MATCH(t, "quick fox")
+            """);
+        assertThat(findMatch(plan).isRuntimeSearch(), is(true));
+    }
+
+    public void testCountDistinctExactRejectedOnOlderTransportVersion() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        TransportVersion previous = TransportVersionUtils.getPreviousVersion(CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT);
+
+        // Ungrouped single-agg CDE on an allowed type is rewritten to GA operators before LogicalVerifier runs.
+        var ungroupedOnOld = optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long)");
+        assertNotNull(ungroupedOnOld);
+        assertFalse(
+            "expected ungrouped CDE to be rewritten before transport verification:\n" + ungroupedOnOld,
+            ungroupedOnOld.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(CountDistinctExact.class::isInstance)))
+        );
+
+        // Grouped CDE is not rewritten and remains rejected on nodes predating ESQL_COUNT_DISTINCT_EXACT.
+        var groupedError = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(long) BY keyword")
+        );
+        assertThat(groupedError.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
+
+        // Ungrouped DOUBLE CDE is skipped by the rewrite and remains rejected on older nodes.
+        var doubleError = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(analyzer, previous, "FROM test_all | STATS COUNT_DISTINCT_EXACT(double)")
+        );
+        assertThat(doubleError.getMessage(), containsString("COUNT_DISTINCT_EXACT is not supported on every participating node"));
+
+        var plan = optimizeWithMinimumVersion(
+            analyzer,
+            CountDistinctExact.ESQL_COUNT_DISTINCT_EXACT,
+            "FROM test_all | STATS COUNT_DISTINCT_EXACT(long) BY keyword"
+        );
+        assertNotNull(plan);
+    }
+
+    public void testAddTopNPreFilterKeptForCountDistinctExact() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        LogicalPlan plan = optimizeWithMinimumVersion(
+            analyzer,
+            TransportVersion.current(),
+            "FROM test_all | STATS COUNT_DISTINCT_EXACT(double) BY long, keyword | SORT long | LIMIT 10"
+        );
+        Holder<Aggregate> aggHolder = new Holder<>();
+        plan.forEachDown(Aggregate.class, aggHolder::setIfAbsent);
+        assertNotNull("expected Aggregate in plan: " + plan, aggHolder.get());
+        assertThat("expected TopNPreFilter directly below Aggregate: " + plan, aggHolder.get().child(), instanceOf(TopNPreFilter.class));
+    }
+
+    public void testDoubleLiteralSurrogateMatchesBitEquality() {
+        double nonCanonicalNaN = Double.longBitsToDouble(0x7ff8_0000_0000_0001L);
+        assertDoubleLiteralSurrogate(List.of(-0.0, 0.0), Literal.TRUE, 2L);
+        assertDoubleLiteralSurrogate(List.of(Double.NaN, nonCanonicalNaN), Literal.TRUE, 1L);
+        assertDoubleLiteralSurrogate(Arrays.asList(-0.0, 0.0, 0.0, Double.NaN, nonCanonicalNaN, null), Literal.TRUE, 3L);
+        assertDoubleLiteralSurrogate(List.of(-0.0, 0.0), Literal.FALSE, 2L);
+
+        // Multi-run input with -0.0/0.0/NaN duplicates spread across runs.
+        List<Double> multiRun = new ArrayList<>(206);
+        multiRun.add(-0.0);
+        multiRun.add(Double.NaN);
+        for (int i = 100; i < 200; i++) {
+            multiRun.add((double) i);
+        }
+        multiRun.add(0.0);
+        multiRun.add(null);
+        for (int i = 0; i < 100; i++) {
+            multiRun.add((double) i);
+        }
+        multiRun.add(nonCanonicalNaN);
+        multiRun.add(-0.0);
+        assertDoubleLiteralSurrogate(multiRun, Literal.TRUE, 202L);
+
+        // Strictly descending input with signed-zero/NaN/null duplicates.
+        List<Double> descending = new ArrayList<>(206);
+        descending.add(nonCanonicalNaN);
+        for (int i = 199; i >= 1; i--) {
+            descending.add((double) i);
+        }
+        descending.add(0.0);
+        descending.add(null);
+        descending.add(-0.0);
+        descending.add(Double.NaN);
+        descending.add(0.0);
+        assertDoubleLiteralSurrogate(descending, Literal.TRUE, 202L);
+
+        var allNulls = new CountDistinctExact(Source.EMPTY, new Literal(Source.EMPTY, Arrays.asList((Double) null, null), DataType.DOUBLE));
+        var allNullsCase = as(allNulls.surrogate(), Case.class);
+        assertTrue(allNullsCase.children().get(1).foldable());
+        assertThat(allNullsCase.children().get(1).fold(FoldContext.small()), equalTo(0L));
+    }
+
+    public void testDoubleLiteralSurrogateRespectsFoldLimit() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        // Two ascending runs ([100..199, 0..99]) would trigger JDK DualPivotQuicksort merge-run allocations.
+        List<Double> values = new ArrayList<>(200);
+        for (int i = 100; i < 200; i++) {
+            values.add((double) i);
+        }
+        for (int i = 0; i < 100; i++) {
+            values.add((double) i);
+        }
+        var literal = new Literal(Source.EMPTY, values, DataType.DOUBLE);
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        LogicalPlan analyzed = analyzer.minimumTransportVersion(TransportVersion.current())
+            .query("FROM test_all | STATS c = COUNT_DISTINCT_EXACT(double)")
+            .transformExpressionsUp(CountDistinctExact.class, e -> new CountDistinctExact(e.source(), literal));
+
+        long exactCharge = RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + 200L * Long.BYTES);
+
+        // Limit one byte below the exact long[] charge must fail.
+        LogicalPlanOptimizer tightOptimizer = new LogicalPlanOptimizer(
+            logicalOptimizerContext(TEST_CFG, new FoldContext(exactCharge - 1), TransportVersion.current())
+        );
+        expectThrows(FoldContext.FoldTooMuchMemoryException.class, () -> tightOptimizer.optimize(analyzed));
+
+        // Limit equal to the exact long[] charge must succeed and fold to Literal(200L).
+        LogicalPlanOptimizer exactOptimizer = new LogicalPlanOptimizer(
+            logicalOptimizerContext(TEST_CFG, new FoldContext(exactCharge), TransportVersion.current())
+        );
+        LogicalPlan optimized = exactOptimizer.optimize(analyzed);
+        Eval eval = optimized.collect(Eval.class).getFirst();
+        Case caseExpr = as(eval.fields().getFirst().children().getFirst(), Case.class);
+        assertThat(caseExpr.children().get(1), equalTo(new Literal(Source.EMPTY, 200L, DataType.LONG)));
+    }
+
+    private void assertDoubleLiteralSurrogate(List<Double> values, Literal filter, long expectedWhenNonEmpty) {
+        var literal = new Literal(Source.EMPTY, values, DataType.DOUBLE);
+        var agg = new CountDistinctExact(Source.EMPTY, literal, filter, CountDistinctExact.NO_WINDOW);
+        var caseExpr = as(agg.surrogate(), Case.class);
+        var condition = as(caseExpr.children().get(0), GreaterThan.class);
+        var rowCount = as(condition.left(), Count.class);
+        assertThat(rowCount.filter(), equalTo(filter));
+        assertTrue(caseExpr.children().get(1).foldable());
+        assertThat(caseExpr.children().get(1).fold(FoldContext.small()), equalTo(expectedWhenNonEmpty));
+        assertThat(caseExpr.children().get(2), equalTo(new Literal(Source.EMPTY, 0L, DataType.LONG)));
+
+        // Cross-check against the dedicated double aggregator's SingleState.
+        var aggSupplier = new CountDistinctExactDoubleAggregatorFunctionSupplier();
+        var breakerService = new NoneCircuitBreakerService();
+        var bigArrays = new BigArrays(null, breakerService, "test");
+        var ctx = new DriverContext(bigArrays, new BlockFactory(breakerService.getBreaker("test"), bigArrays), null);
+        Block[] out = new Block[1];
+        try (var single = aggSupplier.aggregator(ctx, List.of(0)); var builder = ctx.blockFactory().newDoubleBlockBuilder(values.size())) {
+            for (Double value : values) {
+                if (value == null) {
+                    builder.appendNull();
+                } else {
+                    builder.appendDouble(value);
+                }
+            }
+            try (
+                var page = new Page(builder.build());
+                BooleanVector noMask = ctx.blockFactory().newConstantBooleanVector(true, values.size())
+            ) {
+                single.addRawInput(page, noMask);
+            }
+            single.evaluateFinal(out, 0, ctx);
+            assertThat(BlockUtils.toJavaObject(out[0], 0), equalTo(expectedWhenNonEmpty));
+        } finally {
+            Releasables.close(out);
+        }
+    }
+
+    public void testCountDistinctExactRejectsUnsupportedGeoPoint() {
+        assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
+        TestAnalyzer analyzer = analyzerWithEnrichPolicies().addIndex("test_all", "mapping-all-types.json");
+        var e = expectThrows(
+            VerificationException.class,
+            () -> optimizeWithMinimumVersion(
+                analyzer,
+                TransportVersion.current(),
+                "ROW p = TO_GEOPOINT(\"POINT (0 0)\") | STATS COUNT_DISTINCT_EXACT(p)"
+            )
+        );
+        assertThat(e.getMessage(), containsString("type [geo_point]"));
+    }
+
+    public void testRuntimeMatchWithOptionsAllowedOnSearchFunctionOptionsVersion() {
+        var plan = optimizeWithMinimumVersion(fullTextAnalyzer(), FullTextFunction.ESQL_OPTIONS_FOR_SEARCH_FUNCTIONS, """
+            ROW t = TO_TEXT("the quick brown fox")
+            | WHERE MATCH(t, "quick fox", {"operator": "AND"})
+            """);
+        assertThat(findMatch(plan).isRuntimeSearch(), is(true));
+    }
+
+    public void testIndexBackedMatchWithOptionsAllowedOnOlderTransportVersion() {
+        // the coordinator-built query builder carries the options to older nodes
+        var plan = optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
+            FROM test
+            | WHERE MATCH(title, "quick fox", {"operator": "AND"})
+            """);
+        assertThat(findMatch(plan).isRuntimeSearch(), is(false));
+    }
+
+    public void testIndexBackedInUnionAllSubqueryMatchWithOptionsAllowedOnOlderTransportVersion() {
+        // title is a runtime search on the merged column at analysis time, and only becomes index-backed once the
+        // filter is pushed into the branches
+        var plan = optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
+            FROM (FROM test | WHERE category == 1),
+                 (FROM test | WHERE category == 2)
+            | WHERE MATCH(title, "quick fox", {"operator": "AND"})
+            """);
+
+        List<Match> matches = new ArrayList<>();
+        plan.forEachDown(LogicalPlan.class, node -> node.forEachExpression(Match.class, matches::add));
+        assertThat(matches, hasSize(2));
+        for (Match match : matches) {
+            assertThat(match.isRuntimeSearch(), is(false));
+            assertThat(match.field(), instanceOf(FieldAttribute.class));
+        }
+    }
+
+    private static final String RUNTIME_MATCH_OPTIONS_UNSUPPORTED =
+        "[MATCH] options on a non-index-mapped field or expression are not supported on every participating node";
+
+    private static Match findMatch(LogicalPlan plan) {
+        List<Match> functions = new ArrayList<>();
+        plan.forEachDown(LogicalPlan.class, node -> node.forEachExpression(Match.class, functions::add));
+        assertThat(functions, hasSize(1));
+        return functions.getFirst();
+    }
+
+    private LogicalPlan optimizeBelowSearchFunctionOptionsVersion(TestAnalyzer analyzer, String query) {
+        return optimizeWithMinimumVersion(
+            analyzer,
+            TransportVersionUtils.getPreviousVersion(FullTextFunction.ESQL_OPTIONS_FOR_SEARCH_FUNCTIONS),
+            query
+        );
     }
 
     private static void assumeKnnRuntimeEnabled() {
@@ -397,9 +969,12 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * support guard reads the optimizer's minimum version, so it must be set there and not only on the analyzer.
      */
     private LogicalPlan optimizeBelowKnnRuntimeVersion(TestAnalyzer analyzer, String query) {
-        TransportVersion beforeFeature = TransportVersionUtils.getPreviousVersion(Knn.ESQL_KNN_RUNTIME_FIELD);
-        LogicalPlan analyzed = analyzer.minimumTransportVersion(beforeFeature).query(query);
-        LogicalPlanOptimizer optimizer = new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), beforeFeature));
+        return optimizeWithMinimumVersion(analyzer, TransportVersionUtils.getPreviousVersion(Knn.ESQL_KNN_RUNTIME_FIELD), query);
+    }
+
+    private LogicalPlan optimizeWithMinimumVersion(TestAnalyzer analyzer, TransportVersion minimumVersion, String query) {
+        LogicalPlan analyzed = analyzer.minimumTransportVersion(minimumVersion).query(query);
+        LogicalPlanOptimizer optimizer = new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), minimumVersion));
         return optimizer.optimize(analyzed);
     }
 
@@ -955,7 +1530,7 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     public void testEnrichRemoteRejected() {
         assumeTrue("requires EXTERNAL command capability", EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled());
 
-        var testAnalyzer = external().addEnrichPolicy(
+        var testAnalyzer = externalCommand().addEnrichPolicy(
             Enrich.Mode.REMOTE,
             EnrichPolicy.MATCH_TYPE,
             "languages_policy",
@@ -974,40 +1549,100 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         );
     }
 
-    public void testEmbeddingLiteralValues() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("""
-            from test
-            | EVAL embedding = EMBEDDING(first_name, "embedding-inference-id")
+    public void testRemoteEnrichRejectedAfterEql() {
+        String err = error(eqlAnalyzer().query("""
+            EQL eql_test "process where true"
+            | EVAL language_code = TO_INT(pid / 100)
+            | ENRICH _remote:languages ON language_code
             """));
-        assertThat(err, is("2:20: first argument for [EMBEDDING(first_name, \"embedding-inference-id\")] must be a constant string"));
-
-        err = error(testAnalyzer.query("""
-            from test
-            | EVAL embedding = EMBEDDING("my text", first_name)
-            """));
-        assertThat(err, is("2:20: second argument for [EMBEDDING(\"my text\", first_name)] must be a constant string"));
+        assertThat(
+            err,
+            containsString(
+                "3:3: ENRICH with remote policy can't be executed after [EQL eql_test \"process where true\"]@1:1"
+                    + "; the EQL source command returns its events to the coordinating node and is incompatible with remote ENRICH"
+            )
+        );
     }
 
-    public void testEmbeddingFunctionInvalidQuery() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
-
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
-
-        var err = error(testAnalyzer.query("from test | EVAL embedding = EMBEDDING(last_name, ?)", EMBEDDING_INFERENCE_ID));
-        assertThat(err, is("1:30: first argument for [EMBEDDING(last_name, ?)] must be a constant string"));
+    public void testLookupJoinBeforeRemoteEnrichRejectedAfterEql() {
+        String err = error(eqlAnalyzer().query("""
+            EQL eql_test "process where true"
+            | EVAL language_code = TO_INT(pid / 100)
+            | LOOKUP JOIN languages_lookup ON language_code
+            | ENRICH _remote:languages ON language_code
+            """));
+        assertThat(
+            err,
+            containsString("3:3: LOOKUP JOIN with remote indices can't be executed after [EQL eql_test \"process where true\"]@1:1")
+        );
     }
 
-    public void testEmbeddingFunctionInvalidInferenceId() {
-        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
+    public void testRemoteEnrichAllowedAfterCoordinatorOnlyPlanInWhereInSubquery() {
+        var testAnalyzer = analyzer().addDefaultIndex()
+            .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
+        optimize(testAnalyzer.query("""
+            FROM test
+            | WHERE languages IN (FROM test | STATS c = COUNT(*) BY languages | KEEP languages)
+            | EVAL language_code = languages
+            | ENRICH _remote:languages ON language_code
+            """));
+    }
 
-        var testAnalyzer = analyzer().addIndex("test", "mapping-default.json").addAnalysisTestsInferenceResolution();
+    public void testRemoteEnrichRejectedAfterEqlFilteredByWhereInSubquery() {
+        String err = error(eqlAnalyzer().addDefaultIndex().query("""
+            EQL eql_test "process where true"
+            | EVAL languages = TO_INT(pid / 100)
+            | WHERE languages IN (FROM test | KEEP languages)
+            | EVAL language_code = languages
+            | ENRICH _remote:languages ON language_code
+            """));
+        assertThat(
+            err,
+            containsString(
+                "5:3: ENRICH with remote policy can't be executed after [EQL eql_test \"process where true\"]@1:1"
+                    + "; the EQL source command returns its events to the coordinating node and is incompatible with remote ENRICH"
+            )
+        );
+    }
 
-        var err = error(testAnalyzer.query("from test | EVAL embedding = EMBEDDING(\"query\", last_name)", EMBEDDING_INFERENCE_ID));
-        assertThat(err, is("1:30: second argument for [EMBEDDING(\"query\", last_name)] must be a constant string"));
+    public void testRemoteEnrichRejectedAfterCoordinatorOnlyPlanFilteredByWhereInSubquery() {
+        var testAnalyzer = analyzer().addDefaultIndex()
+            .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
+        String err = error(testAnalyzer.query("""
+            FROM test
+            | STATS c = COUNT(*) BY languages
+            | WHERE c IN (FROM test | EVAL c = TO_LONG(languages) | KEEP c)
+            | EVAL language_code = languages
+            | ENRICH _remote:languages ON language_code
+            """));
+        assertThat(err, containsString("5:3: ENRICH with remote policy can't be executed after [STATS c = COUNT(*) BY languages]@2:3"));
+    }
+
+    /**
+     * A remote index in the query a LOOKUP JOIN reads its rows from makes the join remote, in an IN subquery as in the main query,
+     * so the join can't follow STATS.
+     */
+    public void testRemoteLookupJoinAfterStatsWithWhereInSubquery() {
+        var testAnalyzer = analyzer().addDefaultIndex().addIndex("test,remote:test", "mapping-default.json").addLanguagesLookup();
+        String expected = "LOOKUP JOIN with remote indices can't be executed after [STATS c = COUNT(*) BY languages]";
+        assertThat(error(testAnalyzer.query("""
+            FROM test
+            | WHERE languages IN (FROM test,remote:test | STATS c = COUNT(*) BY languages | EVAL language_code = languages
+              | LOOKUP JOIN languages_lookup ON language_code | KEEP languages)
+            """)), containsString(expected));
+        assertThat(error(testAnalyzer.query("""
+            FROM test,remote:test
+            | WHERE languages IN (FROM test | KEEP languages)
+            | STATS c = COUNT(*) BY languages
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            """)), containsString(expected));
+    }
+
+    private TestAnalyzer eqlAnalyzer() {
+        return analyzer().addIndex("eql_test", "mapping-eql_test.json")
+            .addLanguagesLookup()
+            .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
     }
 
     // Regression for #142026.

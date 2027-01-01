@@ -343,17 +343,38 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
+     * A field with a type ES|QL doesn't support in some indices is also {@code null} in every row where nothing casts it.
+     */
+    @Override
+    public boolean isAlwaysNull() {
+        return super.isAlwaysNull() || field instanceof TypeConflictedField tcf && tcf.hasUnsupportedType();
+    }
+
+    /**
      * If the underlying field is a {@link TypeConflictedField} (ambiguous type across indices),
      * converts this attribute into an {@link UnsupportedAttribute} with a descriptive error message
      * so the analyzer can surface a clear user-facing error.
      */
     public Attribute flagTypeConflicts() {
         if (field instanceof TypeConflictedField tcf) {
-            // Field has conflicting types across indices — build a user-facing error message.
-            String unresolvedMessage = "Cannot use field [" + name() + "] due to ambiguities being " + tcf.errorMessage();
-            List<String> types = tcf.getTypesToIndices().keySet().stream().toList();
+            // A field that has an unsupported type is unsupported, with the default message, as it is when every index is unsupported.
+            // Its other types are no suggestion of a cast: the field can only be cast to the types it converts to.
+            // Otherwise the field has conflicting types across indices — build a user-facing error message.
+            String unresolvedMessage = tcf.hasUnsupportedType()
+                ? null
+                : "Cannot use field [" + name() + "] due to ambiguities being " + tcf.errorMessage();
+            List<String> types = tcf.originalTypes();
             // Preserve the original NameId so downstream attribute-resolution stays consistent.
-            return new UnsupportedAttribute(source(), name(), new UnsupportedEsField(tcf.getName(), types), unresolvedMessage, id());
+            // A field with an unsupported type is null in every row, like one that is unsupported in every index.
+            return new UnsupportedAttribute(
+                source(),
+                null,
+                name(),
+                new UnsupportedEsField(tcf.getName(), types),
+                unresolvedMessage,
+                id(),
+                tcf.hasUnsupportedType()
+            );
         }
         return this;
     }

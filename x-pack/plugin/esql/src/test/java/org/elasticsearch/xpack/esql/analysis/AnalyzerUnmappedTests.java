@@ -14,6 +14,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -43,6 +44,7 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -1419,7 +1421,10 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             );
     }
 
-    /** [foo] is double in idx1, long in idx2 and unmapped in idx3; [k] is keyword everywhere. */
+    /**
+     * [foo] is double in idx1, long in idx2 and unmapped in idx3; [k] is keyword everywhere. Casts are not lenient, so a cast of
+     * [foo] that doesn't accept keyword fails under load, which shows that the load mode was applied to it.
+     */
     private TestAnalyzer partiallyUnmappedFoo() {
         FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
             List.of(
@@ -1429,7 +1434,8 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             ),
             List.of()
         );
-        return analyzer().addIndex("idx*", mergedResolution("idx*", caps, true));
+        return analyzer().minimumTransportVersion(TransportVersionUtils.getPreviousVersion(ConvertFunction.LENIENT_CAST))
+            .addIndex("idx*", mergedResolution("idx*", caps, true));
     }
 
     /**
@@ -3398,16 +3404,25 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     /**
-     * Reproducer for #150375.
+     * Reproducer for #150375. Below {@link ConvertFunction#LENIENT_CAST} it fails. Otherwise the mapped type the cast doesn't accept is
+     * {@code null}, and the query warns about it.
      */
-    public void testTwoLeggedPunkExplicitCastRejectingMappedTypeFails() {
+    public void testTwoLeggedPunkExplicitCastRejectingMappedType() {
         assumeTrue("Requires OPTIONAL_FIELDS_V5", EsqlCapabilities.Cap.OPTIONAL_FIELDS_V5.isEnabled());
 
-        analyzer().addIndex(partialIpIndex())
-            .statementError(
-                setUnmappedLoad("FROM idx* | EVAL x = partial_ip::integer | KEEP x"),
-                containsString("Mapped types [ip] of partially unmapped field [partial_ip] cannot be accepted in [partial_ip::integer]")
-            );
+        String query = "FROM idx* | EVAL x = partial_ip::integer | KEEP x";
+        if (minimumVersion.supports(ConvertFunction.LENIENT_CAST) == false) {
+            analyzer().addIndex(partialIpIndex())
+                .statementError(
+                    setUnmappedLoad(query),
+                    containsString("Mapped types [ip] of partially unmapped field [partial_ip] cannot be accepted in [partial_ip::integer]")
+                );
+            return;
+        }
+        var plan = analyzer().addIndex(partialIpIndex()).statement(setUnmappedLoad(query));
+        assertTrue(plan.resolved());
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.INTEGER));
+        assertWarnings("Field [partial_ip] of type [ip] cannot be converted to [INTEGER] and will be null where it has that type.");
     }
 
     /**

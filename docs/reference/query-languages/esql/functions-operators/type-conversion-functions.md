@@ -46,4 +46,4 @@ These functions fail the query instead:
 * [`TO_LONG`](type-conversion-functions/to_long.md) and [`TO_INTEGER`](type-conversion-functions/to_integer.md) with a `base`: they only parse strings.
 * [`TO_DEGREES`](type-conversion-functions/to_degrees.md) and [`TO_RADIANS`](type-conversion-functions/to_radians.md): they calculate with a number, so they aren't casts.
 
-Fields mapped to more than one type, and fields of an unsupported type, are not converted to `null` either: they fail the query, as they always did.
+Fields of an unsupported type are not converted to `null` either: they fail the query, as they always did. For fields mapped to more than one type, see [Types that can't be converted](../esql-multi-index.md#esql-multi-index-union-unconvertible).

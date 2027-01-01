@@ -192,6 +192,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetShadowRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -287,6 +288,7 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -5365,23 +5367,36 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 if (convert instanceof ToGauge && ToGauge.isNoOpOnAllUnionTypes(tcf)) {
                     return fa;
                 }
+                // A type the conversion doesn't accept still gets its conversion, which is null for it, when every node can take part in
+                // a lenient conversion and every type of the field can be sent to them.
+                boolean lenient = isLenient(convert, tcf.types(), context);
                 tcf.types().forEach(type -> {
-                    if (supportedTypes.contains(type.widenSmallNumeric())) {
+                    if (lenient || supportedTypes.contains(type.widenSmallNumeric())) {
                         typeResolutions(convert, type, fa, tcf, typeResolutions);
                     }
                 });
 
                 // If all mapped types were resolved, create a new FieldAttribute with the resolved UnionTypeEsField
                 if (typeResolutions.size() == tcf.getTypesToIndices().size()) {
-                    for (Expression conversion : typeResolutions.values()) {
-                        String unusable = unusableAsFieldConversion(conversion, convertExpression);
+                    for (Map.Entry<TypeResolutionKey, Expression> typeResolution : typeResolutions.entrySet()) {
+                        Expression conversion = typeResolution.getValue();
+                        // The conversion of a type it doesn't accept, which a lenient conversion keeps, is null and not evaluated, but
+                        // its other arguments must be valid
+                        String unusable = supportedTypes.contains(typeResolution.getKey().fieldType().widenSmallNumeric())
+                            ? unusableAsFieldConversion(conversion, convertExpression)
+                            : conversion.children().size() > 1 ? invalidArgumentsWithoutInput(conversion)
+                            : null;
                         if (unusable != null) {
                             return new UnresolvedAttribute(fa.source(), fa.name(), unusable);
                         }
                     }
                     boolean loadUnmappedFields = context.unmappedResolution().loadsUnmappedFields();
-                    if (skipMultiTypeForPotentiallyUnmappedKeyword(loadUnmappedFields, tcf, supportedTypes)) {
+                    // A lenient conversion that can't convert a keyword is null where the field is unmapped, like for any other type
+                    if (lenient == false && skipMultiTypeForPotentiallyUnmappedKeyword(loadUnmappedFields, tcf, supportedTypes)) {
                         return convertExpression;
+                    }
+                    if (lenient) {
+                        warnUnconvertedTypes(convert, fa, tcf, supportedTypes, context);
                     }
 
                     Expression potentiallyUnmappedConversion = tcf.isPotentiallyUnmapped()
@@ -5407,12 +5422,30 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     }
 
                     Set<DataType> supportedTypes = convert.supportedTypes();
-                    if (areMappedTypesSupported(unionTypeEsField, supportedTypes) == false) {
+                    // A lenient conversion takes the types it doesn't accept: its conversion of them is null.
+                    boolean lenient = isLenient(convert, mappedTypes(unionTypeEsField), context);
+                    if (lenient == false && areMappedTypesSupported(unionTypeEsField, supportedTypes) == false) {
                         return new UnresolvedAttribute(
                             fa.source(),
                             fa.name(),
                             unsupportedExplicitCastMessage(unionTypeEsField, supportedTypes, fa.name(), convertExpression.sourceText())
                         );
+                    }
+                    if (lenient) {
+                        // The analyzer isn't allowed on an index-mapped field, and the post-analysis verifier can't see a cast that is
+                        // folded into the field, as this one is
+                        if (convert instanceof ToText toText && toText.valuesAnalyzer() != null) {
+                            return new UnresolvedAttribute(fa.source(), fa.name(), ToText.analyzerOnMappedFieldMessage(fa.name()));
+                        }
+                        // The other arguments, like the options of TO_IP, are still checked: the conversion of a type it doesn't accept
+                        // is null, and substituting its surrogate below would drop them
+                        String invalidArguments = convertExpression.children().size() > 1
+                            ? invalidArgumentsWithoutInput(convertExpression)
+                            : null;
+                        if (invalidArguments != null) {
+                            return new UnresolvedAttribute(fa.source(), fa.name(), invalidArguments);
+                        }
+                        warnUnconvertedMappedTypes(convert, fa, unionTypeEsField, supportedTypes, context);
                     }
 
                     Expression unmappedExpr = unionTypeEsField.getUnmappedConversionExpression();
@@ -5430,6 +5463,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             // At the moment this path is exercised by TO_DEGREES/TO_RADIANS for single-type PUNKs under LOAD.
                             // Function cannot consume keyword, so keep mapped branches and nullify unmapped ones. See #150378.
                             rewrapped = rewrapped.withPotentiallyUnmappedExpression(null);
+                            boolean mappedTypeIsNull = mappedTypes(unionTypeEsField).stream()
+                                .anyMatch(type -> supportedTypes.contains(type.widenSmallNumeric()) == false);
+                            if (lenient && mappedTypeIsNull) {
+                                // The cast already warns that a mapped type is null, as it does not accept it. Like it, the keyword
+                                // where the field is unmapped is null: say so too. (When the mapped types are accepted, the unmapped
+                                // ones are null without a warning, as they always were.)
+                                warnUnconvertedUnmappedValues(convert, fa, context);
+                            }
                         }
                     } else if (unmappedExpr != null) {
                         throw new IllegalStateException("Unexpected potentially unmapped expression for [" + fa.fieldName() + "]");
@@ -5469,6 +5510,110 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
             }
             return null;
+        }
+
+        /**
+         * Whether the conversion of a field mapped to several types has a conversion for every type, including the ones it doesn't
+         * accept, which are {@code null}. That needs every node of the query to support lenient conversions, a function that is lenient
+         * on the type of its input, and types that every node can read.
+         */
+        private static boolean isLenient(ConvertFunction convert, Collection<DataType> types, AnalyzerContext context) {
+            if (context.minimumVersion().supports(ConvertFunction.LENIENT_CAST) == false || convert.lenientOnInputType() == false) {
+                return false;
+            }
+            boolean isSnapshot = Build.current().isSnapshot();
+            return types.stream()
+                .allMatch(
+                    // An unsupported type is any type some node can't read, or ES|QL doesn't have: its leg is null, without reading it.
+                    type -> type == DataType.UNSUPPORTED
+                        // Small numerics are widened when loaded: it's the widened type that a query can return.
+                        || (DataType.isRepresentableInOutput(type.widenSmallNumeric())
+                            && type.supportedVersion().supportedOn(context.minimumVersion(), isSnapshot))
+                );
+        }
+
+        /**
+         * Warns, for each type of the field that the conversion doesn't accept, that the field is {@code null} in the indices that
+         * map it. Like every warning of the analysis, it's only sent if the query is valid.
+         */
+        private static void warnUnconvertedTypes(
+            ConvertFunction convert,
+            FieldAttribute fa,
+            TypeConflictedField tcf,
+            Set<DataType> supportedTypes,
+            AnalyzerContext context
+        ) {
+            // The types that ES|QL doesn't support are named as the indices have them, like rank_feature, instead of as unsupported.
+            Map<String, Set<String>> unconverted = new TreeMap<>();
+            tcf.getTypesToIndices().forEach((typeName, indices) -> {
+                DataType type = DataType.fromTypeName(typeName);
+                if (type == DataType.UNSUPPORTED) {
+                    unconverted.putAll(tcf.unsupportedOriginalTypesToIndices());
+                } else if (supportedTypes.contains(type.widenSmallNumeric()) == false) {
+                    unconverted.put(type.typeName(), indices);
+                }
+            });
+            unconverted.forEach((typeName, indices) -> {
+                // A truncated list ends with a "..." sentinel, which stays last.
+                List<String> names = new ArrayList<>(indices.stream().filter(i -> i.equals("...") == false).sorted().toList());
+                if (names.size() < indices.size()) {
+                    names.add("...");
+                }
+                context.deferredHeaderWarnings()
+                    .add(
+                        Strings.format(
+                            "Field [%s] of type [%s] in [%s] cannot be converted to [%s] and will be null in those indices.",
+                            fa.fieldName().string(),
+                            typeName,
+                            String.join(", ", names),
+                            convert.dataType().nameUpper()
+                        )
+                    );
+            });
+            if (tcf.isPotentiallyUnmapped() && supportedTypes.contains(KEYWORD) == false) {
+                warnUnconvertedUnmappedValues(convert, fa, context);
+            }
+        }
+
+        /** Warns that the field is {@code null} where it is unmapped, as its values are read there as a keyword, which isn't converted. */
+        private static void warnUnconvertedUnmappedValues(ConvertFunction convert, FieldAttribute fa, AnalyzerContext context) {
+            context.deferredHeaderWarnings()
+                .add(
+                    Strings.format(
+                        "Field [%s] of type [keyword] cannot be converted to [%s] and will be null where it has that type.",
+                        fa.fieldName().string(),
+                        convert.dataType().nameUpper()
+                    )
+                );
+        }
+
+        /**
+         * Like {@link #warnUnconvertedTypes} for a field that was already a union when the conversion came, which doesn't know the
+         * indices of each type.
+         */
+        private static void warnUnconvertedMappedTypes(
+            ConvertFunction convert,
+            FieldAttribute fa,
+            UnionTypeEsField unionTypeEsField,
+            Set<DataType> supportedTypes,
+            AnalyzerContext context
+        ) {
+            mappedTypes(unionTypeEsField).stream()
+                .filter(type -> supportedTypes.contains(type.widenSmallNumeric()) == false)
+                .map(DataType::typeName)
+                .distinct()
+                .sorted()
+                .forEach(
+                    typeName -> context.deferredHeaderWarnings()
+                        .add(
+                            Strings.format(
+                                "Field [%s] of type [%s] cannot be converted to [%s] and will be null where it has that type.",
+                                fa.fieldName().string(),
+                                typeName,
+                                convert.dataType().nameUpper()
+                            )
+                        )
+                );
         }
 
         private static boolean skipMultiTypeForPotentiallyUnmappedKeyword(
@@ -5552,6 +5697,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
         }
 
+        /** The types a union field is mapped as: the types its per-type conversions read. */
+        private static List<DataType> mappedTypes(UnionTypeEsField unionTypeEsField) {
+            return unionTypeEsField.getConversionExpressions()
+                .stream()
+                .map(e -> e instanceof AbstractConvertFunction convertFunction ? convertFunction.field().dataType() : DataType.UNSUPPORTED)
+                .toList();
+        }
+
         private static String unsupportedMappedTypeNames(UnionTypeEsField unionTypeEsField, Set<DataType> supportedTypes) {
             return unionTypeEsField.getConversionExpressions().stream().<String>mapMulti((e, consumer) -> {
                 if (e instanceof AbstractConvertFunction cf) {
@@ -5612,10 +5765,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 children.set(i, children.get(i).transformUp(Expression.class, SubstituteSurrogateExpressions::rule));
             }
             Expression e = ((Expression) convert).replaceChildren(children);
-            if (e.children().size() > 1 && e.typeResolved().unresolved()) {
+            boolean nullForThisType = convert.lenientOnInputType() && convert.supportedTypes().contains(type.widenSmallNumeric()) == false;
+            // The size is checked first: resolving a conversion caches state in it, like the evaluators of TO_STRING, which the field
+            // then retains for each of its types.
+            if (e.children().size() > 1 && (nullForThisType ? invalidArgumentsWithoutInput(e) != null : e.typeResolved().unresolved())) {
                 // Only with other arguments, like the options of TO_IP or the base of TO_LONG: a surrogate can only be substituted when
                 // they are valid. The caller reports the error. Conversions of the field alone don't resolve for every type they
-                // convert, like small numerics, which are widened when converting.
+                // convert, like small numerics, which are widened when converting. The conversion of a type that a lenient
+                // conversion doesn't accept is unresolved too, but it is null and has no error to report when the other arguments are
+                // valid, which it checks with a null input: it still has to be substituted, because the surrogates are not serializable.
                 return e;
             }
             /*
@@ -5624,6 +5782,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
              * TO_IP is expected to be resolved there.
              */
             return SubstituteSurrogateExpressions.rule(e);
+        }
+
+        /**
+         * Why {@code conversion} doesn't resolve when its input is {@code null}, which every conversion accepts: only its other
+         * arguments, like the options of TO_IP, can make it fail. {@code null} if they are valid.
+         */
+        private static @Nullable String invalidArgumentsWithoutInput(Expression conversion) {
+            List<Expression> children = new ArrayList<>(conversion.children());
+            children.set(0, Literal.NULL);
+            Expression.TypeResolution resolution = conversion.replaceChildren(children).typeResolved();
+            return resolution.unresolved() ? resolution.message() : null;
         }
     }
 
@@ -5756,7 +5925,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         private static EsField asTransportable(EsField field) {
             if (field instanceof TypeConflictedField tcf) {
-                return new UnsupportedEsField(tcf.getName(), tcf.getTypesToIndices().keySet().stream().toList());
+                return new UnsupportedEsField(tcf.getName(), tcf.originalTypes());
             }
             if (field instanceof InvalidMappedRoleField role) {
                 return new UnsupportedEsField(role.getName(), List.of());
@@ -6728,10 +6897,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Map<LogicalPlan, LogicalPlan> parentOf
         ) {
             Map<String, Set<AbstractConvertFunction>> convertFunctions = new HashMap<>();
+            Set<String> alwaysNullInDedup = new HashSet<>();
             LogicalPlan current = parentOf.get(unionAll);
             while (current != null) {
                 current.forEachExpression(AbstractConvertFunction.class, f -> {
-                    if (f.field() instanceof Attribute attr) {
+                    if (f.field() instanceof Attribute attr && alwaysNullInDedup.contains(attr.name()) == false) {
                         // get the attribute from the UnionAll output by name and id
                         unionAll.output()
                             .stream()
@@ -6744,6 +6914,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     // Parent plans see aggregate output, not union branch columns, even when a grouping key
                     // preserves the same name and id. Stop here, as ResolveUnionTypes does for its isAfterAggregate guard.
                     break;
+                }
+                if (current instanceof Dedup dedup) {
+                    // DEDUP doesn't compare a column that is always null, so a conversion above it must not read its values below it
+                    dedup.output().stream().filter(Attribute::isAlwaysNull).forEach(a -> alwaysNullInDedup.add(a.name()));
                 }
                 current = parentOf.get(current);
             }

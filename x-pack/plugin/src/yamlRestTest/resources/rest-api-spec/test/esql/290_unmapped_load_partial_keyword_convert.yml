@@ -1,7 +1,7 @@
 ---
 setup:
   - requires:
-      test_runner_features: [ capabilities, allowed_warnings_regex, contains ]
+      test_runner_features: [ capabilities, allowed_warnings_regex, warnings_regex, contains ]
       capabilities:
         - method: POST
           path: /_query
@@ -106,7 +106,7 @@ setup:
           capabilities: [ lenient_cast ]
       reason: 'requires casts that are null instead of failing for an input type they do not convert'
   - do:
-      allowed_warnings_regex:
+      warnings_regex:
         - "\\[x\\] of type \\[keyword\\] cannot be converted to \\[AGGREGATE_METRIC_DOUBLE\\] and will be null\\."
       esql.query:
         body:
@@ -120,15 +120,50 @@ setup:
   - match: { values.1: [ null ] }
 ---
 'aggregate_metric_double cast on punk field':
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ lenient_cast ]
+      reason: 'requires casts that are null instead of failing for an input type they do not convert'
   - do:
-      catch: bad_request
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      warnings_regex:
+        - "Field \\[foo\\] of type \\[keyword\\] cannot be converted to \\[AGGREGATE_METRIC_DOUBLE\\] and will be null where it has that type\\."
       esql.query:
         body:
           # [foo] is double in index1
           # [foo] is long in index2
-          # [foo] is unmapped in index3
-          query: 'SET unmapped_fields="load"; FROM index* | EVAL x = foo::aggregate_metric_double'
-  - match: { status: 400 }
-  - match: { error.type: verification_exception }
-  - contains: { error.reason: 'Found 1 problem' }
-  - contains: { error.reason: 'line 1:52: Cannot use field [foo] due to ambiguities being mapped as [3] incompatible types: [keyword] due to loading from _source, [double] in [index1], [long] in [index2]' }
+          # [foo] is unmapped in index3, where it is loaded as a keyword, which can't be cast
+          query: 'SET unmapped_fields="load"; FROM index* METADATA _index | EVAL x = foo::aggregate_metric_double | KEEP _index, x | SORT _index'
+  - match: { columns.1.type: "aggregate_metric_double" }
+  - length: { values: 3 }
+  - match: { values.0: [ "index1", "{\"min\":0.0,\"max\":0.0,\"sum\":0.0,\"value_count\":1}" ] }
+  - match: { values.1: [ "index2", "{\"min\":0.0,\"max\":0.0,\"sum\":0.0,\"value_count\":1}" ] }
+  - match: { values.2: [ "index3", null ] }
+---
+'tdigest cast of a punk field of types it does not convert':
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ lenient_cast ]
+      reason: 'requires casts that are null instead of failing for an input type they do not convert'
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      warnings_regex:
+        - "Field \\[foo\\] of type \\[double\\] in \\[index1\\] cannot be converted to \\[TDIGEST\\] and will be null in those indices\\."
+        - "Field \\[foo\\] of type \\[long\\] in \\[index2\\] cannot be converted to \\[TDIGEST\\] and will be null in those indices\\."
+        - "Field \\[foo\\] of type \\[keyword\\] cannot be converted to \\[TDIGEST\\] and will be null where it has that type\\."
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM index* | EVAL x = foo::tdigest | KEEP x'
+  - match: { columns.0.type: "tdigest" }
+  - length: { values: 3 }
+  - match: { values.0: [ null ] }
+  - match: { values.1: [ null ] }
+  - match: { values.2: [ null ] }

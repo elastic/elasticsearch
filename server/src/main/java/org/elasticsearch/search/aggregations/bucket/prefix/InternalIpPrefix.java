@@ -335,11 +335,14 @@ public class InternalIpPrefix extends InternalMultiBucketAggregation<InternalIpP
         if (o == null || getClass() != o.getClass()) return false;
         if (super.equals(o) == false) return false;
         InternalIpPrefix that = (InternalIpPrefix) o;
-        return minDocCount == that.minDocCount && Objects.equals(format, that.format) && Objects.equals(buckets, that.buckets);
+        return keyed == that.keyed
+            && minDocCount == that.minDocCount
+            && Objects.equals(format, that.format)
+            && Objects.equals(buckets, that.buckets);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), format, minDocCount, buckets);
+        return Objects.hash(super.hashCode(), format, keyed, minDocCount, buckets);
     }
 }

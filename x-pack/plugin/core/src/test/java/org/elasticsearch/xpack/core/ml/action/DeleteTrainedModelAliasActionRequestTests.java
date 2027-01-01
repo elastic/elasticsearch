@@ -19,7 +19,14 @@ public class DeleteTrainedModelAliasActionRequestTests extends AbstractWireSeria
 
     @Override
     protected Request mutateInstance(Request instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String modelAlias = instance.getModelAlias();
+        String modelId = instance.getModelId();
+        int value = randomInt(1);
+        return switch (value) {
+            case 0 -> new Request(randomValueOtherThan(modelAlias, () -> randomAlphaOfLength(10)), modelId);
+            case 1 -> new Request(modelAlias, randomValueOtherThan(modelId, () -> randomAlphaOfLength(10)));
+            default -> throw new IllegalStateException("Unexpected value " + value);
+        };
     }
 
     @Override

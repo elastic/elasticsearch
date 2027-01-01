@@ -49,7 +49,9 @@ public final class TSDBDocValuesFormatSelector {
                 useLargeNumericBlockSize,
                 useLargeBinaryBlockSize,
                 writePartitions,
-                fieldContextResolver
+                fieldContextResolver,
+                // every index on the ES95 codec writes its dimensions in the run-table ordinal layout
+                true
             );
         }
         return ES819TSDBDocValuesFormatFactory.createDocValuesFormat(

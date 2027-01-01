@@ -133,6 +133,19 @@ public class ES819TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTe
         return codecWithOptimizedMerge;
     }
 
+    public void testEncodeOrdinalRange() throws IOException {
+        doTestEncodeOrdinalRange(
+            minDocsPerOrdinalForRangeEncoding -> new ES819TSDBDocValuesFormat(
+                random().nextInt(16, 128),
+                minDocsPerOrdinalForRangeEncoding,
+                random().nextBoolean(),
+                TSDBDocValuesTestUtil.randomBinaryCompressionMode(),
+                randomBoolean(),
+                TSDBDocValuesTestUtil.randomNumericBlockSize()
+            )
+        );
+    }
+
     @Override
     protected Codec getCodecWithPrefixPartitions(boolean writePrefixPartitions) {
         final DocValuesFormat format = new ES819Version3TSDBDocValuesFormat(

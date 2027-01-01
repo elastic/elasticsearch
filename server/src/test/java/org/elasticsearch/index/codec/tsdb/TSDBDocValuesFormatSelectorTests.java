@@ -29,7 +29,8 @@ import static org.hamcrest.Matchers.startsWith;
 
 public class TSDBDocValuesFormatSelectorTests extends ESTestCase {
 
-    private static final String ES95_CODEC_NAME = "ES95TSDB";
+    // every index on the ES95 codec writes the run-table variant of the format
+    private static final String ES95_CODEC_NAME = "ES95RTTSDB";
 
     private static List<IndexMode> indexModesUnderTest() {
         List<IndexMode> modes = new ArrayList<>(List.of(IndexMode.TIME_SERIES, IndexMode.STANDARD, IndexMode.LOGSDB));

@@ -13,6 +13,7 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
@@ -28,6 +29,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SegmentReader;
@@ -44,6 +46,7 @@ import org.apache.lucene.search.SortedSetSortField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.BaseDocValuesFormatTestCase;
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
@@ -82,6 +85,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -269,28 +273,36 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                 }
                 writer.commit();
             }
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                assertThat(reader.leaves().size(), equalTo(1));
-                final SegmentReader segmentReader = (SegmentReader) reader.leaves().get(0).reader();
-                assertThat(segmentReader.getDocValuesReader(), instanceOf(DocValuesDiskUsage.class));
-                final var diskUsage = (DocValuesDiskUsage) segmentReader.getDocValuesReader();
+            assertVisitDiskUsageAccountsForAllFileBytes(dir);
+        }
+    }
 
-                final DiskUsageTotals totals = new DiskUsageTotals();
-                for (FieldInfo field : segmentReader.getFieldInfos()) {
-                    final DiskUsageTotals fieldTotals = new DiskUsageTotals();
-                    assertTrue(field.name, diskUsage.visitDiskUsage(field, fieldTotals));
-                    assertThat(field.name, fieldTotals.dataBytes, greaterThan(0L));
-                    if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
-                        assertThat(field.name, fieldTotals.skipperBytes, equalTo(0L));
-                    } else {
-                        assertThat(field.name, fieldTotals.skipperBytes, greaterThan(0L));
-                    }
-                    totals.dataBytes += fieldTotals.dataBytes;
-                    totals.metadataBytes += fieldTotals.metadataBytes;
-                    totals.skipperBytes += fieldTotals.skipperBytes;
+    /**
+     * Checks that the single segment of {@code dir}, written without compound files, reports data bytes for every
+     * field and that the reported sizes account for every byte of its doc values files.
+     */
+    protected static void assertVisitDiskUsageAccountsForAllFileBytes(Directory dir) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(dir)) {
+            assertThat(reader.leaves().size(), equalTo(1));
+            final SegmentReader segmentReader = (SegmentReader) reader.leaves().get(0).reader();
+            assertThat(segmentReader.getDocValuesReader(), instanceOf(DocValuesDiskUsage.class));
+            final var diskUsage = (DocValuesDiskUsage) segmentReader.getDocValuesReader();
+
+            final DiskUsageTotals totals = new DiskUsageTotals();
+            for (FieldInfo field : segmentReader.getFieldInfos()) {
+                final DiskUsageTotals fieldTotals = new DiskUsageTotals();
+                assertTrue(field.name, diskUsage.visitDiskUsage(field, fieldTotals));
+                assertThat(field.name, fieldTotals.dataBytes, greaterThan(0L));
+                if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
+                    assertThat(field.name, fieldTotals.skipperBytes, equalTo(0L));
+                } else {
+                    assertThat(field.name, fieldTotals.skipperBytes, greaterThan(0L));
                 }
-                assertAccountsForAllFileBytes(dir, segmentReader, totals);
+                totals.dataBytes += fieldTotals.dataBytes;
+                totals.metadataBytes += fieldTotals.metadataBytes;
+                totals.skipperBytes += fieldTotals.skipperBytes;
             }
+            assertAccountsForAllFileBytes(dir, segmentReader, totals);
         }
     }
 
@@ -2531,6 +2543,132 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
 
         @Override
         public void close() {}
+    }
+
+    /**
+     * Drives the ordinal-range layout of a sorted field that is the primary index sort. Every iteration draws
+     * a new {@code minDocsPerOrdinalForRangeEncoding} threshold, spanning always-range, sometimes-range and
+     * never-range, and indexes into the same directory with random flushes, deletes and force merges. Docs
+     * without the field are mixed in, so both the dense and sparse readers are hit. Each leaf is then checked
+     * sequentially and with random {@code advanceExact} jumps against a numeric shadow of the ordinal.
+     *
+     * <p>The first iteration pins the threshold to 1. The writer selects the ordinal-range layout for the
+     * primary sort field when the segment has more than one document and every document with the field has
+     * exactly one value, which a threshold of 1 makes true for every segment here, so the read phase can
+     * assert that the layout was actually selected rather than relying on the random thresholds to reach it.
+     *
+     * @param formatForThreshold builds the format under test for the given
+     *                           {@code minDocsPerOrdinalForRangeEncoding}
+     */
+    protected void doTestEncodeOrdinalRange(IntFunction<DocValuesFormat> formatForThreshold) throws IOException {
+        try (var dir = newDirectory()) {
+            int iters = between(5, 20);
+            for (int iter = 0; iter < iters; iter++) {
+                var config = new IndexWriterConfig();
+                String hostNameField = "host.name";
+                String hostIdField = "host.id";
+                config.setIndexSort(new Sort(new SortField(hostNameField, SortField.Type.STRING, false)));
+                final int minDocsPerOrdinalForRangeEncoding;
+                if (iter == 0) {
+                    minDocsPerOrdinalForRangeEncoding = 1;
+                } else {
+                    int thresholdRange = random().nextInt(3);
+                    if (thresholdRange == 0) {
+                        minDocsPerOrdinalForRangeEncoding = between(1, 5);
+                    } else if (thresholdRange == 1) {
+                        minDocsPerOrdinalForRangeEncoding = between(5, 20);
+                    } else {
+                        minDocsPerOrdinalForRangeEncoding = Integer.MAX_VALUE;
+                    }
+                }
+                config.setCodec(TestUtil.alwaysDocValuesFormat(formatForThreshold.apply(minDocsPerOrdinalForRangeEncoding)));
+                try (IndexWriter writer = new IndexWriter(dir, config)) {
+                    int numDocs = between(50, 500);
+                    for (int d = 0; d < numDocs; d++) {
+                        Document doc = new Document();
+                        int hostId = random().nextInt(100);
+                        if (random().nextInt(100) <= 10) {
+                            writer.deleteDocuments(LongPoint.newExactQuery(hostIdField, hostId));
+                        } else {
+                            String hostName = String.format(Locale.ROOT, "host-%02d", hostId);
+                            doc.add(new LongPoint("host.id", hostId));
+                            doc.add(new SortedDocValuesField(hostNameField, new BytesRef(hostName)));
+                            doc.add(new NumericDocValuesField(hostIdField, hostId));
+                            writer.addDocument(doc);
+                        }
+
+                        if (random().nextInt(100) <= 5) {
+                            Document dummy = new Document();
+                            dummy.add(new SortedDocValuesField("dummy", new BytesRef("dummy")));
+                            writer.addDocument(dummy);
+                        }
+                        if (random().nextInt(100) <= 10) {
+                            writer.flush();
+                        }
+                        if (random().nextInt(100) <= 5) {
+                            writer.forceMerge(between(1, 10));
+                        }
+                    }
+                }
+                try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                    int rangeEncodedLeaves = 0;
+                    for (LeafReaderContext leaf : reader.leaves()) {
+                        // sequential
+                        NumericDocValues hostIdDv = leaf.reader().getNumericDocValues(hostIdField);
+                        SortedDocValues hostNameDv = leaf.reader().getSortedDocValues(hostNameField);
+                        if (hostIdDv == null) {
+                            assertNull(hostNameDv);
+                            continue;
+                        }
+                        if (isRangeEncoded(hostNameDv)) {
+                            rangeEncodedLeaves++;
+                        } else if (iter == 0 && leaf.reader().maxDoc() > 1 && hostNameDv.getValueCount() > 1) {
+                            // a field with a single value is written as a single ordinal, whatever the threshold
+                            fail(
+                                "a threshold of 1 must select the ordinal-range layout for a segment with more than one document "
+                                    + "and more than one value"
+                            );
+                        }
+                        {
+                            int docId;
+                            while ((docId = hostIdDv.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+                                assertTrue(hostNameDv.advanceExact(docId));
+                                String hostName = hostNameDv.lookupOrd(hostNameDv.ordValue()).utf8ToString();
+                                String expectedHostName = String.format(Locale.ROOT, "host-%02d", hostIdDv.longValue());
+                                assertThat(hostName, equalTo(expectedHostName));
+                            }
+                        }
+                        int checkIters = between(1, 20);
+                        int nextDoc = 0;
+                        for (int n = 0; n < checkIters; n++) {
+                            if (nextDoc >= leaf.reader().maxDoc()) {
+                                nextDoc = 0;
+                            }
+                            nextDoc = nextDoc + random().nextInt(leaf.reader().maxDoc() - nextDoc);
+                            if (hostIdDv.docID() == DocIdSetIterator.NO_MORE_DOCS || nextDoc > hostIdDv.docID()) {
+                                hostIdDv = leaf.reader().getNumericDocValues(hostIdField);
+                                hostNameDv = leaf.reader().getSortedDocValues(hostNameField);
+                            }
+                            if (hostIdDv.advanceExact(nextDoc)) {
+                                assertTrue(hostNameDv.advanceExact(nextDoc));
+                                String hostName = hostNameDv.lookupOrd(hostNameDv.ordValue()).utf8ToString();
+                                String expectedHostName = String.format(Locale.ROOT, "host-%02d", hostIdDv.longValue());
+                                assertThat(hostName, equalTo(expectedHostName));
+                            } else {
+                                assertFalse(hostNameDv.advanceExact(nextDoc));
+                            }
+                        }
+                    }
+                    if (iter == 0) {
+                        assertThat("no segment used the ordinal-range layout", rangeEncodedLeaves, greaterThan(0));
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean isRangeEncoded(SortedDocValues sorted) {
+        return ((BaseSortedDocValues) sorted).isRangeEncodedForTesting();
     }
 
     protected void doTestAddIndices(List<DocValuesFormat> sourceFormats) throws IOException {

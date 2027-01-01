@@ -1,0 +1,6 @@
+area: Inference
+issues:
+ - 171521
+pr: 171554
+summary: Use configured location in Google Vertex AI chat completion URIs
+type: bug

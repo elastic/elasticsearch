@@ -288,8 +288,8 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     @Override
     public long estimatedBytes() {
         /*
-         * This is a *terrible* estimate because we have no idea how big the
-         * values in the ordinals are.
+         * This is a *terrible* estimate because we have no idea how big the values in the ordinals are.
+         * It's also over-estimated for cases where we build ordinal blocks with sparse ordinals.
          */
         long overhead = shouldUseRangeOrdinals() ? 5 : 20;
         return expectedCount * overhead;

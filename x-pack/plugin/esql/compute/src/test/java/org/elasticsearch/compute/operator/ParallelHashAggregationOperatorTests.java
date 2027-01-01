@@ -56,6 +56,7 @@ import org.elasticsearch.compute.test.TestResultPageSinkOperator;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
@@ -1752,17 +1753,19 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
-     * A scope alone changes nothing. Under a budget the configured shape does not fit, an aggregation whose state
-     * stays under the scope's own-state minimum is never armed: it emits its first partitioned output at the same page
-     * as without a scope, promotes at the same page, and its workers, queues and thresholds are the configured ones,
-     * read from the operator, and do the same work, counted by the splits, the tasks and the driver's own drains and
-     * emits of a run whose tasks run where they are scheduled.
+     * A scope alone changes nothing. Past half of its budget, an aggregation whose state stays under the scope's
+     * own-state minimum is never armed: it emits its first partitioned output at the same page as without a scope,
+     * promotes at the same page, and its workers, queues and thresholds are the configured ones, read from the
+     * operator, and do the same work, counted by the splits, the tasks and the driver's own drains and emits of a
+     * run whose tasks run where they are scheduled. The minimum is the operators' share of half the budget, the
+     * partial aggregation and the final one being counted: armed, the final one would hash with two workers and a
+     * page each.
      */
     public void testANeverArmedAggregationIsShapedAsWithoutAScope() throws Exception {
         assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
-        // a share of this budget is 128kb for four workers, a quarter of the threshold configured below
-        ByteSizeValue budget = ByteSizeValue.ofMb(4);
-        // the setting's default: more than the three megabytes of keys ever take
+        // a quarter of it is the minimum of the two operators counted: more than the three megabytes of keys ever take
+        ByteSizeValue budget = ByteSizeValue.ofMb(16);
+        // the setting's default, which the share is under
         long minimum = ByteSizeValue.ofMb(16).getBytes();
         var config = new HashAggregationOperator.ParallelConfig(
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
@@ -1791,7 +1794,16 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         );
         MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
         DriverContext scoped = spillingDriverContext(budget, minimum, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        assertThat(workDone(scoped, config), equalTo(without));
+        // the query is half way to its budget throughout, so that the minimum alone keeps the operators from arming
+        CircuitBreaker query = scoped.queryScope().rootView();
+        long pressure = budget.getBytes() / 2;
+        query.addWithoutBreaking(pressure);
+        try {
+            assertThat(workDone(scoped, config), equalTo(without));
+            assertThat("the two operators were counted", scoped.queryScope().minSpillBytes(), equalTo(budget.getBytes() / 4));
+        } finally {
+            query.addWithoutBreaking(-pressure);
+        }
         assertThat("nothing was written", store.bytesInUse(), equalTo(0L));
     }
 
@@ -2670,6 +2682,91 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         }
         closeSpillingScopes();
         assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * The data drivers of a query each run an aggregation that partitions its output, and each asks the scope with
+     * every page whether its batch is to be a share of the budget from then on. Twenty-five of them, as sixteen
+     * processors run, on a node with room for half of them at the configured minimum, were never told yes: each held
+     * half of that minimum when the breaker was full, and the query failed with nothing sent on to spill. Counted as
+     * the operators that spill are, each answers to its share of half the budget, and with the query half way to its
+     * budget an operator that holds its share splits its batch. The workers of a parallel operator are not counted,
+     * nor is an operator that does not partition.
+     */
+    public void testAggregationsThatPartitionShareTheOwnStateMinimum() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long budget = ByteSizeValue.ofMb(100).getBytes();
+        long configured = ByteSizeValue.ofMb(16).getBytes();
+        int drivers = 25;
+        long share = Math.ceilDiv(budget, 2L * drivers);
+        DriverContext first = spillingDriverContext(
+            ByteSizeValue.ofBytes(budget),
+            configured,
+            newStore(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        QueryScope scope = first.queryScope();
+        List<Runnable> tasks = new ArrayList<>();
+        // sixteen workers, as sixteen processors give: a batch's share of the budget is then less than the minimum's
+        var config = new HashAggregationOperator.ParallelConfig(
+            tasks::add,
+            16,
+            2,
+            HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        assertThat(PartitionedHashAggregations.spillSplitThreshold(budget, 16), lessThan(share));
+        List<Releasable> toClose = new ArrayList<>();
+        try {
+            // without a parallel configuration the operator does not partition: over rows it neither freezes nor is counted
+            toClose.add(sumByWideKeysOperator(spillingDriverContext(first), null, 4, AggregatorMode.INITIAL, false));
+            assertThat(scope.minSpillBytes(), equalTo(configured));
+            List<HashAggregationOperator> initials = new ArrayList<>();
+            for (int d = 0; d < drivers; d++) {
+                HashAggregationOperator initial = sumByWideKeysOperator(
+                    spillingDriverContext(first),
+                    config,
+                    4,
+                    AggregatorMode.INITIAL,
+                    true
+                );
+                toClose.add(initial);
+                initials.add(initial);
+                assertThat(
+                    "the minimum with " + (d + 1) + " operators",
+                    scope.minSpillBytes(),
+                    equalTo(Math.min(configured, Math.ceilDiv(budget, 2L * (d + 1))))
+                );
+            }
+            assertThat(scope.minSpillBytes(), equalTo(share));
+
+            // one of them, with a batch of its share and far less than the configured minimum
+            HashAggregationOperator op = initials.get(between(0, drivers - 1));
+            WideKeysSource source = new WideKeysSource(first.blockFactory(), 4, Integer.MAX_VALUE, 64);
+            while (op.estimatedBytesForPartitioning() < share) {
+                assertFalse("no pressure yet, the batch is as configured", op.partitioningThresholdReached());
+                op.addInput(source.getOutput());
+            }
+            assertThat(op.estimatedBytesForPartitioning(), lessThan(configured / 2));
+            CircuitBreaker query = scope.rootView();
+            long pressure = budget / 2;
+            query.addWithoutBreaking(pressure);
+            try {
+                assertTrue("half way to the budget, an operator that holds its share splits its batch", op.partitioningThresholdReached());
+            } finally {
+                query.addWithoutBreaking(-pressure);
+            }
+
+            // promoted, its workers are operators without a scope: the count stays
+            ParallelHashAggregationOperator parallel = new ParallelHashAggregationOperator(config, op);
+            toClose.add(parallel);
+            assertThat("workers are not counted", scope.minSpillBytes(), equalTo(share));
+        } finally {
+            Releasables.close(toClose);
+            runAll(tasks);
+        }
+        first.finish();
+        closeSpillingScopes();
     }
 
     /**

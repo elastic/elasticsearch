@@ -608,6 +608,14 @@ public class HashAggregationOperator implements Operator {
             this.partitionedPartialOutput = this.supportPartitioning && allowPartitionedOutput && aggregatorMode.isOutputPartial();
             QueryScope queryScope = driverContext.queryScope();
             this.sliceScope = supportPartitioning && SpillReplay.applies(queryScope) && partitionCodecs() ? queryScope : null;
+            if (this.sliceScope != null) {
+                // one of the planned operators the scope's own-state minimum is shared among, as an operator that
+                // freezes is through its replay: it asks the scope, with what its batch holds, when the batch is to
+                // be a share of the budget, see #batchBytesOrSplitDue. The data drivers of a query run one each, and
+                // the minimum as configured, for one operator, is more than each of them ever holds on a small node.
+                // A parallel operator's workers and its decoder have no scope and are not counted
+                this.sliceScope.countSpiller();
+            }
             this.scope = groups != null && SpillReplay.applies(queryScope) && freezeEligible() ? queryScope : null;
             // the replay's host is this operator; it reads nothing of it before the constructor is done
             this.spill = this.scope == null

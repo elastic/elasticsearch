@@ -162,6 +162,30 @@ public class InternalIpPrefixTests extends InternalMultiBucketAggregationTestCas
 
     @Override
     protected InternalIpPrefix mutateInstance(InternalIpPrefix instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String name = instance.getName();
+        DocValueFormat format = instance.format;
+        boolean keyed = instance.keyed;
+        long minDocCount = instance.minDocCount;
+        List<InternalIpPrefix.Bucket> buckets = instance.getBuckets();
+        Map<String, Object> metadata = instance.getMetadata();
+        switch (between(0, 5)) {
+            case 0 -> name += randomAlphaOfLength(5);
+            case 1 -> format = DocValueFormat.RAW; // createTestInstance always uses DocValueFormat.IP
+            case 2 -> keyed = keyed == false;
+            case 3 -> minDocCount += between(1, 10);
+            case 4 -> {
+                buckets = new ArrayList<>(buckets);
+                BytesRef key = new BytesRef(InetAddressPoint.encode(randomIp(true)));
+                buckets.add(
+                    new InternalIpPrefix.Bucket(key, false, 32, randomBoolean(), randomNonNegativeLong(), InternalAggregations.EMPTY)
+                );
+            }
+            case 5 -> {
+                metadata = metadata == null ? new HashMap<>() : new HashMap<>(metadata);
+                metadata.put(randomAlphaOfLength(15), randomInt());
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new InternalIpPrefix(name, format, keyed, minDocCount, buckets, metadata);
     }
 }

@@ -37,8 +37,8 @@ import static org.hamcrest.Matchers.sameInstance;
 public class SubqueryJoinKeysTests extends ESTestCase {
 
     /**
-     * One that isn't a conjunct of a filter, as when {@code PushDownConjunctionsToKnnPrefilters} copies the other conjuncts of a
-     * filter into a {@code KNN} prefilter, becomes {@code TRUE}, which keeps every row the command keeps.
+     * One inside another expression of a filter, rather than a conjunct of its own, becomes {@code TRUE}, so the filter still keeps
+     * every row the join keeps.
      */
     public void testReplaceTurnsOneInsideAnotherExpressionIntoTrue() {
         ReferenceAttribute code = attribute("code", DataType.INTEGER);

@@ -15,6 +15,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
@@ -369,6 +370,51 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
 
         assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
         assertThat("only the left rows matching the first join's keys were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * A {@code KNN} before the join gets none of the subquery's keys as a prefilter, which would change the documents it finds. Its
+     * ten nearest documents are markers 0 to 9, and the subquery returns the keys of markers 15 to 19, so nothing matches. The query
+     * goes through a node that holds no shard, so the plan it sends to the data node is serialized.
+     */
+    public void testAfterKnn() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("vectors")
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
+                .setMapping("""
+                    {
+                      "properties": {
+                        "marker": { "type": "long" },
+                        "k_keyword": { "type": "keyword" },
+                        "vec": { "type": "dense_vector", "dims": 3, "similarity": "l2_norm" }
+                      }
+                    }
+                    """)
+        );
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < 20; i++) {
+            bulk.add(new IndexRequest("vectors").source("marker", i, "k_keyword", "k-" + i, "vec", List.of(i, i, i)));
+        }
+        BulkResponse response = bulk.get();
+        assertFalse(response.buildFailureMessage(), response.hasFailures());
+        ensureYellow("vectors");
+        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("""
+            FROM vectors
+            | WHERE KNN(vec, [0.0, 0.0, 0.0], {"k": 10})
+            | INNER JOIN (FROM vectors | WHERE marker >= 15 | KEEP k_keyword) ON k_keyword
+            | STATS matches = COUNT(*)
+            """);
+        request.pragmas(getPragmas());
+        try (
+            EsqlQueryResponse result = client(coordinator).execute(EsqlQueryAction.INSTANCE, request)
+                .actionGet(TimeValue.timeValueSeconds(30))
+        ) {
+            assertThat(getValuesList(result), equalTo(List.of(List.of(0L))));
+        }
     }
 
     /**

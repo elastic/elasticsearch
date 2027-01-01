@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoinKeys;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -99,15 +100,16 @@ public class PushDownConjunctionsToKnnPrefilters extends OptimizerRules.Optimize
     }
 
     /**
-     * Removes knn functions from the expression tree
+     * Removes knn functions from the expression tree, and {@link SubqueryJoinKeys}: the filter an {@code INNER JOIN} on a subquery puts
+     * on its left side must not change results, and a prefilter changes which documents knn finds.
      * @param expression expression to process
-     * @return expression without knn functions, or null if the expression is a knn function
+     * @return expression without knn functions or {@link SubqueryJoinKeys}, or null if nothing is left
      */
     private static Expression removeKnn(Expression expression) {
         if (expression.children().isEmpty()) {
             return expression;
         }
-        if (expression instanceof Knn) {
+        if (expression instanceof Knn || expression instanceof SubqueryJoinKeys) {
             return null;
         }
 

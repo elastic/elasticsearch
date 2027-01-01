@@ -324,6 +324,11 @@ public class PlannerSettings {
      * {@code AbstractInSubqueryJoin#filterPathThreshold}. A value of {@code 0} or more is used for every query, except that a
      * single-column positive {@code IN} that the planner expects to push to local indices, such as one over a plain indexed key that is
      * not a date, is capped by a known {@code index.max_terms_count} below 100. A {@code NOT IN}, a date key or a remote index is not.
+     * <p>
+     * It also limits the keys on which an {@code INNER JOIN} on a subquery filters the index its left side reads (see
+     * {@code InnerJoinKeyFilter}): when the subquery returns more distinct keys, the join reads the whole index. {@code 0} turns that
+     * filter off, and {@code -1} lets it grow to the index's {@code index.max_terms_count}, when known. A value above {@code 0} is
+     * capped by a known {@code index.max_terms_count} below 100, as for a positive {@code IN}.
      */
     public static final Setting<Integer> IN_SUBQUERY_HASH_JOIN_THRESHOLD = Setting.intSetting(
         "esql.in_subquery_hash_join_threshold",

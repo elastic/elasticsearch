@@ -13,5 +13,8 @@ import org.elasticsearch.tasks.Task;
 
 public interface TransportRequestHandler<T extends TransportRequest> {
 
+    /**
+     * Handles the request, then responds on the channel or throws. The request stays valid until then, even after this method returns.
+     */
     void messageReceived(T request, TransportChannel channel, Task task) throws Exception;
 }

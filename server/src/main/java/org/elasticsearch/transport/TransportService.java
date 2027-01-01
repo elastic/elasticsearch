@@ -928,6 +928,9 @@ public class TransportService extends AbstractLifecycleComponent
      * Alternatively, {@link TransportRequestOptions#circuitBreaker()} charges the serialized bytes of {@code request} to a breaker
      * until they have been fully sent, and fails the request if the breaker trips.
      * <p>
+     * The sender may release {@code request} while it is still in the interceptor chain, so this method takes a reference until it
+     * returns. An interceptor that passes it on asynchronously must take its own reference.
+     * <p>
      * This method also retains a reference to {@code handler} until it is complete. Usually that means we received a response from the
      * remote node, but it could also be that the request timed out, or that the remote disconnected, or that there was some kind of failure
      * when sending the request or receiving the response. Callers must ensure that {@code handler} does not unnecessarily retain excessive
@@ -944,6 +947,28 @@ public class TransportService extends AbstractLifecycleComponent
      * @param <T>        the type of the transport response
      */
     public final <T extends TransportResponse> void sendRequest(
+        final Transport.Connection connection,
+        final String action,
+        final TransportRequest request,
+        final TransportRequestOptions options,
+        final TransportResponseHandler<T> handler
+    ) {
+        // the response handler can release the request on node shutdown
+        if (request.tryIncRef() == false) {
+            handleSendRequestException(
+                handler,
+                new SendRequestTransportException(connection.getNode(), action, new IllegalStateException("request already released"))
+            );
+            return;
+        }
+        try {
+            doSendRequest(connection, action, request, options, handler);
+        } finally {
+            request.decRef();
+        }
+    }
+
+    private <T extends TransportResponse> void doSendRequest(
         final Transport.Connection connection,
         final String action,
         final TransportRequest request,

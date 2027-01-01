@@ -44,6 +44,9 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MAX_DIMS_COUNT;
+import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
+import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING_VECTORDB;
 import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.junit.Assert.assertEquals;
@@ -167,7 +170,13 @@ final class IntoRoundTrip {
         // Dynamic mapping types a whole number as long, which cannot take an unsigned long above Long.MAX_VALUE.
         Refusal.ofField("failed to parse field \\[([^\\]]+)] of type \\[long]", IntoRoundTrip::hasUnsignedLongOutOfLongRange),
         // Dynamic mapping types a fraction as float, which cannot take a double that is out of its range.
-        new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", IntoRoundTrip::hasDoubleOutOfFloatRange),
+        new Refusal("failed to parse field \\[[^\\]]+] of type \\[float]", attempt -> hasDouble(attempt, IntoRoundTrip::outOfFloatRange)),
+        // A double multi-value is dynamically mapped as a dense_vector once it has at least 32 values (vectordb index modes) or 128
+        // values (other modes). The default cosine similarity of dense_vector cannot take an all-zero vector.
+        new Refusal(
+            "similarity does not support vectors with zero magnitude",
+            attempt -> hasDouble(attempt, value -> isZeroVector(value, attempt.mode()))
+        ),
         // A flattened value is written as an object, and dynamic mapping types each of its keys by the first row that has it. A later
         // row can hold an object under a key that was mapped as a value, or the other way around.
         new Refusal(
@@ -607,18 +616,29 @@ final class IntoRoundTrip {
         return written.stream().anyMatch(column -> dataType(column) == DataType.FLATTENED);
     }
 
-    /** Whether a double column holds a value that is not finite as a float, or may hold one in a row that a limit cut. */
-    private static boolean hasDoubleOutOfFloatRange(Attempt attempt) {
+    /** Whether a written double column exists and a row of it satisfies {@code explains}, or a limit may have cut such a row. */
+    private static boolean hasDouble(Attempt attempt, Predicate<Object> explains) {
         List<Column> schema = attempt.ref().outputSchema();
         List<Integer> doubles = IntStream.range(0, schema.size())
             .filter(i -> attempt.written().contains(schema.get(i)) && dataType(schema.get(i)) == DataType.DOUBLE)
             .boxed()
             .toList();
-        if (doubles.isEmpty()) {
-            return false;
-        }
-        return attempt.mayBeCut()
-            || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> outOfFloatRange(row.get(i))));
+        return doubles.isEmpty() == false
+            && (attempt.mayBeCut()
+                || attempt.ref().result().stream().anyMatch(row -> doubles.stream().anyMatch(i -> explains.test(row.get(i)))));
+    }
+
+    /**
+     * A zero vector is a multi-value whose elements are all zero, so its magnitude is zero and cosine similarity rejects it. The
+     * cast to float is deliberate: dense_vector stores floats, so a tiny double such as 1e-50 is non-zero as a double but is
+     * parsed as 0f.
+     */
+    private static boolean isZeroVector(Object value, IndexMode mode) {
+        int minDims = mode.isVectorDb() ? MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING_VECTORDB : MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
+        return value instanceof List<?> values
+            && values.size() >= minDims
+            && values.size() <= MAX_DIMS_COUNT
+            && values.stream().allMatch(v -> v instanceof Number number && (float) number.doubleValue() == 0f);
     }
 
     private static boolean outOfFloatRange(Object value) {

@@ -42,17 +42,20 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.ComputedKeySortField;
 import org.elasticsearch.index.IndexSortParser;
 import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
+import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.LongUnaryOperator;
 
 /**
@@ -61,7 +64,12 @@ import java.util.function.LongUnaryOperator;
  *     The keys of the gathered documents are read in one call with the field's {@link BlockLoader}. The candidates are
  *     cut back to the best N when they outgrow the limit, which sets the bound that skips segments and the blocks of
  *     the field's {@link DocValuesSkipper}. A smaller key is better: a descending sort keeps the complement of the
- *     value. Ties go to the smaller doc id.
+ *     value. Documents without a value sort first or last as the sort says, a document with several values sorts by its
+ *     smallest ascending and its largest descending, and ties go to the smaller doc id.
+ * </p>
+ * <p>
+ *     When the query matches every document and the sort is ascending on a data stream's {@code @timestamp} in an index sorted
+ *     descending, a segment is read from its tail, like Lucene's collector does.
  * </p>
  */
 final class BatchedTopNCollector implements TopNCollector {
@@ -78,6 +86,7 @@ final class BatchedTopNCollector implements TopNCollector {
     private final CircuitBreaker breaker;
     private final ComputeBlockLoaderFactory loaderFactory;
     private final BlockLoader loader;
+    private final MappedFieldType fieldType;
     private final String field;
     private final int limit;
     private final boolean ascending;
@@ -87,7 +96,7 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private final long missingKey;
     @Nullable
-    private final LuceneTopNCollector.SharedBound shared;
+    private final SharedBound shared;
     @Nullable
     private final DateFieldMapper.Resolution resolution;
     private final boolean hasPoints;
@@ -104,10 +113,11 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private long reservedBytes;
     /**
-     * Whether {@link #boundKey} holds the N-th best key.
+     * Whether {@link #boundKey} and {@link #boundDoc} hold the N-th best candidate.
      */
     private boolean hasBound;
     private long boundKey;
+    private int boundDoc;
 
     /**
      * The gathered documents whose keys aren't read yet.
@@ -169,6 +179,15 @@ final class BatchedTopNCollector implements TopNCollector {
 
     private LuceneScorer scorer;
     private LeafReaderContext leaf;
+    /**
+     * Reads only the tail of a segment that holds the top N, or {@code null}.
+     */
+    @Nullable
+    private final LongValuesComparatorSource matchTail;
+    /**
+     * The first document of the tail of {@link #leaf}, or zero.
+     */
+    private int tailStart;
     @Nullable
     private BlockLoader.ColumnAtATimeReader reader;
     /**
@@ -208,6 +227,11 @@ final class BatchedTopNCollector implements TopNCollector {
     private long competitiveCost;
     private long competitiveBound;
     private boolean hasCompetitiveBound;
+    /**
+     * The times the bound changed since the leaf started, and the count at which the competitive documents are updated next.
+     */
+    private long boundChanges;
+    private long nextCompetitiveUpdate;
 
     private final Selector selector = new Selector();
     private final Sorter sorter = new Sorter();
@@ -234,32 +258,20 @@ final class BatchedTopNCollector implements TopNCollector {
             || (fieldType instanceof NumberFieldMapper.NumberFieldType number && number.numberType() == NumberFieldMapper.NumberType.LONG);
     }
 
-    /**
-     * Whether the index sort of the shard leads with a key of the sort field that lets the collector stop early.
-     */
-    static boolean sortedOnQueryKey(ShardContext shardContext, List<SortBuilder<?>> sorts) {
-        List<LeafReaderContext> leaves = shardContext.searcher().getIndexReader().leaves();
-        if (leaves.isEmpty()) {
-            return false;
-        }
-        FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
-        String field = shardContext.fieldType(sort.getFieldName()).name();
-        Sort indexSort = leaves.getFirst().reader().getMetaData().sort();
-        return nonDecreasingKey(shardContext, indexSort, field, sort.order() == SortOrder.ASC, "_first".equals(sort.missing())) != null;
-    }
-
     BatchedTopNCollector(
         ShardContext shardContext,
         DriverContext driverContext,
         List<SortBuilder<?>> sorts,
         int limit,
-        @Nullable LuceneTopNCollector.SharedBound shared
-    ) {
+        @Nullable SharedBound shared,
+        boolean matchesAllDocs
+    ) throws IOException {
         assert supports(shardContext, sorts, false);
         FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
         MappedFieldType fieldType = shardContext.fieldType(sort.getFieldName());
         this.shardContext = shardContext;
         this.breaker = driverContext.breaker();
+        this.fieldType = fieldType;
         this.field = fieldType.name();
         this.limit = limit;
         this.ascending = sort.order() == SortOrder.ASC;
@@ -267,6 +279,7 @@ final class BatchedTopNCollector implements TopNCollector {
         this.missingFirst = "_first".equals(sort.missing());
         this.missingKey = missingFirst ? Long.MIN_VALUE : Long.MAX_VALUE;
         this.shared = shared;
+        this.matchTail = matchesAllDocs ? matchTail(shardContext, sorts) : null;
         this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
         this.hasPoints = fieldType.indexType().hasPoints();
         // Compacting soon after the top N fills keeps the bound tight
@@ -360,14 +373,34 @@ final class BatchedTopNCollector implements TopNCollector {
             leafKey = nonDecreasing == null ? null : nonDecreasing.key();
             leafKeyFrom = nonDecreasing == null ? Long.MIN_VALUE : nonDecreasing.from();
             points = pruningPoints(leaf.reader());
+            tailStart = matchTail == null ? 0 : Math.max(0, matchTail.matchTailStart(leaf, field, limit));
             releaseCompetitiveDocs();
             competitiveCost = leaf.reader().maxDoc();
             hasCompetitiveBound = false;
+            boundChanges = 0;
+            nextCompetitiveUpdate = 1;
         }
+        scorer.skipTo(tailStart);
         Long bound = effectiveBoundKey();
         if (bound != null && cannotBeatBound(leaf.reader(), bound)) {
             scorer.markAsDone();
         }
+    }
+
+    /**
+     * The comparator source of the sort if the query, which matches every document, only needs the tail of a segment for it, or
+     * {@code null}. The same sort that Lucene's collectors use decides.
+     */
+    @Nullable
+    private static LongValuesComparatorSource matchTail(ShardContext shardContext, List<SortBuilder<?>> sorts) throws IOException {
+        Optional<SortAndFormats> sort = shardContext.buildSort(sorts, true);
+        if (sort.isPresent() && sort.get().sort.getSort().length == 1) {
+            if (sort.get().sort.getSort()[0].getComparatorSource() instanceof LongValuesComparatorSource source
+                && source.isMatchTailQuery()) {
+                return source;
+            }
+        }
+        return null;
     }
 
     /**
@@ -391,13 +424,14 @@ final class BatchedTopNCollector implements TopNCollector {
         Long effectiveKey = effectiveBoundKey();
         boolean bounded = effectiveKey != null;
         long bound = bounded ? effectiveKey : 0;
+        int tieDoc = bounded ? tieDoc(effectiveKey) : Integer.MAX_VALUE;
         int docBase = leaf.docBase;
         if (size + batchSize > keys.length) {
             growCandidates(size + batchSize);
         }
         int lastValueCount;
         long lastValue;
-        keyBuilder.arm(bounded, bound, docBase);
+        keyBuilder.arm(bounded, bound, tieDoc, docBase);
         try (BlockLoader.Block block = reader.read(loaderFactory, batchDocs, 0, false)) {
             if (block == keyBuilder) {
                 assert keyBuilder.position == batchSize;
@@ -407,9 +441,10 @@ final class BatchedTopNCollector implements TopNCollector {
                 LongBlock values = (LongBlock) block;
                 for (int i = 0; i < batchSize; i++) {
                     long key = key(values, i);
-                    if (bounded == false || key <= bound) {
+                    int doc = docBase + batch[i];
+                    if (bounded == false || key < bound || (key == bound && doc < tieDoc)) {
                         keys[size] = key;
-                        docs[size] = docBase + batch[i];
+                        docs[size] = doc;
                         size++;
                     }
                 }
@@ -568,6 +603,7 @@ final class BatchedTopNCollector implements TopNCollector {
         size = limit;
         hasBound = true;
         boundKey = keys[limit - 1];
+        boundDoc = docs[limit - 1];
         offerBound();
     }
 
@@ -583,19 +619,39 @@ final class BatchedTopNCollector implements TopNCollector {
         return shared == null ? boundKey : Math.min(boundKey, shared);
     }
 
+    /**
+     * The first doc id that can't beat the effective bound when it ties with it. Documents that tie with this collector's own
+     * bound and come after its doc lose to the best {@link #limit} candidates. A tie with the shared bound can still win.
+     */
+    private int tieDoc(long effectiveKey) {
+        return hasBound && effectiveKey == boundKey ? boundDoc : Integer.MAX_VALUE;
+    }
+
+    /**
+     * The value that a document the scorer has yet to reach has to hit, inclusive, to beat the effective bound. A document that
+     * ties with the bound loses when it comes after {@link #tieDoc}, except at the ends of the range, where a bound can't be moved.
+     */
+    private long leafBound(long effectiveKey) {
+        long bound = value(effectiveKey);
+        boolean tiesLose = hasBound && effectiveKey == boundKey && boundDoc < (long) leaf.docBase + scorer.position();
+        if (tiesLose == false || bound == Long.MIN_VALUE || bound == Long.MAX_VALUE) {
+            return bound;
+        }
+        return ascending ? bound - 1 : bound + 1;
+    }
+
     @Nullable
     private Long sharedBoundKey() {
         if (resolution == null) {
             return null;
         }
-        Long value = shared.sortBound().bound(shared.field(), shared.ascending(), resolution);
+        Long value = shared.bound(resolution);
         return value == null ? null : ascending ? value : ~value;
     }
 
     private void offerBound() {
-        // Documents without a value sort with the extreme values, which aren't a bound
-        if (resolution != null && boundKey != Long.MIN_VALUE && boundKey != Long.MAX_VALUE) {
-            shared.sortBound().offer(shared.field(), shared.ascending(), resolution, value(boundKey));
+        if (resolution != null) {
+            shared.offer(resolution, value(boundKey));
         }
     }
 
@@ -611,11 +667,11 @@ final class BatchedTopNCollector implements TopNCollector {
         if (effectiveKey == null) {
             return RANGE;
         }
-        long bound = value(effectiveKey);
+        long bound = leafBound(effectiveKey);
         if (blockSkipper == null || blockSkipper.matches(scorer) == false) {
             blockSkipper = new BlockSkipper(scorer, field, missingFirst);
         }
-        return blockSkipper.skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, RANGE);
+        return blockSkipper.skipBeyond(ascending, bound, RANGE);
     }
 
     /**
@@ -642,10 +698,16 @@ final class BatchedTopNCollector implements TopNCollector {
         if (effectiveKey == null) {
             return;
         }
-        long bound = value(effectiveKey);
+        long bound = leafBound(effectiveKey);
         if (hasCompetitiveBound && bound == competitiveBound) {
             return;
         }
+        // Walking the points costs more than the documents it saves when the bound tightens on every range, so each update waits
+        // for twice as many changes as the last
+        if (++boundChanges < nextCompetitiveUpdate) {
+            return;
+        }
+        nextCompetitiveUpdate = 2 * boundChanges;
         hasCompetitiveBound = true;
         competitiveBound = bound;
         long min = ascending ? Long.MIN_VALUE : bound;
@@ -722,31 +784,8 @@ final class BatchedTopNCollector implements TopNCollector {
             // No document has a value
             return missingFirst == false;
         }
-        long min;
-        long max;
-        DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
-        if (skipper != null) {
-            if (missingFirst && skipper.docCount() != reader.maxDoc()) {
-                return false;
-            }
-            min = skipper.minValue();
-            max = skipper.maxValue();
-        } else if (hasPoints) {
-            PointValues points = reader.getPointValues(field);
-            if (points == null) {
-                // No document has a value
-                return missingFirst == false;
-            }
-            if (missingFirst && points.getDocCount() != reader.maxDoc()) {
-                return false;
-            }
-            min = LongPoint.decodeDimension(points.getMinPackedValue(), 0);
-            max = LongPoint.decodeDimension(points.getMaxPackedValue(), 0);
-        } else {
-            return false;
-        }
-        long bound = value(effectiveKey);
-        return ascending ? min > bound : max < bound;
+        long[] range = FieldValueRange.of(reader, fieldType, missingFirst);
+        return range != null && SharedSortBound.canSkip(ascending, range[0], range[1], leafBound(effectiveKey));
     }
 
     /**
@@ -884,6 +923,7 @@ final class BatchedTopNCollector implements TopNCollector {
         private boolean taken;
         private boolean bounded;
         private long bound;
+        private int tieDoc;
         private int docBase;
         /**
          * The position of the next document of the batch.
@@ -897,10 +937,11 @@ final class BatchedTopNCollector implements TopNCollector {
         private long value;
         private long best;
 
-        void arm(boolean bounded, long bound, int docBase) {
+        void arm(boolean bounded, long bound, int tieDoc, int docBase) {
             this.armed = true;
             this.bounded = bounded;
             this.bound = bound;
+            this.tieDoc = tieDoc;
             this.docBase = docBase;
         }
 
@@ -967,9 +1008,10 @@ final class BatchedTopNCollector implements TopNCollector {
         }
 
         private void add(long key) {
-            if (bounded == false || key <= bound) {
+            int doc = docBase + batch[position];
+            if (bounded == false || key < bound || (key == bound && doc < tieDoc)) {
                 keys[size] = key;
-                docs[size] = docBase + batch[position];
+                docs[size] = doc;
                 size++;
             }
             position++;

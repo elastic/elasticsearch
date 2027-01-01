@@ -13,14 +13,18 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
@@ -28,6 +32,7 @@ import org.hamcrest.Matcher;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldCapabilitiesIndexResponse;
@@ -118,11 +123,20 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * The same unsupported type in every index is not a union: it's a field of an unsupported type, which a cast makes null (see
+     * {@link LenientUnsupportedCastAnalyzerTests}) when every node supports it, and which fails as it always did otherwise.
+     */
     public void testEveryTypeUnsupported() {
-        analyzerWithUnion("rank_feature", "rank_feature").error(
-            "FROM foo, bar | EVAL x = value::keyword | LIMIT 1",
-            containsString("Cannot use field [value] with unsupported type [rank_feature]")
-        );
+        TestAnalyzer analyzer = analyzerWithUnion("rank_feature", "rank_feature");
+        String query = "FROM foo, bar | EVAL x = value::keyword | LIMIT 1";
+        if (lenient() == false) {
+            analyzer.error(query, containsString("Cannot use field [value] with unsupported type [rank_feature]"));
+            return;
+        }
+        LogicalPlan plan = analyzer.query(query);
+        assertTrue(plan.resolved());
+        assertWarnings("[value] of type [rank_feature] cannot be converted to [KEYWORD] and will be null.");
     }
 
     /**
@@ -398,12 +412,127 @@ public class LenientUnionCastAnalyzerTests extends AnalyzerTestCase {
      * {@code DEDUP} doesn't compare a column with an unsupported type, so a cast after it can't read the values below it.
      */
     public void testCastAfterDedupDoesNotReadTheValuesBelowIt() {
-        for (String from : List.of("FROM foo, bar", "FROM (FROM foo, bar), (FROM foo, bar)")) {
-            analyzerWithUnion("keyword", "ip_range").error(
-                from + " | DEDUP | EVAL y = value::keyword | LIMIT 1",
-                containsString("Cannot use field [value] with unsupported type [ip_range]")
+        for (String from : List.of("FROM foo, bar", "FROM (FROM foo, bar), (FROM foo, bar)", "FROM (FROM bar), (FROM foo, bar)")) {
+            FieldCapabilitiesResponse bar = new FieldCapabilitiesResponse(
+                List.of(fieldCapabilitiesIndexResponse("bar", fieldResponseMap("value", "ip_range"))),
+                List.of()
+            );
+            TestAnalyzer analyzer = analyzerWithUnion("keyword", "ip_range").addIndex("bar", mergedResolution("bar", bar));
+            String query = from + " | DEDUP | EVAL y = value::keyword | LIMIT 1";
+            if (lenient() == false) {
+                analyzer.error(query, containsString("Cannot use field [value] with unsupported type [ip_range]"));
+                continue;
+            }
+            List<Eval> evals = analyzer.query(query).collect(Eval.class);
+            assertThat(evals, hasSize(1));
+            ToString cast = as(evals.getFirst().fields().getFirst().child(), ToString.class);
+            assertThat(as(cast.field(), FieldAttribute.class).field(), instanceOf(MissingEsField.class));
+            assertWarnings(
+                "DEDUP returns null for [value], which has type [ip_range] in some indices; cast it before DEDUP to keep its values."
             );
         }
+    }
+
+    /**
+     * {@code FORK} doesn't push conversions into its branches, so a cast after it can't read the values of a field that is
+     * unsupported in some indices: it fails rather than returning {@code null} where the index has a value.
+     */
+    public void testCastAfterForkOfFieldUnsupportedInSomeIndicesFails() {
+        for (String after : List.of(
+            "EVAL y = value::keyword",
+            "KEEP value | EVAL y = value::keyword",
+            "RENAME value AS v | EVAL y = v::keyword",
+            "DEDUP | EVAL y = value::keyword"
+        )) {
+            analyzerWithUnion("keyword", "ip_range").error(
+                "FROM foo, bar | FORK (WHERE true) (WHERE true) | " + after + " | LIMIT 1",
+                containsString("with unsupported type [ip_range]")
+            );
+        }
+    }
+
+    /**
+     * A {@code KEEP *} below a {@code DEDUP} is only expanded once what is below it resolves, so the columns of the {@code DEDUP} are
+     * not known until then.
+     */
+    public void testKeepStarBeforeDedupOfFieldUnsupportedInSomeIndices() {
+        TestAnalyzer analyzer = analyzerWithUnion("keyword", "ip_range");
+        analyzer.statement("SET unmapped_fields=\"nullify\"; FROM foo, bar | EVAL x = nope | KEEP * | DEDUP | LIMIT 1");
+        analyzer.statementError("FROM foo, bar | EVAL x = nope | KEEP * | DEDUP | LIMIT 1", containsString("Unknown column [nope]"));
+    }
+
+    /** A cast of a column of a union of subqueries is copied into the branches, and warns once, about the column. */
+    public void testCastOfUnsupportedColumnOfSubqueriesWarnsOnce() {
+        FieldCapabilitiesResponse baz = new FieldCapabilitiesResponse(
+            List.of(fieldCapabilitiesIndexResponse("baz", fieldResponseMap("value", "rank_feature"))),
+            List.of()
+        );
+        FieldCapabilitiesResponse other = new FieldCapabilitiesResponse(
+            List.of(fieldCapabilitiesIndexResponse("other", fieldResponseMap("k", "keyword"))),
+            List.of()
+        );
+        TestAnalyzer analyzer = analyzer().addIndex("baz", mergedResolution("baz", baz))
+            .addIndex("other", mergedResolution("other", other))
+            .stripErrorPrefix(true);
+        String query = "FROM (FROM other), (FROM baz) | EVAL y = value::keyword | LIMIT 1";
+        if (lenient() == false) {
+            analyzer.error(query, containsString("Cannot use field [value] with unsupported type [rank_feature]"));
+            return;
+        }
+        analyzer.query(query);
+        assertWarnings("[value] of type [rank_feature] cannot be converted to [KEYWORD] and will be null.");
+    }
+
+    /**
+     * Under {@code unmapped_fields="load"}, a cast of a field that is unsupported in some indices and unmapped in others loads the
+     * values of the unmapped ones. Without a cast, the field and its sub-fields are unsupported, as ever.
+     */
+    public void testUnsupportedTypeAndUnmappedUnderLoad() {
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap(Map.of("value", "rank_feature", "value.raw", "keyword"))),
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("other", "keyword")),
+                // An object is not the field: this index doesn't map it
+                fieldCapabilitiesIndexResponse("baz", fieldResponseMap("value", "object"))
+            ),
+            List.of()
+        );
+        IndexResolution resolution = IndexResolver.mergedMappings(
+            "foo,bar",
+            false,
+            new IndexResolver.FieldsInfo(caps, minimumVersion, false, false, false, false, true, true, true, null, true),
+            true,
+            IndexResolver.DO_NOT_GROUP
+        );
+        TestAnalyzer analyzer = analyzer().addIndex(resolution).stripErrorPrefix(true);
+        String load = "SET unmapped_fields=\"load\"; FROM foo, bar";
+
+        LogicalPlan kept = analyzer.statement(load + " | KEEP value | LIMIT 1");
+        assertThat(kept.output().getFirst().dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(as(kept.output().getFirst(), UnsupportedAttribute.class).originalTypes(), equalTo(List.of("rank_feature")));
+        analyzer.statementError(load + " | EVAL x = value + 1 | LIMIT 1", containsString("with unsupported type [rank_feature]"));
+
+        analyzer.statementError(load + " | EVAL x = value.raw + 1 | LIMIT 1", containsString("Cannot use field [value.raw]"));
+
+        if (lenient() == false) {
+            analyzer.statementError(load + " | EVAL x = value::keyword | LIMIT 1", containsString("with unsupported type [rank_feature]"));
+            return;
+        }
+        // FORK doesn't push casts into its branches, so returning null would lose the values of the indices that don't map it
+        analyzer.statementError(
+            load + " | FORK (WHERE true) (WHERE true) | EVAL x = value::keyword | LIMIT 1",
+            containsString("with unsupported type [rank_feature]")
+        );
+        LogicalPlan plan = analyzer.statement(load + " | EVAL x = value::keyword | KEEP x | LIMIT 1");
+        assertThat(plan.output().getLast().dataType(), equalTo(DataType.KEYWORD));
+        List<FieldAttribute> loaded = new ArrayList<>();
+        plan.forEachDown(p -> p.forEachExpression(FieldAttribute.class, fa -> {
+            if (fa.field() instanceof UnionTypeEsField union && union.getUnmappedConversionExpression() != null) {
+                loaded.add(fa);
+            }
+        }));
+        assertThat(loaded, not(empty()));
+        assertWarnings("Field [value] of type [rank_feature] in [foo] cannot be converted to [KEYWORD] and will be null in those indices.");
     }
 
     /**

@@ -454,6 +454,121 @@ setup:
   - length: { values: 0 }
 
 ---
+'nullify does not read the fields of a time series index':
+  # extra is in the _source of the documents, but no index maps it, so nullify reads it as null in a time series aggregation too
+  - do:
+      indices.create:
+        index: unmapped_ts
+        body:
+          settings:
+            index:
+              mode: time_series
+              routing_path: [ host ]
+          mappings:
+            dynamic: false
+            properties:
+              "@timestamp":
+                type: date
+              host:
+                type: keyword
+                time_series_dimension: true
+              value:
+                type: long
+                time_series_metric: gauge
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "unmapped_ts" } }
+          - { "@timestamp": "2024-05-10T00:00:00Z", "host": "a", "value": 3, "extra": 5 }
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_ts | STATS c = COUNT(extra), m = MAX(value) BY host | KEEP host, c, m'
+  - match: { values: [ [ "a", 0, 3 ] ] }
+
+---
+'nullify in a time series query with and without casts':
+  # extra is mapped in mapped_extra_ts only, so unmapped_extra_ts reads it as null, whatever its _source holds
+  - do:
+      indices.create:
+        index: unmapped_extra_ts
+        body:
+          settings:
+            index:
+              mode: time_series
+              routing_path: [ host ]
+          mappings:
+            dynamic: false
+            properties:
+              "@timestamp":
+                type: date
+              host:
+                type: keyword
+                time_series_dimension: true
+              value:
+                type: long
+                time_series_metric: gauge
+  - do:
+      indices.create:
+        index: mapped_extra_ts
+        body:
+          settings:
+            index:
+              mode: time_series
+              routing_path: [ host ]
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              host:
+                type: keyword
+                time_series_dimension: true
+              value:
+                type: long
+                time_series_metric: gauge
+              extra:
+                type: long
+                time_series_metric: gauge
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "unmapped_extra_ts" } }
+          - { "@timestamp": "2024-05-10T00:00:00Z", "host": "a", "value": 3, "extra": 5 }
+          - { "index": { "_index": "mapped_extra_ts" } }
+          - { "@timestamp": "2024-05-10T00:00:00Z", "host": "b", "value": 4, "extra": 6 }
+
+  # no index maps extra
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_extra_ts | WHERE extra IS NULL | KEEP host, value, extra | LIMIT 10'
+  - match: { values: [ [ "a", 3, null ] ] }
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_extra_ts | STATS m = MAX(value) BY extra | KEEP extra, m | LIMIT 10'
+  - match: { values: [ [ null, 3 ] ] }
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_extra_ts | STATS c = COUNT(extra::long), m = MAX(extra::double) BY host | KEEP host, c, m | LIMIT 10'
+  - match: { values: [ [ "a", 0, null ] ] }
+
+  # an index maps extra, so it is a metric, and a time series aggregation skips the series that have no value for it
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_extra_ts, mapped_extra_ts | STATS m = MAX(extra) BY host | SORT host | KEEP host, m | LIMIT 10'
+  - match: { values: [ [ "b", 6 ] ] }
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_extra_ts, mapped_extra_ts | STATS m = MAX(extra::double) BY host | SORT host | KEEP host, m | LIMIT 10'
+  - match: { values: [ [ "b", 6.0 ] ] }
+
+---
 'a filter pushed to each shard scores nothing':
   - do:
       indices.create:

@@ -1,0 +1,142 @@
+---
+# A cast of a field of a type ES|QL doesn't support is null, with a warning that names the type, instead of failing the query.
+setup:
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ lenient_cast ]
+      reason: "casts of fields of unsupported types were an error"
+      test_runner_features: [ capabilities, warnings_regex, contains ]
+  - do:
+      indices.create:
+        index: lenient_unsupported
+        body:
+          mappings:
+            properties:
+              value:
+                type: rank_feature
+              name:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "lenient_unsupported" } }
+          - { "value": 3, "name": "a" }
+
+  - do:
+      indices.create:
+        index: lenient_unsupported_ts
+        body:
+          settings:
+            index:
+              mode: time_series
+              routing_path: [ host ]
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              host:
+                type: keyword
+                time_series_dimension: true
+              value:
+                type: rank_feature
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "lenient_unsupported_ts" } }
+          - { "@timestamp": "2024-05-10T00:00:00Z", "host": "a", "value": 3 }
+
+---
+"cast of an unsupported field":
+  - do:
+      warnings_regex:
+        - "\\[value\\] of type \\[rank_feature\\] cannot be converted to \\[KEYWORD\\] and will be null\\."
+      esql.query:
+        body:
+          query: 'FROM lenient_unsupported | EVAL x = value::keyword | KEEP name, x | LIMIT 10'
+  - match: { columns: [ { name: name, type: keyword }, { name: x, type: keyword } ] }
+  - match: { values: [ [ "a", null ] ] }
+
+---
+"the field is unsupported where it isn't cast":
+  - do:
+      warnings_regex:
+        - "\\[value\\] of type \\[rank_feature\\] cannot be converted to \\[LONG\\] and will be null\\."
+      esql.query:
+        body:
+          query: 'FROM lenient_unsupported | EVAL x = value::long | KEEP value, x | LIMIT 10'
+  # The unsupported column reports its original types, see https://github.com/elastic/elasticsearch/issues/167297
+  - match: { columns: [ { name: value, type: unsupported, original_types: [ rank_feature ] }, { name: x, type: long } ] }
+  - match: { values: [ [ null, null ] ] }
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM lenient_unsupported | EVAL x = value + 1 | LIMIT 10'
+  - match: { status: 400 }
+  - match: { error.type: verification_exception }
+  - contains: { error.reason: 'Cannot use field [value] with unsupported type [rank_feature]' }
+
+---
+# Under load, the indices that don't map the field have values in _source, which a cast of the field reads.
+"cast of a field unsupported in an index and unmapped in another under load":
+  - do:
+      indices.create:
+        index: lenient_unsupported_unmapped
+        body:
+          mappings:
+            dynamic: false
+            properties:
+              name:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "lenient_unsupported_unmapped" } }
+          - { "value": "7", "name": "b" }
+
+  - do:
+      warnings_regex:
+        - "Field \\[value\\] of type \\[rank_feature\\] in \\[lenient_unsupported\\] cannot be converted to \\[KEYWORD\\] and will be null in those indices\\."
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM lenient_unsupported, lenient_unsupported_unmapped | EVAL x = value::keyword | SORT name | KEEP name, x | LIMIT 10'
+  - match: { columns: [ { name: name, type: keyword }, { name: x, type: keyword } ] }
+  - match: { values: [ [ "a", null ], [ "b", "7" ] ] }
+
+  - do:
+      warnings_regex:
+        - "Field \\[value\\] of type \\[rank_feature\\] in \\[lenient_unsupported\\] cannot be converted to \\[LONG\\] and will be null in those indices\\."
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM lenient_unsupported, lenient_unsupported_unmapped | WHERE value::long > 0 | KEEP name, value | LIMIT 10'
+  - match: { columns: [ { name: name, type: keyword }, { name: value, type: unsupported, original_types: [ rank_feature ] } ] }
+  - match: { values: [ [ "b", null ] ] }
+
+---
+"a cast of an unsupported field must be grouped, like any other field":
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM lenient_unsupported | STATS x = value::keyword'
+  - match: { status: 400 }
+  - match: { error.type: verification_exception }
+  - contains: { error.reason: 'column [value] must appear in the STATS BY clause or be used in an aggregate function' }
+
+---
+"a cast of an unsupported field in a time series query":
+  - do:
+      warnings_regex:
+        - "\\[value\\] of type \\[rank_feature\\] cannot be converted to \\[LONG\\] and will be null\\."
+      esql.query:
+        body:
+          query: 'TS lenient_unsupported_ts | STATS m = MAX(value::long) BY host | KEEP host, m'
+  - match: { columns: [ { name: host, type: keyword }, { name: m, type: long } ] }
+  - match: { values: [ [ "a", null ] ] }

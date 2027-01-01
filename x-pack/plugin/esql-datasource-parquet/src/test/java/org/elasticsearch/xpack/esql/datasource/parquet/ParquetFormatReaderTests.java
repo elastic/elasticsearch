@@ -73,6 +73,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -182,6 +183,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.AMBIGUOUS;
@@ -2004,6 +2006,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     private byte[] createWideFooterParquet(MessageType schema, int payloadBytes) throws IOException {
+        return createWideFooterParquet(schema, payloadBytes, 128 * 1024);
+    }
+
+    private byte[] createWideFooterParquet(MessageType schema, int payloadBytes, int padBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
         try (
@@ -2012,7 +2018,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 .withCodecFactory(new PlainCompressionCodecFactory())
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
+                .withExtraMetaData(Map.of("pad", "x".repeat(padBytes)))
                 .build()
         ) {
             Group g = groupFactory.newGroup();
@@ -2188,40 +2194,239 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Narrow-footer files the sync footer load reads whole ({@code <= SYNC_WHOLE_FILE_FOOTER_MAX_BYTES}): one GET of the
-     * whole file, then 0 GETs on reload after parsed-footer eviction. A file that is its own footer ({@code <= 64 KiB})
-     * is cached whole; a data-heavy one in {@code (64 KiB, 256 KiB]} only as its exact {@code footer + 8} slice.
+     * A {@link #testSyncFooterLoadMatrix} cell: a file-size band {@code (minLength, maxLength]}, the footer's width, and
+     * whether its bytes fit a {@link FooterByteCache} entry.
      */
-    public void testSyncWholeFileReadNarrowFooterCachesAndReloadsWithoutGets() throws Exception {
-        ParquetFormatReader reader = new ParquetFormatReader(
-            Settings.builder().put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "64mb").build(),
-            blockFactory
-        );
+    private record FooterCell(
+        String name,
+        int minLength,
+        int maxLength,
+        boolean wideFooter,
+        boolean bytesCached,
+        CheckedSupplier<byte[], IOException> file
+    ) {}
+
+    /**
+     * Sync footer load across the file sizes that change how it reads ({@code <= 64 KiB}, {@code <= 256 KiB}, larger) and
+     * the scan windows ({@code <= 4 MiB}, {@code <= 8 MiB}, larger), each with a footer within and beyond the 64 KiB tail.
+     * Per cell: the exact GETs (no silent over-read), the exact {@link FooterByteCache} slice, a reload after parsed-footer
+     * eviction with no GET, and a range read that hits the parsed footer, then re-parses it from the byte cache with no
+     * footer GET. A footer over the byte cache's entry cap is the designed exception: never cached, so read on every reload.
+     */
+    public void testSyncFooterLoadMatrix() throws Exception {
+        Settings settings = Settings.builder()
+            .put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "64mb")
+            .put(ExternalSourceCacheSettings.FOOTER_PARSED_CACHE_SIZE.getKey(), "64mb")
+            .build();
+        int entryCap = Math.toIntExact(new ParquetFormatReader(settings, blockFactory).footerByteCacheForTests().maxEntryBytes());
         int tail = ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
-        for (boolean ownFooter : List.of(true, false)) {
-            byte[] data = createPaddedParquet(ownFooter ? 1 : 128 * 1024);
-            int footerRegion = parquetFooterRegion(data);
-            assertThat(
-                data.length,
-                ownFooter
-                    ? lessThanOrEqualTo(tail)
-                    : allOf(greaterThan(tail), lessThanOrEqualTo(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES))
-            );
-            assertThat(footerRegion, lessThan(tail));
+        int whole = ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES;
+        int window = ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE;
+        int maxWindow = ParquetStorageObjectAdapter.MAX_WINDOW_SIZE;
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("footer_matrix");
+        int medium = randomIntBetween(512 * 1024, 3 * 1024 * 1024);
+        int large = randomIntBetween(window + 64 * 1024, maxWindow - 512 * 1024);
+        int huge = randomIntBetween(maxWindow + 64 * 1024, maxWindow + 1024 * 1024);
+        List<FooterCell> cells = List.of(
+            new FooterCell("own footer", 0, tail, false, true, () -> createPaddedParquet(randomIntBetween(1, 16 * 1024))),
+            new FooterCell("small", tail, whole, false, true, () -> createPaddedParquet(randomIntBetween(96 * 1024, 160 * 1024))),
+            new FooterCell("small, wide", tail, whole, true, true, () -> createWideFooterParquet(schema, randomIntBetween(1, 64 * 1024))),
+            new FooterCell("medium", whole, window, false, true, () -> createPaddedParquet(medium)),
+            new FooterCell("medium, wide", whole, window, true, true, () -> createWideFooterParquet(schema, medium)),
+            new FooterCell("large", window, maxWindow, false, true, () -> createPaddedParquet(large)),
+            new FooterCell("large, wide", window, maxWindow, true, true, () -> createWideFooterParquet(schema, large)),
+            new FooterCell("huge", maxWindow, Integer.MAX_VALUE, false, true, () -> createPaddedParquet(huge)),
+            new FooterCell("huge, wide", maxWindow, Integer.MAX_VALUE, true, true, () -> createWideFooterParquet(schema, huge)),
+            new FooterCell("over entry cap", whole, window, true, false, () -> createWideFooterParquet(schema, 1, entryCap + 64 * 1024))
+        );
+        for (FooterCell cell : cells) {
+            byte[] data = cell.file().get();
+            int footer = parquetFooterRegion(data);
+            assertThat(cell.name(), data.length, allOf(greaterThan(cell.minLength()), lessThanOrEqualTo(cell.maxLength())));
+            assertThat(cell.name(), footer, cell.wideFooter() ? greaterThan(tail) : lessThanOrEqualTo(tail));
+            List<List<Long>> footerGets = expectedSyncFooterGets(data.length, footer);
+            int cachedFrom = data.length <= tail ? 0 : data.length <= whole || footer > tail ? data.length - footer : data.length - tail;
+            byte[] cached = data.length - cachedFrom > entryCap ? null : Arrays.copyOfRange(data, cachedFrom, data.length);
+            assertEquals(cell.name(), cell.bytesCached(), cached != null);
+
+            ParquetFormatReader reader = new ParquetFormatReader(settings, blockFactory);
             List<long[]> reads = new ArrayList<>();
             StorageObject object = createRecordingSyncStorageObject(data, reads);
             FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
-
             SourceMetadata initial = reader.metadata(object);
-            assertEquals(1, reads.size());
-            assertArrayEquals(new long[] { 0, data.length }, reads.getFirst());
-            int cachedFrom = ownFooter ? 0 : data.length - footerRegion;
-            assertArrayEquals(Arrays.copyOfRange(data, cachedFrom, data.length), reader.footerByteCacheForTests().get(key));
+            assertEquals(cell.name() + ": cold GETs", footerGets, gets(reads));
+            assertArrayEquals(cell.name() + ": cached footer bytes", cached, reader.footerByteCacheForTests().get(key));
 
+            reads.clear();
             reader.clearParsedFootersForTests();
-            assertEquals(initial.schema(), reader.metadata(object).schema());
-            assertEquals("reload after parsed-footer eviction must be served by FooterByteCache", 1, reads.size());
+            assertEquals(cell.name(), initial.schema(), reader.metadata(object).schema());
+            assertEquals(cell.name() + ": reload after parsed-footer eviction", cached == null ? footerGets : List.of(), gets(reads));
+
+            reads.clear();
+            ParquetReaderStatus warm = readWholeRange(reader, object, data.length);
+            assertEquals(cell.name() + ": range read hits the parsed footer", 1, warm.footerCacheHits());
+            assertEquals(cell.name(), 0, warm.footerCacheMisses());
+            List<List<Long>> scanGets = gets(reads);
+
+            reads.clear();
+            reader.clearParsedFootersForTests();
+            ParquetReaderStatus reparsed = readWholeRange(reader, object, data.length);
+            assertEquals(cell.name(), 0, reparsed.footerCacheHits());
+            assertEquals(cell.name() + ": range read re-parses the footer", 1, reparsed.footerCacheMisses());
+            List<List<Long>> expected = new ArrayList<>(cached == null ? footerGets : List.of());
+            expected.addAll(scanGets);
+            assertEquals(cell.name() + ": re-parse GETs", expected, gets(reads));
         }
+    }
+
+    /** The sync footer load's GETs: the whole file up to 256 KiB, else the 64 KiB tail and, for a wider footer, its exact range. */
+    private static List<List<Long>> expectedSyncFooterGets(int length, int footer) {
+        int tail = ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
+        if (length <= ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES) {
+            return List.of(List.of(0L, (long) length));
+        }
+        List<List<Long>> gets = new ArrayList<>(List.of(List.of((long) length - tail, (long) tail)));
+        if (footer > tail) {
+            gets.add(List.of((long) length - footer, (long) footer));
+        }
+        return gets;
+    }
+
+    private static List<List<Long>> gets(List<long[]> reads) {
+        return reads.stream().map(r -> List.of(r[0], r[1])).toList();
+    }
+
+    /** Reads the single-row file through {@code readRange} and returns that read's counters. */
+    private static ParquetReaderStatus readWholeRange(ParquetFormatReader reader, StorageObject object, int length) throws Exception {
+        ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
+        RangeReadContext context = new RangeReadContext(
+            List.of(),
+            10,
+            0,
+            length,
+            List.of(),
+            ErrorPolicy.STRICT,
+            null,
+            FormatReader.NO_LIMIT,
+            null,
+            counters
+        );
+        int rows = 0;
+        try (CloseableIterator<Page> it = reader.readRange(object, context)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(1, rows);
+        return counters.snapshot();
+    }
+
+    /**
+     * Pinned ceiling for {@link #testWideFooterCachesEvictAtScale}: the per-column weight of one row group's cached split
+     * ranges, which carry every column's harvested footer statistics. Today an INT64 column weighs ~880 B: 5 stat entries
+     * (null count, value count, min, max, size) at ~150 B each (64 B entry, 32 B value, 2 B per key character), 64 B of
+     * typed {@code SplitStats} and 64 B of file column type. 880 is exact for this fixture; one more stat entry trips 960.
+     */
+    private static final long WIDE_SPLIT_RANGE_BYTES_PER_COLUMN = 960;
+
+    /**
+     * 1000 files sharing one 200-column footer go through sync split discovery, which fills all three footer caches,
+     * each budgeted well below the fan-out. Each keeps exactly the newest entries that fit its own budget: parsed footers
+     * and split ranges share a size setting but not a budget, so they keep different counts. A file whose parsed footer
+     * was evicted reloads from the byte cache with no GET; one evicted from both reads its footer again. The per-column
+     * split-range weight is pinned: a heavier harvest fails here instead of silently shrinking how many files the warm
+     * filtered-LIMIT tail can prune.
+     */
+    public void testWideFooterCachesEvictAtScale() throws Exception {
+        int columns = 200;
+        int files = 1000;
+        int parsedKept = 50;
+        int bytesKept = 150;
+        Types.MessageTypeBuilder builder = Types.buildMessage();
+        for (int c = 0; c < columns; c++) {
+            builder.required(PrimitiveType.PrimitiveTypeName.INT64).named("c" + c);
+        }
+        byte[] data = createParquetFile(builder.named("wide"), factory -> {
+            Group g = factory.newGroup();
+            for (int c = 0; c < columns; c++) {
+                g.add("c" + c, (long) c);
+            }
+            return List.of(g);
+        });
+        List<List<Long>> footerGets = expectedSyncFooterGets(data.length, parquetFooterRegion(data));
+
+        ParquetFormatReader probe = new ParquetFormatReader(blockFactory);
+        StorageObject probeObject = createRecordingSyncStorageObject(data, new ArrayList<>(), "v1", -1, "wide/probe");
+        probe.discoverSplitRanges(probeObject);
+        long parsedBytes = ParquetFormatReader.estimateFooterWeightBytes(
+            probe.parsedFooterForTests(FooterByteCache.Key.keyFor(probeObject))
+        );
+        long splitBytes = probe.splitRangesWeightBytesForTests();
+        long footerBytes = probe.footerByteCacheForTests().weightBytes();
+        assertThat(
+            "per-column split-range weight grew; raise this ceiling only deliberately",
+            splitBytes / columns,
+            lessThanOrEqualTo(WIDE_SPLIT_RANGE_BYTES_PER_COLUMN)
+        );
+
+        long parsedBudget = parsedKept * parsedBytes;
+        int splitKept = Math.toIntExact(parsedBudget / splitBytes);
+        assertThat("split ranges must keep fewer files than parsed footers", splitKept, allOf(greaterThan(0), lessThan(parsedKept)));
+        Settings settings = Settings.builder()
+            .put(ExternalSourceCacheSettings.FOOTER_PARSED_CACHE_SIZE.getKey(), parsedBudget + "b")
+            .put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), bytesKept * footerBytes + "b")
+            .build();
+        ParquetFormatReader reader = new ParquetFormatReader(settings, blockFactory);
+        List<StorageObject> objects = new ArrayList<>(files);
+        List<List<long[]>> reads = new ArrayList<>(files);
+        for (int f = 0; f < files; f++) {
+            List<long[]> fileReads = new ArrayList<>();
+            StorageObject object = createRecordingSyncStorageObject(data, fileReads, "v1", -1, "wide/part-" + f);
+            reader.discoverSplitRanges(object);
+            assertEquals("cold GETs of file " + f, footerGets, gets(fileReads));
+            objects.add(object);
+            reads.add(fileReads);
+        }
+
+        // Survivors are checked before any reload inserts an entry; a lookup promotes but never evicts.
+        List<Integer> parsed = new ArrayList<>();
+        List<Integer> split = new ArrayList<>();
+        List<Integer> bytes = new ArrayList<>();
+        for (int f = 0; f < files; f++) {
+            StorageObject object = objects.get(f);
+            FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+            if (reader.parsedFooterForTests(key) != null) {
+                parsed.add(f);
+            }
+            if (reader.peekSplitRanges(object, Integer.MAX_VALUE) != null) {
+                split.add(f);
+            }
+            if (reader.footerByteCacheForTests().get(key) != null) {
+                bytes.add(f);
+            }
+        }
+        assertEquals("newest parsed footers", newest(files, parsedKept), parsed);
+        assertEquals("newest split ranges", newest(files, splitKept), split);
+        assertEquals("newest footer bytes", newest(files, bytesKept), bytes);
+
+        int bytesOnly = files - parsedKept - 1;
+        reads.get(bytesOnly).clear();
+        reader.metadata(objects.get(bytesOnly));
+        assertEquals("parsed footer evicted, bytes kept: re-parsed with no GET", List.of(), gets(reads.get(bytesOnly)));
+        int neither = files - bytesKept - 1;
+        reads.get(neither).clear();
+        reader.metadata(objects.get(neither));
+        assertEquals("evicted from both: the footer is read again", footerGets, gets(reads.get(neither)));
+    }
+
+    private static List<Integer> newest(int total, int kept) {
+        return IntStream.range(total - kept, total).boxed().toList();
     }
 
     /**
@@ -2847,6 +3052,16 @@ public class ParquetFormatReaderTests extends ESTestCase {
         @Nullable String version,
         int maxBytesPerRead
     ) {
+        return createRecordingSyncStorageObject(data, streamReads, version, maxBytesPerRead, "sync-footer-test-" + data.length);
+    }
+
+    private static StorageObject createRecordingSyncStorageObject(
+        byte[] data,
+        List<long[]> streamReads,
+        @Nullable String version,
+        int maxBytesPerRead,
+        String name
+    ) {
         return new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
@@ -2892,7 +3107,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
             @Override
             public StoragePath path() {
-                return StoragePath.of("memory://sync-footer-test-" + data.length + ".parquet");
+                return StoragePath.of("memory://" + name + ".parquet");
             }
         };
     }

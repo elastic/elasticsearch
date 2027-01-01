@@ -895,25 +895,14 @@ public class WildcardFieldMapperTests extends MapperTestCase {
      * reads it. Each pattern has a complement match that the approximation must not lose.
      */
     public void testComplementSearchResultsVersusKeywordField() throws IOException {
-<<<<<<< HEAD
-=======
-        int complementFlags = RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT;
->>>>>>> 88844f8e813bf6973d20b82788258ab8bbdbddcf
         List<String> values = List.of("abc", "adc", "a~bc", "ABC", "foobarbaz", "fooxbaz", "foobaz");
         withIndex(values, randomBoolean(), (searcher, wc) -> {
             MappedFieldType kw = keywordFieldType.fieldType();
             for (String regexp : List.of("a~bc", "foo~(bar)baz", "@&~(foo.*)", "(x|~b)baz", "~(abc)")) {
-<<<<<<< HEAD
                 for (int syntaxFlags : new int[] { RegExp.ALL, RegexpComplement.ALL }) {
                     for (int matchFlags : new int[] { 0, RegExp.CASE_INSENSITIVE }) {
                         Query keywordQuery = kw.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
                         if (syntaxFlags == RegexpComplement.ALL) {
-=======
-                for (int syntaxFlags : new int[] { RegExp.ALL, complementFlags }) {
-                    for (int matchFlags : new int[] { 0, RegExp.CASE_INSENSITIVE }) {
-                        Query keywordQuery = kw.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
-                        if (syntaxFlags == complementFlags) {
->>>>>>> 88844f8e813bf6973d20b82788258ab8bbdbddcf
                             assertThat(regexp, searcher.count(keywordQuery), greaterThan(0));
                         }
                         assertSameHits(searcher, keywordQuery, wc.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT));
@@ -1380,11 +1369,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             { "@&~(abc.+)", "@" },
             { "~(abc)", ".*" } };
         for (String[] test : complementTests) {
-<<<<<<< HEAD
             Query complement = wc.regexpQuery(test[0], RegexpComplement.ALL, 0, 20000, null, MOCK_CONTEXT);
-=======
-            Query complement = wc.regexpQuery(test[0], RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, 0, 20000, null, MOCK_CONTEXT);
->>>>>>> 88844f8e813bf6973d20b82788258ab8bbdbddcf
             Query anyString = wc.regexpQuery(test[1], RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
             Query expected = anyString instanceof BinaryDvConfirmedQuery q ? q.getApproximationQuery() : Queries.ALL_DOCS_INSTANCE;
             testExpectedAccelerationQuery(test[0], complement, getSimplifiedApproximationQuery(expected));

@@ -251,7 +251,7 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertMatches("a|?+", RegExp.ALL, new String[] { "a", "?", "??" }, new String[] { "", "*" });
         assertMatches("?*&?+", RegExp.ALL, new String[] { "?", "??" }, new String[] { "", "*" });
         // '~' is the complement operator
-        assertMatches("~?+", RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, new String[] { "*", "a" }, new String[] { "?" });
+        assertMatches("~?+", RegexpComplement.ALL, new String[] { "*", "a" }, new String[] { "?" });
         // '~' is a literal
         assertMatches("~?+", RegExp.ALL, new String[] { "", "~", "~~" }, new String[] { "?", "*", "a" });
     }
@@ -436,11 +436,7 @@ public class AutomatonQueriesTests extends ESTestCase {
 
     private static void assertCollapsedAndLanguagePreservedForAllSyntaxFlags(String pattern, String collapsed) {
         // the collapsing doesn't know the syntax flags, so it has to be right with '&' and '~' as operators and as literals
-        for (int syntaxFlags : new int[] {
-            RegExp.NONE,
-            RegExp.ALL,
-            RegExp.DEPRECATED_COMPLEMENT,
-            RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT }) {
+        for (int syntaxFlags : new int[] { RegExp.NONE, RegExp.ALL, RegexpComplement.COMPLEMENT, RegexpComplement.ALL }) {
             assertCollapsedAndLanguagePreserved(pattern, collapsed, syntaxFlags);
         }
         // query_string collapses the pattern in the parser and again in the field type

@@ -44,7 +44,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
         );
         // The in-place doc-values update stat ships with the updatable doc-values feature, so it rides that feature's transport version
         // rather than adding its own: a node that sends in-place updates also reports this stat.
-        private static final TransportVersion DOC_VALUES_UPDATE = TransportVersion.fromName("doc_values_update");
+        private static final TransportVersion DOC_VALUES_UPDATE = TransportVersion.fromName("doc_values_update_v2");
 
         private long indexCount;
         private long indexTimeInMillis;

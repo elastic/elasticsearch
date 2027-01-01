@@ -70,8 +70,34 @@ public class TimeSeriesAggregationOperator extends HashAggregationOperator {
         int aggregationBatchSize,
         int targetChunkRows,
         int partialEmitKeysThreshold,
-        ParallelConfig parallelConfig
+        ParallelConfig parallelConfig,
+        boolean runCombineEnabled
     ) implements OperatorFactory {
+        public Factory(
+            Rounding.Prepared timeBucket,
+            boolean dateNanos,
+            List<BlockHash.GroupSpec> groups,
+            AggregatorMode aggregatorMode,
+            List<GroupingAggregator.Factory> aggregators,
+            int aggregationBatchSize,
+            int targetChunkRows,
+            int partialEmitKeysThreshold,
+            ParallelConfig parallelConfig
+        ) {
+            this(
+                timeBucket,
+                dateNanos,
+                groups,
+                aggregatorMode,
+                aggregators,
+                aggregationBatchSize,
+                targetChunkRows,
+                partialEmitKeysThreshold,
+                parallelConfig,
+                true
+            );
+        }
+
         @Override
         public Operator get(DriverContext driverContext) {
             final boolean outputFinal = aggregatorMode.isOutputPartial() == false;
@@ -92,7 +118,7 @@ public class TimeSeriesAggregationOperator extends HashAggregationOperator {
                         }
                     }
                     // Broken optimizations are allowed as the inputs are vectors.
-                    return BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, true);
+                    return BlockHash.build(groups, dc.blockFactory(), aggregationBatchSize, true, runCombineEnabled);
                 },
                 targetChunkRows,
                 partialEmitKeysThreshold,

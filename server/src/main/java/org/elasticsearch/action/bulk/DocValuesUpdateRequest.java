@@ -46,7 +46,7 @@ public class DocValuesUpdateRequest extends ReplicatedWriteRequest<DocValuesUpda
      * {@link DocValuesUpdateRequest} when every node supports it (see {@code UpdateHelper}); an older node cannot deserialize the request
      * or apply the operation, so a mixed-version cluster falls back to the read-modify-reindex path.
      */
-    public static final TransportVersion DOC_VALUES_UPDATE = TransportVersion.fromName("doc_values_update");
+    public static final TransportVersion DOC_VALUES_UPDATE = TransportVersion.fromName("doc_values_update_v2");
 
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(DocValuesUpdateRequest.class);
 

@@ -210,6 +210,7 @@ import org.elasticsearch.xpack.esql.inference.decision.DecisionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
 import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
@@ -1328,7 +1329,8 @@ public class LocalExecutionPlanner {
                     indexing,
                     into.options(),
                     discard == false && IntoDestinations.writesToDataStream(projectMetadata, target),
-                    EXTERNAL_SOURCE_PAGE_BYTES_BUDGET
+                    EXTERNAL_SOURCE_PAGE_BYTES_BUDGET,
+                    discard ? null : IntoDestinationMapping.resolve(projectMetadata, target)
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),
@@ -3920,7 +3922,11 @@ public class LocalExecutionPlanner {
                 stepChannel,
                 collapse.start(),
                 collapse.end(),
-                collapse.stepMillis()
+                collapse.stepMillis(),
+                Operator.TARGET_PAGE_SIZE / Long.SIZE,
+                Operator.TARGET_PAGE_SIZE / Long.SIZE,
+                context.queryPragmas()
+                    .aggregationBlockHashRunCombineEnabled(context.plannerSettings.aggregationBlockHashRunCombineEnabled())
             ),
             layout
         );

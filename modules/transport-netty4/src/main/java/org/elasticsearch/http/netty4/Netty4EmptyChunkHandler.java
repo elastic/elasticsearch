@@ -34,6 +34,14 @@ public class Netty4EmptyChunkHandler extends ChannelInboundHandlerAdapter {
             }
             case HttpContent content -> {
                 if (currentRequest != null) {
+                    if (content.decoderResult().isFailure()) {
+                        // We still hold the headers, so reject the request before dispatching it as an empty request.
+                        currentRequest.setDecoderResult(content.decoderResult());
+                        content.release();
+                        ctx.fireChannelRead(currentRequest);
+                        currentRequest = null;
+                        return;
+                    }
                     if (content instanceof LastHttpContent && content.content().readableBytes() == 0) {
                         HttpUtil.setTransferEncodingChunked(currentRequest, false);
                     }

@@ -11,6 +11,7 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -32,6 +33,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
@@ -358,6 +360,108 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         initial = initialAggregate(plannerOptimizer.plan(shadowed));
         assertThat(shadowed, lastDocIds(initial), empty());
         assertThat(shadowed, lasts(initial), hasSize(1));
+    }
+
+    /**
+     * When two distinct {@code LAST} aggregations collapse to equal functions on a data node because both fields
+     * are missing there, the local plan must still output every intermediate attribute the coordinator's exchange
+     * expects, while computing the duplicate aggregate only once.
+     */
+    public void testDuplicateNonLateAggregatesFromLocallyMissingFields() {
+        SearchStats missingTwoFields = new EsqlTestUtils.TestConfigurableSearchStats().exclude(
+            EsqlTestUtils.TestConfigurableSearchStats.Config.EXISTS,
+            "last_name",
+            "job.raw"
+        );
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL s = CASE(first_name IS NOT NULL OR last_name IS NOT NULL OR job.raw IS NOT NULL, hire_date, null)
+            | STATS f0 = LAST(first_name, s), f1 = LAST(last_name, s), f2 = LAST(job.raw, s) BY languages
+            """, missingTwoFields);
+
+        AggregateExec initial = initialAggregate(plan);
+        assertThat("one LAST_DOC_ID serves the mapped LAST", lastDocIds(initial), hasSize(1));
+        assertThat("duplicate missing-field LASTs are computed once", lasts(initial), hasSize(1));
+        int lastStateWidth = AggregateMapper.intermediateStateDesc(lasts(initial).getFirst(), true).size();
+        int lastDocIdStateWidth = AggregateMapper.intermediateStateDesc(lastDocIds(initial).getFirst(), true).size();
+        assertThat(
+            "initial intermediate layout matches 1 group + 1 kept LAST + 1 LAST_DOC_ID",
+            initial.output(),
+            hasSize(1 + lastStateWidth + lastDocIdStateWidth)
+        );
+        assertThat(extractedAbove(plan, initial), contains(List.of("first_name")));
+
+        List<ExchangeExec> exchanges = new ArrayList<>();
+        plan.forEachDown(ExchangeExec.class, exchanges::add);
+        assertThat(exchanges, hasSize(1));
+        ExchangeExec exchange = exchanges.getFirst();
+        assertThat("coordinator exchange expects 1 group + 3 LAST states", exchange.output(), hasSize(1 + 3 * lastStateWidth));
+        assertThat("local plan output matches coordinator exchange", exchange.child().output(), hasSize(exchange.output().size()));
+    }
+
+    public void testDuplicateLateAggregates() {
+        FieldAttribute doc = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "_doc",
+            new EsField("_doc", DataType.DOC_DATA_TYPE, Map.of(), false, EsField.TimeSeriesFieldType.UNKNOWN),
+            true
+        );
+        FieldAttribute group = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "g",
+            new EsField("g", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        FieldAttribute sort = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "s",
+            new EsField("s", DataType.DATETIME, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        FieldAttribute field = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "first_name",
+            new EsField("first_name", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.UNKNOWN)
+        );
+        EsSourceExec source = new EsSourceExec(Source.EMPTY, "test", IndexMode.STANDARD, List.of(doc, group, sort), null);
+        Last last = new Last(Source.EMPTY, field, sort);
+        int lastStateWidth = AggregateMapper.intermediateStateDesc(last, true).size();
+        List<NamedExpression> aggs = List.of(group, new Alias(Source.EMPTY, "a", last), new Alias(Source.EMPTY, "b", last));
+        List<Attribute> intermediates = new ArrayList<>();
+        intermediates.add(group);
+        intermediates.addAll(Expressions.asAttributes(AggregateMapper.mapGrouping(aggs.subList(1, aggs.size()))));
+        assertThat(intermediates, hasSize(1 + 2 * lastStateWidth));
+        AggregateExec aggregate = new AggregateExec(
+            Source.EMPTY,
+            source,
+            List.of(group),
+            aggs,
+            AggregatorMode.INITIAL,
+            intermediates,
+            null
+        );
+        LocalPhysicalOptimizerContext ctx = new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            EsqlFlags.DEFAULTS,
+            config,
+            FoldContext.small(),
+            SearchStats.EMPTY
+        );
+
+        PhysicalPlan rewritten = new LateMaterializeLastValues().apply(aggregate, ctx);
+        Failures failures = PhysicalVerifier.LOCAL_INSTANCE.verify(rewritten, intermediates);
+        assertThat(failures.toString(), failures.hasFailures(), equalTo(false));
+        AggregateExec initial = initialAggregate(rewritten);
+        assertThat(lastDocIds(initial), hasSize(1));
+        assertThat(lasts(initial), empty());
+        assertThat(extractedAbove(rewritten, initial), contains(List.of("first_name")));
+        assertThat(rewritten.output(), equalTo(intermediates));
     }
 
     private static AggregateExec initialAggregate(PhysicalPlan plan) {

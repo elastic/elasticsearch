@@ -29,7 +29,7 @@ public class RemoteClusterSecurityEsqlFetchRcs1IT extends AbstractRemoteClusterS
             .module("x-pack-enrich")
             .module("x-pack-ml")
             .module("ingest-common")
-            .module("test-error-query")
+            .apply(errorQueryInSnapshotBuilds)
             .apply(commonClusterConfig)
             .setting("xpack.ml.enabled", "false")
             .setting("xpack.security.audit.enabled", "true")
@@ -43,7 +43,7 @@ public class RemoteClusterSecurityEsqlFetchRcs1IT extends AbstractRemoteClusterS
             .module("x-pack-enrich")
             .module("x-pack-ml")
             .module("ingest-common")
-            .module("test-error-query")
+            .apply(errorQueryInSnapshotBuilds)
             .apply(commonClusterConfig)
             .setting("xpack.ml.enabled", "false")
             .build();

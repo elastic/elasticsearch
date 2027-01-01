@@ -473,3 +473,8 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testDataStreamWithMultipleIndicesAndWriteIndexInDeletePhase
   issue: https://github.com/elastic/elasticsearch/issues/171948
+- class: org.elasticsearch.integration.KibanaUserRoleIntegTests
+  tasks:
+  - :x-pack:plugin:security:internalClusterTest
+  method: testGetMappings
+  issue: https://github.com/elastic/elasticsearch/issues/172006

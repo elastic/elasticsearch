@@ -1519,7 +1519,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * {@code length > FOOTER_TAIL_PREFETCH_BYTES}), or otherwise reads {@link #FOOTER_TAIL_PREFETCH_BYTES}
      * from EOF (with a second exact read only when {@code footer + 8 > tail}) and stores the read
      * bytes (or the exact {@code footer + 8} slice when the tail exceeds {@link FooterByteCache#maxEntryBytes()}
-     * and the exact footer fits) via {@link FooterByteCache#put}. Direct reads allocate through
+     * or {@link #tailOverBudget} and the exact footer fits) via {@link FooterByteCache#put}. Direct reads allocate through
      * {@link ParquetIoWatermark#bufferFactory} so both the request breaker (with G1 region rounding)
      * and the node-wide {@link #ioWatermark} hold and release the buffer across read and parse. A
      * parsed hit reads nothing either way, so it never renews the byte entry; for a small object
@@ -1552,13 +1552,31 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (footerRegion <= availableTail.length) {
                 ParsedParquetFooter parsed = parseFooterForSync(object, length, availableTail);
                 if (cacheable && fromCache == false) {
-                    boolean exactSliceOnly = wholeFileRead && length > FOOTER_TAIL_PREFETCH_BYTES;
+                    boolean exactSliceOnly = length > FOOTER_TAIL_PREFETCH_BYTES && (wholeFileRead || tailOverBudget(availableTail.length));
                     putFooterBytes(cacheKey, availableTail, (int) footerRegion, exactSliceOnly);
                 }
                 return parsed;
             }
         }
         return readExactAndParseFooter(object, length, cacheKey, cacheable, (int) footerRegion);
+    }
+
+    /**
+     * Whether a {@code tailLen} EOF tail no longer fits the free {@link #footerBytes} budget. The tail
+     * also serves page-index reads (e.g. a LIMIT's OffsetIndex) without a GET, but is ~10x a typical
+     * footer: under pressure, keeping tails evicts footers that warm loads would otherwise GET again.
+     */
+    private boolean tailOverBudget(int tailLen) {
+        long max = footerBytes.maxWeightBytes();
+        return max > 0 && footerBytes.weightBytes() + tailLen > max;
+    }
+
+    /** The trailing {@code footer + 8} bytes of a parsed tail, or the tail itself if it holds nothing more. */
+    private static byte[] footerSlice(byte[] tail) {
+        long region = (long) footerLengthFromTrailer(ByteBuffer.wrap(tail)) + PARQUET_TRAILER_BYTES;
+        return region > PARQUET_TRAILER_BYTES && region < tail.length
+            ? Arrays.copyOfRange(tail, tail.length - (int) region, tail.length)
+            : tail;
     }
 
     private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen, boolean exactSliceOnly) {
@@ -2141,7 +2159,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 try {
                     ParsedParquetFooter footer = parseParsedFooterFromTail(object, length, tailBytes);
                     if (tailSource == TailSource.STORAGE_READ && cacheKey != null) {
-                        footerBytes.put(cacheKey, tailBytes);
+                        boolean sliceOnly = tailBytes.length < length && tailOverBudget(tailBytes.length);
+                        footerBytes.put(cacheKey, sliceOnly ? footerSlice(tailBytes) : tailBytes);
                     }
                     delivered.set(true);
                     released.onResponse(footer);

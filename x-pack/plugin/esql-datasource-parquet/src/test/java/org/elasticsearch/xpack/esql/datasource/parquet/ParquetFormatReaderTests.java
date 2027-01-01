@@ -1780,6 +1780,53 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * Once the {@link FooterByteCache} budget can't take another 64 KiB tail, a cold sync footer load
+     * must keep only {@code footer + 8}, so the budget holds as many footers as it can.
+     */
+    public void testSyncFooterLoadCachesExactFooterWhenTailOverBudget() throws Exception {
+        assertTailOverBudgetCachesExactFooter((reader, data, i) -> {
+            StorageObject object = createRecordingSyncStorageObject(data, new ArrayList<>(), "v" + i, -1);
+            reader.metadata(object);
+            return object;
+        });
+    }
+
+    /** As {@link #testSyncFooterLoadCachesExactFooterWhenTailOverBudget}, for the async planning load. */
+    public void testAsyncFooterLoadCachesExactFooterWhenTailOverBudget() throws Exception {
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            assertTailOverBudgetCachesExactFooter((reader, data, i) -> {
+                StorageObject object = createAsyncStorageObject(data, pool, new AtomicInteger(), null, null, "v" + i);
+                metadataAsyncDirect(reader, object);
+                return object;
+            });
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private interface FooterLoad {
+        StorageObject load(ParquetFormatReader reader, byte[] data, int i) throws Exception;
+    }
+
+    private void assertTailOverBudgetCachesExactFooter(FooterLoad footerLoad) throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES + 64 * 1024);
+        int tail = ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
+        int tailsInBudget = 4;
+        Settings settings = Settings.builder()
+            .put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), tailsInBudget * tail + "b")
+            .build();
+        ParquetFormatReader reader = new ParquetFormatReader(settings, blockFactory);
+        reader.clearFooterCachesForTests();
+        for (int i = 0; i <= tailsInBudget; i++) {
+            StorageObject object = footerLoad.load(reader, parquetData, i);
+            byte[] cached = reader.footerByteCacheForTests().get(FooterByteCache.Key.keyFor(object));
+            assertNotNull(cached);
+            assertEquals(i < tailsInBudget ? tail : parquetFooterRegion(parquetData), cached.length);
+        }
+    }
+
+    /**
      * Cold sync footer load on a file larger than the sliding window whose {@code footer + 8}
      * exceeds 64 KiB must fall back to a second exact GET and store only the exact {@code footer + 8}
      * bytes (never the partial 64 KiB tail).

@@ -13,6 +13,7 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionRequestBuilder;
 import org.elasticsearch.action.admin.cluster.repositories.get.GetRepositoriesResponse;
 import org.elasticsearch.action.admin.cluster.repositories.verify.VerifyRepositoryResponse;
+import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
 import org.elasticsearch.action.admin.cluster.snapshots.delete.TransportDeleteSnapshotAction;
 import org.elasticsearch.action.admin.cluster.state.ClusterStateResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -380,6 +381,36 @@ public class RepositoriesIT extends AbstractSnapshotIntegTestCase {
 
         logger.info("--> wait until snapshot deletion is finished");
         assertAcked(future.actionGet());
+    }
+
+    public void testMaxNumberOfSnapshotsCanBeUpdatedWhileRepositoryIsInUse() throws Exception {
+        final String repositoryName = "test-repo";
+        final Path repositoryPath = randomRepoPath();
+        createRepository(repositoryName, "mock", Settings.builder().put("location", repositoryPath).put("max_number_of_snapshots", 1));
+        createIndexWithContent("test-idx");
+
+        blockAllDataNodes(repositoryName);
+        final ActionFuture<CreateSnapshotResponse> firstSnapshot = startFullSnapshot(repositoryName, "test-snap-1");
+        waitForBlockOnAnyDataNode(repositoryName);
+
+        logger.info("--> raise the snapshot limit while a snapshot is running");
+        assertAcked(
+            clusterAdmin().preparePutRepository(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, repositoryName)
+                .setVerify(false)
+                .setType("mock")
+                .setSettings(Settings.builder().put("location", repositoryPath).put("max_number_of_snapshots", 2))
+        );
+
+        unblockAllDataNodes(repositoryName);
+        assertSuccessful(firstSnapshot);
+
+        logger.info("--> the new limit is enforced without the repository being recreated");
+        createFullSnapshot(repositoryName, "test-snap-2");
+        final SnapshotException exception = expectThrows(
+            SnapshotException.class,
+            clusterAdmin().prepareCreateSnapshot(TEST_REQUEST_TIMEOUT, repositoryName, "test-snap-3").setWaitForCompletion(true)
+        );
+        assertThat(ExceptionsHelper.stackTrace(exception), containsString("is configured to hold up to [2] snapshots only"));
     }
 
     public void testLeakedStaleIndicesAreDeletedBySubsequentDelete() throws Exception {

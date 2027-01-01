@@ -13,6 +13,7 @@ org.elasticsearch.features.InfrastructureFeatures
 org.elasticsearch.rest.action.admin.cluster.ClusterRerouteFeatures
 org.elasticsearch.rest.action.admin.cluster.GetSnapshotsFeatures
 org.elasticsearch.snapshots.SnapshotEncryptedDataFeatures
+org.elasticsearch.repositories.RepositoriesFeatures
 org.elasticsearch.index.IndexFeatures
 org.elasticsearch.index.mapper.MapperFeatures
 org.elasticsearch.search.SearchFeatures

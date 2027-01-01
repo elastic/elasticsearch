@@ -473,7 +473,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      */
     private static final Set<String> DYNAMIC_SETTING_NAMES = Set.of(
         MAX_SNAPSHOT_BYTES_PER_SEC.getKey(),
-        MAX_RESTORE_BYTES_PER_SEC.getKey()
+        MAX_RESTORE_BYTES_PER_SEC.getKey(),
+        MAX_SNAPSHOTS_SETTING.getKey()
     );
 
     private final boolean readOnly;
@@ -527,7 +528,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     /**
      * Maximum number of snapshots that this repository can hold.
      */
-    private final int maxSnapshotCount;
+    private volatile int maxSnapshotCount;
 
     private final ShardSnapshotTaskRunner shardSnapshotTaskRunner;
 
@@ -804,6 +805,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         if (updatedSettings.equals(previousSettings) == false) {
             snapshotRateLimiter = getSnapshotRateLimiter();
             restoreRateLimiter = getRestoreRateLimiter();
+            maxSnapshotCount = MAX_SNAPSHOTS_SETTING.get(updatedSettings);
         }
 
         uncleanStart = uncleanStart && metadata.generation() != metadata.pendingGeneration();
@@ -1999,13 +2001,15 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             // Identify and write the missing metadata
             .<MetadataWriteResult>andThen((l, existingRepositoryData) -> {
                 final int existingSnapshotCount = existingRepositoryData.getSnapshotIds().size();
-                if (existingSnapshotCount >= maxSnapshotCount) {
+                // read once so that the check and the message agree if the setting is updated concurrently
+                final int snapshotCountLimit = maxSnapshotCount;
+                if (existingSnapshotCount >= snapshotCountLimit) {
                     throw new RepositoryException(
                         metadata.name(),
                         "Cannot add another snapshot to this repository as it already contains ["
                             + existingSnapshotCount
                             + "] snapshots and is configured to hold up to ["
-                            + maxSnapshotCount
+                            + snapshotCountLimit
                             + "] snapshots only."
                     );
                 }

@@ -57,6 +57,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.PrioritizedEsThreadPoolExecutor;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
@@ -195,7 +196,8 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
             Map.of(),
             threadPool,
             new NodeClient(settings, threadPool, DefaultProjectResolver.INSTANCE),
-            List.of()
+            List.of(),
+            new FeatureService(List.of())
         );
         repositoriesService.start();
 

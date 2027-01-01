@@ -5605,6 +5605,22 @@ public class EsqlCapabilities {
         NESTED_SEARCHES_CHILD_OF_COLUMN_TYPE(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read a nested collection after a {@code FORK} or a subquery: the optimizer
+         * moves the read into each branch. A read it cannot move, such as one after a {@code LIMIT} of the merged rows, is refused.
+         * Nodes without this refuse every such read.
+         */
+        NESTED_READS_PUSHED_INTO_MERGES(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A read of the nested documents of a merge's rows moves into the branches past an {@code IN} subquery and an
+         * {@code ENRICH} too, and the value of {@code NESTED_ANY} past {@code INLINE STATS}. Nodes without this refuse such a read.
+         */
+        NESTED_READS_PUSHED_PAST_IN_ENRICH_AND_INLINE_STATS(NESTED_READS_PUSHED_INTO_MERGES.isEnabled()),
+
+        /** {@code NESTED_EXPAND} after a {@code SAMPLE} of a merge's rows: each branch samples its own rows and then expands them. */
+        NESTED_EXPAND_PUSHED_PAST_SAMPLE(NESTED_READS_PUSHED_INTO_MERGES.isEnabled()),
+
+        /**
          * {@code TS} {@code STATS} with two groupings of the same name, such as {@code BY pod = TO_UPPER(pod), pod}, keeps the last
          * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
          */

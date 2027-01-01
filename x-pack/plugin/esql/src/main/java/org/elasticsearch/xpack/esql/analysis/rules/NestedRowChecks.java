@@ -54,14 +54,26 @@ public final class NestedRowChecks {
     }
 
     /**
-     * Whether {@code column} is a collection of a LOOKUP JOIN index: the mapped parent of one, also where it was read without the
-     * nested type, or a copy of it. That index's documents are not the rows of {@code input}.
+     * The LOOKUP JOIN whose index {@code column} is a collection of: the mapped parent of one, also where it was read without the
+     * nested type, or a copy of it. That index's documents are not the rows of {@code input}. {@code null} when {@code column} is not
+     * a collection of a LOOKUP JOIN index.
      */
-    public static boolean collectionOfALookupIndex(LogicalPlan input, Attribute column) {
+    @Nullable
+    public static LookupJoin lookupOfTheCollection(LogicalPlan input, Attribute column) {
         Attribute parent = NestedAttribute.of(column) instanceof IndexNestedAttribute collection ? mappedParent(input, collection)
             : CollectionColumnBoundary.isMappedParent(column) ? column
             : null;
-        return parent != null && fromLookupIndex(input, parent.id());
+        return parent == null ? null : lookupOf(input, parent.id());
+    }
+
+    /** The error of {@code command} reading {@code name}, a collection of the index of {@code lookup}. */
+    public static String lookupIndexRead(String command, String name, LookupJoin lookup) {
+        return command
+            + " cannot read ["
+            + name
+            + "] from a LOOKUP JOIN index; that index's documents are not the rows being read, so it cannot follow ["
+            + lookup.sourceText()
+            + "]";
     }
 
     /**
@@ -97,21 +109,26 @@ public final class NestedRowChecks {
      * command.
      */
     public static boolean fromLookupIndex(LogicalPlan plan, NameId id) {
+        return lookupOf(plan, id) != null;
+    }
+
+    @Nullable
+    private static LookupJoin lookupOf(LogicalPlan plan, NameId id) {
         if (plan instanceof LookupJoin join) {
             if (containsAttribute(join.right(), id)) {
-                return true;
+                return join;
             }
-            return containsAttribute(join.left(), id) && fromLookupIndex(join.left(), id);
+            return containsAttribute(join.left(), id) ? lookupOf(join.left(), id) : null;
         }
         if (plan instanceof EsRelation) {
-            return false;
+            return null;
         }
         for (LogicalPlan child : plan.children()) {
             if (containsAttribute(child, id)) {
-                return fromLookupIndex(child, id);
+                return lookupOf(child, id);
             }
         }
-        return false;
+        return null;
     }
 
     /**
@@ -131,20 +148,12 @@ public final class NestedRowChecks {
     }
 
     /**
-     * The error for reading the collection {@code name} where the rows come from a merge. The collection column of a merge holds no
-     * value yet, and its rows have no nested documents of their own.
-     */
-    public static String afterAMerge(String name) {
-        return "[" + name + "] is a nested collection that cannot be read after a FORK or a subquery yet";
-    }
-
-    /**
      * The aggregate that turned the index's rows into groups, which have no child documents, or {@code null} when the rows
-     * of the plan are still those of the index.
+     * of the plan are still those of the index, or of a merge, whose branches each have rows of their own.
      */
     public static LogicalPlan aggregateBelow(LogicalPlan input) {
         LogicalPlan plan = input;
-        while (plan instanceof EsRelation == false && plan.children().isEmpty() == false) {
+        while (plan instanceof EsRelation == false && plan instanceof MergePlan == false && plan.children().isEmpty() == false) {
             if (plan instanceof Aggregate) {
                 return plan;
             }

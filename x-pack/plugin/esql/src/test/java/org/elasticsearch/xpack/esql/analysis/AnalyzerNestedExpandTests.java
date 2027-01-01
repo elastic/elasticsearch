@@ -96,6 +96,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_dates_role}: two indices that map {@code items.sub.v} in the nested objects of {@code items}, with a {@code ts}
  *     of {@code date} and {@code date_nanos}, and a third that maps it in those of {@code items.sub}.</li>
  *     <li>{@code ne_dates_millis} and {@code ne_dates_nanos}: one index each, mapping them as {@code date} or {@code date_nanos}.</li>
+ *     <li>{@code ne_counter}: {@code id} and nested {@code items}, whose {@code qty} is a {@code long} counter.</li>
+ *     <li>{@code ne_two}: nested {@code items} and {@code events}, whose {@code v} is a {@code long} and a {@code keyword}.</li>
  *     <li>{@code ne_dates_keyword}: two indices that map them as {@code date} and {@code keyword}.</li>
  *     <li>{@code ne_dates_three}: three indices that map them as {@code date}, {@code date_nanos} and {@code keyword}.</li>
  * </ul>
@@ -183,6 +185,26 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         plan.forEachDown(EsRelation.class, relations::add);
         assertThat(relations, hasSize(1));
         assertThat(names(relations.getFirst().output()), everyItem(not(containsString("converted_to"))));
+    }
+
+    /** Each index's type of a conflicting child is known only in a branch, so the child cannot be converted after a merge. */
+    public void testCastOfConflictingChildAfterAMergeIsRefused() {
+        for (String query : List.of(
+            "FROM ne_types | FORK (WHERE id == \"1\") (WHERE id == \"2\")" + " | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x",
+            "FROM ne_types, (FROM ne_types | WHERE id == \"1\") | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "Cannot use field [items.v] after a FORK or a subquery: the indices map it as different types, and a type "
+                        + "conversion of it is not supported there yet"
+                )
+            );
+        }
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne_types | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP items.small"
+        );
+        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.INTEGER));
     }
 
     /** A child that conflicts across indices and that another index maps as an object keeps both its conflict and its children. */
@@ -412,16 +434,95 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** The rows of a merge have no nested documents of their own, so a collection cannot be expanded after one yet. */
-    public void testExpansionAfterAMergeIsRejected() {
+    /** The rows of a merge come from its branches, so the children of a collection after one are those of the branches. */
+    public void testExpansionAfterAMerge() {
         for (String query : List.of(
-            "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
-            "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
+            "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP id, items.sku",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku",
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku"
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL x = id | WHERE x != \"3\""
+                + " | NESTED_EXPAND items | KEEP x, items.sku"
         )) {
-            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, types(plan.output()), contains(DataType.KEYWORD, DataType.KEYWORD));
         }
+    }
+
+    /** A branch without the collection has no objects to expand, so its rows have null children. */
+    public void testExpansionAfterAMergeWithABranchWithoutTheCollection() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP id, items.sku, items.qty");
+        assertThat(names(plan.output()), contains("id", "items.sku", "items.qty"));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.KEYWORD, DataType.LONG));
+    }
+
+    /** The children are those of every branch, each with the type all the branches that have it agree on. */
+    public void testExpansionAfterAMergeHasTheChildrenOfEveryBranch() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne, (FROM ne_attrs) | NESTED_EXPAND items | KEEP items.sku, items.attrs.score, items.attrs.label"
+        );
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.LONG, DataType.KEYWORD));
+    }
+
+    /** A child whose types differ across the branches is unsupported, as such a column of a merge is: using it is an error. */
+    public void testExpansionAfterAMergeOfChildrenOfDifferentTypes() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne_qty_keyword) | NESTED_EXPAND items | WHERE items.qty IS NOT NULL | KEEP id",
+            containsString("Column [items.qty] has conflicting data types in subqueries: [long, keyword]")
+        );
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne, (FROM ne_qty_keyword) | NESTED_EXPAND items | KEEP items.sku, items.qty");
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+    }
+
+    /** Subqueries give a child the common type of its types, as they give a column, whichever branch comes first. */
+    public void testExpansionAfterSubqueriesGivesAChildTheCommonType() {
+        for (String query : List.of(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | NESTED_EXPAND items | KEEP ts, items.ts",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis) | NESTED_EXPAND items | KEEP ts, items.ts",
+            "FROM ne_dates, (FROM ne_dates_millis) | NESTED_EXPAND items | KEEP ts, items.ts",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP ts, items)"
+                + " | NESTED_EXPAND items | KEEP ts, items.ts"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, types(plan.output()), contains(DataType.DATE_NANOS, DataType.DATE_NANOS));
+        }
+        for (String query : List.of(
+            "FROM ne_counter, (FROM ne) | NESTED_EXPAND items | KEEP items.qty",
+            "FROM ne, (FROM ne_counter) | NESTED_EXPAND items | KEEP items.qty"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, types(plan.output()), contains(DataType.LONG));
+        }
+    }
+
+    /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */
+    public void testExpansionAfterAForkOfChildrenOfDifferentTypes() {
+        nestedAnalyzer().error(
+            "FROM ne_two | FORK (EVAL items = events) (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id",
+            containsString("Column [items.v] has conflicting data types in FORK branches: [LONG] and [KEYWORD]")
+        );
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_dates | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP items.ts"
+        );
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
+    }
+
+    /** A branch of groups has no objects whichever branch it is, so the order of the branches does not decide the expansion. */
+    public void testExpansionAfterAMergeWithABranchOfGroupsInAnyOrder() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (STATS c = COUNT(*)) | NESTED_EXPAND items | KEEP id, items.sku, c",
+            "FROM ne | FORK (STATS c = COUNT(*)) (WHERE id == \"1\") | NESTED_EXPAND items | KEEP id, items.sku, c"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, names(plan.output()), contains("id", "items.sku", "c"));
+        }
+    }
+
+    /** The rows of the branches are read before the merge, so a STATS of the merged rows leaves no collection. */
+    public void testExpansionAfterAMergeAndAnAggregateIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | STATS c = COUNT(*) BY id | NESTED_EXPAND items",
+            containsString("Unknown column [items]")
+        );
     }
 
     /**
@@ -746,11 +847,48 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testCollectionABranchAlreadyExpandedAfterAMerge() {
+        String query = "FROM ne | FORK (NESTED_EXPAND items | KEEP id, items) (WHERE id == \"2\" | KEEP id, items) | NESTED_EXPAND items";
+        nestedAnalyzer().error(
+            query,
+            equalTo(
+                "1:"
+                    + (query.lastIndexOf("items") + 1)
+                    + ": NESTED_EXPAND cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's"
+                    + " index rows"
+            )
+        );
+    }
+
+    public void testSameCollectionTwiceAfterAMerge() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne) | NESTED_EXPAND items | NESTED_EXPAND items",
+            equalTo("1:58: NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | NESTED_EXPAND items",
+            equalTo("1:90: NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
+    }
+
     /** The lookup index's documents are not the rows being read, so the collection it brings has no children for them. */
     public void testCollectionOfALookupIndex() {
         nestedAnalyzer().error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items",
-            equalTo("1:62: NESTED_EXPAND cannot read [items] from a LOOKUP JOIN index; that index's documents are not the rows being read")
+            equalTo(
+                "1:62: NESTED_EXPAND cannot read [items] from a LOOKUP JOIN index; that index's documents are not the rows being read, "
+                    + "so it cannot follow [LOOKUP JOIN ne_lookup ON id]"
+            )
+        );
+    }
+
+    public void testExpansionAfterAMergeOfABranchReadingALookupIndexIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_orders | FORK (LOOKUP JOIN ne_lookup ON id) (WHERE true) | NESTED_EXPAND items",
+            containsString(
+                "NESTED_EXPAND cannot read [items] from a LOOKUP JOIN index; that index's documents are not the rows being read, "
+                    + "so it cannot follow [LOOKUP JOIN ne_lookup ON id]"
+            )
         );
     }
 
@@ -903,6 +1041,48 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         return EsqlTestUtils.analyzer()
             .addIndex("ne", resolution("ne", nestedIndex()))
             .addIndex("ne_orders", resolution("ne_orders", index("ne_orders", IndexMode.STANDARD, field("id", "keyword"))))
+            .addIndex(
+                "ne_qty_keyword",
+                resolution(
+                    "ne_qty_keyword",
+                    index(
+                        "ne_qty_keyword",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.qty", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_counter",
+                resolution(
+                    "ne_counter",
+                    index(
+                        "ne_counter",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").metricType(TimeSeriesParams.MetricType.COUNTER).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_two",
+                resolution(
+                    "ne_two",
+                    index(
+                        "ne_two",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "long"),
+                        field("events", "nested"),
+                        field("events.v", "keyword")
+                    )
+                )
+            )
             .addIndex(
                 "ne_attrs",
                 resolution(

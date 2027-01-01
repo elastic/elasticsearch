@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.MergedNestedReads;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -143,17 +145,148 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    /** The rows of a merge have no nested documents of their own, so a collection cannot be read after one yet. */
-    public void testPredicateAfterAMergeIsRejected() {
+    /** The rows of a merge come from its branches, so a collection after one is read through the children of the branches. */
+    public void testPredicateAfterAMerge() {
         for (String query : List.of(
-            "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\")",
-            "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\")",
+            "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
+            "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
+            "FROM ne, (FROM ne_attrs) | WHERE NESTED_ANY(items.sku == \"a\" OR items.attrs.score > 1) | KEEP id",
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\") | KEEP id"
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\") | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | WHERE NESTED_ANY(i.sku == \"a\") | KEEP id"
         )) {
-            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, names(plan.output()), contains("id"));
+            assertThat(query, anyUnlowered(plan), is(false));
         }
+    }
+
+    public void testPredicateInAnEvalAfterAMerge() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h"
+        );
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.BOOLEAN));
+    }
+
+    public void testPredicateAfterAMergeIsCheckedLikeOneOverAnIndex() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne) | EVAL x = NESTED_ANY(items.qty) | KEEP id, x",
+            containsString("first argument of [NESTED_ANY(items.qty)] must be [boolean]")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\", true) | KEEP id",
+            containsString("NESTED_ANY takes a predicate, or a collection and a predicate")
+        );
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne) | WHERE NESTED_ANY(items, items.sku == \"a\", true) | KEEP id",
+            containsString("NESTED_ANY takes a predicate, or a collection and a predicate")
+        );
+    }
+
+    /** A copy of a collection made in the same EVAL as the predicate is the collection the predicate reads. */
+    public void testPredicateAfterAMergeReadsACopyMadeInTheSameEval() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id != \"1\")"
+                + " | EVAL items = events, hit = NESTED_ANY(items.start > 20) | KEEP id, hit"
+        );
+        List<MergedNestedPredicate> predicates = new ArrayList<>();
+        plan.forEachExpressionDown(MergedNestedPredicate.class, predicates::add);
+        assertThat(predicates, hasSize(1));
+        assertThat(predicates.getFirst().relativePaths(), contains("start"));
+        assertThat(
+            predicates.getFirst()
+                .branches()
+                .stream()
+                .map(read -> read instanceof MergedNestedReads.IndexCollection index ? index.path() : read.toString())
+                .toList(),
+            contains("events", "events")
+        );
+    }
+
+    public void testExpandedChildAfterAMergeIsOutsideTheScope() {
+        for (String query : List.of(
+            "FROM ne | NESTED_EXPAND items | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            "FROM ne, (FROM ne) | NESTED_EXPAND items | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(query, containsString("Field [items.qty] is outside the nested scope"));
+        }
+        for (String query : List.of(
+            "FROM ne | EVAL c = items | NESTED_EXPAND items | WHERE NESTED_ANY(c.qty > 1) | KEEP id",
+            "FROM ne, (FROM ne) | EVAL c = items | NESTED_EXPAND items | WHERE NESTED_ANY(c.qty > 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(query, containsString("Unknown column [c.qty]"));
+        }
+    }
+
+    public void testCollectionABranchAlreadyExpandedAfterAMerge() {
+        nestedAnalyzer().error(
+            "FROM ne | FORK (NESTED_EXPAND items) (WHERE id == \"2\") | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            containsString(
+                "NESTED_ANY cannot read [items]: in a branch of the FORK or subquery it is not a nested field of that branch's index rows"
+            )
+        );
+    }
+
+    public void testPredicateAfterAMergeOfChildrenOfDifferentTypes() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne_qty_keyword) | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
+            containsString("Column [items.qty] has conflicting data types in subqueries: [long, keyword]")
+        );
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne, (FROM ne_qty_keyword) | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id");
+        assertThat(names(plan.output()), contains("id"));
+    }
+
+    /** Subqueries give a child the common type of its types, as they give a column, and each branch reads it as that type. */
+    public void testPredicateAfterSubqueriesReadsAChildAsTheCommonType() {
+        for (String query : List.of(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\") | KEEP id",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis) | WHERE NESTED_ANY(TO_STRING(items.ts) == \"a\") | KEEP id",
+            "FROM ne_dates, (FROM ne_dates_millis) | EVAL h = NESTED_ANY(DATE_EXTRACT(\"year\", items.ts) == 2020) | KEEP id, h"
+        )) {
+            assertBranchesRead(query, DataType.DATE_NANOS);
+        }
+        assertBranchesRead("FROM ne_counter, (FROM ne) | WHERE NESTED_ANY(items.qty > 1) | KEEP id", DataType.LONG);
+    }
+
+    /** A child one index pattern maps as {@code date} and {@code date_nanos} is read after a {@code FORK} as it is without one. */
+    public void testPredicateAfterAForkOfADateAndDateNanosChild() {
+        assertBranchesRead(
+            "FROM ne_dates | FORK (WHERE id == \"1\") (WHERE id == \"2\")"
+                + " | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\"::date_nanos) | KEEP id",
+            DataType.DATE_NANOS
+        );
+    }
+
+    private void assertBranchesRead(String query, DataType type) {
+        List<MergedNestedPredicate> predicates = new ArrayList<>();
+        nestedAnalyzer().query(query).forEachExpressionDown(MergedNestedPredicate.class, predicates::add);
+        assertThat(query, predicates, hasSize(1));
+        assertThat(query, predicates.getFirst().inputs().stream().map(Attribute::dataType).toList(), contains(type));
+        for (MergedNestedReads.BranchCollection branch : predicates.getFirst().branches()) {
+            assertThat(query, branch.fields().values().stream().map(Attribute::dataType).toList(), contains(type));
+        }
+    }
+
+    /** A branch searches a child as the type it maps, so a child read as another type cannot be searched, as over one index pattern. */
+    public void testMatchOnAChildReadAsTheCommonTypeIsRejected() {
+        for (String query : List.of(
+            "FROM ne_dates_millis, (FROM ne_dates_nanos) | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))",
+            "FROM ne_dates_nanos, (FROM ne_dates_millis) | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString("NESTED_ANY cannot search [items.ts] with [MATCH]: only a field mapped as one type can be searched")
+            );
+        }
+    }
+
+    /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */
+    public void testPredicateAfterAForkOfChildrenOfDifferentTypes() {
+        nestedAnalyzer().error(
+            "FROM ne_two | FORK (EVAL items = events) (WHERE id == \"2\") | WHERE NESTED_ANY(items.v IS NOT NULL) | KEEP id",
+            containsString("Column [items.v] has conflicting data types in FORK branches: [LONG] and [KEYWORD]")
+        );
     }
 
     public void testChildNamesAreNotColumns() {
@@ -579,7 +712,20 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testCollectionOfALookupIndexIsRejected() {
         nestedAnalyzer().error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1)",
-            containsString("NESTED_ANY cannot read [items.qty] from a LOOKUP JOIN index")
+            containsString(
+                "NESTED_ANY cannot read [items.qty] from a LOOKUP JOIN index; that index's documents are not the rows being read, "
+                    + "so it cannot follow [LOOKUP JOIN ne_lookup ON id]"
+            )
+        );
+    }
+
+    public void testPredicateAfterAMergeOfABranchReadingALookupIndexIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_orders | FORK (LOOKUP JOIN ne_lookup ON id) (WHERE true) | WHERE NESTED_ANY(items.qty > 1)",
+            containsString(
+                "NESTED_ANY cannot read [items.qty] from a LOOKUP JOIN index; that index's documents are not the rows being read, "
+                    + "so it cannot follow [LOOKUP JOIN ne_lookup ON id]"
+            )
         );
     }
 
@@ -626,7 +772,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testNamedCollectionOfALookupIndexIsRejected() {
         nestedAnalyzer().error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items, true)",
-            containsString("NESTED_ANY cannot read [items] from a LOOKUP JOIN index")
+            containsString(
+                "NESTED_ANY cannot read [items] from a LOOKUP JOIN index; that index's documents are not the rows being read, "
+                    + "so it cannot follow [LOOKUP JOIN ne_lookup ON id]"
+            )
         );
     }
 
@@ -687,6 +836,22 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testSameCastOfConflictingChildIsReadOnce() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) > 1 AND TO_LONG(items.v) < 5)");
         assertThat(predicate(plan).inputs(), hasSize(1));
+    }
+
+    /** Each index's type of a conflicting child is known only in a branch, so a predicate cannot convert it after a merge. */
+    public void testCastOfConflictingChildAfterAMergeIsRefused() {
+        for (String query : List.of(
+            "FROM ne_types | FORK (WHERE id == \"1\") (WHERE id == \"2\")" + " | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1) | KEEP id",
+            "FROM ne_types, (FROM ne_types | WHERE id == \"1\") | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "Cannot use field [items.v] after a FORK or a subquery: the indices map it as different types, and a type "
+                        + "conversion of it is not supported there yet"
+                )
+            );
+        }
     }
 
     public void testCastOfConflictingChildInTheNestedCollectionForm() {

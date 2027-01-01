@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantSortCl
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantTopN;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneUnusedIndexMode;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushAggregateThroughUnionAll;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushCollectionReadsIntoMerges;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownAndCombineFilters;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownAndCombineLimitBy;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownAndCombineLimits;
@@ -155,6 +156,10 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
 
     private static final List<RuleExecutor.Batch<LogicalPlan>> RULES = List.of(
         substitutions(),
+        // Each read of the nested documents of a merge's rows moves into the branches before operators() runs, so no command it
+        // adds, such as the LIMIT it copies below an expansion, comes between a read and the merge. operators() runs the rule again
+        // for a read that moves only once other rules have moved the commands below it, as a filter moves below a LOOKUP JOIN.
+        new Batch<>("Push Collection Reads Into Merges", new PushCollectionReadsIntoMerges()),
         operators(),
         new Batch<>("Push Filters Into Inline Stats", Limiter.ONCE, new PushDownFilterIntoInlineJoinAggregate()),
         // After operators() has pushed the filters down to the relations, and before the relations are wrapped below.
@@ -377,6 +382,9 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     protected static Batch<LogicalPlan> operators() {
         return new Batch<>(
             "Operator Optimization",
+            // Before any other rule moves a command past a read of the nested documents of a merge's rows: it moves the read into
+            // the branches, past the commands between it and the merge.
+            new PushCollectionReadsIntoMerges(),
             new HoistRemoteEnrichLimit(),
             new CombineProjections(),
             new CombineEvals(),

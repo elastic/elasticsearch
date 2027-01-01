@@ -324,6 +324,32 @@ setup:
           query: 'FROM nested_expand | LIMIT 1 | NESTED_EXPAND items'
 
 ---
+"NESTED_EXPAND cannot follow a LIMIT of the rows of a FORK, a subquery or a branch":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_reads_pushed_into_merges, fork_v9, subquery_in_from_command]
+      reason: "the optimizer moves nested reads into the branches of a FORK or a subquery"
+  - do:
+      catch: /NESTED_EXPAND reads each row.s nested documents, so it cannot follow \[LIMIT 10\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand | FORK (WHERE id == "1") (WHERE id == "2") | LIMIT 10 | NESTED_EXPAND items | KEEP id, items.sku'
+  - do:
+      catch: /NESTED_EXPAND reads each row.s nested documents, so it cannot follow \[SORT id \| LIMIT 10\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand, (FROM nested_expand) | SORT id | LIMIT 10 | NESTED_EXPAND items | KEEP id, items.sku'
+  - do:
+      catch: /NESTED_EXPAND must run on the data nodes, so it cannot follow \[LIMIT 5\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand | FORK (WHERE id == "1" | LIMIT 5) (WHERE id == "2") | NESTED_EXPAND items | KEEP id, items.sku'
+
+---
 "NESTED_EXPAND cannot read a collection owned by a LOOKUP JOIN index":
   - do:
       catch: /Unknown column \[items\]/

@@ -19,6 +19,8 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -201,10 +203,15 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
         return expanded;
     }
 
-    private static void checkNoCollectionRead(LogicalPlan plan, Set<String> expanded) {
-        if (plan instanceof LeafPlan || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
+    /**
+     * A predicate of a merge's collection column reads that column as the collection it is, so only its body is checked, see
+     * {@link MergedNestedPredicate#column}.
+     */
+    private static void checkNoCollectionRead(LogicalPlan node, Set<String> expanded) {
+        if (node instanceof LeafPlan || node instanceof MergePlan || node instanceof Project || node instanceof AbstractNestedExpand) {
             return;
         }
+        LogicalPlan plan = node.transformExpressionsOnly(MergedNestedPredicate.class, AbstractNestedPredicate::body);
         if (plan instanceof Eval eval) {
             eval.fields().forEach(field -> {
                 if (field.child() instanceof Attribute == false) {

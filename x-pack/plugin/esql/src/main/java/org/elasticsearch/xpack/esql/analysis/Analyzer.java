@@ -34,8 +34,10 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.BindNestedExpand;
 import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
+import org.elasticsearch.xpack.esql.analysis.rules.MergedNestedReads;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
@@ -287,7 +289,6 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.SortedMap;
-import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -301,7 +302,6 @@ import static org.elasticsearch.xpack.esql.capabilities.TranslationAware.transla
 import static org.elasticsearch.xpack.esql.core.expression.Expressions.keepExistingUnsupportedAttributes;
 import static org.elasticsearch.xpack.esql.core.type.DataType.AGGREGATE_METRIC_DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
-import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_PERIOD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
@@ -2126,17 +2126,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (column instanceof DatasetNestedAttribute dataset) {
                 return expandDatasetColumn(expand, dataset);
             }
-            if (column != null
+            MergedNestedReads.MergedColumn merged = column != null
                 && column.dataType() == DataType.NESTED
-                && NestedRowChecks.mergeBelow(expand.child()) != null
-                && CollectionColumnBoundary.mapsACollection(expand.child())) {
-                throw nestedExpandError(target, NestedRowChecks.afterAMerge(name));
+                && CollectionColumnBoundary.mapsACollection(expand.child()) ? MergedNestedReads.of(expand.child(), column) : null;
+            if (merged != null) {
+                checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
+                return MergedNestedReads.expand(expand.source(), expand.child(), column, name, merged, target, context.configuration());
             }
-            if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
-                throw nestedExpandError(
-                    target,
-                    "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
-                );
+            LookupJoin lookup = column == null ? null : NestedRowChecks.lookupOfTheCollection(expand.child(), column);
+            if (lookup != null) {
+                throw nestedExpandError(target, NestedRowChecks.lookupIndexRead("NESTED_EXPAND", name, lookup));
             }
             IndexNestedAttribute collection = column == null ? null : NestedRowChecks.collectionOfTheRows(expand.child(), column);
             if (collection == null) {
@@ -2146,83 +2145,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 failForANonCollection(expand, childrenOutput);
                 return resolveExpressions(expand, childrenOutput);
             }
-            String path = collection.fieldPath();
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
-            List<Attribute> expanded = new ArrayList<>();
-            List<String> paths = new ArrayList<>();
-            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, collection.field(), expand.child());
-            boolean copy = NestedRowChecks.isACopy(expand.child(), collection);
-            for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
-                assert child.getValue().size() == 1 : "a child of an index's collection is one field: " + child;
-                EsField field = child.getValue().getFirst();
-                // A collection inside the collection is not expanded
-                if (field instanceof NestedEsField) {
-                    continue;
-                }
-                String relative = child.getKey();
-                // A key of a flattened child is there because the query names it, which may be a column other than this copy.
-                // TODO: read the keys the query names through this copy once a name has a scope, see #171053
-                if (copy && isUnderFlattenedField(collection.field(), relative)) {
-                    continue;
-                }
-                String childName = name + "." + relative;
-                String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = FieldAttribute.ofMappedField(expand.source(), parentName, childName, field, false);
-                paths.add(relative);
-                FieldAttribute parentField = runtimeParents.get(path + "." + relative);
-                if (parentField == null) {
-                    expanded.add(expandedChild);
-                    continue;
-                }
-                // Some indices read the name from the parent and others from the children, so it is unsupported: the expansion
-                // does not stop, and using the name is an error
-                String message = "NESTED_EXPAND cannot read ["
-                    + childName
-                    + "]: it is a runtime field in some indices and a field of nested ["
-                    + path
-                    + "] in others";
-                List<String> types = new TreeSet<>(List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName())).stream()
-                    .toList();
-                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
-            }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
-        }
-
-        /**
-         * The columns of the runtime fields that some index names under {@code collection}, by name. A column of a LOOKUP JOIN
-         * index is not one, as its documents are not the rows being read.
-         */
-        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(
-            List<Attribute> output,
-            NestedEsField collection,
-            LogicalPlan input
-        ) {
-            Map<String, FieldAttribute> parents = new HashMap<>();
-            for (Attribute attribute : output) {
-                if (attribute instanceof FieldAttribute field
-                    && field.synthetic() == false
-                    && collection.parentRuntimeFields().contains(field.name())
-                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
-                    parents.putIfAbsent(field.name(), field);
-                }
-            }
-            return parents;
-        }
-
-        /**
-         * Whether the child {@code relative} of {@code collection} is under a child that is {@code flattened}, in any index, as a key
-         * of it is.
-         */
-        private static boolean isUnderFlattenedField(NestedEsField collection, String relative) {
-            for (int dot = relative.indexOf('.'); dot > 0; dot = relative.indexOf('.', dot + 1)) {
-                EsField ancestor = collection.child(relative.substring(0, dot));
-                if (ancestor != null
-                    && (ancestor.getDataType() == DataType.FLATTENED
-                        || (ancestor instanceof TypeConflictedField conflict && conflict.types().contains(DataType.FLATTENED)))) {
-                    return true;
-                }
-            }
-            return false;
+            return BindNestedExpand.bind(expand.source(), expand.child(), name, collection);
         }
 
         /**
@@ -7028,7 +6952,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 boolean nestedAsUnsupported = MergeBranchAlignment.nestedMergesAsUnsupported(column);
                 DataType type = mergeType(column.get(0), nestedAsUnsupported);
                 for (Attribute attr : column) {
-                    type = commonType(type, mergeType(attr, nestedAsUnsupported));
+                    type = MergeBranchAlignment.commonType(type, mergeType(attr, nestedAsUnsupported));
                 }
                 commonTypes.add(type);
             }
@@ -7045,21 +6969,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         private static DataType mergeType(Attribute attr, boolean nestedAsUnsupported) {
             return nestedAsUnsupported && attr.dataType() == DataType.NESTED ? UNSUPPORTED : MergeBranchAlignment.alignmentDataType(attr);
-        }
-
-        private static DataType commonType(DataType t1, DataType t2) {
-            if (t1 == null || t2 == null) {
-                return null;
-            }
-            t1 = t1.isCounter() ? t1.noCounter() : t1;
-            t2 = t2.isCounter() ? t2.noCounter() : t2;
-            if (t1 == t2) {
-                return t1;
-            }
-            if (t1.isDate() && t2.isDate()) {
-                return DATE_NANOS;
-            }
-            return null;
         }
 
         /**

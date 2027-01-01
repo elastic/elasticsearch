@@ -580,7 +580,13 @@ public final class ParallelHashAggregationOperator implements Operator {
                         while ((page = worker.pollPage()) != null) {
                             worker.processOnePage(page);
                         }
-                        if (worker.lastSplitDue() && partitions.writesBacklogged() == false) {
+                        // The input has ended and this thread found none of it left. Without an armed registry that is
+                        // all a worker waits for, and it is split here, as upstream splits it, whatever the buffer says:
+                        // the buffer does not say finished while another worker is half way through taking the last
+                        // page, and a worker left for that would be left to a task the pool may reject, with nothing to
+                        // bring this thread back. An armed registry may keep a worker from pages that wait, so its
+                        // worker is asked
+                        if (armed == null || (worker.lastSplitDue() && partitions.writesBacklogged() == false)) {
                             worker.splitLastInput();
                         }
                     }
